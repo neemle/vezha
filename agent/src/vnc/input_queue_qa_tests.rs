@@ -68,7 +68,11 @@ fn random_message(rng: &mut Rng, serial: u64) -> Vec<u8> {
         .into_bytes(),
         4 => format!(
             r#"{{"type":"{}","key":"a","code":"K{serial}"}}"#,
-            if rng.below(2) == 0 { "keydown" } else { "keyup" }
+            if rng.below(2) == 0 {
+                "keydown"
+            } else {
+                "keyup"
+            }
         )
         .into_bytes(),
         5 => {
@@ -78,14 +82,13 @@ fn random_message(rng: &mut Rng, serial: u64) -> Vec<u8> {
             chunk.resize(1 + 8 + rng.below(150) as usize, 7);
             chunk
         }
-        6 => format!(
-            r#"{{"type":"mousedown","x":{serial},"y":3,"button":0}}"#
-        )
-        .into_bytes(),
+        6 => format!(r#"{{"type":"mousedown","x":{serial},"y":3,"button":0}}"#).into_bytes(),
         7 => format!(r#"{{"type":"wheel","x":{serial},"y":3,"dx":0,"dy":100}}"#).into_bytes(),
         // looks like a move to a lazy parser, is not one
         _ => match rng.below(3) {
-            0 => format!(r#"{{"type":"keydown","key":"mousemove","code":"K{serial}"}}"#).into_bytes(),
+            0 => {
+                format!(r#"{{"type":"keydown","key":"mousemove","code":"K{serial}"}}"#).into_bytes()
+            }
             1 => format!(r#"{{"type":"mousemoved","x":{serial}}}"#).into_bytes(),
             _ => format!("mousemove {serial}").into_bytes(),
         },
@@ -123,7 +126,10 @@ fn oracle_run(seed: u64, limits: Limits, ops: usize, take_per_mille: u64) -> (us
                 Ok(Accepted::Queued) => {
                     assert!(!ended, "seed {seed}: accepted after the end");
                     assert!(message.len() <= limits.message);
-                    assert!(len_before < limits.messages, "queued over the message limit");
+                    assert!(
+                        len_before < limits.messages,
+                        "queued over the message limit"
+                    );
                     assert!(
                         bytes_before + message.len() <= limits.bytes,
                         "queued over the byte limit"
@@ -159,7 +165,10 @@ fn oracle_run(seed: u64, limits: Limits, ops: usize, take_per_mille: u64) -> (us
                 }
                 Err(Refusal::TooLarge) => {
                     assert!(!ended);
-                    assert!(message.len() > limits.message, "refused for size, but small");
+                    assert!(
+                        message.len() > limits.message,
+                        "refused for size, but small"
+                    );
                     ended = true;
                     refusals += 1;
                 }
@@ -195,7 +204,11 @@ fn oracle_run(seed: u64, limits: Limits, ops: usize, take_per_mille: u64) -> (us
     }
     // whatever was accepted is still there, in order, whether or not the queue ended
     for want in expect.drain(..) {
-        assert_eq!(rx.try_recv().unwrap(), want, "seed {seed}: the rest, in order");
+        assert_eq!(
+            rx.try_recv().unwrap(),
+            want,
+            "seed {seed}: the rest, in order"
+        );
     }
     assert_eq!(rx.try_recv(), Err(TryRecvError::Empty));
     assert_eq!(tx.bytes(), 0, "seed {seed}: bytes back to 0");
@@ -286,8 +299,12 @@ fn qa_many_producers_one_consumer_lose_nothing_and_keep_each_producers_order() {
     let queued_moves = Arc::new(AtomicUsize::new(0));
     let mut threads = Vec::new();
     for p in 0..PRODUCERS {
-        let (tx, done, merged, queued_moves) =
-            (tx.clone(), done.clone(), merged.clone(), queued_moves.clone());
+        let (tx, done, merged, queued_moves) = (
+            tx.clone(),
+            done.clone(),
+            merged.clone(),
+            queued_moves.clone(),
+        );
         threads.push(std::thread::spawn(move || {
             for s in 0..PER {
                 let result = if s % 3 == 0 {
@@ -319,7 +336,7 @@ fn qa_many_producers_one_consumer_lose_nothing_and_keep_each_producers_order() {
     // the consumer, on this thread, starts late so that the queue gets deep and merges
     std::thread::sleep(Duration::from_millis(20));
     let keys_seq: Vec<usize> = (0..PER).filter(|s| s % 3 != 0).collect();
-    let mut next_idx = vec![0usize; PRODUCERS];
+    let mut next_idx = [0usize; PRODUCERS];
     let mut moves_seen = 0usize;
     let mut idle_after_done = 0;
     loop {
@@ -396,7 +413,7 @@ fn qa_a_cancelling_consumer_never_loses_a_wakeup_or_a_message() {
             })
             .collect();
         drop(tx);
-        let mut seen = vec![0usize; 3];
+        let mut seen = [0usize; 3];
         let mut total = 0usize;
         let mut cancelled = 0usize;
         let guard = tokio::time::timeout(Duration::from_secs(120), async {
@@ -422,7 +439,7 @@ fn qa_a_cancelling_consumer_never_loses_a_wakeup_or_a_message() {
             p.await.unwrap();
         }
         assert_eq!(total, TOTAL);
-        assert_eq!(seen, vec![TOTAL / 3; 3]);
+        assert_eq!(seen, [TOTAL / 3; 3]);
         println!("QA-WAKE: {cancelled} cancelled recv calls, {total} delivered");
     });
 }
@@ -438,7 +455,11 @@ async fn qa_a_flood_after_a_long_idle_period_is_not_a_stall() {
     assert!(rx.try_recv().is_err()); // serving
     tokio::time::advance(Duration::from_secs(24 * 3600)).await;
     tx.push(b"a").unwrap();
-    assert_eq!(weak.watch(Instant::now()), Watch::Healthy, "the day of idling");
+    assert_eq!(
+        weak.watch(Instant::now()),
+        Watch::Healthy,
+        "the day of idling"
+    );
     tokio::time::advance(STALL_LIMIT - Duration::from_millis(1)).await;
     assert_eq!(weak.watch(Instant::now()), Watch::Healthy);
     tokio::time::advance(Duration::from_millis(1)).await;
@@ -470,7 +491,11 @@ async fn qa_a_now_older_than_the_stamp_is_healthy() {
     tx.push(b"x").unwrap();
     assert_eq!(weak.watch(before), Watch::Healthy);
     tokio::time::advance(STALL_LIMIT).await;
-    assert_eq!(weak.watch(before), Watch::Healthy, "a stale `now` is never a stall");
+    assert_eq!(
+        weak.watch(before),
+        Watch::Healthy,
+        "a stale `now` is never a stall"
+    );
     assert_eq!(weak.watch(Instant::now()), Watch::Stalled);
 }
 
@@ -498,9 +523,17 @@ async fn qa_a_merge_neither_restarts_nor_stops_the_stall_clock() {
         tx.push(br#"{"type":"mousemove","x":2,"y":1}"#),
         Ok(Accepted::Coalesced)
     );
-    assert_eq!(weak.watch(Instant::now()), Watch::Stalled, "30 s of merges, nothing taken");
+    assert_eq!(
+        weak.watch(Instant::now()),
+        Watch::Stalled,
+        "30 s of merges, nothing taken"
+    );
     assert!(rx.try_recv().is_ok());
-    assert_eq!(weak.watch(Instant::now()), Watch::Healthy, "a take restarts it");
+    assert_eq!(
+        weak.watch(Instant::now()),
+        Watch::Healthy,
+        "a take restarts it"
+    );
 }
 
 // ----- the merge keeps its place -------------------------------------------------------------------
@@ -536,7 +569,10 @@ fn qa_a_drag_keeps_its_order_when_the_queue_is_deep() {
     assert!(d < u);
     // the moves between them are the merged ones from 100..200, and the last of them is the last one
     let between = &got[d.unwrap() + 1..u.unwrap()];
-    assert!(between.last().is_some_and(|m| *m == mv(199)), "the last position of the drag");
+    assert!(
+        between.last().is_some_and(|m| *m == mv(199)),
+        "the last position of the drag"
+    );
     let after = &got[u.unwrap() + 1..];
     assert_eq!(after.last().unwrap(), &mv(399));
     assert!(after.iter().all(|m| is_move(m)));
@@ -612,7 +648,11 @@ fn qa_upgrade_and_clone_balance_the_sender_count() {
         drop(c);
     }
     drop(tx);
-    assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected), "the count is balanced");
+    assert_eq!(
+        rx.try_recv(),
+        Err(TryRecvError::Disconnected),
+        "the count is balanced"
+    );
     assert!(weak.upgrade().is_none());
 }
 
@@ -708,7 +748,10 @@ fn qa_probe_the_memory_of_a_held_queue() {
     );
     // after the receiver is dropped the items are freed (the deque's buffer goes with the state)
     drop(rx);
-    println!("QA-MEM {shape}: after the receiver dropped: len {}", tx.len());
+    println!(
+        "QA-MEM {shape}: after the receiver dropped: len {}",
+        tx.len()
+    );
 }
 
 /// The cost of a push while the queue is deep, by message shape: the push parses the message as JSON
@@ -727,12 +770,22 @@ fn qa_probe_the_cost_of_a_push_while_deep() {
             let _ = tx.push(message);
         }
         let per = started.elapsed().as_nanos() as f64 / n as f64;
-        println!("QA-COST {name}: {} B, {:.0} ns per push while deep", message.len(), per);
+        println!(
+            "QA-COST {name}: {} B, {:.0} ns per push while deep",
+            message.len(),
+            per
+        );
         drop(rx);
     }
     run("move", br#"{"type":"mousemove","x":321,"y":7}"#, 20_000);
-    run("key", br#"{"type":"keydown","key":"a","code":"KeyA"}"#, 20_000);
-    run("audio 961 B", &[vec![0x02u8], vec![7u8; 960]].concat(), 20_000);
+    run(
+        "key",
+        br#"{"type":"keydown","key":"a","code":"KeyA"}"#,
+        20_000,
+    );
+    let mut audio = vec![0x02u8];
+    audio.resize(961, 7);
+    run("audio 961 B", &audio, 20_000);
     let pad = "A".repeat(MESSAGE_LIMIT - 60);
     let big_move = format!(r#"{{"type":"mousemove","x":1,"y":2,"pad":"{pad}"}}"#);
     assert!(big_move.len() <= MESSAGE_LIMIT);

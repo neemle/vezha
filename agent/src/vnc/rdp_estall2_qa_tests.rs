@@ -82,7 +82,8 @@ async fn qa_a_slow_bridge_taking_one_message_per_29_seconds_is_never_ended() {
 /// must not count), a healthy bridge that drains it is never ended, and the same bridge that then
 /// stops is ended 30-31 s after the push that started the wait, not at once.
 #[tokio::test(start_paused = true)]
-async fn qa_a_flood_after_a_long_idle_period_ends_nothing_and_the_next_stall_starts_a_fresh_clock() {
+async fn qa_a_flood_after_a_long_idle_period_ends_nothing_and_the_next_stall_starts_a_fresh_clock()
+{
     let bridge = ArmedBridge::new();
     let mut w = world(bridge.clone()).await;
     settle("the bridge started", || bridge.started()).await;
@@ -112,7 +113,10 @@ async fn qa_a_flood_after_a_long_idle_period_ends_nothing_and_the_next_stall_sta
     // one message that nobody takes: 29 s later alive, by 31 s ended
     w.input(&key_message(false)).await;
     tick(29).await;
-    assert!(w.registered().await, "the idle time before the push counted as a stall");
+    assert!(
+        w.registered().await,
+        "the idle time before the push counted as a stall"
+    );
     tick(2).await;
     settle("the bridge ended", || bridge.ended()).await;
     w.assert_ended_with("input_stalled").await;
@@ -221,7 +225,11 @@ async fn multi_world(
     .with_bridge(bridge)
     .with_rdp_bridge(true);
     let (tx, rx) = mpsc::channel(200_000);
-    let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
     for id in ids {
         mgr.start_session(id, 50, 10).await;
         mgr.handle_input(id, LOGIN).await;
@@ -279,8 +287,15 @@ async fn qa_two_stalled_bridges_end_once_each_and_the_host_is_restored_by_the_la
     );
     mgr.stop_session("c").await;
     settle("c ended", || bridge.ended("c")).await;
-    assert_eq!(*host.sets.lock().unwrap(), vec![0, 1], "put back by the last one, once");
-    assert!(frames.errors_of("c").is_empty(), "a stop on purpose is silent");
+    assert_eq!(
+        *host.sets.lock().unwrap(),
+        vec![0, 1],
+        "put back by the last one, once"
+    );
+    assert!(
+        frames.errors_of("c").is_empty(),
+        "a stop on purpose is silent"
+    );
 }
 
 // =============================================================================================
@@ -314,7 +329,11 @@ async fn qa_a_backlog_and_a_stall_at_once_end_the_session_once() {
         settle("the bridge ended", || bridge.ended()).await;
         w.assert_ended_with(code).await;
         tick(5).await;
-        assert_eq!(w.uplink.errors().len(), 1, "told once, after the end as well");
+        assert_eq!(
+            w.uplink.errors().len(),
+            1,
+            "told once, after the end as well"
+        );
         assert_eq!(w.uplink.stopped(), 1);
     }
 }
@@ -333,7 +352,11 @@ async fn qa_a_stop_that_wins_against_the_watchdog_leaves_no_error() {
     w.mgr.stop_session("s").await;
     tick(5).await;
     settle("the bridge ended", || bridge.ended()).await;
-    assert!(w.uplink.errors().is_empty(), "a stop on purpose says nothing: {:?}", w.uplink.errors());
+    assert!(
+        w.uplink.errors().is_empty(),
+        "a stop on purpose says nothing: {:?}",
+        w.uplink.errors()
+    );
     assert_eq!(w.uplink.stopped(), 1);
     assert_eq!(*w.host.sets.lock().unwrap(), vec![0, 1]);
 }
@@ -377,7 +400,9 @@ impl Bridge for Quick {
 }
 
 fn alive_tasks() -> usize {
-    tokio::runtime::Handle::current().metrics().num_alive_tasks()
+    tokio::runtime::Handle::current()
+        .metrics()
+        .num_alive_tasks()
 }
 
 /// A bridge that ends by itself: the watchdog sees the queue gone within a second and ends, however
@@ -388,18 +413,34 @@ async fn qa_the_watchdog_ends_when_the_bridge_ends_by_itself() {
         runs: AtomicUsize::new(0),
     });
     let mut w = world(quick.clone()).await;
-    settle("the first bridge ran", || quick.runs.load(Ordering::SeqCst) == 1).await;
+    settle("the first bridge ran", || {
+        quick.runs.load(Ordering::SeqCst) == 1
+    })
+    .await;
     tick(3).await;
     let base = alive_tasks();
     for run in 2..=6 {
         // the viewer logs in again: a new queue, a new watchdog, a new bridge that ends at once
         w.input(LOGIN).await;
-        settle("the next bridge ran", || quick.runs.load(Ordering::SeqCst) == run).await;
+        settle("the next bridge ran", || {
+            quick.runs.load(Ordering::SeqCst) == run
+        })
+        .await;
         tick(3).await;
-        assert!(w.registered().await, "a bridge that ended by itself leaves the session");
-        assert_eq!(alive_tasks(), base, "a watchdog outlived its bridge (login {run})");
+        assert!(
+            w.registered().await,
+            "a bridge that ended by itself leaves the session"
+        );
+        assert_eq!(
+            alive_tasks(),
+            base,
+            "a watchdog outlived its bridge (login {run})"
+        );
     }
-    assert!(w.uplink.errors().is_empty(), "nothing is said about an ending by itself");
+    assert!(
+        w.uplink.errors().is_empty(),
+        "nothing is said about an ending by itself"
+    );
 }
 
 /// A session stopped by the manager ends its watchdog.
@@ -437,6 +478,61 @@ async fn qa_the_watchdog_ends_with_a_replaced_session() {
     );
 }
 
+/// Only the bridge that is STILL the session's own ends it: an ending of the OLD bridge that comes
+/// late (a refusal whose task was spawned before the session was replaced, or a watchdog past its
+/// decision) must not cut the session that replaced it under the same id. Found by the plant
+/// `M13` (the ownership test of `end_for_input` removed): nothing killed it before this test.
+#[tokio::test(start_paused = true)]
+async fn qa_a_late_ending_of_an_old_bridge_does_not_cut_the_session_that_replaced_it() {
+    let bridge = ArmedBridge::new();
+    let mut w = world(bridge.clone()).await;
+    settle("the first bridge started", || bridge.started()).await;
+    let old = w
+        .mgr
+        .sessions
+        .read()
+        .await
+        .get("s")
+        .and_then(|e| e.rdp_input.as_ref().map(|q| q.downgrade()))
+        .expect("the first bridge's queue");
+    // the id is started again (the old session is torn down) and the viewer logs in again
+    w.mgr.start_session("s", 50, 10).await;
+    w.input(LOGIN).await;
+    settle("the second bridge started", || {
+        bridge.started.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    settle("the first bridge ended", || {
+        bridge.ended.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    // the old bridge's ending, late
+    crate::vnc::end_for_input(
+        &w.mgr.sessions,
+        &w.mgr.tx,
+        "s".to_owned(),
+        old,
+        crate::vnc::rdp::InputEnd::Backlog,
+    )
+    .await;
+    for _ in 0..50 {
+        tokio::task::yield_now().await;
+    }
+    assert!(
+        w.registered().await,
+        "the new session was cut by the old bridge's ending"
+    );
+    assert_eq!(
+        bridge.ended.load(Ordering::SeqCst),
+        1,
+        "the second bridge was cancelled"
+    );
+    assert!(
+        w.uplink.errors().is_empty(),
+        "the viewer was told about the old bridge"
+    );
+    assert_eq!(w.uplink.stopped(), 0);
+}
 
 // =============================================================================================
 // the viewer is gone, the uplink is full
@@ -460,7 +556,11 @@ async fn armed_world_on(
     )
     .with_bridge(bridge)
     .with_rdp_bridge(true);
-    let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input("s", LOGIN).await;
     (mgr, host)
@@ -486,7 +586,8 @@ async fn qa_an_ending_with_the_viewer_already_gone_still_tears_the_session_down(
     let (mgr, host) = armed_world_on(tx, bridge.clone()).await;
     settle("the bridge started", || bridge.started()).await;
     drop(rx);
-    mgr.handle_input("s", &vec![TAG_AUDIO; input_queue::MESSAGE_LIMIT + 1]).await;
+    mgr.handle_input("s", &vec![TAG_AUDIO; input_queue::MESSAGE_LIMIT + 1])
+        .await;
     settle("the bridge ended", || bridge.ended()).await;
     assert!(!mgr.sessions.read().await.contains_key("s"));
     assert_eq!(*host.sets.lock().unwrap(), vec![0, 1]);
@@ -503,8 +604,15 @@ async fn qa_an_ending_into_a_full_uplink_tears_down_first_and_notifies_when_ther
     mgr.handle_input("s", &key_message(true)).await;
     tick(31).await;
     settle("the bridge ended", || bridge.ended()).await;
-    assert!(!mgr.sessions.read().await.contains_key("s"), "out of the registry");
-    assert_eq!(*host.sets.lock().unwrap(), vec![0, 1], "the host is restored");
+    assert!(
+        !mgr.sessions.read().await.contains_key("s"),
+        "out of the registry"
+    );
+    assert_eq!(
+        *host.sets.lock().unwrap(),
+        vec![0, 1],
+        "the host is restored"
+    );
     // nothing but the Started has been delivered; the rest waits for room
     let mut got: Vec<(i32, Vec<u8>)> = Vec::new();
     for _ in 0..3 {
@@ -521,7 +629,11 @@ async fn qa_an_ending_into_a_full_uplink_tears_down_first_and_notifies_when_ther
     assert_eq!(got[1].0, i32::from(VncAction::Frame));
     let status: serde_json::Value = serde_json::from_slice(&got[1].1[1..]).unwrap();
     assert_eq!(status["code"], "input_stalled");
-    assert_eq!(got[2].0, i32::from(VncAction::Stopped), "the error, then Stopped");
+    assert_eq!(
+        got[2].0,
+        i32::from(VncAction::Stopped),
+        "the error, then Stopped"
+    );
 }
 
 // =============================================================================================
@@ -598,7 +710,11 @@ async fn end_while_the_real_bridge_connects(overflow: &[u8], code: &str, repeat:
         rx,
         seen: Vec::new(),
     };
-    let mgr = Arc::new(VncManager::for_test_with(tx, IdlePolicy::default(), platform));
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input("s", LOGIN).await;
     // the bridge has dialed: the listener accepted
@@ -608,7 +724,10 @@ async fn end_while_the_real_bridge_connects(overflow: &[u8], code: &str, repeat:
         mgr.handle_input("s", overflow).await;
     }
     settle("the session ended", || {
-        mgr.sessions.try_read().map(|m| !m.contains_key("s")).unwrap_or(false)
+        mgr.sessions
+            .try_read()
+            .map(|m| !m.contains_key("s"))
+            .unwrap_or(false)
     })
     .await;
     // the bridge ends its guard on its own thread: wait for the restore
@@ -622,11 +741,16 @@ async fn end_while_the_real_bridge_connects(overflow: &[u8], code: &str, repeat:
     assert_eq!(frames.stopped_of("s"), 1);
     // `rdp_connecting` came first, `Stopped` last
     frames.pump();
-    let first = frames.seen.iter().find(|(_, a, _)| *a == i32::from(VncAction::Frame)).unwrap();
+    let first = frames
+        .seen
+        .iter()
+        .find(|(_, a, _)| *a == i32::from(VncAction::Frame))
+        .unwrap();
     assert!(String::from_utf8_lossy(&first.2[1..]).contains("rdp_connecting"));
     // the socket the bridge dialed is closed: the listener reads what it was sent, then the end
     let mut peer = peer;
-    peer.set_read_timeout(Some(Duration::from_secs(60))).unwrap(); // a hang guard only
+    peer.set_read_timeout(Some(Duration::from_secs(60)))
+        .unwrap(); // a hang guard only
     let end = tokio::task::spawn_blocking(move || {
         use std::io::Read;
         let mut got = Vec::new();
@@ -639,8 +763,12 @@ async fn end_while_the_real_bridge_connects(overflow: &[u8], code: &str, repeat:
 
 #[tokio::test]
 async fn qa_a_backlog_while_the_real_bridge_connects_ends_the_session_as_a_whole() {
-    end_while_the_real_bridge_connects(&[TAG_AUDIO], "input_backlog", input_queue::BACKLOG_MESSAGES + 1)
-        .await;
+    end_while_the_real_bridge_connects(
+        &[TAG_AUDIO],
+        "input_backlog",
+        input_queue::BACKLOG_MESSAGES + 1,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -705,7 +833,8 @@ impl AsyncRead for Flaky {
         let before = buf.filled().len();
         let r = Pin::new(&mut self.inner).poll_read(cx, buf);
         if let Poll::Ready(Ok(())) = &r {
-            self.read.fetch_add(buf.filled().len() - before, Ordering::SeqCst);
+            self.read
+                .fetch_add(buf.filled().len() - before, Ordering::SeqCst);
         }
         r
     }
@@ -839,10 +968,17 @@ async fn qa_a_cancelled_reactivation_write_ends_in_silence() {
     frames.extend(demand_active());
     peer.write_all(&frames).await.unwrap();
     s.until_read(frames.len()).await;
-    assert_eq!(s.grpc.statuses().len(), 1, "only rdp_connected: parked in the write");
+    assert_eq!(
+        s.grpc.statuses().len(),
+        1,
+        "only rdp_connected: parked in the write"
+    );
     s.cancel.cancel();
     within(30, s.future.as_mut()).await;
-    assert!(s.grpc.errors().is_empty(), "a cancelled session says nothing");
+    assert!(
+        s.grpc.errors().is_empty(),
+        "a cancelled session says nothing"
+    );
     drop(peer);
 }
 
@@ -863,7 +999,11 @@ async fn qa_the_cancel_of_an_input_ending_gets_the_real_loop_out_of_the_reactiva
         s.input.send(key_message(true)).unwrap();
     }
     assert!(poll!(s.future.as_mut()).is_pending());
-    assert_eq!(s.input.len(), 50, "the loop takes no input while it reactivates");
+    assert_eq!(
+        s.input.len(),
+        50,
+        "the loop takes no input while it reactivates"
+    );
     s.cancel.cancel();
     within(30, s.future.as_mut()).await;
     assert!(s.grpc.errors().is_empty());
@@ -909,7 +1049,9 @@ async fn qa_finding_a_protocol_error_in_the_reactivation_tells_the_viewer() {
     peer.write_all(&frame).await.unwrap();
     s.until_read(frame.len()).await;
     // an X.224 data TPDU with nothing in it: not an MCS PDU
-    let junk = [0x03, 0x00, 0x00, 0x0b, 0x02, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x00];
+    let junk = [
+        0x03, 0x00, 0x00, 0x0b, 0x02, 0xf0, 0x80, 0x00, 0x00, 0x00, 0x00,
+    ];
     peer.write_all(&junk).await.unwrap();
     within(30, s.future.as_mut()).await;
     assert!(!s.cancel.is_cancelled());
@@ -953,7 +1095,11 @@ async fn qa_a_mixed_burst_of_ten_thousand_messages_arrives_whole_on_a_healthy_br
         bridge.received.lock().unwrap().len() >= expected.len()
     })
     .await;
-    assert_eq!(*bridge.received.lock().unwrap(), expected, "every byte, in order");
+    assert_eq!(
+        *bridge.received.lock().unwrap(),
+        expected,
+        "every byte, in order"
+    );
     assert!(w.registered().await);
     assert!(w.uplink.errors().is_empty());
     assert_eq!(w.uplink.stopped(), 0);
@@ -962,7 +1108,8 @@ async fn qa_a_mixed_burst_of_ten_thousand_messages_arrives_whole_on_a_healthy_br
 }
 
 #[tokio::test]
-async fn qa_a_mixed_burst_through_the_production_queue_ends_nothing_and_the_last_position_arrives() {
+async fn qa_a_mixed_burst_through_the_production_queue_ends_nothing_and_the_last_position_arrives()
+{
     let bridge = LiveBridge::new(true);
     let mut w = world(bridge.clone()).await;
     settle("the bridge connected", || bridge.started()).await;

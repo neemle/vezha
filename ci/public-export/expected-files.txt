@@ -330,12 +330,14 @@ agent/src/vnc/hello_tests.rs
 agent/src/vnc/idle_tests.rs
 agent/src/vnc/input.rs
 agent/src/vnc/input_queue.rs
+agent/src/vnc/input_queue_qa_tests.rs
 agent/src/vnc/input_queue_tests.rs
 agent/src/vnc/mod.rs
 agent/src/vnc/platform.rs
 agent/src/vnc/platform_tests.rs
 agent/src/vnc/r4aqa_tests.rs
 agent/src/vnc/rdp.rs
+agent/src/vnc/rdp_estall2_qa_tests.rs
 agent/src/vnc/rdp_estall2_tests.rs
 agent/src/vnc/rdp_estall_qa_tests.rs
 agent/src/vnc/rdp_estall_tests.rs
