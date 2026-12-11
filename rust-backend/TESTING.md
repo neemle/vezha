@@ -62390,7 +62390,7 @@ One-line mutants of the committed files (`plant.sh` of the session scratchpad, n
 
 ### 7. Leftovers and cleanup
 
-* Containers (by name, no `-f`): `econt6-w` (the worker), `econt6-probe`, `econt6-fr`, `econt6-tty`, `econt6-long` are stopped and removed at the end. The image `rust:1.100.0-bookworm` (pulled by me into the engine after the reset; the engine also holds `rust:1.100.0-alpine`, not mine, left) is removed too. No volume and no network was created. The test binary copy of the probe (524 MB) in the session scratchpad is deleted.
+* Containers (by name, no `-f`): `econt6-w` (the worker), `econt6-probe`, `econt6-fr`, `econt6-tty`, `econt6-long` were stopped and removed at the end. The image `rust:1.100.0-bookworm` (2.2 GB, pulled by me into the engine after the reset) is NOT removed: containers of other sessions (`qaev4-work`, `qaes2-w`, `einc4-w`) use it now, and it is not mine to take away; the engine also holds `rust:1.100.0-alpine`, not mine, left. No volume and no network was created. The test binary copy of the probe (524 MB) in the session scratchpad is deleted.
 * Hook-blocked actions, not worked around: a command that put a perl script with `$1` / `$c++` on the command line was refused (CRR-3, "unresolved indirection"): the script was written with the editor to a file and run from there; two heredocs with `$` likewise.
 * `docker.rs` is the only CRLF file of `agent/src` (committed CRLF): it was converted to LF for the editing and back to CRLF after (`git diff --stat` is the 58 lines of the change, not the file).
 * The worktree and the branch `run8-agent-econt6` stay; nothing was pushed, no branch was deleted, no history was rewritten.
