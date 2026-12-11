@@ -587,8 +587,11 @@ pub(crate) async fn session_watchdog_within(
 /// of the ticks could not be answered. Test-only (`#[cfg(test)]`): the production watchdog is the
 /// same code without it. The counters are THREAD-LOCAL, so every test (the streaming tier runs each
 /// on its own current-thread runtime, the watchdogs are tasks of that thread) reads its own
-/// watchdogs only; a test that moved the watchdogs to other threads would see nothing of them and its
-/// round would never count as over (the safe side: it then waits as it did before the probe).
+/// watchdogs only. A test that moved the watchdogs to other threads would see none of them, and a round with
+/// no counted watchdog reads as over AND answered at once (`a_round_with_no_watchdog_is_over_at_once_and_answered`):
+/// the test would give up after `STEP` ("still open ... after every tick was answered"), it would not wait.
+/// Not reachable today: the helpers that read a round call `tokio::time::pause`, which needs a current-thread
+/// runtime, so every watchdog is a task of the test's own thread.
 ///
 /// Why: a test that revoked a session and jumped the clock could not tell a tick that was never
 /// answered (the database was too slow: the session is kept BY DESIGN and the next tick asks again)

@@ -1792,9 +1792,7 @@ async fn tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watc
 /// the jump (the watchdog's database query is real I/O, which an auto-advancing
 /// paused clock would not wait for) and resumed at once.
 async fn let_the_watchdog_run() {
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
+    jump(WATCHDOG_JUMP).await;
 }
 
 /// A tick, then a bounded REAL wait for the tick's queries: the jump of the clock returns
@@ -2149,17 +2147,46 @@ async fn events_until_the_round_is_over(
 /// `read_to_end(STEP, ..)`, which gave up after 10 s of silence (history streams) or `LIVE_EVENTS_WHILE_A_TICK_RUNS`
 /// events (live streams): the time a tick may take before it is given up on.
 async fn read_to_end_after_a_tick(stream: &mut SseStream) -> Vec<SseEvent> {
-    let mut events = Vec::new();
-    for _ in 0..WATCHDOG_TICKS_ASKED {
+    rounds_to_the_end(stream, WATCHDOG_JUMP)
+        .await
+        .pop()
+        .unwrap_or_default()
+}
+
+/// The first jump of the clock of `read_to_end_after_a_tick` and of every later one: past the 60 s re-authentication
+/// interval of the session watchdog, so that each jump is one tick.
+const WATCHDOG_JUMP: Duration = Duration::from_secs(61);
+
+/// VEZHA-36 O6f: `read_to_end_after_a_tick` for a test that needs the events of EVERY round (one entry a round, the
+/// last is the one that `read_to_end_after_a_tick` returns) and, when its first tick is not a full interval away, a
+/// first jump of its own (`first_jump`; the later jumps, which an unanswered tick asks for, are `WATCHDOG_JUMP`).
+/// Same rule as the helper: the rounds stop at the end of the stream or at the first round in which EVERY tick was
+/// answered (a stream still open then was kept by an answer and fails at the caller's `ended()`), at most
+/// `WATCHDOG_TICKS_ASKED` rounds.
+async fn rounds_to_the_end(stream: &mut SseStream, first_jump: Duration) -> Vec<Vec<SseEvent>> {
+    let mut rounds = Vec::new();
+    for tick in 0..WATCHDOG_TICKS_ASKED {
         let round = crate::http::ws_session::tick_probe::round_begins();
-        let_the_watchdog_run().await;
+        jump(if tick == 0 { first_jump } else { WATCHDOG_JUMP }).await;
         let (round_events, answered) = events_until_the_round_is_over(stream, round).await;
-        events = round_events;
+        rounds.push(round_events);
         if stream.ended() || answered {
             break;
         }
     }
-    events
+    rounds
+}
+
+/// `rounds_to_the_end`, the events of all the rounds in one list.
+async fn read_to_end_after_ticks_keeping_every_round(
+    stream: &mut SseStream,
+    first_jump: Duration,
+) -> Vec<SseEvent> {
+    rounds_to_the_end(stream, first_jump)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
 }
 
 /// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end, with no close frame
@@ -7887,8 +7914,10 @@ async fn sse_historical_stream_is_cut_by_its_first_tick_and_not_before() {
         sse_is_still_open(&mut stream).await,
         "a tick came before the interval was over"
     );
-    jump(Duration::from_secs(25)).await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    // the first tick falls inside this jump; one that the database does not answer in time keeps the stream by
+    // design and the helper asks again (a tick that WAS answered and left the stream open fails below)
+    let leftovers =
+        read_to_end_after_ticks_keeping_every_round(&mut stream, Duration::from_secs(25)).await;
     assert!(stream.ended(), "the first tick did not cut the stream");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
@@ -7998,8 +8027,13 @@ async fn sse_historical_streams_of_two_members_only_the_removed_ones_is_cut() {
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    removed_got.extend(data_events(&removed.read_to_end(STEP, 400).await));
+    // every round's events are kept: no `done` event may come before the cut, in an earlier round either.
+    // A tick that gets no answer still fails this test, as it did before: the history FLOWS (50 ms a chunk), so
+    // it is complete within the wait of the unanswered round and the stream ends by itself, after `done`
+    // (VEZHA-36 O6f; the sites whose stream is held at the gate survive such a tick)
+    removed_got.extend(data_events(
+        &read_to_end_after_ticks_keeping_every_round(&mut removed, WATCHDOG_JUMP).await,
+    ));
     assert!(removed.ended());
     assert!(
         removed_got.iter().all(|event| event["done"] == false),
