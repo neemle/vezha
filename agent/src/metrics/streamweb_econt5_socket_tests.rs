@@ -39,10 +39,12 @@ enum Inspect {
     Huge,
 }
 
-/// One line a container wrote: when (unix seconds), on which stream (1 stdout, 2 stderr), what.
+/// One line a container wrote: when (unix seconds and the nanoseconds after them), on which stream (1 stdout, 2 stderr),
+/// what.
 #[derive(Clone)]
 struct LogLine {
     ts: i64,
+    ns: u32,
     stream: u8,
     text: String,
 }
@@ -57,6 +59,9 @@ enum Content {
     /// Lines with their times: the fake cuts them by `since`, `tail` and stream like the engine does and lays them out
     /// as frames (`tty` false) or as the plain text of a terminal (`tty` true).
     Lines { tty: bool, lines: Arc<Vec<LogLine>> },
+    /// The answers of the log requests in order, whatever the query says (the last one stays): for the tests that need
+    /// the exact bytes of each poll (a line cut in the middle) and look at the request to see where the poll read from.
+    Answers(Arc<Mutex<Vec<Vec<u8>>>>),
 }
 
 #[derive(Clone)]
@@ -96,6 +101,13 @@ fn message(status: u16, text: &str) -> (u16, Vec<u8>) {
     )
 }
 
+/// The stamp the engine puts in front of a line for `timestamps=true`: RFC 3339, UTC, always nine digits of fraction
+/// (`2006-01-02T15:04:05.000000000Z`).
+fn engine_stamp(secs: i64, nanos: u32) -> String {
+    let whole = crate::clock::to_rfc3339(crate::clock::from_unix(secs, 0).expect("an instant"));
+    format!("{}.{nanos:09}Z", whole.trim_end_matches("+00:00"))
+}
+
 /// The answer of `GET /containers/{id}/logs?...` the way the REAL engine gives it (Docker 29.9.3, API 1.56, measured by
 /// the QA of E-CONT-4): `stdout` and `stderr` are false unless asked and at least one must be true; `tail=0` is NO lines
 /// at all (not "no limit"), `tail=N` the last N lines, no `tail` all of them; `since` keeps the lines from that second
@@ -116,12 +128,23 @@ fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
     };
     let since: i64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
     match &c.content {
-        Content::Raw(bytes) => match (tail, stdout && stderr, timestamps) {
-            (Some(0), _, _) => (200, Vec::new()),
-            (Some(_), _, _) => message(400, "tail=N is not modelled for a raw log"),
-            (None, true, false) => (200, bytes.as_ref().clone()),
+        // a raw log has no times to put in front of its lines: with `timestamps=true` it is served as it is, i.e. WITHOUT
+        // the stamps (the engine quirk the poll's fallback is for, VEZHA-208 E-CONT-6)
+        Content::Raw(bytes) => match (tail, stdout && stderr) {
+            (Some(0), _) => (200, Vec::new()),
+            (Some(_), _) => message(400, "tail=N is not modelled for a raw log"),
+            (None, true) => (200, bytes.as_ref().clone()),
             _ => message(400, "this request is not modelled for a raw log"),
         },
+        Content::Answers(answers) => {
+            let mut answers = answers.lock().unwrap();
+            let next = if answers.len() > 1 {
+                answers.remove(0)
+            } else {
+                answers[0].clone()
+            };
+            (200, next)
+        }
         Content::Lines { tty, lines } => {
             let mut keep: Vec<&LogLine> = lines
                 .iter()
@@ -134,7 +157,7 @@ fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
             let mut out = Vec::new();
             for l in keep {
                 let text = if timestamps {
-                    format!("{} {}\n", l.ts, l.text)
+                    format!("{} {}\n", engine_stamp(l.ts, l.ns), l.text)
                 } else {
                     format!("{}\n", l.text)
                 };
@@ -364,6 +387,7 @@ fn clf_lines(count: usize, ts: i64) -> Vec<LogLine> {
     (0..count)
         .map(|n| LogLine {
             ts,
+            ns: 0,
             stream: 1 + (n % 2) as u8,
             text: clf(n).trim_end().to_string(),
         })
@@ -642,7 +666,12 @@ async fn the_fallback_is_noted_once_per_container_and_a_known_flag_is_quiet() {
         assert_eq!(rig.poll().await, LINES as i64);
     }
     assert!(!log.text().contains(NOTE), "{}", log.text());
-    assert!(!log.text().contains("known000000"), "{}", log.text());
+    // (E-CONT-6: the stamp-less answer of a raw log has its own note, which names the container: not this one)
+    assert!(
+        !log.text().contains("container log layout"),
+        "{}",
+        log.text()
+    );
 }
 
 // ---- the flag belongs to a container id --------------------------------------------------------------------------------
@@ -863,7 +892,8 @@ async fn the_poll_asks_for_the_window_and_not_a_tail() {
     );
     assert_eq!(q.get("stdout").map(String::as_str), Some("true"));
     assert_eq!(q.get("stderr").map(String::as_str), Some("true"));
-    assert_eq!(q.get("timestamps").map(String::as_str), Some("false"));
+    // E-CONT-6: the poll asks for the engine's stamps (the cursor is made of them); it was `false`
+    assert_eq!(q.get("timestamps").map(String::as_str), Some("true"));
     let since: i64 = q["since"].parse().expect("a number");
     assert!(since > 0 && since <= now_unix_seconds(), "{since}");
     assert!(!q.contains_key("tail"), "no tail: {requests:?}");
@@ -903,6 +933,7 @@ fn text_lines(count: usize, width: usize) -> Vec<LogLine> {
     (0..count)
         .map(|n| LogLine {
             ts: 1,
+            ns: 0,
             stream: 1 + (n % 2) as u8,
             text: format!("{n:05} {}", "x".repeat(width)),
         })
@@ -963,6 +994,7 @@ async fn the_log_command_follows_the_flag_and_not_the_first_byte() {
         0,
         LogLine {
             ts: 1,
+            ns: 0,
             stream: 1,
             text: String::new(),
         },
@@ -983,6 +1015,7 @@ async fn the_log_command_follows_the_flag_and_not_the_first_byte() {
     let big = "A".repeat(0x2040);
     let framed = vec![LogLine {
         ts: 1,
+        ns: 0,
         stream: 1,
         text: big.clone(),
     }];
@@ -1168,3 +1201,7 @@ async fn e5_real_engine_probe() {
         );
     }
 }
+
+/// The cursor of the poll (VEZHA-208 E-CONT-6), against the same fake engine.
+#[path = "streamweb_econt6_socket_tests.rs"]
+mod econt6;

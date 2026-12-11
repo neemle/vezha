@@ -7,6 +7,13 @@
 //! through the appropriate format (nginx/apache CLF, Traefik JSON), and
 //! maintains a rolling 60 s per-IP offender aggregator.
 //!
+//! # The cursor (VEZHA-208 E-CONT-6)
+//!
+//! Each poll asks for `timestamps=true` and keeps, per container, the newest engine stamp it has seen. A line is
+//! delivered only when its stamp is after that cursor, and the stamp is cut off before the collector sees the line,
+//! so a line written in the boundary second of a read is counted once, not in two polls. The rules (a clock step, a
+//! line without a stamp, a line cut in the middle, a restart) are in `streamweb_cursor.rs`.
+//!
 //! # Churn resilience (important!)
 //!
 //! Containers are keyed by a **stable identity** (Compose service name →
@@ -16,7 +23,7 @@
 //!
 //! `reconcile()` runs on every cycle, re-lists running containers, and:
 //! * adds new entries for newly classified containers,
-//! * resets the `since` cursor to `now` when a known key's ID changes
+//! * resets the cursor (and `since`) to `now` when a known key's ID changes
 //!   (a redeploy — don't reprocess the new container's history buffer),
 //! * removes entries whose key is gone.
 //!
@@ -250,7 +257,9 @@ struct ContainerEntry {
     display_name: String,
     /// None = stdout-only (poll it). Some = bind-mount already handled by file tailer.
     bind_mount: Option<PathBuf>,
-    since_unix: i64,
+    /// Where the poll of this container has read to: the newest engine stamp it has seen, and the second to ask
+    /// `since` for until it has seen one (VEZHA-208 E-CONT-6; the rules are in `streamweb_cursor.rs`).
+    cursor: cursor::Cursor,
     /// `Config.Tty` of the container `id`, from its inspect (VEZHA-208 E-CONT-5): it says whether the log is the
     /// framed stream or plain text. Kept with the entry, so a poll never makes an inspect of its own; `None` when
     /// no inspect of this container has answered (the poll then falls back to the first-byte rule).
@@ -349,7 +358,7 @@ impl StreamWebState {
                         tracing::info!(key = %key, old = %existing.id, new = %id,
                             "stream-web: container re-ID'd, resetting cursor");
                         existing.id = id;
-                        existing.since_unix = now_unix;
+                        existing.cursor = cursor::Cursor::starting_at(now_unix);
                     }
                     existing.server_type = server_type;
                     existing.format = format;
@@ -370,7 +379,7 @@ impl StreamWebState {
                             display_name: display,
                             bind_mount,
                             // Start one window behind so the first cycle has data.
-                            since_unix: now_unix - CYCLE_SECS as i64,
+                            cursor: cursor::Cursor::starting_at(now_unix - CYCLE_SECS as i64),
                             tty,
                         },
                     );
@@ -384,13 +393,13 @@ impl StreamWebState {
 
     pub(crate) async fn poll_and_snapshot(&mut self) {
         let mut snapshots: Vec<StreamWebEntry> = Vec::new();
-        let now_unix = now_unix_seconds();
-
         for entry in self.containers.values_mut() {
             if entry.bind_mount.is_some() {
                 continue; // file tailer owns it
             }
-            let since = entry.since_unix;
+            // the second this read begins in: a line written after the request is at or after it
+            let started_unix = now_unix_seconds();
+            let since = entry.cursor.request_since();
             let raw = match crate::process::docker::fetch_logs_since_for(
                 &self.socket,
                 &entry.id,
@@ -405,10 +414,18 @@ impl StreamWebState {
                     continue;
                 }
             };
-            entry.since_unix = now_unix;
 
-            let lines = demux_docker_log_stream_for(&raw, entry.tty);
-            let (stats, offenders) = aggregate_window(&self.clf_re, entry.format, &lines);
+            // the lines the collector has not seen, the engine's stamp cut off (VEZHA-208 E-CONT-6), and the cursor
+            // that goes with them
+            let window = cursor::read_window(&log_text_for(&raw, entry.tty), entry.cursor.at);
+            let cap = cursor::cursor_cap(clock::now());
+            let (next, unstamped) = entry.cursor.after(&window, started_unix, cap);
+            if unstamped {
+                crate::process::docker::note_unstamped_poll_of(&entry.id, window.unstamped);
+            }
+            entry.cursor = next;
+
+            let (stats, offenders) = aggregate_window(&self.clf_re, entry.format, &window.lines);
             snapshots.push(build_entry(entry, stats, offenders));
         }
 
@@ -539,17 +556,29 @@ fn detect_format(
 /// `tty` is the container's `Config.Tty` when it is known (VEZHA-208 E-CONT-5), and it alone decides whether the
 /// bytes are frames or plain text (`crate::process::docker::log_is_framed`): the container has frames exactly when
 /// it has no TTY, whatever its first byte is. Only without it does the first byte decide (printable ASCII: plain).
+///
+/// Since E-CONT-6 the poll reads its lines through `log_text_for` and the cursor (`streamweb_cursor`), which also cut the
+/// engine's stamp off; this plain demux is what the tests of the framing read an answer with.
+#[cfg(test)]
 pub(crate) fn demux_docker_log_stream_for(bytes: &[u8], tty: Option<bool>) -> Vec<String> {
+    log_text_for(bytes, tty)
+        .split('\n')
+        .filter(|l| !l.is_empty())
+        .map(|s| s.to_string())
+        .collect()
+}
+
+/// The text of a log answer: the payloads of the frames joined (a container without a TTY), or the bytes as they
+/// are (a TTY), as UTF-8 with U+FFFD for a byte that is not (see [`demux_docker_log_stream_for`]). The poll reads its
+/// lines from it through the cursor (VEZHA-208 E-CONT-6), which needs to see whether the text ends in a line break.
+fn log_text_for(bytes: &[u8], tty: Option<bool>) -> String {
     let out: Vec<u8> = if crate::process::docker::log_is_framed(tty, bytes) {
         crate::process::docker::unframe(bytes)
     } else {
         bytes.to_vec()
     };
-    String::from_utf8_lossy(&out)
-        .split('\n')
-        .filter(|l| !l.is_empty())
-        .map(|s| s.to_string())
-        .collect()
+    // no second copy when the bytes are valid UTF-8 (an 8 MiB answer)
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
 }
 
 /// [`demux_docker_log_stream_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
@@ -707,6 +736,10 @@ fn build_entry(
 }
 
 
+
+/// The cursor of the poll: where it has read to, by the engine's own stamps (VEZHA-208 E-CONT-6).
+#[path = "streamweb_cursor.rs"]
+mod cursor;
 
 /// The poll lays a log out by the container's `Config.Tty` (VEZHA-208 E-CONT-5), against a fake engine on a unix socket.
 #[cfg(all(test, unix))]

@@ -576,6 +576,50 @@ pub(super) fn note_framing_guess(
     true
 }
 
+/// The start of the marker line that an answer cut at the cap ends with (`finish_prefix_for`). It is the agent's own
+/// line, with no engine stamp: the Stream Web cursor passes it on as it is (VEZHA-208 E-CONT-6).
+pub(crate) const LOG_CUT_MARKER_PREFIX: &str = "[vezha-agent: log read cut at ";
+
+/// How many polls had lines and none of them carried an engine stamp (the cursor fell back to the time of the read).
+static LOG_UNSTAMPED_POLLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The containers whose stamp-less answer was already logged (bounded: [`WARNED_INSPECTS_MAX`]).
+static LOG_UNSTAMPED_NOTED: std::sync::LazyLock<WarnedSet> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The number of polls whose answer had lines and no engine stamp on any of them since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_unstamped_polls() -> u64 {
+    LOG_UNSTAMPED_POLLS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A poll of `id` whose answer had lines and no stamp on any of them although `timestamps=true` was asked
+/// (VEZHA-208 E-CONT-6): counts it on `counter` and, the first time `noted` sees the container, logs at WARN what the
+/// poll does instead. Returns whether it logged (the counter and the set are parameters so the tests run on their own).
+pub(crate) fn note_unstamped_poll(
+    id: &str,
+    lines: usize,
+    counter: &std::sync::atomic::AtomicU64,
+    noted: &WarnedSet,
+) -> bool {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !remember_once(noted, id, WARNED_INSPECTS_MAX) {
+        return false;
+    }
+    tracing::warn!(
+        container = %id,
+        lines,
+        unstamped_polls_total = total,
+        "container log lines carry no engine timestamp although timestamps were asked for: the poll falls back to the time of the read as its cursor, so a line written in the boundary second may be counted twice"
+    );
+    true
+}
+
+/// [`note_unstamped_poll`] on the process-wide counter and set.
+pub(crate) fn note_unstamped_poll_of(id: &str, lines: usize) -> bool {
+    note_unstamped_poll(id, lines, &LOG_UNSTAMPED_POLLS, &LOG_UNSTAMPED_NOTED)
+}
+
 /// Fetch stdout+stderr log output for a container since
 /// `since_unix` (inclusive) on `socket`. Used by the Stream Web collector which
 /// polls every 60 s rather than holding a persistent stream. `tty` is the container's `Config.Tty` (from its
@@ -600,9 +644,12 @@ pub(crate) async fn fetch_logs_since_for(
     // No `tail`: the window is `since` and the read is capped at LOG_READ_MAX. The poll used to ask for `tail=0`, which
     // the REAL engine answers with NO lines at all (Docker 29.9.3: 0 bytes against 20 800 for the same 100-line log
     // without it): the Stream Web poll never returned a line there (VEZHA-208 E-CONT-5, QA finding F-QA4-1).
-    let path = format!(
-        "/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=false"
-    );
+    // `timestamps=true` (VEZHA-208 E-CONT-6): every line of the answer starts with the engine's own stamp
+    // (`2006-01-02T15:04:05.999999999Z `), which is what the poll's cursor is made of: `since` is inclusive by the
+    // second and a cursor at the time of the read counted the lines of the boundary second twice. The caller cuts the
+    // stamp off again (`streamweb_cursor`); the stamps are 31 bytes a line against the 8 MiB cap.
+    let path =
+        format!("/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=true");
     let resp = docker_get_response(socket, &path).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
     if tty.is_none() {
@@ -1011,9 +1058,8 @@ pub(super) fn finish_prefix_for(
 ) -> Vec<u8> {
     if cut {
         count_truncation(counter, max, "the rest of the poll window was not read");
-        let mut marker = format!(
-            "[vezha-agent: log read cut at {max} bytes; the rest of this read was not kept]\n"
-        );
+        let mut marker =
+            format!("{LOG_CUT_MARKER_PREFIX}{max} bytes; the rest of this read was not kept]\n");
         if log_is_framed(tty, &bytes) {
             bytes.truncate(whole_frames(&bytes));
             // the engine may end a frame in the middle of a line (a long line comes in several frames): the marker
