@@ -849,3 +849,15 @@ mod bridge_guard_win_qa_tests;
 // VEZHA-26 E-VIEW-2 QA, E-VIEW-3: the restart with the REAL capture, native Windows only (handles, threads, GDI; the long rhythm runs are ignored).
 #[cfg(all(test, windows))]
 mod bridge_resume_win_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the kept capture threads: growth bound, a loop that never returns, a lost payload, noise, the end of the process.
+#[cfg(test)]
+mod capture_pool_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the kept capture threads against the real GDI capture, and the alternatives to the pool; native Windows only.
+#[cfg(all(test, windows))]
+mod capture_pool_win_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the flaky-race fix (`start_registered`): check under the lock, no deadlock, every start path.
+#[cfg(test)]
+mod start_registered_qa_tests;
