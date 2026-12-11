@@ -62184,3 +62184,122 @@ Hosted CI (nothing pushed), macOS, Podman, Docker engines other than 29.9.3 (F-Q
 ### 10. Leftovers and cleanup
 
 Containers by name, no `-f`: `qaec4-w`, `qaec4-probe`, `qaec4-fe` and the five alpine log containers `qaec4-l200`, `qaec4-l255`, `qaec4-tty-ansi`, `qaec4-tty-blank`, `qaec4-tty-plain` are stopped and removed at the end (the ticker was removed at once). No network and no volume was created (the cargo volume `r8int10-cargo` was used offline; `qar4a4-win:1` and `node:24` declare no `VOLUME`; the engine socket was bind-mounted into `qaec4-probe` only). Targets, trees and logs lived in the layers of the removed containers. The trial-merge worktree `.claude/worktrees/qaec4-merge` (detached, one local commit plus a floor commit in a copy, not a branch) and `qaec4` stay. Hook-blocked, not worked around: one `rm -rf /light/*` (the directory did not exist yet; left out), three commands whose command word the hook could not classify (rewritten as a script run in the container, or written with the editor). `sed -i` was never used (`perl -pi` and the edit tool). One slip: an unnamed `alpine:3` container (`--rm`, gone at once) was started for a `cat /proc/loadavg`.
+
+## VEZHA-208 E-CONT-5
+
+Slice E-CONT-5 of the story VEZHA-208. It was ordered for ONE problem, the first-byte rule that tells a TTY log from a framed one (found by the E-CONT-4 dev and measured by its QA as F-QA4-5), and then widened by the orchestrator with the E-CONT-4 QA findings: **F-QA4-1** (the poll has never returned a line on a real engine), **F-QA4-2** (the log command returns frame headers inside the text), **F-QA4-3** (the F-4 warned set), **F-QA4-4** (the F-4 warning text), **F-QA4-5** (the TTY rule) and **F-QA4-6** (info). Branch `run8-agent-econt5`, cut from `run8-agent-econt4` (`6f1c813b`), with a normal merge of `run8-agent-econt4-qa` (tip `923ed5d8`, no rewrite: the merge commit is `b0bf16dc`; its only conflicts were the two `test-floor.txt` files, TESTING.md merged cleanly); worktree `C:\Users\pavel\work\vezha\.claude\worktrees\econt5`. Merge base with local main `456b8bf8`, main `bda8f7c8` far ahead, so **every floor below is measured on this tree and the integrator re-measures after the merge**. Local commits only, by Pavlo Ratushnyi, staged by explicit path, no attribution lines, no amend, nothing pushed or triggered on the remote, nothing of `.claude/` committed; `stack/` was never read (it is excluded from the copies made into the worker).
+
+**The environment changed under this slice.** The worker of the first half (`econt5-w` on image `qar4a4-win:1`, the cargo volume `r8int10-cargo`) was lost when the Docker VM was reset between two of my runs (no image, container or volume was left: `docker info` said 0 and 0), and the plants of the second half (N1 to N12) had to be run again. The worker was rebuilt from the official `rust:1.100.0-bookworm` (the version of `ci/RUST_VERSION`), with the crates fetched by `cargo --locked` (no offline cache any more), `rustup component add rustfmt clippy`, the target `x86_64-pc-windows-gnu`, `gcc-mingw-w64-x86-64` and `gawk` from apt. **A finding about the tooling: the scan of `export-standalone.sh` needs GNU awk. With the default `mawk` of Debian the reviewed exceptions of `scan-exceptions.txt` (the `hash=` lines) do not apply and the export fails on 35 findings in files this slice does not touch (`enrol.rs`, `qa8_tests.rs`, ...); with `gawk` it passes.** The old image had it. `scripts/ci/README` does not name the requirement.
+
+### 1. Findings and what was done
+
+| # | Finding | Fix | Proven by |
+|---|---|---|---|
+| **Original problem** (F-QA4-5) | The first byte of the answer decided framed or TTY, in `looks_framed` (the 8 MiB cap) and in the demux. A TTY log that starts with a line break, a CR, an ANSI escape, a BOM, a tab, a non-ASCII character or SOH was read as frames: the QA measured 8 of 14 realistic TTY logs read as 0 lines, and the same on real `-t` containers. | `Config.Tty` of the container's inspect decides (`tty_of_inspect`, `log_is_framed(tty, bytes)`), in both places and in the log command. The first-byte rule stays ONLY as the fallback when the flag is not known (inspect failed, over its 1 MiB cap, or without `Config.Tty`); the fallback is counted (`log_framing_guessed()`) and logged at WARN once per container (bounded set, 1 024). The flag is kept in the `ContainerEntry` of the Stream Web state (`kept_tty`): a fresh answer wins; without one the old value stays only for the SAME container id (a recreated container under the same key drops it). The poll makes NO inspect of its own: one inspect per container per reconcile, as before. | `docker_econt5_body_tests.rs` (21 now), `streamweb_econt5_socket_tests.rs` (19 now, plus one ignored probe); the QA's seven ignored repros are un-ignored and pass (701.1 below); real engine, section 5. |
+| **F-QA4-1** (HIGH) | `fetch_logs_since` sent `tail=0`; the real engine answers that with NO lines, so the poll never returned a line on a real engine. | `&tail=0` is dropped (the window is `since`; the 8 MiB cap bounds the read). **The fake engine of the new socket tests honours the query like the real one** (`log_answer`): `stdout` and `stderr` default to false and one must be true (else 400); `tail=0` is NO lines, `tail=N` the last N, no `tail` all; `since` cuts by the second; `timestamps` puts a time in front. A raw log that the fake cannot cut by a parameter answers 400 "not modelled", so a test fails loudly instead of passing by accident. | `the_fake_engine_answers_the_query_like_the_real_one` (the fake itself), `the_poll_asks_for_the_window_and_not_a_tail` (the request: exactly `stdout`, `stderr`, `since`, `timestamps=false`, no `tail`), `the_poll_reads_the_window_of_a_timed_log_on_both_layouts` (through the honest fake: old lines are not read, the window is; plant N1 puts `tail=0` back and 13 tests go red), the QA's `qa4_the_poll_against_an_engine_that_honours_tail_gets_the_log` un-ignored; real engine, section 5. |
+| **F-QA4-2** (MEDIUM) | The log command (`docker_logs_at`) returned the 8-byte frame headers inside the text. | The answer is demultiplexed (`log_text`): the payloads of the frames for a container without a TTY, the bytes as they are for a TTY. The command asks for `Config.Tty` with ONE extra inspect (counted: `log_command_inspects()`; after the id and the tail are validated, so a bad id makes no request; capped at 1 MiB like every inspect; a refused or failed inspect falls back to the first byte, noted once). The tail of a log over the 8 MiB read cap begins at an arbitrary byte, possibly inside a frame: `framed_start_after_cut` looks for the first offset (within 64 KiB, within 200 000 headers in all) from which header after header tiles the answer exactly to its end, and gives the bytes as they are (headers included, as before) when there is none. `unframe` is now the one frame loop (the demux of the poll uses it). | `the_log_command_*` (4), `a_log_command_answer_cut_at_the_front_starts_on_a_whole_line` (10 000 lines of 1 000 bytes, 10 MB: whole lines after the notice, the last line of the log last, no control byte), `a_front_cut_framed_answer_is_read_from_its_first_whole_frame` (every cut offset of a mixed stream), `the_search_for_the_start_of_a_front_cut_answer_is_bounded` (125 000 header-looking frames and a stray tail), the QA's `qa4_the_log_command_returns_lines_without_frame_headers` un-ignored; real engine, section 5. |
+| **F-QA4-3** (LOW) | A full warned set was cleared BEFORE the membership question, so "once per container" held up to 1 023 containers only. | `remember_once` asks the membership first; a full set is touched only by a NEW id, which drops a batch of 128 (the smallest ids: arbitrary but deterministic) to make room. The bound stays 1 024. Exactly 1 024 containers over any number of cycles warn once each; above the bound the volume is still at most one warning per container per cycle. (A cyclic scan over more ids than the bound thrashes under any policy with that memory; it is not reachable on a real host.) | `once_per_container_holds_at_the_bound_and_the_set_never_grows_past_it` (5 cycles of 1 024, then 10 000 distinct ids), `a_full_set_is_only_touched_by_a_new_id_and_drops_a_bounded_batch`; plants N2, N3. |
+| **F-QA4-4** (LOW) | The WARN said "is skipped by the web-log discovery" at every call site; true for `webstats.rs` only. | `InspectUse` (`WebLogDiscovery`, `StreamWeb`, `LogCommand`) names the call site; the message says what THAT caller does without the inspect ("so the container goes on as a stdout-only container, without the bind-mount and logs-disabled checks, and its log layout is decided by the first byte"; "... the layout of the log answer is decided by the first byte"). Warned once per container AND call site. The warning keeps its three fields (the QA's test pins them). `streamweb.rs` (the discovery loop and the data collector) uses `StreamWeb`, `webstats.rs` is unchanged (`inspect_container` = `WebLogDiscovery`). | `the_refusal_warning_says_what_each_caller_does_and_is_once_per_caller_and_container`, `the_refusal_names_what_the_stream_web_collector_does_with_the_container` (the real collector, a 1 MiB + 1 inspect, the captured log), `the_log_command_makes_one_counted_inspect_and_falls_back_without_it`; plants N9, N10, N11. |
+| F-QA4-6 (info) | `npm audit` (all dependencies) lists dev-tooling advisories; the command CI runs is `npm audit --omit=dev`, 0. | Nothing to do. Noted. | the QA's section 8 |
+
+Found and NOT fixed (for the owner):
+
+* **The cursor of the poll overlaps by up to a second.** `since_unix` is set to the time of the read, and the engine's `since` is inclusive by the second, so lines written in the second of the previous read are counted again in the next poll (the first poll after the container is seen starts `CYCLE_SECS` = 60 s behind). It did not matter while the poll returned nothing (F-QA4-1); now it is a small over-count per window. A fix needs a decision (read to `until`, or skip lines with a timestamp below the cursor, which needs `timestamps=true`).
+* A TTY log keeps its `\r` at the end of every line and any ANSI escape inside a line (the demux splits on `\n` only, as before); the CLF regex does not care about the `\r`, an escape glued in front of the address makes that address `\x1b[0m10.0.0.1`.
+* The first-byte rule is still wrong for a TTY log when the flag is unknown; it is the fallback only, noted once per container. It was not widened.
+
+### 2. 701.1: changes to existing tests
+
+* **The seven `qa4_tty_log_starting_with_*` repros** (ignored, failing) are un-ignored; they call `demux_docker_log_stream_for` and `finish_prefix_for` with `Some(true)` (a TTY container) instead of the first-byte wrappers, and assert the same lines. One new test in the same file reads ALL fourteen realistic TTY logs with the flag. `qa4_tty_misread_measurement` stays ignored: it measures the fallback rule, which is still what it says.
+* **`qa4_the_poll_against_an_engine_that_honours_tail_gets_the_log`, `qa4_the_log_command_returns_lines_without_frame_headers`**: only the `#[ignore]` removed.
+* **`qa4_from_the_bound_up_every_container_warns_in_every_cycle`** asserted the F-QA4-3 measurement (3 072 and 3 300 warnings); it is now `qa4_at_the_bound_once_per_container_holds_and_above_it_the_volume_stays_bounded`: exactly the bound gives 1 024 warnings over 3 cycles, above it the count is between one per container and one per container per cycle.
+* **`docker_tests.rs`** (`a_good_id_reaches_the_docker_socket_as_exactly_the_documented_request`, `a_tail_above_the_cap_is_refused_and_the_cap_itself_is_read`) pin the exact request list of the log command; each command now sends `GET /containers/{id}/json` before the logs request (the one inspect for `Config.Tty`). The expected lists got that line; nothing else changed.
+* **None of the E-CONT-3 and E-CONT-4 tests of the poll changed**: the production functions got the flag as an argument (`fetch_logs_since_for`, `finish_prefix_for`, `demux_docker_log_stream_for`) and the old names are kept as `#[cfg(test)]` wrappers that pass `None` (the fallback, i.e. the old behaviour), so every test that is not about the flag reads exactly what it read. `fetch_logs_since_at` is unix-only like the tests that call it (it was a dead-code warning on Windows).
+* The fmt baseline `fmt-agent.txt` goes 1 088 -> 1 085 (`streamweb.rs` 74 -> 71: the demux loop is gone); the gate demands that an improvement is locked in.
+
+### 3. Plants (701.1)
+
+One-line mutants of the committed files (a perl substitution on the worker's copy, `plant.sh` of the session scratchpad, not in the repository; `cargo test --bin vezha-agent process::docker metrics::streamweb`; the file restored from a snapshot and compared after each). The numbering of the first set (P) comes from the first half; **P1 to P19 ran on the tree `330ee0ed` + `904aeb61` (before the merge and before the follow-up fixes), N1 to N12 on the final tree**; P1 to P19 were not repeated after the merge (the functions they mutate are unchanged, except `remember_once`, which N2 and N3 cover). **31 of 31 plants turned at least one test red** (the first run of P10 to P11 and of N9 did not apply as written: a CRLF file with a multi-line pattern, and a doc comment that matched first; they were rerun with `\r?\n` and `/g`, applied, red).
+
+| Plant | Mutant | Red tests |
+|---|---|---|
+| P1 | the flag is ignored (always the first-byte rule) | 16 |
+| P2 | the flag is inverted | 19 |
+| P3 | the fallback is never noted | 1 |
+| P4 | the fallback is noted every time | 2 |
+| P5 | a failed inspect of a recreated container keeps the old flag | 2 |
+| P6 | the first answer sticks (a fresh one does not replace it) | 3 |
+| P7 | an id change is ignored (cache keyed by key, not id) | 2 |
+| P8 | **an extra inspect per read** (the poll inspects before each read) | 1 (`a_poll_makes_no_inspect`) |
+| P9 | the demux ignores the flag | 15 |
+| P10 | the 8 MiB cut ignores the flag | 3 |
+| P11 | `fetch_logs_since_for` passes `None` to the cut | 1 |
+| P12 | the poll passes `None` to the read | 1 (weak: only the "a known flag is quiet" test sees it, because the demux still has the flag; a cut poll through the collector is not tested, the cap is tested on `fetch_logs_since_for` directly) |
+| P13 | the poll passes `None` to the demux | 5 |
+| P14 | `Config.Tty` read from the wrong path | 7 |
+| P15 | `reconcile` does not update the flag of a known entry | 2 |
+| P16 | a new entry is made without the flag | 6 |
+| P17 | an empty answer is counted and uses up the note | 1 |
+| P18 | the fallback says "framed" for everything | 8 (three of them E-CONT-3 and E-CONT-4 tests) |
+| P19 | the noted set is never cleared | 2 (one of them E-CONT-4's) |
+| N1 | **`&tail=0` back in the poll's request** | 13 (the QA repro, the request test, the window test, 10 more) |
+| N2 | a full set is touched by an id it already knows | 3 |
+| N3 | a full set drops everything, not a batch | 2 |
+| N4 | `log_text` never unframes | 7 (the QA repro among them) |
+| N5 | the log command never inspects | 5 (two of them `docker_tests.rs`) |
+| N6 | the log command inspects twice | 3 |
+| N7 | a chain that breaks counts as tiled to the end | 2 |
+| N8 | the front cut is ignored | 4 |
+| N9 | the stream-web warning says "skipped" | 2 |
+| N10 | `streamweb.rs` names the web-log discovery for its inspects | 1 |
+| N11 | one warning per container for all call sites | 1 |
+| N12 | `unframe` drops the last exact frame (`>` to `>=`) | 57 |
+
+### 4. Memory of the 192 MiB poll (loopback engine that generates the answer, the child's `VmHWM`; the same build as the real-engine probe, in a container of the Docker VM)
+
+`qa3_memory_of_the_capped_reads`, `QA3_LINE_BYTES` 100 / 200 / 255: the poll **19 -> 41 / 42 / 41 MiB** (+22 / +23 / +22; E-CONT-4: 17 -> 38 / 39 / 39 = +21 / +22 / +22; the QA 17 -> 39), kept 8 192 / 8 191 / 8 191 KiB, marker present, 40 to 56 ms; the log command **18 -> 53 / 17 -> 51 / 17 -> 52 MiB** (E-CONT-4 17 -> 51 / 49 / 53, the QA 52 / 51 / 51): unchanged within the noise, although the command now copies the payloads out of the frames (`unframe`) for an answer that is framed; six stats answers of 32 MiB: 19 -> 39 / 38 / 39, 6 refused. The two starting values differ by 2 MiB from the E-CONT-4 numbers (another image and kernel); the increase is the same. The base tree was not re-measured on this host.
+
+### 5. Real engine (Docker 29.10.1 desktop, my own containers `econt5-*` only, read only)
+
+Four containers on the rebuilt engine: `econt5-l200` (no TTY, 100 lines of 200 bytes), `econt5-tty-ansi` (`-t`, the first byte is ESC), `econt5-tty-blank` (`-t`, the first byte is a line break), `econt5-tty-plain` (`-t`, plain). The test binary of this tree, run in `econt5-probe` (the engine socket bind-mounted, nothing else):
+
+| Container | `Config.Tty` | poll (`fetch_logs_since_for`) | lines, with the flag | lines, first byte alone | log command |
+|---|---|---|---|---|---|
+| `econt5-l200` | false | **20 800 raw bytes** (F-QA4-1: 0 before) | **100** | 100 | 20 000 bytes, 0 control bytes (F-QA4-2: 35 per 5 lines before) |
+| `econt5-tty-ansi` | true | 59 | **2** | 0 | 59 bytes, the text |
+| `econt5-tty-blank` | true | 38 | **4** (the first is the empty line of `\r\n`) | **0** | 38 bytes, the text |
+| `econt5-tty-plain` | true | 31 | 2 | 2 | 31 bytes |
+
+The QA's own `qa4_real_engine_probe` (the first-byte fallback through the old wrapper) on the same containers: 100 lines for the framed one (it got 0 bytes before the fix), 0 for the ANSI-first and blank-first TTY logs (the fallback's known mistake, now only for an unknown flag), the log command with 0 control bytes. The probe of this slice is `e5_real_engine_probe` (ignored; `ECONT5_SOCK`, `ECONT5_IDS`).
+
+### 6. Gates (measured on this tree, never summed)
+
+| What | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `VEZHA_CI_AGENT_TIMEOUT=3600`, `FLOOR_SLACK=99`) | **2275 passed, 0 failed, 69 ignored**, 8 binaries, 162 s (the unit binary 2232). The QA tip had 2224 / 77 ignored, the dev's first commit of this slice 2226: the merge brings the QA's 25, this slice adds **+24** passing (6 + 1 in the body tests, 8 in the socket tests, 9 un-ignored QA tests) and takes 8 off the ignored count. Floor **2226 -> 2275** in both copies. (Earlier on this tree: the first commit alone, 2226 = 2199 + 27, measured.) |
+| agent tests, trial merge into main `bda8f7c8` | **not run.** The QA measured 2398 for ITS tip merged into main (2224 on its own tree); this slice adds 51 to the QA tip (2275 - 2224), so the merged floor should be **2449 (derived, not run)**: set it from the measurement of the merged tree |
+| `clippy-gate.sh agent` | **23 in 17**, baseline 23 in 17, no slack |
+| `fmt-gate.sh agent` | **1085 in 23** (baseline lowered from 1088, locked in); my four new and changed test files are rustfmt-clean |
+| `arch-gate.sh`, `check-agent-ports.sh` | **1028 in 186** = baseline; ports OK (13 port files, 143 adapter files) |
+| `check-ci-guards.sh`, `test-agent-tests.sh`, `test-baseline-guard.sh` | OK; all cases as expected; 140 cases, 84 planted failures red, 0 unexpected |
+| golden export list, scrub checklist | `export-standalone.sh --update-manifest`: **555** files (the QA tip's 553 plus my two new Rust test files; the committed list was already right after the merge, the regeneration changed nothing) and `gen-scrub-checklist.sh` **978 -> 991** entry lines (regenerated and committed); both then `--check-only` / `--check` OK (floors in step). With `gawk` (see above) |
+| Windows `cargo check --tests --target x86_64-pc-windows-gnu --locked` | **0 errors**, 48 warnings (the same number as E-CONT-4), none in `docker.rs`, `streamweb.rs` or the new tests (1 min 14 s on a warm target; 12 min on a cold one). Compiled, not run; the new socket tests are unix-only |
+| frontend | **not touched, not run** by this slice (the QA's spec file and the six specs come with the merge: the QA measured 167 files, 3399 passed + 7 expected fail + 1 skipped) |
+| backend | not changed, not run |
+
+**Integrator.** Merging with `bda8f7c8` conflicts in `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt` and `rust-backend/TESTING.md` (both sides appended at the end: keep both), and `expected-files.txt`, `scrub-checklist.txt`, `fmt-agent.txt` may need a regeneration with the two scripts and the gate on the merged tree. clippy, fmt and arch are main's baselines plus nothing from this slice.
+
+### 7. Not verified
+
+* Hosted CI (nothing pushed), macOS, Podman, Docker engines other than 29.10.1 (the earlier measurements of the QA were on 29.9.3), Windows containers, and the **Windows tests, which are compiled and not run**.
+* The Stream Web collector end to end on a real engine as a running agent: the real engine was proven with the poll function, the flag and the log command (section 5), not with the collector thread and the web UI.
+* The frontend suite on the merged tree; a trial merge into main; the release build.
+* A real inspect of 1 MiB and a real list over 3 s (generated answers only); the log command on a real engine with an answer over 8 MiB (the front cut is proven with a generated 10 MB answer through the honest fake).
+* A TTY log read by the collector with its ANSI escapes inside the lines (the escapes are kept); a framed log of a driver that splits frames at sizes other than the engine's.
+* `tail=N` of the log command is the engine's; the fake models it, the real engine was only asked `tail=1000` through the probe.
+
+### 8. Leftovers and cleanup
+
+* Containers (by name, no `-f`): `econt5-w` (the worker), `econt5-probe`, `econt5-l200`, `econt5-tty-ansi`, `econt5-tty-blank`, `econt5-tty-plain` are stopped and removed at the end. The image `rust:1.100.0-bookworm` (about 2.2 GB) was pulled by me into the empty engine after the reset and is removed too; no volume and no network was created (the rust image declares no `VOLUME`; the engine socket was bind-mounted into `econt5-probe` only). The targets, the crate cache, `/e`, `/light`, `/orig` lived in the layers of the removed containers; the test binary copy for the probe (523 MB) in the session scratchpad is deleted.
+* Hook-blocked actions, not worked around: a Python heredoc and a heredoc with a bash quoting problem (the files were written with the editor), `rm -f /orig/*` and `rm -rf /light` (wildcard / recursive: left out, named files removed instead, `/light` was a new directory), `git checkout -- .` in the throw-away `/light` repository (left out; the second run regenerated the files). **Two slips of mine:** the first sync script overwrote an existing `sync.sh` of the shared session scratchpad (a file of the same name was there; its old content is lost; mine lives in `scratchpad/econt5/` now), and the first `docker exec ... ls /e` ran through Git Bash path conversion and put the tree in a directory named `C:/Program Files/Git/e` inside the worker (the worker was stopped and removed and made again; `MSYS_NO_PATHCONV=1` after that).
+* The worktree and the branch `run8-agent-econt5` stay; nothing was pushed, no branch was deleted, no history was rewritten.
