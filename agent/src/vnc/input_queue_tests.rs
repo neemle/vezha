@@ -554,3 +554,7 @@ fn a_weak_handle_identifies_its_own_channel_and_does_not_keep_it_open() {
     assert!(weak.upgrade().is_none());
     assert_eq!(rx.try_recv(), Err(TryRecvError::Disconnected));
 }
+
+// VEZHA-26 E-STALL-2 QA: the oracle, the producers and the probes (a child, so it reuses the helpers above).
+#[path = "input_queue_qa_tests.rs"]
+mod qa;

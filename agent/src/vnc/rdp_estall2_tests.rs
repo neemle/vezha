@@ -966,3 +966,7 @@ async fn probe_what_the_bounded_queue_holds() {
         w.mgr.stop_session("s").await;
     }
 }
+
+// VEZHA-26 E-STALL-2 QA: the stall clock, the ending path, a real session loop in the reactivation (a child, so it reuses the doubles above).
+#[path = "rdp_estall2_qa_tests.rs"]
+mod qa;
