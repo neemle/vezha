@@ -1176,7 +1176,7 @@ use super::characterization::{scalar, token_spec};
 use super::fake_agent::{self, Received};
 use super::http_harness::{HttpResponse, next_client_ip};
 use super::socket_harness::{
-    NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseStream, WsClient, WsEvent, WsOutcome,
+    NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseEvent, SseStream, WsClient, WsEvent, WsOutcome,
     http_request, sse_open, until_progress, within, ws_connect,
 };
 use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP, TERMINAL_AUDIT_LINE_ROWS};
@@ -1792,9 +1792,7 @@ async fn tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watc
 /// the jump (the watchdog's database query is real I/O, which an auto-advancing
 /// paused clock would not wait for) and resumed at once.
 async fn let_the_watchdog_run() {
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
+    jump(WATCHDOG_JUMP).await;
 }
 
 /// A tick, then a bounded REAL wait for the tick's queries: the jump of the clock returns
@@ -2032,12 +2030,17 @@ async fn end_of(ws: &mut WsClient, limit: Duration) -> Option<WsEvent> {
 }
 
 /// How many times the clock is jumped (a tick of the watchdog asked for) before sockets that a revocation should have
-/// ended are declared open. VEZHA-36 O6d, F-3 of the O6c QA: a tick that gets no answer within `SESSION_TICK_TIMEOUT`
-/// (10 s: the connection and the queries, which a starved runner can delay past that) keeps the session BY DESIGN and
-/// the next tick ends it, 60 s of real time later (measured: the sockets of a test that waited 90 s ended 53 to 57 s
-/// after the jump in 5 of 12 runs at 1 cpu under six busy loops, 1.3 to 4.4 s in the other 7). A jump of the clock
-/// makes the interval tick at once, so another jump is another tick.
+/// ended are declared open, when a tick of the round got NO answer. VEZHA-36 O6d, F-3 of the O6c QA: a tick that gets
+/// no answer within `SESSION_TICK_TIMEOUT` (10 s: the connection and the queries, which a starved runner can delay
+/// past that) keeps the session BY DESIGN and the next tick ends it, 60 s of real time later (measured: the sockets of
+/// a test that waited 90 s ended 53 to 57 s after the jump in 5 of 12 runs at 1 cpu under six busy loops, 1.3 to 4.4 s
+/// in the other 7). A jump of the clock makes the interval tick at once, so another jump is another tick. A tick that
+/// WAS answered earns no other jump (VEZHA-36 O6e, F-3 of the O6d QA): see `watch_a_round`.
 const WATCHDOG_TICKS_ASKED: usize = 3;
+
+/// The pause between two looks of `watch_a_round` at the ticks of the watchdogs while it reads the sockets (a pause,
+/// not a bound: nothing is asserted about how long anything takes).
+const WATCHDOG_LOOK: Duration = Duration::from_millis(100);
 
 /// One round of `the_watchdog_ends_every_socket`: until `deadline` (REAL time), the sockets not yet `ended` are read
 /// to their end, which must carry no close frame (the convention of the watchdog since VEZHA-96).
@@ -2059,31 +2062,152 @@ async fn collect_ends(
     }
 }
 
+/// The names of the sockets that have not ended.
+fn still_open(sockets: &[(&'static str, WsClient)], ended: &[bool]) -> Vec<&'static str> {
+    let names = sockets.iter().map(|(name, _)| *name);
+    names
+        .zip(ended)
+        .filter(|(_, done)| !**done)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Reads the sockets after one jump of the clock (`round`: the watchdogs as they were at the jump). Returns `true`
+/// when every socket has ended, and `false` when `SESSION_TICK_TIMEOUT + STEP` of REAL time went by (a tick that
+/// overran its bound keeps the sessions; its successor, one more jump away, asks again).
+///
+/// Panics at once, after `STEP` more of real time for the ends to reach the sockets, when EVERY tick of the round was
+/// answered by the database and a socket is still open: the tick that decided on it said `Keep`, so the revocation
+/// is not applied and no later tick is owed (VEZHA-36 O6e: a revocation that came one, two or three ticks late used to
+/// pass, because the test jumped again and again until the sockets ended).
+async fn watch_a_round(
+    sockets: &mut [(&'static str, WsClient)],
+    ended: &mut [bool],
+    round: crate::http::ws_session::tick_probe::Round,
+    what: &str,
+) -> bool {
+    let round_end = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
+    let deadline = tokio::time::Instant::now() + round_end;
+    let mut settle_by = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        match settle_by {
+            Some(by) if now >= by => panic!(
+                "the {:?} tunnel(s) were still open ({what}) after every tick of the watchdog was answered",
+                still_open(sockets, ended)
+            ),
+            None if now >= deadline => return false,
+            _ => {}
+        }
+        collect_ends(sockets, ended, now + WATCHDOG_LOOK).await;
+        if ended.iter().all(|done| *done) {
+            return true;
+        }
+        if settle_by.is_none() && round.every_tick_was_answered() {
+            settle_by = Some(tokio::time::Instant::now() + STEP);
+        }
+    }
+}
+
+/// The events of `stream` after one jump of the clock (`round`: the watchdogs as they were at the jump), until the
+/// stream ends, or until `SESSION_TICK_TIMEOUT + STEP` of REAL time went by (a tick that overran its bound keeps
+/// the session), or, once EVERY tick of the round was answered and the stream is still open, `STEP` more for the end
+/// to reach it: then the tick that decided on it said `Keep` and no later tick is owed. Returns the events and
+/// whether the round ended that way (every tick answered, the stream open).
+async fn events_until_the_round_is_over(
+    stream: &mut SseStream,
+    round: crate::http::ws_session::tick_probe::Round,
+) -> (Vec<SseEvent>, bool) {
+    let round_end = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
+    let deadline = tokio::time::Instant::now() + round_end;
+    let mut settle_by = None;
+    let mut events = Vec::new();
+    loop {
+        let now = tokio::time::Instant::now();
+        let over = settle_by.map_or(now >= deadline, |by| now >= by);
+        if over {
+            return (events, settle_by.is_some());
+        }
+        events.extend(stream.next_event(WATCHDOG_LOOK).await);
+        if stream.ended() {
+            return (events, false);
+        }
+        if settle_by.is_none() && round.every_tick_was_answered() {
+            settle_by = Some(tokio::time::Instant::now() + STEP);
+        }
+    }
+}
+
+/// VEZHA-36 O6e: the SSE counterpart of `the_watchdog_ends_every_socket` for a stream that a revocation should end.
+/// Jumps the clock and reads the stream to its end; when a tick of the round got no answer (the session is kept by
+/// design) the clock is jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all. Returns the events of the LAST round
+/// (the ones before it came out while an overrun tick was kept waiting, which a test of "the stream ends at the
+/// tick" does not count). The caller asserts `ended()`: a stream that is open after a round in which every tick was
+/// answered stays open here and fails there, at once. It replaced `let_the_watchdog_run()` followed by
+/// `read_to_end(STEP, ..)`, which gave up after 10 s of silence (history streams) or `LIVE_EVENTS_WHILE_A_TICK_RUNS`
+/// events (live streams): the time a tick may take before it is given up on.
+async fn read_to_end_after_a_tick(stream: &mut SseStream) -> Vec<SseEvent> {
+    rounds_to_the_end(stream, WATCHDOG_JUMP)
+        .await
+        .pop()
+        .unwrap_or_default()
+}
+
+/// The first jump of the clock of `read_to_end_after_a_tick` and of every later one: past the 60 s re-authentication
+/// interval of the session watchdog, so that each jump is one tick.
+const WATCHDOG_JUMP: Duration = Duration::from_secs(61);
+
+/// VEZHA-36 O6f: `read_to_end_after_a_tick` for a test that needs the events of EVERY round (one entry a round, the
+/// last is the one that `read_to_end_after_a_tick` returns) and, when its first tick is not a full interval away, a
+/// first jump of its own (`first_jump`; the later jumps, which an unanswered tick asks for, are `WATCHDOG_JUMP`).
+/// Same rule as the helper: the rounds stop at the end of the stream or at the first round in which EVERY tick was
+/// answered (a stream still open then was kept by an answer and fails at the caller's `ended()`), at most
+/// `WATCHDOG_TICKS_ASKED` rounds.
+async fn rounds_to_the_end(stream: &mut SseStream, first_jump: Duration) -> Vec<Vec<SseEvent>> {
+    let mut rounds = Vec::new();
+    for tick in 0..WATCHDOG_TICKS_ASKED {
+        let round = crate::http::ws_session::tick_probe::round_begins();
+        jump(if tick == 0 { first_jump } else { WATCHDOG_JUMP }).await;
+        let (round_events, answered) = events_until_the_round_is_over(stream, round).await;
+        rounds.push(round_events);
+        if stream.ended() || answered {
+            break;
+        }
+    }
+    rounds
+}
+
+/// `rounds_to_the_end`, the events of all the rounds in one list.
+async fn read_to_end_after_ticks_keeping_every_round(
+    stream: &mut SseStream,
+    first_jump: Duration,
+) -> Vec<SseEvent> {
+    rounds_to_the_end(stream, first_jump)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
 /// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end, with no close frame
 /// (the convention of the watchdog since VEZHA-96: the browser cannot tell a revocation from a network error; it
 /// replaced `assert_all_ended`, which waited `STEP` after one jump, at every site). A tick that overran
 /// its bound keeps the sessions, so after `SESSION_TICK_TIMEOUT + STEP` of REAL time without an end the clock is
-/// jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all; a session that a tick that answered does not end stays
-/// open through every one of them and fails the test. A green run is not slower than before: each wait returns at the
-/// end.
+/// jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all; a session that a tick that ANSWERED does not end fails
+/// the test as soon as the round is over (`watch_a_round`), it does not wait for another tick. A green run is not
+/// slower than before: each wait returns at the end.
 async fn the_watchdog_ends_every_socket(sockets: &mut [(&'static str, WsClient)], what: &str) {
     let mut ended = vec![false; sockets.len()];
-    let round = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
     for _ in 0..WATCHDOG_TICKS_ASKED {
+        let round = crate::http::ws_session::tick_probe::round_begins();
         let_the_watchdog_run().await;
-        collect_ends(sockets, &mut ended, tokio::time::Instant::now() + round).await;
-        if ended.iter().all(|done| *done) {
+        if watch_a_round(sockets, &mut ended, round, what).await {
             return;
         }
     }
-    let open: Vec<&str> = sockets
-        .iter()
-        .zip(&ended)
-        .filter(|(_, done)| !**done)
-        .map(|((name, _), _)| *name)
-        .collect();
     panic!(
-        "the {open:?} tunnel(s) did not end ({what}) after {WATCHDOG_TICKS_ASKED} ticks of the watchdog"
+        "the {:?} tunnel(s) did not end ({what}) after {WATCHDOG_TICKS_ASKED} ticks of the watchdog",
+        still_open(sockets, &ended)
     );
 }
 
@@ -2193,25 +2317,8 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
     )
     .await;
     the_watchdog_ends_every_socket(&mut marker, "the marker session of the removed member").await;
-    for tick in 1..=4 {
-        if tick == 4 {
-            run_sql(
-                &built,
-                "revoke the late marker",
-                &format!(
-                    "DELETE FROM servers WHERE id = '{}'",
-                    fixture.id("db_server_id")
-                ),
-            )
-            .await;
-        }
+    for tick in 1..=3 {
         let_the_watchdog_run().await;
-        if tick == 4 {
-            let end = late_marker
-                .expect_end("the watchdog to end the late marker at the LAST tick", STEP)
-                .await;
-            assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-        }
         // a bounded real wait for the tick's queries (the clock is resumed)
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
@@ -2219,13 +2326,30 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
             ping_barrier(&mut owner).await.is_empty(),
             "the owner's terminal at tick {tick}"
         );
-        if tick < 4 {
-            assert!(
-                ping_barrier(&mut late_marker).await.is_empty(),
-                "the late marker was closed at extra tick {tick}, before its revocation"
-            );
-        }
+        assert!(
+            ping_barrier(&mut late_marker).await.is_empty(),
+            "the late marker was closed at extra tick {tick}, before its revocation"
+        );
     }
+    // the LAST tick (VEZHA-36 O6e: it waited `STEP` after one jump for the end, like the sites the O6d
+    // fixed: 7 runs of 12 timed out at 1 cpu under six busy loops with the whole family running)
+    run_sql(
+        &built,
+        "revoke the late marker",
+        &format!(
+            "DELETE FROM servers WHERE id = '{}'",
+            fixture.id("db_server_id")
+        ),
+    )
+    .await;
+    let mut late = vec![("the late marker", *late_marker)];
+    the_watchdog_ends_every_socket(&mut late, "the late marker at the LAST tick").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_all_open(&mut keepers, "was closed at extra tick 4").await;
+    assert!(
+        ping_barrier(&mut owner).await.is_empty(),
+        "the owner's terminal at tick 4"
+    );
     drop(late_agent);
     // and it still relays
     owner.send_binary(b"still the owner").await;
@@ -2493,10 +2617,7 @@ async fn the_sse_stream_ends_at_the_next_tick_when(revoke: Revoke, who: Who, use
     );
     let fixture = built.fixture.as_ref().unwrap();
     run_sql(&built, "sse-revoke", &revoke.sql(fixture, user)).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "{revoke:?}: the stream must have ended");
     assert!(
         leftovers.len() < LIVE_EVENTS_WHILE_A_TICK_RUNS,
@@ -2547,10 +2668,7 @@ async fn sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted() {
         ),
     )
     .await;
-    let_the_watchdog_run().await;
-    marker
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut marker).await;
     assert!(marker.ended(), "the removed manager's stream must end");
     for tick in 1..=4 {
         // a REAL wait after each tick (see `tick_and_settle`): without it the checks of
@@ -2816,10 +2934,7 @@ async fn sse_live_telemetry_of_a_demoted_platform_admin_ends_at_the_next_tick() 
     assert!(sse_is_still_open(&mut demoted).await);
 
     demote_through_the_route(&built, &second_token, victim).await;
-    let_the_watchdog_run().await;
-    demoted
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut demoted).await;
     assert!(
         demoted.ended(),
         "the demoted platform admin's stream must end"
@@ -4507,15 +4622,25 @@ async fn a_terminal_browser_that_keeps_reading_gets_every_frame_once_in_order_an
 /// second, a full channel the whole time) is not stalled. 6000 frames of 4 KiB are flooded at it
 /// (more than the channel and the kernel buffers hold, so the stream task of the agent waits for
 /// room all along); its tunnel is never cut off, no stop is sent, and every frame arrives once and
-/// in order. The bound is lowered to 1.5 s, so the 7.5 s of slow reading is five bounds.
+/// in order. The bound is lowered to 6 s (`SEND_BOUND`) and the slow reading is 3000 frames of 5 ms sleeps (15 s at
+/// the least), so it is two and a half bounds (it was five before VEZHA-36 O6e: 1500 frames against 1.5 s). That
+/// slice raised the bound from 1.5 s because under load the test failed (one run in five at 2 cpus; 10 of 10 at
+/// 1 cpu under six busy loops). The whole pipeline (the fake agent's flood, the hub, the relay, the WebSocket
+/// server and client, this reader) runs on ONE current-thread runtime, so on a starved runner the wait of the hub
+/// for ONE free slot of the full channel can cross a wall-clock bound that is tuned for an idle host, although no
+/// single stall nears it (measured: the cut came at frame 209 to 1595 after 11 to 50 s, the largest gap between two
+/// frames 0.2 to 0.8 s). At 1 cpu with six busy loops: 0 of 10 green at 1.5 s, 30 of 40 at 3 s, 40 of 40 at 6 s with
+/// the longer slow part. The hub is right to cut a consumer that frees no slot within the bound; the bound of the
+/// TEST is what moved, and the slow part with it, so that the channel is still full for several bounds.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_terminal_browser_that_reads_slowly_but_steadily_keeps_its_tunnel_under_a_flood() {
     const FRAMES: u32 = 6000;
-    const SLOWLY: u32 = 1500;
+    const SLOWLY: u32 = 3000;
+    const SEND_BOUND: Duration = Duration::from_millis(6000);
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let hub = built.app.state.agent_hub.clone();
-    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    hub.set_tunnel_send_timeout(SEND_BOUND);
     let agent = built.agent.as_ref().expect("a fake agent");
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let mark = agent.mark();
@@ -5708,10 +5833,7 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
         );
     }
     // the tick ends it
-    let_the_watchdog_run().await;
-    stream
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut stream).await;
     assert!(
         stream.ended(),
         "the tick must end the blocked user's stream"
@@ -7466,8 +7588,7 @@ async fn the_historical_stream_ends_at_the_next_tick_when(revoke: Revoke, user: 
 
     let fixture = built.fixture.as_ref().unwrap();
     run_sql(&built, "history-revoke", &revoke.sql(fixture, user)).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(
         stream.ended(),
         "{revoke:?}: the stream must end at the next tick, it is still held"
@@ -7733,8 +7854,7 @@ async fn sse_historical_stream_of_a_platform_admin_ends_at_the_next_tick_when_th
         &Revoke::Block.sql(fixture, "platform_admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "a blocked platform admin's stream went on");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
@@ -7794,8 +7914,10 @@ async fn sse_historical_stream_is_cut_by_its_first_tick_and_not_before() {
         sse_is_still_open(&mut stream).await,
         "a tick came before the interval was over"
     );
-    jump(Duration::from_secs(25)).await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    // the first tick falls inside this jump; one that the database does not answer in time keeps the stream by
+    // design and the helper asks again (a tick that WAS answered and left the stream open fails below)
+    let leftovers =
+        read_to_end_after_ticks_keeping_every_round(&mut stream, Duration::from_secs(25)).await;
     assert!(stream.ended(), "the first tick did not cut the stream");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
@@ -7829,8 +7951,7 @@ async fn sse_historical_stream_with_a_tick_at_its_last_chunk_is_whole_when_kept_
                 &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
             )
             .await;
-            let_the_watchdog_run().await;
-            let leftovers = stream.read_to_end(STEP, 6).await;
+            let leftovers = read_to_end_after_a_tick(&mut stream).await;
             assert!(stream.ended(), "the tick at the last chunk did not cut");
             assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
             allow_chunks(&gate, 1_000_000).await;
@@ -7906,8 +8027,13 @@ async fn sse_historical_streams_of_two_members_only_the_removed_ones_is_cut() {
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    removed_got.extend(data_events(&removed.read_to_end(STEP, 400).await));
+    // every round's events are kept: no `done` event may come before the cut, in an earlier round either.
+    // A tick that gets no answer still fails this test, as it did before: the history FLOWS (50 ms a chunk), so
+    // it is complete within the wait of the unanswered round and the stream ends by itself, after `done`
+    // (VEZHA-36 O6f; the sites whose stream is held at the gate survive such a tick)
+    removed_got.extend(data_events(
+        &read_to_end_after_ticks_keeping_every_round(&mut removed, WATCHDOG_JUMP).await,
+    ));
     assert!(removed.ended());
     assert!(
         removed_got.iter().all(|event| event["done"] == false),
@@ -7954,8 +8080,7 @@ async fn sse_historical_stream_of_a_member_removed_and_added_again_is_kept_betwe
     );
     // removed at the next tick: cut
     run_sql(&built, "history-remove", &remove).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "the removed member's stream went on");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
     // added again after the cut: the stream stays over, even once the hold is released

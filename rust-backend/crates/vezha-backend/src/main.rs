@@ -335,6 +335,8 @@ mod qa_o3b_wiring_tests;
 #[cfg(test)]
 mod qa_o6_tests;
 #[cfg(test)]
+mod qa_o6e_tests;
+#[cfg(test)]
 mod qa_pg2b_scan_tests;
 #[cfg(test)]
 mod qa_pg2c1b_matrix_tests;
