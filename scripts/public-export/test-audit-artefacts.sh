@@ -600,6 +600,16 @@ if [ "$selftest" = 1 ]; then
   heur clean "rust-backend/crates/vezha-backend/snapshots/alerts/create_group_accepts_an_empty_name_and_a_negative_cooldown.snap" "a snapshot named after its case"
   heur clean "agent/src/short.rs" "a short path"
   heur clean "agent/src/a1b2c3d4_e5f6a7b8_c9d0e1f2_deadbeef.rs" "hex words of 8 characters in an underscore name stay a name"
+  # the boundaries of every limit (AUDIT-3 QA: eight mutants of the program text survived the cases above, each limit moved by a few characters)
+  heur clean "agent/src/abcdefghijklmnopqrst_abcdefghijklmnopqrst.rs" "two words of exactly 20 characters are the largest a name has"
+  heur flagged "agent/src/abcdefghijklmnopqrstu_abcdefghijklmnopqrstu.rs" "two words of 21 characters"
+  heur flagged "agent/src/abcdefghijklmnopqrstuvwx_a_b_c_d_e.rs" "a word of 24 characters"
+  heur flagged "agent/src/aaa_0123456789ab_cccccccccccccccccc.rs" "a 12-character hex word with digits and letters"
+  heur clean "agent/src/aaaa_0123456789a_cccccccccccccccccc_x.rs" "an 11-character word that looks like hex is not one"
+  heur clean "agent/src/abcdefabcdefabcd_wordy_names_here_ok.rs" "a 16-character word of the letters a-f with no digit is a word"
+  heur clean "agent/src/0123456789abcdef0123456789abcde.rs" "31 characters: below the length at which a run is looked at"
+  heur clean "agent/src/snapshot_20261212153045_run_results_for_x.snap" "a 14-digit word (a timestamp) in a name"
+  heur flagged "agent/src/abcdefgh+ijklmnop_qrstuvwx=yz012345_67890abcd.rs" "lowercase words with a plus and an equals sign"
 fi
 
 # ---- optional: the real cargo-deny run and a planted GPL dependency --------------------------------------------
