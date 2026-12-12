@@ -177,6 +177,13 @@ impl ClusterAccess for Port {
     ) -> Result<Option<bool>, RepoError> {
         self.read("licence_of_server_owner", |f| f.owned).await
     }
+    async fn account_standing(
+        &self,
+        _user: Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+        // (the gates of this matrix read no account: the standing of PG2c-3 has its own matrix)
+        Ok(None)
+    }
 }
 
 #[tonic::async_trait]

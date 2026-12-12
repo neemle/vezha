@@ -403,30 +403,134 @@ impl RdpsndClientHandler for SoundOut {
     fn close(&mut self) {}
 }
 
+/// The packet size the microphone BACKLOG is sized by (VEZHA-26 E-VIEW-6, E5-3): the server's packet
+/// size, capped to this. The server announces it (rdpeai) and a hostile or broken one can say
+/// `u32::MAX`; the buffer must not follow it. The cap decides how much the agent is willing to hold
+/// while it waits for a packet; the server still receives its own packet size, as announced, up to
+/// [`MIC_PACKET_DELIVER_MAX`] (a real Remote Desktop service asks for a few KiB).
+pub(super) const MIC_BACKLOG_PACKET_CAP: usize = 64 * 1024;
+
+/// The largest server packet the agent assembles and delivers whole: 1 MiB. A server that announces
+/// more is not served (its packet is never completed: the backlog is dropped, counted and logged),
+/// so that what it announces never decides how much the agent holds.
+pub(super) const MIC_PACKET_DELIVER_MAX: usize = 1 << 20;
+
+/// The most `MicState::pending` can ever hold, for any announced packet size: a deliverable packet
+/// and the viewer chunk that completes it.
+pub(super) const MIC_HOLD_MAX: usize = MIC_PACKET_DELIVER_MAX + MIC_CHUNK_MAX;
+
+/// How many packets of the (capped) size the microphone backlog holds: about 0.3 s of 48 kHz stereo
+/// at the usual packet size, the same 16 as before the cap.
+const MIC_BACKLOG_PACKETS: usize = 16;
+
+/// The most bytes the agent holds of microphone audio that the server has not been given yet
+/// (`MicState::pending`), whatever packet size the server announces: 1 MiB.
+pub(super) const MIC_BACKLOG_MAX: usize = MIC_BACKLOG_PACKET_CAP * MIC_BACKLOG_PACKETS;
+
+/// What the microphone drops, counted (never silent): the audio that was thrown away and how often.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct MicDrops {
+    /// Times audio was dropped (a backlog cleared, or a packet refused by a full uplink).
+    events: u64,
+    /// The bytes of PCM that were dropped.
+    bytes: u64,
+}
+
+impl MicDrops {
+    /// Count a drop; true when this one is to be logged (the 1st, 2nd, 4th, 8th, ... : a viewer that
+    /// keeps flooding must not flood the log).
+    fn count(&mut self, bytes: usize) -> bool {
+        self.events += 1;
+        self.bytes += bytes as u64;
+        self.events.is_power_of_two()
+    }
+}
+
+/// One off the uplink count, never below zero.
+fn take_one(counter: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+}
+
 #[derive(Default)]
 struct MicState {
     sink: Option<AudioPacketSink>,
     packet_size: usize,
     pending: Vec<u8>,
+    /// Packets handed to the sink that the bridge loop has not taken yet: the uplink closure of
+    /// `connect` adds one per message it queues, the loop takes one per message it encodes.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    drops: MicDrops,
 }
 
 impl MicState {
+    /// The most bytes `pending` may hold: 16 packets of the server's size, the size capped to
+    /// [`MIC_BACKLOG_PACKET_CAP`] (at most [`MIC_BACKLOG_MAX`]); and for a packet over that cap that
+    /// is still deliverable (up to [`MIC_PACKET_DELIVER_MAX`]) the packet and the chunk that
+    /// completes it, so that the server gets what it asked for. A packet over
+    /// [`MIC_PACKET_DELIVER_MAX`] gets the plain backlog and is never completed. Never more than
+    /// [`MIC_HOLD_MAX`].
+    fn backlog_limit(&self) -> usize {
+        let backlog = self.packet_size.min(MIC_BACKLOG_PACKET_CAP) * MIC_BACKLOG_PACKETS;
+        if self.packet_size > MIC_BACKLOG_PACKET_CAP && self.packet_size <= MIC_PACKET_DELIVER_MAX {
+            return backlog.max(self.packet_size + MIC_CHUNK_MAX);
+        }
+        backlog
+    }
+
+    /// The most packets that may wait in the uplink queue: the same number of bytes as the backlog,
+    /// at least one.
+    fn uplink_limit(&self) -> usize {
+        (MIC_BACKLOG_MAX / self.packet_size.max(1)).max(1)
+    }
+
     /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
+    ///
+    /// Memory is bounded whatever the server announces and however fast the viewer sends: `pending`
+    /// never exceeds [`Self::backlog_limit`] and the uplink queue never exceeds [`Self::uplink_limit`]
+    /// packets (E5-3). Audio that does not fit is DROPPED, counted in `drops` and logged.
     fn push(&mut self, pcm: &[u8]) {
         if self.sink.is_none() || self.packet_size == 0 {
             return;
         }
-        self.pending.extend_from_slice(pcm);
-        // Don't let a stalled uplink build an unbounded backlog (> ~0.5 s).
-        if self.pending.len() > self.packet_size * 16 {
+        // Don't let a stalled uplink build an unbounded backlog (> ~0.5 s). Checked BEFORE the data
+        // is appended, so that a message never makes the buffer grow past the limit.
+        if self.pending.len() + pcm.len() > self.backlog_limit() {
+            let lost = self.pending.len() + pcm.len();
             self.pending.clear();
+            self.dropped(lost, "backlog");
             return;
         }
+        self.pending.extend_from_slice(pcm);
         while self.pending.len() >= self.packet_size {
             let packet: Vec<u8> = self.pending.drain(..self.packet_size).collect();
+            // the bridge loop has not caught up with the packets already handed over: this one is
+            // dropped instead of queued behind them
+            if self.queued.load(std::sync::atomic::Ordering::Acquire) >= self.uplink_limit() {
+                let lost = packet.len();
+                self.dropped(lost, "uplink");
+                continue;
+            }
             if let Some(sink) = self.sink.as_mut() {
                 sink(packet);
             }
+        }
+    }
+
+    /// The loop took one message of the uplink queue.
+    fn uplink_taken(&self) {
+        take_one(&self.queued);
+    }
+
+    fn dropped(&mut self, bytes: usize, why: &str) {
+        if self.drops.count(bytes) {
+            tracing::warn!(
+                reason = why,
+                dropped_events = self.drops.events,
+                dropped_bytes = self.drops.bytes,
+                packet_size = self.packet_size,
+                "RDP microphone: audio from the viewer was dropped because the server does not take it fast enough"
+            );
         }
     }
 }
@@ -619,6 +723,9 @@ async fn connect(
 ) -> Result<Connected, String> {
     let config = build_config(login)?;
 
+    // the uplink counts what it queues for the bridge loop, so that `MicState::push` can stop
+    // handing over audio that the loop is not taking (E5-3)
+    let queued = mic.lock().map(|st| st.queued.clone()).unwrap_or_default();
     let mic_client = RdpeaiClient::new(
         Box::new(MicIn {
             formats: pcm_formats(),
@@ -626,7 +733,11 @@ async fn connect(
             out: out.clone(),
         }),
         Box::new(move |_channel_id, messages| {
-            let _ = cmd_tx.send(Cmd::Dvc(messages));
+            queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if cmd_tx.send(Cmd::Dvc(messages)).is_err() {
+                // the loop is gone: nothing will take it
+                take_one(&queued);
+            }
             Ok(())
         }),
     );
@@ -1172,10 +1283,15 @@ async fn run_session<S>(
                 }
             }
             cmd = cmd_rx.recv() => match cmd {
-                Some(Cmd::Dvc(messages)) => match stage.encode_dvc_messages(messages) {
-                    Ok(f) => vec![ActiveStageOutput::ResponseFrame(f)],
-                    Err(_) => Vec::new(),
-                },
+                Some(Cmd::Dvc(messages)) => {
+                    if let Ok(st) = mic.lock() {
+                        st.uplink_taken();
+                    }
+                    match stage.encode_dvc_messages(messages) {
+                        Ok(f) => vec![ActiveStageOutput::ResponseFrame(f)],
+                        Err(_) => Vec::new(),
+                    }
+                }
                 None => Vec::new(),
             },
             data = input_rx.recv() => {
@@ -1383,6 +1499,7 @@ mod tests {
             sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
             packet_size: 8,
             pending: Vec::new(),
+            ..Default::default()
         };
         st.push(&[0u8; 5]);
         assert!(got.lock().unwrap().is_empty());
@@ -1982,6 +2099,7 @@ mod wire_tests {
             sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
             packet_size: 8,
             pending: Vec::new(),
+            ..Default::default()
         };
         // Exactly 16 packets' worth is delivered; one byte more than that is dropped whole.
         st.push(&[0u8; 8 * 16]);
@@ -2841,3 +2959,13 @@ mod eview5_tests;
 #[cfg(test)]
 #[path = "rdp_eview5_qa_tests.rs"]
 mod eview5_qa_tests;
+
+// VEZHA-26 E-VIEW-6 (E5-3): the microphone backlog is sized by a capped packet size, the uplink queue is limited, and what does not fit is dropped, counted and logged.
+#[cfg(test)]
+#[path = "rdp_eview6_tests.rs"]
+mod eview6_tests;
+
+// VEZHA-26 E-VIEW-6 QA: attacks on the microphone bound (E5-3, E6-2): boundaries, bursts, conservation of bytes, the log, the item count of the uplink queue.
+#[cfg(test)]
+#[path = "rdp_eview6_qa_tests.rs"]
+mod eview6_qa_tests;

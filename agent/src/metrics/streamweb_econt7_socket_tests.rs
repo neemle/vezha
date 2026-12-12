@@ -518,6 +518,7 @@ fn entry_of(id: &str, name: &str) -> ContainerEntry {
         tty: Some(false),
         lag_warned: None,
         cap_warned: None,
+        oversize_warned: false,
     }
 }
 

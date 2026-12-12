@@ -307,10 +307,22 @@ fn state_with_directory_acquire(
     )
     .expect("the directory pool's configuration");
     directory.acquire_timeout = acquire;
+    // (PG2c-4, F-8 of the PG2c-3 QA: a caller's deadline is `min(acquire_timeout, connect_timeout)`, so the bound is raised with its twin)
+    directory.connect_timeout = directory.connect_timeout.max(acquire);
     let favorites = crate::bootstrap::config::favorites_pool_config(url, business_pool_size)
         .expect("the favourites pool's configuration");
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
-        .expect("the repositories");
+    // (PG2c-4: the account standing's pool of its own; the crowd test is about the answers of a crowd, so its bounds cover the crowd too)
+    let mut account = crate::bootstrap::config::account_pool_config_with(
+        url,
+        business_pool_size,
+        crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT,
+    )
+    .expect("the account pool's configuration");
+    account.acquire_timeout = acquire;
+    account.connect_timeout = account.connect_timeout.max(acquire);
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .expect("the repositories");
     let mut state = (*world.app.state).clone();
     state.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites.clone()),

@@ -261,6 +261,11 @@ async fn a_tick_that_gets_no_answer_keeps_the_sessions_of_a_platform_admin() {
         .unwrap();
     let mut state = (*TestApp::unconnected().await.state).clone();
     state.business_db = pool;
+    // VEZHA-35 PG2c-3: the status and the stored flag are read through the access port: an adapter over the same silent database
+    state.ports = Arc::new(vezha_application::Ports {
+        cluster_access: crate::pg2c3_standing_tests::adapter_on(fake.url(), 4),
+        ..(*state.ports).clone()
+    });
     let (user, server) = (Uuid::new_v4(), Uuid::new_v4());
     let auth = AuthContext {
         user_id: user,
@@ -885,6 +890,14 @@ async fn db_a_demoted_admins_stream_is_not_exempt_from_the_limit_in_a_later_outa
         ) -> Result<Option<bool>, vezha_application::RepoError> {
             let _call = InFlight::enter(&self.in_flight);
             self.inner.licence_of_server_owner(server, licence).await
+        }
+        async fn account_standing(
+            &self,
+            user: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, vezha_application::RepoError>
+        {
+            let _call = InFlight::enter(&self.in_flight);
+            self.inner.account_standing(user).await
         }
     }
     state.ports = Arc::new(vezha_application::Ports {

@@ -665,7 +665,11 @@ mod tests {
     /// two `cfg` constants in `main.rs`), and the tests above go through
     /// `connect_postgres_within` with their own limit, so nothing in a test run would notice if
     /// the production value were changed or the `cfg` attributes were swapped. This pins them by
-    /// the source, as the other pins of this crate do.
+    /// the source, as the other pins of this crate do. (VEZHA-35 PG2c-7, F-9: the production
+    /// constant is now `PRODUCTION_CONNECT_TIMEOUT`, which a unit test reads as a VALUE,
+    /// `pg2c7_tests`; the line below is that the `cfg(not(test))` constant IS that constant, the
+    /// pin of the value moved to the new constant: rulebook 701.1, the text was
+    /// `StdDuration::from_secs(10)`.)
     #[test]
     fn a_production_build_keeps_the_ten_second_connect_bound() {
         let main = include_str!("pg_pool.rs").replace("\r\n", "\n");
@@ -676,11 +680,19 @@ mod tests {
         );
         assert_eq!(
             main.matches(
-                "#[cfg(not(test))]\nconst POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);\n"
+                "#[cfg(not(test))]\nconst POSTGRES_CONNECT_TIMEOUT: StdDuration = PRODUCTION_CONNECT_TIMEOUT;\n"
             )
             .count(),
             1,
-            "a production build waits 10 s for a database that does not answer"
+            "a production build waits PRODUCTION_CONNECT_TIMEOUT (10 s, `pg2c7_tests`) for a database that does not answer"
+        );
+        assert_eq!(
+            main.matches(
+                "pub(crate) const PRODUCTION_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);\n"
+            )
+            .count(),
+            1,
+            "the production bound is 10 s, in one place"
         );
         assert_eq!(
             main.matches(

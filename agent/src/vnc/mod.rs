@@ -765,22 +765,21 @@ fn bridge_thread_main<F: std::future::Future<Output = ()>>(
 /// Start the thread of one bridge: a plain thread of its own (named `vezha-rdp`) that runs
 /// [`bridge_thread_main`] on [`build_bridge_runtime_with`] and gives its allocator heap back through
 /// `heap_done` when it ends, whatever way it ends (VEZHA-26 E-VIEW-5, E4-1; the windows-gnu build
-/// never does it by itself and a bridge's JPEG encode grows the heap by about 10 MiB). The
-/// [`thread_heap::ThreadHeap`] guard is the FIRST local of the thread, so it drops last: after the
-/// runtime, and after the end of the bridge was handed to the agent's runtime. When the thread
-/// cannot be started the closure is dropped unrun, with `end` in it.
+/// never does it by itself and a bridge's JPEG encode grows the heap by about 10 MiB). The thread is
+/// started by [`thread_heap::spawn_named_guarded`], whose [`thread_heap::ThreadHeap`] guard is the
+/// FIRST local of the thread, so it drops last: after the runtime, and after the end of the bridge
+/// was handed to the agent's runtime. When the thread cannot be started the closure is dropped
+/// unrun, with `end` in it.
 #[cfg(any(windows, test))]
 fn spawn_bridge_thread<F: std::future::Future<Output = ()>>(
     end: EndOfBridge,
     heap_done: fn(),
     run: impl FnOnce() -> F + Send + 'static,
 ) -> std::io::Result<std::thread::JoinHandle<()>> {
-    std::thread::Builder::new()
-        .name("vezha-rdp".to_string())
-        .spawn(move || {
-            let _heap = thread_heap::ThreadHeap::with(heap_done);
-            bridge_thread_main(end, move || build_bridge_runtime_with(heap_done), run)
-        })
+    // the guard of `spawn_named_guarded` is the first local of the thread (see `thread_heap`)
+    thread_heap::spawn_named_guarded("vezha-rdp", heap_done, move || {
+        bridge_thread_main(end, move || build_bridge_runtime_with(heap_done), run)
+    })
 }
 
 /// The watchdog of one bridge's input queue (VEZHA-26 E-STALL-2): looks at the queue's clock every

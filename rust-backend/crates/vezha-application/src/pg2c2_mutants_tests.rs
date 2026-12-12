@@ -10,6 +10,7 @@ use std::sync::Mutex;
 
 use async_trait::async_trait;
 use uuid::Uuid;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::datetime::{self, Day};
 use vezha_domain::policy::LicenceFacts;
 
@@ -82,11 +83,32 @@ enum Flaw {
     ServerOwnerIsRemembered,
     /// a move of the server is not seen
     MoveIsNotSeen,
+    // -- account_standing (PG2c-3)
+    /// every account is live (a blocked, deleted or paused account would be let in)
+    AccountAlwaysActive,
+    /// a paused account is read as live
+    PausedReadsActive,
+    /// the stored platform-admin flag is never read as set
+    AdminFlagDropped,
+    /// every account is a platform admin
+    EveryoneIsAdmin,
+    /// an id that names no account is a live account
+    UnknownAccountIsLive,
+    /// the first answer for an account is kept for good
+    AccountIsRemembered,
+    /// every account answers as the first account asked about
+    FirstAccountForEveryone,
+    /// the id of a cluster is a live account
+    ClusterIdIsAnAccount,
+    /// the marks are classified blocked-before-deleted (the domain's rule is the other way round)
+    BlockedBeforeDeleted,
 }
 
 struct Broken {
     inner: InMemoryClusters,
     flaw: Flaw,
+    first_account: Mutex<HashMap<Uuid, OwnerStanding>>,
+    pinned_account: Mutex<Option<Uuid>>,
     first_pause: Mutex<HashMap<Uuid, Option<bool>>>,
     first_owner: Mutex<HashMap<Uuid, ServerOwner>>,
     first_licence_owner: Mutex<HashMap<(Uuid, Uuid), Option<bool>>>,
@@ -100,6 +122,8 @@ impl Broken {
         Broken {
             inner: InMemoryClusters::new(),
             flaw,
+            first_account: Mutex::default(),
+            pinned_account: Mutex::default(),
             first_pause: Mutex::default(),
             first_owner: Mutex::default(),
             first_licence_owner: Mutex::default(),
@@ -245,6 +269,53 @@ impl ClusterAccess for Broken {
             (_, found) => found,
         })
     }
+
+    async fn account_standing(&self, user: Uuid) -> Result<Option<OwnerStanding>, RepoError> {
+        let found = self.inner.account_standing(user).await?;
+        Ok(match (self.flaw, found) {
+            (Flaw::AccountAlwaysActive, Some(mut account)) => {
+                account.state = OwnerState::Active;
+                Some(account)
+            }
+            (Flaw::PausedReadsActive, Some(mut account))
+                if account.state == OwnerState::PlatformPaused =>
+            {
+                account.state = OwnerState::Active;
+                Some(account)
+            }
+            (Flaw::AdminFlagDropped, Some(mut account)) => {
+                account.is_admin = false;
+                Some(account)
+            }
+            (Flaw::EveryoneIsAdmin, Some(mut account)) => {
+                account.is_admin = true;
+                Some(account)
+            }
+            (Flaw::UnknownAccountIsLive, None) => Some(OwnerStanding {
+                state: OwnerState::Active,
+                is_admin: false,
+            }),
+            (Flaw::AccountIsRemembered, Some(found)) => Some(
+                *self
+                    .first_account
+                    .lock()
+                    .unwrap()
+                    .entry(user)
+                    .or_insert(found),
+            ),
+            (Flaw::FirstAccountForEveryone, Some(_)) => {
+                let first = *self.pinned_account.lock().unwrap().get_or_insert(user);
+                self.inner.account_standing(first).await?
+            }
+            (Flaw::ClusterIdIsAnAccount, None) if self.inner.contains(user) => {
+                Some(OwnerStanding {
+                    state: OwnerState::Active,
+                    is_admin: false,
+                })
+            }
+            (_, found) => found,
+        })
+    }
 }
 
 #[async_trait]
@@ -326,6 +397,28 @@ impl AccessFixture for Broken {
 
     async fn set_standing(&self, user: Uuid, state: vezha_domain::access::OwnerState) {
         self.inner.set_standing(user, state);
+    }
+
+    async fn set_marks(&self, user: Uuid, deleted: bool, blocked: bool, paused: bool) {
+        if self.flaw == Flaw::BlockedBeforeDeleted {
+            // the flawed classification of a port that reads the marks wrongly: blocked wins over deleted
+            let state = if blocked {
+                OwnerState::Blocked
+            } else if deleted {
+                OwnerState::Deleted
+            } else if paused {
+                OwnerState::PlatformPaused
+            } else {
+                OwnerState::Active
+            };
+            self.inner.set_standing(user, state);
+            return;
+        }
+        AccessFixture::set_marks(&self.inner, user, deleted, blocked, paused).await;
+    }
+
+    async fn set_stored_admin(&self, user: Uuid, admin: bool) {
+        self.inner.set_stored_admin(user, admin);
     }
 
     async fn grants_table(&self, present: bool) {
@@ -438,6 +531,21 @@ fn the_contract_is_red_on_a_server_owner_that_is_wrong_stale_or_not_there() {
     assert!(red_directory(Flaw::MoveIsNotSeen).contains("moved is read in its new cluster"));
 }
 
+/// VEZHA-35 PG2c-3: the contract of `account_standing` turns red on every flaw of a port that would let a blocked, deleted or paused
+/// account through, forget the stored platform-admin flag, hand it to everyone, remember an answer, or find an account where there is none.
+#[test]
+fn the_contract_is_red_on_an_account_standing_that_is_wrong() {
+    assert!(red_access(Flaw::AccountAlwaysActive).contains("next call says so"));
+    assert!(red_access(Flaw::PausedReadsActive).contains("is PlatformPaused"));
+    assert!(red_access(Flaw::AdminFlagDropped).contains("read as an admin"));
+    assert!(red_access(Flaw::EveryoneIsAdmin).contains("live and not a platform admin"));
+    assert!(red_access(Flaw::UnknownAccountIsLive).contains("has no standing"));
+    assert!(red_access(Flaw::AccountIsRemembered).contains("next call says so"));
+    assert!(red_access(Flaw::FirstAccountForEveryone).contains("another account is not touched"));
+    assert!(red_access(Flaw::ClusterIdIsAnAccount).contains("has no standing"));
+    assert!(red_access(Flaw::BlockedBeforeDeleted).contains("reads as Deleted"));
+}
+
 /// The deleted licence flaw is the one the double cannot show on its own (it removes the assignments with the licence): the suite
 /// passes a flaw-free wrapper, which is what makes the other tests worth their reds.
 #[test]
@@ -483,6 +591,10 @@ fn the_unwired_ports_name_the_new_operations() {
         block_on(ports.clusters.server_owner(Uuid::nil())),
         Err(wired("cluster_directory", "server_owner"))
     );
+    assert_eq!(
+        block_on(ports.cluster_access.account_standing(Uuid::nil())),
+        Err(wired("cluster_access", "account_standing"))
+    );
 }
 
 #[test]
@@ -527,6 +639,11 @@ fn a_scripted_failure_fails_the_new_calls_and_is_never_an_answer() {
     ));
     assert!(matches!(
         block_on(ClusterDirectory::server_owner(&clusters, server)),
+        Err(RepoError::Unavailable(_))
+    ));
+    // (PG2c-3) a scripted failure is never a standing, live or missing
+    assert!(matches!(
+        block_on(clusters.account_standing(owner)),
         Err(RepoError::Unavailable(_))
     ));
 }

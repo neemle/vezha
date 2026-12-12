@@ -266,10 +266,12 @@ agent/src/metrics/streamweb_cursor_econt7_tests.rs
 agent/src/metrics/streamweb_cursor_qa_tests.rs
 agent/src/metrics/streamweb_cursor_tests.rs
 agent/src/metrics/streamweb_econt5_socket_tests.rs
-agent/src/metrics/streamweb_econt6_qa_socket_tests.rs
+agent/src/metrics/streamweb_econt6_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt6_socket_tests.rs
-agent/src/metrics/streamweb_econt7_qa_socket_tests.rs
+agent/src/metrics/streamweb_econt7_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt7_socket_tests.rs
+agent/src/metrics/streamweb_econt8_qa_sock_tests.rs
+agent/src/metrics/streamweb_econt8_socket_tests.rs
 agent/src/metrics/webstats.rs
 agent/src/metrics/webstats/qa23_tests.rs
 agent/src/metrics/webstats/qa23_tests/qa8.rs
@@ -292,7 +294,7 @@ agent/src/process/container_sweep_econt3_tests.rs
 agent/src/process/container_sweep_econt4_qa_tests.rs
 agent/src/process/container_sweep_econt4_tests.rs
 agent/src/process/container_sweep_qa2_pipe_tests.rs
-agent/src/process/container_sweep_qa2_socket_tests.rs
+agent/src/process/container_sweep_qa2_sock_tests.rs
 agent/src/process/container_sweep_qa2_tests.rs
 agent/src/process/container_sweep_qa_pipe_tests.rs
 agent/src/process/container_sweep_qa_socket_tests.rs
@@ -309,6 +311,7 @@ agent/src/process/docker_econt4_qa_socket_tests.rs
 agent/src/process/docker_econt4_socket_tests.rs
 agent/src/process/docker_econt5_body_tests.rs
 agent/src/process/docker_econt7_tests.rs
+agent/src/process/docker_econt8_tests.rs
 agent/src/process/docker_input.rs
 agent/src/process/docker_logs_cap_tests.rs
 agent/src/process/docker_tests.rs
@@ -331,7 +334,11 @@ agent/src/terminal/pty_session.rs
 agent/src/terminal/qa8_real_hostconfigs.json
 agent/src/terminal/qa8_tests.rs
 agent/src/thread_heap.rs
+agent/src/thread_heap_qa_tests.rs
 agent/src/thread_heap_tests.rs
+agent/src/thread_heap_win_qa_tests.rs
+agent/src/thread_heap_win_real_tests.rs
+agent/src/thread_heap_win_tests.rs
 agent/src/tls/mod.rs
 agent/src/upgrade.rs
 agent/src/upgrade/signing.rs
@@ -385,6 +392,8 @@ agent/src/vnc/rdp_estall_qa_tests.rs
 agent/src/vnc/rdp_estall_tests.rs
 agent/src/vnc/rdp_eview5_qa_tests.rs
 agent/src/vnc/rdp_eview5_tests.rs
+agent/src/vnc/rdp_eview6_qa_tests.rs
+agent/src/vnc/rdp_eview6_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_marker_tests.rs

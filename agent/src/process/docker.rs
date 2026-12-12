@@ -362,6 +362,20 @@ pub(crate) async fn list_running_containers_at(
     list_containers(socket).await
 }
 
+/// The list of running containers for the Stream Web reconcile (VEZHA-208 E-CONT-8), with the engine's clock from the
+/// `Date` header of the answer. Unlike [`list_running_containers_at`] it has NO shortcut for a socket that is not there:
+/// a missing socket file is an error (F-QA7-4). `dockerd` removes its socket while it restarts, and a reconcile that read
+/// that moment as "no containers" dropped every entry and every cursor; the caller keeps its state on an `Err`, as for a
+/// refused connection or a timeout.
+pub(crate) async fn list_engine_containers_at(
+    socket: &str,
+) -> Result<(Vec<serde_json::Value>, Option<i64>), Box<dyn std::error::Error + Send + Sync>> {
+    let (_, body, engine_secs) =
+        docker_get_dated_max(socket, "/containers/json", MAX_ENGINE_ANSWER).await?;
+    let containers: Vec<serde_json::Value> = serde_json::from_str(&body)?;
+    Ok((containers, engine_secs))
+}
+
 /// Public wrapper: inspect a container. The returned JSON carries the full
 /// `Mounts` array — that is how we discover where an in-container log path
 /// is exposed on the host filesystem.
@@ -783,24 +797,60 @@ async fn require_ok_log(
 }
 
 /// The engine's clock from the `Date` header of its answer: whole seconds since the epoch. Go's HTTP server writes
-/// `Mon, 02 Jan 2006 15:04:05 GMT` on every answer (measured on Docker 29.10.1); `None` for a missing header or text
-/// that is not an HTTP date.
+/// `Mon, 02 Jan 2006 15:04:05 GMT` on every answer (measured on Docker 29.10.1); a proxy may write another of the three
+/// HTTP date forms ([`parse_http_date`]); `None` for a missing header or text that is not an HTTP date.
 pub(crate) fn engine_date_secs(headers: &hyper::HeaderMap) -> Option<i64> {
     parse_http_date(headers.get(hyper::header::DATE)?.to_str().ok()?)
 }
 
-/// An HTTP date in the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`) as seconds since the epoch. The weekday is
-/// not checked; the year must be 2000 to 2999 (an engine whose clock says otherwise is read as having no clock).
+/// An HTTP date as seconds since the epoch, in any of the three forms RFC 9110 (7.2 of RFC 7231) names: the IMF-fixdate
+/// (`Sun, 06 Nov 1994 08:49:37 GMT`, the one Go writes), the obsolete RFC 850 form (`Sunday, 06-Nov-94 08:49:37 GMT`, two
+/// digits of year: read as 20yy, the only century the range below allows for them) and asctime (`Sun Nov  6 08:49:37
+/// 1994`, no zone: UTC). The weekday is not checked; the year must be 2000 to 2999 (an engine whose clock says otherwise
+/// is read as having no clock). A zone other than `GMT`, fractional seconds, lower case and anything else is not an HTTP
+/// date (VEZHA-208 E-CONT-8, F-QA7-5: E-CONT-7 read the IMF-fixdate only).
 pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
-    let (_weekday, rest) = text.trim().split_once(", ")?;
-    let mut parts = rest.split(' ');
-    let day: i64 = parts.next()?.parse().ok()?;
-    let month = parts.next()?;
-    let year: i64 = parts.next()?.parse().ok()?;
-    let time = parts.next()?;
-    if parts.next()? != "GMT" || parts.next().is_some() {
-        return None;
-    }
+    let text = text.trim();
+    let (day, month, year, time) = match text.split_once(", ") {
+        Some((_weekday, rest)) => {
+            let mut parts = rest.split(' ');
+            let first = parts.next()?;
+            if first.contains('-') {
+                // RFC 850: `06-Nov-94 08:49:37 GMT`
+                let mut date = first.split('-');
+                let (day, month, yy) = (date.next()?, date.next()?, date.next()?);
+                if date.next().is_some() || yy.len() != 2 {
+                    return None;
+                }
+                let time = parts.next()?;
+                if parts.next()? != "GMT" || parts.next().is_some() {
+                    return None;
+                }
+                (day, month, 2000 + yy.parse::<i64>().ok()?, time)
+            } else {
+                // IMF-fixdate: `06 Nov 1994 08:49:37 GMT`
+                let month = parts.next()?;
+                let year: i64 = parts.next()?.parse().ok()?;
+                let time = parts.next()?;
+                if parts.next()? != "GMT" || parts.next().is_some() {
+                    return None;
+                }
+                (first, month, year, time)
+            }
+        }
+        None => {
+            // asctime: `Sun Nov  6 08:49:37 1994` (the day is padded with a space, so any run of spaces separates)
+            let mut parts = text.split_whitespace();
+            let _weekday = parts.next()?;
+            let (month, day, time) = (parts.next()?, parts.next()?, parts.next()?);
+            let year: i64 = parts.next()?.parse().ok()?;
+            if parts.next().is_some() {
+                return None;
+            }
+            (day, month, year, time)
+        }
+    };
+    let day: i64 = day.parse().ok()?;
     let month: i64 = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ]
@@ -1042,11 +1092,23 @@ pub(super) async fn docker_get_status_max(
     path: &str,
     max: usize,
 ) -> Result<(hyper::StatusCode, String), BoxError> {
+    let (status, body, _) = docker_get_dated_max(socket, path, max).await?;
+    Ok((status, body))
+}
+
+/// [`docker_get_status_max`] that also hands back the engine's clock from the `Date` header of the answer (VEZHA-208
+/// E-CONT-8, F-QA7-5): the poll takes it from the answer of the list when a log answer has none.
+pub(super) async fn docker_get_dated_max(
+    socket: &str,
+    path: &str,
+    max: usize,
+) -> Result<(hyper::StatusCode, String, Option<i64>), BoxError> {
     within_call_timeout("request", async {
         let resp = docker_get_response(socket, path).await?;
         let status = resp.status();
+        let engine_secs = engine_date_secs(resp.headers());
         let body = read_capped(resp.into_body(), max).await?;
-        Ok((status, body))
+        Ok((status, body, engine_secs))
     })
     .await
 }

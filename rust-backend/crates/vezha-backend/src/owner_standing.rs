@@ -12,7 +12,11 @@
 //!   refuses `Deleted` (403 `0x00010016`) and `Blocked` (403 `0x00010017`); since VEZHA-91 it also
 //!   refuses `PlatformPaused` (403 `0x00010029`) for every authenticated request and the watchdog,
 //!   except for a platform admin (the stored `is_admin` of the row) and except on the sign-in
-//!   family and `GET /api/auth/me` (`PausedRule::Allow` in `main.rs`);
+//!   family and `GET /api/auth/me` (`PausedRule::Allow` in `main.rs`). Since VEZHA-35 PG2c-3 it
+//!   reads through the access port (`ClusterAccess::account_standing`, the DIRECTORY pool, the
+//!   adapter applies the same domain classification), and so do the four reads of the platform
+//!   admin's routes about a target user; [`read_user`] below is the in-tree form that remains for
+//!   the evaluator that sends the alert notices (`alert_eval`, the agent side: PG2e);
 //! * the agent side (`grpc_modes`: `JoinWithOtp`, `ReconnectWithOtp`, the agent hello and the
 //!   30 s refresh of a live stream) reads the OWNER of a cluster or server and lets only an
 //!   `Active` owner through: `Deleted`, `Blocked`, `PlatformPaused` and `Missing` (a cluster whose
@@ -57,8 +61,9 @@ pub(crate) fn standing_of(row: &Row) -> OwnerStanding {
     }
 }
 
-/// The standing of the account `user_id` (`Missing` when there is no such row). The HTTP side's
-/// read.
+/// The standing of the account `user_id` (`Missing` when there is no such row) on a connection of the in-tree pool. The HTTP side no
+/// longer calls it (VEZHA-35 PG2c-3: `ClusterAccess::account_standing`; a source scan, `pg2c3_standing_tests`, pins that no handler,
+/// gate or watchdog does); the evaluator's notice dispatch (`alert_eval::recipient_sees_cluster`) still does until PG2e.
 pub(crate) async fn read_user(client: &Client, user_id: &Uuid) -> Result<OwnerStanding, Error> {
     let row = client
         .query_opt(

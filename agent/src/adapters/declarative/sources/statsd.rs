@@ -642,9 +642,9 @@ impl StatsdSource {
         let flag = Arc::clone(&stop);
         let wanted = Arc::clone(&self.wanted);
         let per_sec = self.max_packets_per_sec;
-        let handle = std::thread::Builder::new()
-            .name("vezha-statsd".into())
-            .spawn(move || listen_loop(socket, flag, shared, datagrams, dropped, wanted, per_sec));
+        let handle = crate::thread_heap::spawn_named("vezha-statsd", move || {
+            listen_loop(socket, flag, shared, datagrams, dropped, wanted, per_sec)
+        });
         match handle {
             Ok(handle) => {
                 self.bind_failed.store(false, Ordering::Release);

@@ -163,7 +163,7 @@ fn make_top_url(path: &str, stats: &UrlStats) -> WebTopUrl {
 /// Spawn the web stats collector background thread.
 /// Discovers nginx/apache access logs, tails them, and updates `cache`.
 pub fn spawn_web_stats_collector(running: Arc<AtomicBool>, cache: WebStatsCache) {
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         // Skip on Windows
         if cfg!(windows) {
             tracing::info!("Web stats collector skipped on Windows");
@@ -913,9 +913,7 @@ fn discover_containerised_web_logs() -> Vec<ContainerLogHit> {
     // we spin up a short-lived current-thread tokio runtime for the two
     // Docker socket round-trips we need. Returns empty on any failure —
     // discovery is best-effort and must never block the scan.
-    let rt = match tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build() {
+    let rt = match crate::thread_heap::runtime_builder().build() {
         Ok(r) => r,
         Err(e) => {
             tracing::debug!(%e, "docker discovery: failed to build tokio runtime");
@@ -1351,7 +1349,7 @@ pub fn start_forensic_scan(days: u32) -> serde_json::Value {
     }
 
     let days = days.clamp(1, 30);
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         match run_forensic_scan(&job, days) {
             Ok(size) => {
                 let progress = match &*job.state.lock().unwrap_or_else(|e| e.into_inner()) {

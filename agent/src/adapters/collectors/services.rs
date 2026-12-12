@@ -63,7 +63,7 @@ impl Collector for ServiceCollector {
         let cache = self.cache.clone();
         let probe = self.probe.clone();
         let refresh = self.refresh;
-        std::thread::spawn(move || {
+        crate::thread_heap::spawn(move || {
             while token.alive() {
                 let services = probe.services();
                 store(&cache, &token, services);

@@ -10,6 +10,7 @@ mod container_sweep_econt4_tests;
 #[cfg(all(test, windows))]
 mod container_sweep_qa2_pipe_tests;
 #[cfg(all(test, unix))]
+#[path = "container_sweep_qa2_sock_tests.rs"]
 mod container_sweep_qa2_socket_tests;
 #[cfg(test)]
 mod container_sweep_qa2_tests;
@@ -42,6 +43,8 @@ mod docker_econt4_socket_tests;
 mod docker_econt5_body_tests;
 #[cfg(test)]
 mod docker_econt7_tests;
+#[cfg(test)]
+mod docker_econt8_tests;
 pub mod docker_input;
 #[cfg(all(test, unix))]
 mod docker_logs_cap_tests;

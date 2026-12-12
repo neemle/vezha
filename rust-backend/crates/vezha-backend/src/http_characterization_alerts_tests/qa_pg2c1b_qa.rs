@@ -51,9 +51,13 @@ async fn qa_the_lock_timeout_is_the_directory_pools_and_nobodys_else() {
     let url = built.app.db.as_ref().expect("a database").url().to_string();
     let directory = crate::bootstrap::config::repository_pool_config(&url, 10).expect("config");
     let favorites = crate::bootstrap::config::favorites_pool_config(&url, 10).expect("config");
-    assert_eq!(directory.max_size, 8, "the directory pool's size");
+    assert_eq!(
+        directory.max_size, 6,
+        "the directory pool's size (PG2c-4: six, the account standing has two of the eight)"
+    );
     assert_eq!(favorites.max_size, 2, "the favourites pool's size");
-    assert_eq!(directory.acquire_timeout, Duration::from_secs(2));
+    // (3 s since VEZHA-35 PG2c-3, the F-5 of the PG2c-2 QA: `bootstrap::config::DIRECTORY_ACQUIRE_TIMEOUT`)
+    assert_eq!(directory.acquire_timeout, Duration::from_secs(3));
     assert_eq!(
         favorites.acquire_timeout,
         Duration::from_secs(5),
@@ -177,6 +181,10 @@ async fn qa_a_starved_directory_pool_answers_a_crowd_with_503_within_the_acquire
         let (status, retry_after, text, took) = task.await.expect("a request");
         slowest = slowest.max(took);
         fastest = fastest.min(took);
+        // VEZHA-35 PG2c-3 put the account standing of the caller (the first read of every request) on the directory pool, so a starved pool
+        // refused the request AT THE ACCOUNT READ with the family's 503 `0x00010028`, before any gate was reached, and this assertion was
+        // changed to say so. VEZHA-35 PG2c-4 (F-4) gave the account standing a pool of its own that the starved directory pool does not
+        // touch: the request passes the account read and is refused at the GATE with the pool's `0x00090001`, as it was before PG2c-3.
         if status != StatusCode::SERVICE_UNAVAILABLE
             || retry_after.as_deref() != Some("5")
             || !text.contains("0x00090001")
@@ -269,7 +277,7 @@ async fn qa_killed_connections_under_a_hammer_never_change_a_decision() {
                 if let Ok(n) = probe
                     .execute(
                         "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
-                         WHERE datname = current_database() AND application_name = 'pg2c1b-dir' AND pid <> pg_backend_pid() AND random() < 0.25",
+                         WHERE datname = current_database() AND application_name IN ('pg2c1b-dir', 'pg2c1b-acct') AND pid <> pg_backend_pid() AND random() < 0.25",
                         &[],
                     )
                     .await
@@ -880,17 +888,25 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
     .into_iter()
     .map(crate::pg_pool::PoolConfig::default_max_size)
     .collect();
-    let (directory, favorites) = (
+    // (VEZHA-35 PG2c-4: the directory pool is six and the account standing has two of the eight: the totals are the same numbers)
+    let (directory, account, favorites) = (
         crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
+        crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE,
         crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE,
     );
     assert_eq!(
-        defaults[0] + defaults[0].min(directory) + defaults[0].min(favorites),
+        defaults[0]
+            + defaults[0].min(directory)
+            + defaults[0].min(account)
+            + defaults[0].min(favorites),
         20,
-        "a business-api replica: in-tree 10 + 8 + 2"
+        "a business-api replica: in-tree 10 + 6 + 2 + 2"
     );
     assert_eq!(
-        defaults.iter().sum::<usize>() + defaults[0].min(directory) + defaults[0].min(favorites),
+        defaults.iter().sum::<usize>()
+            + defaults[0].min(directory)
+            + defaults[0].min(account)
+            + defaults[0].min(favorites),
         41,
         "one container per mode"
     );
@@ -933,7 +949,7 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
     let nil = uuid::Uuid::nil();
     // (the two repository pools are capped by the in-tree pool's size, `DB_POOL_MAX_SIZE` makes all three smaller together: in a test process
     // the in-tree pool is 4, so the ceiling is 4 + 4 + 2 = 10; in production 10 + 8 + 2 = 20)
-    let ceiling = in_tree + in_tree.min(directory) + in_tree.min(favorites);
+    let ceiling = in_tree + in_tree.min(directory) + in_tree.min(account) + in_tree.min(favorites);
     // Rounds of a crowd of the three kinds. A pool opens a connection only when a call finds none idle, one connect at a time, and
     // keeps what it opened (no idle timeout): so each round holds the tables the directory pool and the favourites pool read locked
     // for 1.9 s (their lock bound is 2 s; the in-tree pool has none and is held by a sleeping statement instead), every call of the
@@ -957,15 +973,19 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
         for i in 0..96usize {
             let state = state.clone();
             jobs.push(tokio::spawn(async move {
-                // 8 sleepers on the in-tree pool (four wait one wave of 1.9 s, inside its 5 s bound), 48 directory reads, 40 favourites
+                // 8 sleepers on the in-tree pool (four wait one wave of 1.9 s, inside its 5 s bound), 40 directory reads, 8 account reads
+                // (PG2c-4: the account pool of its own), 40 favourites
                 match i {
                     0..8 => {
                         if let Ok(conn) = state.business_db.get().await {
                             let _ = conn.query("SELECT pg_sleep(1.9)", &[]).await;
                         }
                     }
-                    8..56 => {
+                    8..48 => {
                         let _ = state.ports.cluster_access.owner(nil).await;
+                    }
+                    48..56 => {
+                        let _ = state.ports.cluster_access.account_standing(nil).await;
                     }
                     _ => {
                         let _ = state.ports.favorites.list(nil).await;
