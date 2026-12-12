@@ -445,6 +445,11 @@ layer = "adapters"
 note = "PgConfig: the backend's connection string and pool settings as a value; the .NET form normalised (copy of the backend's rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/conn_url.rs"
+layer = "adapters"
+note = "the structure of a postgres:// URL read the way the driver reads it (userinfo, host, path, query, decoded keys); what PgConfig needs to know about the operator's string (VEZHA-35 PG2c-7)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/error.rs"
 layer = "adapters"
 note = "RepoError, produced in one place from diesel's error by SQLSTATE (constraints, 57014, 55P03, 40001 / 40P01, class 08 / 53, 25P02) and the pool's refusals; the mapping onto the application's port error"

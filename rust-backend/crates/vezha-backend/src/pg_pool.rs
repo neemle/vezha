@@ -1783,7 +1783,7 @@ pub(crate) fn apply_socket_guard(
             .map(|(name, value)| format!("-c {name}={value}"))
             .collect();
         if !options.is_empty() {
-            config.options(&options.join(" "));
+            config.options(options.join(" "));
         }
     }
 }
