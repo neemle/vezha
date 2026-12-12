@@ -450,9 +450,9 @@ fn econt10qa_recreated_start_table() {
         (Some(now - 86_400), now - w),
         (Some(0), now - w),
         (Some(-5), now - w),
-        (Some(now + 1), now),
-        (Some(now + 86_400), now),
-        (Some(i64::MAX), now),
+        (Some(now + 1), now - w),
+        (Some(now + 86_400), now - w),
+        (Some(i64::MAX), now - w),
         (Some(i64::MIN), now - w),
         (Some(now - w / 2), now - w / 2),
     ];
@@ -524,13 +524,10 @@ async fn econt10qa_a_recreated_container_whatever_the_created_field_says() {
             (0..=61).contains(&counted),
             "{label}: counted {counted} lines (a window is 61 at most)"
         );
-        if label == "far future" {
-            // a creation time in the engine's future is taken as now: the lines before the reconcile are not counted
-            assert!(counted <= 2, "{label}: {counted}");
-        } else {
-            // every other shape reads like a new key, the 40 lines it wrote (and the one of the second it is read in)
-            assert!(counted >= 40, "{label}: {counted}");
-        }
+        // every shape reads like a new key, the 40 lines it wrote (and the one of the second it is read in); a creation time in the
+        // engine's future says nothing and reads a window back like the rest (E-CONT-11, F-QA10-4, 701.1: E-CONT-10 took it as now and
+        // this test pinned "counted <= 2" for the "far future" shape: the one-line clamp fixes that case, so the pin follows it)
+        assert!(counted >= 40, "{label}: {counted}");
         q.with(|e| e.created_override = None);
     }
 }
@@ -723,14 +720,14 @@ async fn econt10qa_a_recreated_container_counts_what_a_new_key_counts_at_every_s
 
 // ---- F-QA10-1: a recovered container that answers slowly, behind one that is still hung -----------------------------------------
 
-/// ACCEPTANCE of F-QA10-1 (fails today, `#[ignore]`d on purpose). Two containers are marked hung (web01, web02); web02 comes back but
-/// answers slowly (12 s, well under the 30 s call timeout) while web01 stays hung. The hung group resumes after the last container TRIED,
-/// cut or not: a poll is web01 (30 s, its own timeout), then web02 with 15 s left minus the healthy reads: cut at the deadline after
-/// less than 12 s, which settles nothing; the rotation passes it (it was tried), turns round to web01 and so the next poll is the same.
-/// web02 is never read for as long as web01 hangs, which is the starvation of F-QA9-1 moved to the second group. The healthy group has
-/// the rule that fixes it (resume after the last container REACHED, the cut one is first next poll); the hung group does not.
+/// ACCEPTANCE of F-QA10-1 (E-CONT-11 fixed it; it was `#[ignore]`d and failed in E-CONT-10). Two containers are marked hung (web01,
+/// web02); web02 comes back but answers slowly (12 s, well under the 30 s call timeout) while web01 stays hung. The hung group used to
+/// resume after the last container TRIED, cut or not: a poll is web01 (30 s, its own timeout), then web02 with 15 s left minus the
+/// healthy reads: cut at the deadline after less than 12 s, which settles nothing; the rotation passed it (it was tried), turned round
+/// to web01 and so the next poll was the same. web02 was never read for as long as web01 hung, which is the starvation of F-QA9-1 moved
+/// to the second group. The hung group now has the rule of the healthy one (resume after the last container REACHED, the cut one is
+/// first next poll).
 #[tokio::test(start_paused = true)]
-#[ignore = "fails today on purpose: the acceptance test of QA finding F-QA10-1 (a slow container that came back is starved behind a hung one)"]
 async fn econt10qa_repro_a_recovered_slow_container_behind_a_hung_one_is_starved() {
     let n = 12usize;
     // the healthy ones take 10 s together: 5 s a read for two of them, the rest answer at once

@@ -231,12 +231,9 @@ impl Sink {
 
 /// Everything logged on this thread from now on, at any level, as text.
 fn capture_logs() -> (Sink, tracing::subscriber::DefaultGuard) {
-    // see `rdp::wire_tests::capture_logs`: a process-wide subscriber that records nothing, so no
-    // callsite is cached as disabled for the scoped subscriber below
-    static GLOBAL: std::sync::Once = std::sync::Once::new();
-    GLOBAL.call_once(|| {
-        let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-    });
+    // see `rdp::wire_tests::capture_logs`: the repo's one process-wide subscriber, so no callsite
+    // is cached as disabled for the scoped subscriber below (and none takes its place: F-QA10-2)
+    crate::config::install_global_log_capture();
     let sink = Sink::default();
     let subscriber = tracing_subscriber::fmt()
         .with_writer(sink.clone())

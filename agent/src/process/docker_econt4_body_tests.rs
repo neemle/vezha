@@ -519,3 +519,142 @@ fn econt10_a_capture_survives_another_thread_reaching_the_call_site_first() {
         "the capture lost the line: {text}"
     );
 }
+
+// ---- E-CONT-11: every capture helper takes the one global subscriber (F-QA10-2, F-QA10-7) ----------------------------------------
+
+/// Every `.rs` file under `src/` of the agent: its path relative to `src/` (forward slashes) and its text.
+fn agent_sources() -> Vec<(String, String)> {
+    fn walk(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<(String, String)>) {
+        let mut entries: Vec<_> = std::fs::read_dir(dir)
+            .expect("src is readable")
+            .flatten()
+            .collect();
+        entries.sort_by_key(|e| e.path());
+        for entry in entries {
+            let path = entry.path();
+            if path.is_dir() {
+                walk(&path, root, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                let rel = path
+                    .strip_prefix(root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                out.push((rel, std::fs::read_to_string(&path).expect("a source file")));
+            }
+        }
+    }
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut out = Vec::new();
+    walk(&root, &root, &mut out);
+    out
+}
+
+/// The capture helpers (a thread-scoped `set_default`) that the owner's export scan binds by line number and hash, so that a line added
+/// to them turns the scan red (`ci/public-export/scan-exceptions.txt`: the I05/I06 entries of these three files; measured in E-CONT-10:
+/// 9 FAIL). They are out of the rule below, by name, until the owner moves those entries. The fourth entry is the child process of the
+/// QA of E-CONT-9, which installs (or does not install) a global of its own on purpose, to prove the mechanism.
+const CAPTURE_WITHOUT_THE_GLOBAL: [&str; 4] = [
+    "enrol.rs",
+    "enrol/run_tests.rs",
+    "grpc/client.rs",
+    "process/docker_econt9_qa_tests.rs",
+];
+
+/// The files that may install a process-wide subscriber of their own: the one of the repo (`grpc::renewal::tests`, which the renewal
+/// test reads) and the child process of E-CONT-9's QA.
+const GLOBAL_INSTALLERS: [&str; 2] = ["grpc/renewal/tests.rs", "process/docker_econt9_qa_tests.rs"];
+
+/// The offsets of `needle` in `text`. (The needles below are built from two pieces so that this file does not contain them.)
+fn offsets_of(text: &str, needle: &str) -> Vec<usize> {
+    text.match_indices(needle).map(|(at, _)| at).collect()
+}
+
+/// STRUCTURAL PIN of the flake class (F-QA10-7: the regression test above covers ONE capture helper; F-QA10-2: two helpers installed a
+/// global of their own and took the place of the repo's capture). `tracing` caches per call site whether anybody listens, decided at
+/// the first hit from the subscribers alive then: a test that scopes a subscriber to its thread (`set_default`) with no global one
+/// alive can lose a line to a thread that reached the call site first. So EVERY function of the agent's sources that scopes a
+/// subscriber to its thread must take the repo's one global subscriber first (`crate::config::install_global_log_capture`, or
+/// `install_global_capture` of `grpc::renewal::tests`, which it calls), except the helpers listed in [`CAPTURE_WITHOUT_THE_GLOBAL`], which
+/// must really lack it (a list that does not shrink when the owner moves the entries is a list that rots). (Plants: the install removed from
+/// any one helper; an install added to an exempt one.)
+#[test]
+fn econt11_every_capture_helper_takes_the_one_global_subscriber() {
+    let scoped = concat!("tracing::subscriber::", "set_default(");
+    let fn_line =
+        regex::Regex::new(r"(?m)^[ \t]*(pub(\([a-z]+\))?[ \t]+)?(async[ \t]+)?fn[ \t]").unwrap();
+    let (mut sites, mut exempt_seen) = (0usize, Vec::new());
+    let mut bare = Vec::new();
+    for (file, text) in agent_sources() {
+        for at in offsets_of(&text, scoped) {
+            sites += 1;
+            // the function this call is in: from the last `fn` line before it
+            let start = fn_line
+                .find_iter(&text[..at])
+                .last()
+                .map_or(0, |m| m.start());
+            let body = &text[start..at];
+            let installed = body.contains("install_global_log_capture()")
+                || body.contains("install_global_capture()");
+            let line = text[..at].matches('\n').count() + 1;
+            if CAPTURE_WITHOUT_THE_GLOBAL.contains(&file.as_str()) {
+                assert!(
+                    !installed,
+                    "{file}:{line} takes the global subscriber now: take it off CAPTURE_WITHOUT_THE_GLOBAL"
+                );
+                exempt_seen.push(file.clone());
+            } else if !installed {
+                bare.push(format!("{file}:{line}"));
+            }
+        }
+    }
+    println!(
+        "ECONT11 capture helpers: {sites} sites, {} listed without the global",
+        exempt_seen.len()
+    );
+    assert!(
+        sites >= 20,
+        "the scan found only {sites} capture sites: the pin looks at nothing"
+    );
+    for file in CAPTURE_WITHOUT_THE_GLOBAL {
+        assert!(
+            exempt_seen.iter().any(|f| f == file),
+            "{file} is listed but has no capture site any more: take it off CAPTURE_WITHOUT_THE_GLOBAL"
+        );
+    }
+    assert!(
+        bare.is_empty(),
+        "capture helpers that do not call `crate::config::install_global_log_capture()` first (the flake class of VEZHA-165 / E-CONT-10): {bare:?}"
+    );
+}
+
+/// NO TEST INSTALLS A PROCESS-WIDE SUBSCRIBER OF ITS OWN (F-QA10-2). The renewal test reads the one global capture
+/// (`grpc::renewal::tests::captured_log`); another global installed first by a test of the same process takes its place and that
+/// test then reads an empty log (the two RDP capture helpers did: 4 of 4 shuffle orders with the RDP test first failed it). Only the
+/// repo's own installer and the child process of E-CONT-9's QA may. (Plant: the RDP helper's global put back.)
+#[test]
+fn econt11_no_test_installs_a_global_subscriber_of_its_own() {
+    let global = concat!("tracing::subscriber::", "set_global_default(");
+    let mut offenders = Vec::new();
+    let mut installers_seen = Vec::new();
+    for (file, text) in agent_sources() {
+        if offsets_of(&text, global).is_empty() {
+            continue;
+        }
+        if GLOBAL_INSTALLERS.contains(&file.as_str()) {
+            installers_seen.push(file);
+        } else {
+            offenders.push(file);
+        }
+    }
+    assert!(
+        offenders.is_empty(),
+        "a global subscriber of its own takes the place of the repo's capture: use `crate::config::install_global_log_capture()` instead: {offenders:?}"
+    );
+    for file in GLOBAL_INSTALLERS {
+        assert!(
+            installers_seen.iter().any(|f| f == file),
+            "{file} does not install a global any more: take it off GLOBAL_INSTALLERS"
+        );
+    }
+}

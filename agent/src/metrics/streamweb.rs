@@ -69,12 +69,18 @@
 //!   is the first of the next poll), so `h` hung containers that all start unknown cost `h` polls and not `ceil(h / 2)`
 //!   as in E-CONT-9: the price of not demoting a slow one. A hung container is tried at the end of every poll that has
 //!   time left (two of them: the first at its own timeout, the second until the deadline cuts it); the second group has its
-//!   own [`Rotation`], so with more hung ones than a poll can try every one is tried within `ceil(h / 2)` polls, and a
-//!   container that comes back is read within as many. A poll whose healthy reads use the whole deadline (a very slow engine)
-//!   leaves no time for the second group: its containers are not retried while that lasts.
+//!   own [`Rotation`], which resumes after the last container REACHED, as the first group's does (E-CONT-11, F-QA10-1:
+//!   E-CONT-10 resumed after the last one TRIED, cut or not, and with two hung containers the cut one was passed over for
+//!   ever, so a slow container that had come back and sat in its place was never read). The one the deadline cut is first in
+//!   the next poll, with the whole call timeout for itself, so a poll reaches the first hung container of its order (and any
+//!   that answers fast before the time runs out) and the others come first in turn: with `h` hung containers every one is
+//!   FIRST once in `h` polls and a container that comes back is read within `h` polls (E-CONT-10: `ceil(h / 2)` for one that
+//!   answers fast, never for one that answers slowly behind another that hangs). A poll whose healthy reads use the whole
+//!   deadline (a very slow engine) leaves no time for the second group: its containers are not retried while that lasts.
 //! * **The start of a container's cursor** is the engine's clock (the `Date` of the list the reconcile read) less one
 //!   window; for a container that is re-created (a new id under the key) the moment it was CREATED (the `Created` of the list,
-//!   the engine's own clock) capped at that same window: the new id has a log of its own, so the history of the old one is not
+//!   the engine's own clock) capped at that same window (a `Created` after the engine's now is ignored: one window back,
+//!   E-CONT-11, F-QA10-4): the new id has a log of its own, so the history of the old one is not
 //!   at stake and every line it wrote before the reconcile that found it is read (E-CONT-10, F-QA9-2; E-CONT-9 started it at
 //!   the engine's now and lost up to a whole cycle). The agent's clock stands in only when the list had no usable `Date`. An
 //!   engine that is more than a window behind the agent used to be asked for lines "from the future" and answered none: the
@@ -745,8 +751,12 @@ struct Rotation {
     /// The last container of the group that is not marked hung whose first read of the poll CAME BACK (an answer, an error,
     /// or its own call timeout); one that the deadline cut in flight did not come back and is not it.
     healthy: Option<String>,
-    /// The last container of the group marked hung that a read was started for (cut or not: a hung one is judged by being
-    /// tried, and the next of its group is next).
+    /// The last container of the group marked hung whose first read of the poll CAME BACK (an answer, an error, or its own call
+    /// timeout), like the group that is not marked (VEZHA-208 E-CONT-11, F-QA10-1). One that the deadline cut in flight did not
+    /// come back: it is the first of the next poll, with the whole call timeout for itself. E-CONT-10 resumed after the last one
+    /// TRIED, cut or not, and with two hung containers the cut one was passed over for ever (`[X, Y]` every poll: X takes its
+    /// timeout, Y is cut, the rotation turns round to X again), so a slow container that came back and sat in Y's place was never
+    /// read.
     hung: Option<String>,
 }
 
@@ -757,7 +767,7 @@ impl Rotation {
         if let Some(last) = reads.iter().rev().find(|r| !r.marked_before && r.reached) {
             self.healthy = Some(last.entry.key.clone());
         }
-        if let Some(last) = reads.iter().rev().find(|r| r.marked_before && r.tried) {
+        if let Some(last) = reads.iter().rev().find(|r| r.marked_before && r.reached) {
             self.hung = Some(last.entry.key.clone());
         }
     }
@@ -790,11 +800,16 @@ fn visit_order(marks: &[(&str, bool)], rotation: &Rotation) -> Vec<usize> {
 /// The start of the cursor of a container that was re-created (a new id under a known key), E-CONT-10, F-QA9-2: the moment it was
 /// created (`created`, the `Created` of the list: the engine's own clock) so that the lines it wrote from its start are read,
 /// and never more than one window before the engine's clock `engine_now`, which is what a new key gets: a longer look back
-/// than the window is not wanted (an unbounded read of a log that is not its own is the reason for a bound), and a creation
-/// time in the engine's future is a clock that disagrees with itself, taken as now. Without a creation time: one window back.
+/// than the window is not wanted (an unbounded read of a log that is not its own is the reason for a bound). A creation time in
+/// the engine's future is a clock that disagrees with itself and says nothing: one window back, as without one (E-CONT-11,
+/// F-QA10-4; E-CONT-10 took it as now and lost the lines the container wrote before the reconcile that found it: 1 of 41). The
+/// new id's log has nothing older than its creation, so a window back reads the same lines `created` does, and a creation time
+/// is only a bound on the read, never a gain.
 fn recreated_start(engine_now: i64, created: Option<i64>) -> i64 {
     let window_start = engine_now - CYCLE_SECS as i64;
-    created.map_or(window_start, |at| at.clamp(window_start, engine_now))
+    created
+        .filter(|at| *at <= engine_now)
+        .map_or(window_start, |at| at.max(window_start))
 }
 
 const _: () = assert!(

@@ -7,7 +7,8 @@
 //!   container, the order resumes after the container the last poll reached, every container that does not hang is reached
 //!   within `ceil(N / R)` polls, `R` being the number of reads that fit the deadline;
 //! * F-QA9-2: a re-created container is read from its creation (a window back at the most);
-//! * F-QA9-3: a container that comes back is tried within `ceil(h / 2)` polls (`h` hung ones, a rotation of its own).
+//! * F-QA9-3: a container that comes back is tried within `h` polls (`h` hung ones, a rotation of its own that resumes after the last
+//!   one reached; E-CONT-10 resumed after the last one tried: `ceil(h / 2)`, and starved a slow one behind a hung one, F-QA10-1).
 //!
 //! The first is also a property: over random mixes of hung, slow and answering containers (deterministic seeds) the longest stretch
 //! of polls a container that answers goes unread is inside the bound.
@@ -228,20 +229,24 @@ async fn econt10_a_dropped_read_says_hung_only_after_the_call_timeout() {
 // ---- the order, pure ----------------------------------------------------------------------------------------------------------
 
 /// The rule behind `Rotation::advance`: the next poll resumes after the last container REACHED of the group it was in at the start (a
-/// read that came back, by an answer, an error or its own timeout), and after the last TRIED of the hung group (cut or not); a group
-/// that had none keeps its place. Built on real entries of a state, the flags set the way a poll sets them. (Plants: the healthy place
-/// follows the tried ones, so a cut read counts as reached; the hung place follows the reached ones.)
+/// read that came back, by an answer, an error or its own timeout), in BOTH groups; a read that the deadline cut in flight is not
+/// reached, tried or not, and is first in the next poll; a group that had none keeps its place. Built on real entries of a state, the
+/// flags set the way a poll sets them. (VEZHA-208 E-CONT-11, 701.1: until E-CONT-10 the hung group resumed after the last container
+/// TRIED, cut or not, which is what this test pinned under the name `..._by_reached_and_tried`; with two hung containers that left the
+/// cut one behind for ever, F-QA10-1, so the semantics it pinned is the defect and the hung place now follows the reached ones.)
+/// (Plants: the healthy place follows the tried ones, so a cut read counts as reached; the hung place follows the tried ones again.)
 #[tokio::test(start_paused = true)]
-async fn econt10_the_rotation_advances_by_reached_and_tried() {
-    let mut q = Q::start(answering(5));
+async fn econt10_the_rotation_advances_by_reached_in_both_groups() {
+    let mut q = Q::start(answering(6));
     q.state.reconcile().await;
     // (key, in the hung group at the start, reached, tried), in the order of the visit
     let flags = [
         ("container:web00", false, true, true),
         ("container:web01", false, true, true),
         ("container:web02", false, false, true), // cut in flight: tried, not reached
-        ("container:web03", true, false, true), // hung, tried and cut: where the hung rotation stands
-        ("container:web04", true, false, false), // hung, not tried
+        ("container:web03", true, true, true), // hung, ran into its own timeout: reached, where the hung rotation stands
+        ("container:web04", true, false, true), // hung, tried and cut by the deadline: NOT reached, first in the next poll
+        ("container:web05", true, false, false), // hung, not tried
     ];
     let mut entries: Vec<&mut ContainerEntry> = q.state.containers.values_mut().collect();
     entries.sort_by(|a, b| a.key.cmp(&b.key));
@@ -264,14 +269,20 @@ async fn econt10_the_rotation_advances_by_reached_and_tried() {
             healthy: Some("container:web01".into()),
             hung: Some("container:web03".into()),
         },
-        "the healthy place is the last REACHED (web02 was cut), the hung place the last TRIED"
+        "both places are the last REACHED (web02 and web04 were cut), not the last tried"
     );
-    // nothing reached and nothing tried: the places stay
+    // a poll in which the only hung read was cut (the second of two hung ones): the place stays, and web04 is first next
     for read in reads.iter_mut() {
         read.reached = false;
+    }
+    reads[4].tried = true;
+    let before = rotation.clone();
+    rotation.advance(&reads);
+    assert_eq!(rotation, before, "a cut read moves no place");
+    // nothing reached and nothing tried: the places stay
+    for read in reads.iter_mut() {
         read.tried = false;
     }
-    let before = rotation.clone();
     rotation.advance(&reads);
     assert_eq!(rotation, before);
 }
@@ -287,8 +298,12 @@ fn econt10_the_start_of_a_recreated_container() {
     assert_eq!(recreated_start(now, Some(now - 60)), now - 60);
     assert_eq!(recreated_start(now, Some(now - 86_400)), now - 60);
     assert_eq!(recreated_start(now, Some(0)), now - 60);
-    // created "after" the engine's clock (the clock disagrees with itself): now, not the future
-    assert_eq!(recreated_start(now, Some(now + 500)), now);
+    // created "after" the engine's clock (the clock disagrees with itself): says nothing, one window back like no `Created` at all
+    // (E-CONT-11, F-QA10-4, 701.1: E-CONT-10 took it as now, which lost the lines written before the reconcile; the row pinned that)
+    assert_eq!(recreated_start(now, Some(now + 500)), now - 60);
+    assert_eq!(recreated_start(now, Some(now + 1)), now - 60);
+    // created at the engine's now exactly: from now (not after it)
+    assert_eq!(recreated_start(now, Some(now)), now);
     // no creation time (a list without `Created`, a null): a window back, like a new key
     assert_eq!(recreated_start(now, None), now - 60);
 }
@@ -351,11 +366,14 @@ async fn econt10_a_recreated_container_counts_the_lines_a_new_key_counts() {
 // ---- F-QA9-3: a container that comes back --------------------------------------------------------------------------------------
 
 /// `h` of 12 containers hung for good, one of them (every position in turn) answers again: how many polls until it is read. The hung
-/// group has its own rotation that resumes after the last one TRIED (two a poll: the first at its own timeout, the second until the
-/// deadline), so it is tried within `ceil(h / 2)` polls; E-CONT-9 turned it by one a poll, so `h - 1`. The healthy ones are read in
-/// every poll all the time. (Plant: the rotation of the hung group does not resume.)
+/// group has its own rotation that resumes after the last one REACHED (E-CONT-11, F-QA10-1; 701.1: E-CONT-10 resumed after the last one
+/// TRIED, two a poll, bound `ceil(h / 2)`, which this test pinned as `..._within_half_the_hung_ones`; the same rule left the container
+/// the deadline cut behind for ever, so the semantics it pinned is the defect). The first of the order takes its own timeout and the
+/// one the deadline cuts is first in the next poll, so a container that comes back is read within `h` polls (E-CONT-9: `h - 1`). The
+/// healthy ones are read in every poll all the time. (Plants: the rotation of the hung group does not resume; the hung place follows
+/// the tried ones again, which the acceptance test of F-QA10-1 catches as well.)
 #[tokio::test(start_paused = true)]
-async fn econt10_a_container_that_comes_back_is_read_within_half_the_hung_ones() {
+async fn econt10_a_container_that_comes_back_is_read_within_the_hung_ones() {
     let n = 12usize;
     for h in [2usize, 3, 5, 10] {
         let hung: Vec<usize> = (0..h).map(|i| i * n / h).collect();
@@ -399,10 +417,11 @@ async fn econt10_a_container_that_comes_back_is_read_within_half_the_hung_ones()
             );
         }
         println!(
-            "ECONT10 {h} of 12 hung, one answers again: read within {worst} polls (bound ceil(h/2) = {}), E-CONT-9: up to h = {h}",
+            "ECONT10 {h} of 12 hung, one answers again: read within {worst} polls (measured bound h - 1 = {}, stated bound h; E-CONT-10: ceil(h/2) = {})",
+            h - 1,
             h.div_ceil(2)
         );
-        assert!(worst <= h.div_ceil(2), "h {h}: worst {worst}");
+        assert!(worst < h, "h {h}: worst {worst}");
     }
 }
 
