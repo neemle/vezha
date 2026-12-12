@@ -95,7 +95,9 @@ async fn an_address_literal_recipient_never_reaches_the_network() {
     }
 }
 
-/// The deterministic form of `timeouts::sends_aborted_at_random_points_leave_no_state_behind` (AUDIT-2 QA: that test compares the relay's
+/// The deterministic form of the former `timeouts::sends_aborted_at_random_points_leave_no_state_behind`, which AUDIT-3 retired in its favour
+/// (a recorded 701.1 change, rust-backend/TESTING.md `## AUDIT-3`, with the mapping of every assertion of the old test to this one)
+/// (AUDIT-2 QA: that test compares the relay's
 /// message COUNT right after the aborts, and a message whose data the relay had already read when its client was aborted is stored a moment
 /// later, so the count is one too high in about 1 run in 20 on lettre 0.11.26; the test's race, not the adapter's). Here nothing depends on
 /// when a straggler is stored: every message the relay holds is a WHOLE one (the relay stores a message only at its end-of-data), the
