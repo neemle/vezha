@@ -13,8 +13,11 @@
 //! has seen** for the container, and a line is delivered to the collector only when its stamp is **after** the cursor
 //! (`>`, never `>=`). The stamp is cut off before the line goes on: the collector sees the text it always saw.
 //!
-//! * `since` is sent as the whole second of the cursor (the engine cuts by the second; the lines of that second that
-//!   were already delivered come back and are dropped here).
+//! * `since` is sent as the cursor's own stamp, `secs.nanos` (E-CONT-7, F-QA6-0): the real engine reads it exactly and
+//!   inclusively (measured on Docker 29.10.1), so the cursor line itself comes back and is dropped here, and nothing the
+//!   poll has seen before it is read again. (E-CONT-6 sent the whole second of the cursor: a second with more than the
+//!   8 MiB read cap of log was re-read from its start every poll and stalled the container for good.) Without a cursor
+//!   it is the starting second, whole.
 //! * The cursor only moves forward on the engine's own stamps: it is the maximum of the stamps seen, never the clock
 //!   of the agent, so a container (or an engine VM) whose clock is behind or ahead of the agent's loses nothing by it.
 //! * An answer with no new line keeps the cursor (and an answer that is empty keeps it too).
@@ -23,12 +26,22 @@
 //!   first answer is delivered.
 //! * **A restart of the agent loses the cursor** (it is memory, like the rest of the Stream Web state): the first poll
 //!   after it replays the last window once. That is the same as before this change, and it is a limit, not a rule.
-//! * **A clock step.** The one exception to "forward only": the cursor is never allowed past the agent's clock plus
-//!   [`CURSOR_LEAD_SECS`]. A line stamped far in the future (the host clock stepped back after it was written, or a
-//!   container wrote a bad time) would otherwise hold the cursor there and every later line, stamped in the real
-//!   present, would be dropped until the clock caught up: for ever for a year-2099 stamp. With the cap the stall is at
-//!   most [`CURSOR_LEAD_SECS`]. The price is that a line stamped beyond the cap is delivered again by the following
-//!   polls until the clock reaches it (bounded by the size of the step, and nothing else is ever repeated).
+//! * **The clock is the engine's** (E-CONT-7, F-QA6-1 / -2): every answer of the engine carries a `Date` header (its own
+//!   clock, whole seconds). The cap below and the starting second after an empty first answer are taken from it, so a
+//!   VM or a remote engine whose clock is ahead of the agent's or behind it by any amount costs nothing (E-CONT-6 took
+//!   the agent's clock: an engine 30 s ahead repeated 43% of the lines, 60 s ahead 93%; an engine behind lost the lines
+//!   of its first seconds after an empty first poll). Only when the header is missing or is not an HTTP date does the
+//!   agent's clock stand in for it, with the old rules and their old price (an engine far ahead repeats lines).
+//! * **A clock step.** The one exception to "forward only": the cursor is never allowed past the engine's clock plus
+//!   [`CURSOR_LEAD_SECS`] (the agent's, without a `Date`). A line stamped far in the future (the host clock stepped back
+//!   after it was written, or a container wrote a bad time) would otherwise hold the cursor there and every later
+//!   line, stamped in the real present, would be dropped until the clock caught up: for ever for a year-2099 stamp.
+//!   With the engine's clock such a line does not move the cursor at all (the cursor goes to the newest stamp that is
+//!   not past the cap): every other line is read once and none is lost, and the far-future line itself is delivered
+//!   again by each following poll until the clock reaches it, counted (`Window::past_cap`) and warned about. Without a
+//!   `Date` the cursor is held AT the cap, as in E-CONT-6: a line stamped beyond it is delivered again by the following
+//!   polls, and the lines written in the lead after a poll have stamps below the cursor and are dropped (F-QA6-7,
+//!   measured by the QA; accepted for the fallback).
 //! * A line the engine delivers **without a stamp** (a quirk, or an engine that ignores `timestamps`) cannot be
 //!   placed: it takes the stamp of the stamped line before it (so it is dropped or kept with it), and when it is the
 //!   first line there is nothing to take, so it is delivered. When an answer has lines and NONE has a stamp, the
@@ -75,6 +88,13 @@ pub(super) struct Window {
     pub(super) unstamped: usize,
     /// A last line with no line break after it was left for the next poll.
     pub(super) held_back: bool,
+    /// New lines whose stamp is past the cap (E-CONT-7, F-QA6-7; only counted when the caller gives a cap): the cursor
+    /// stays below them, so the engine returns each of them again in the next poll and it is delivered again: the price
+    /// of the cap (a stamp far ahead of the engine's own clock: a clock stepped back, a bad stamp).
+    pub(super) past_cap: usize,
+    /// The newest stamp among the NEW lines that are not past the cap given to [`read_window_capped`] (all of them when
+    /// there is no cap): where the cursor goes when the answer carries the engine's clock ([`Cursor::after_answer`]).
+    pub(super) newest_under_cap: Option<Timestamp>,
 }
 
 impl Cursor {
@@ -87,15 +107,59 @@ impl Cursor {
     }
 
     /// The `since` of the next request, whole seconds: the second of the cursor, else the starting second.
+    ///
+    /// Since E-CONT-7 the poll asks with [`Self::request_since_exact`]; this whole-second form is what the model
+    /// engines of the pure tests (which cut by the second) read.
     pub(super) fn request_since(&self) -> i64 {
         self.at.map(clock::unix_secs).unwrap_or(self.since_unix)
+    }
+
+    /// The `since` of the next request, exact (E-CONT-7, F-QA6-0): the cursor's OWN stamp, seconds and nanoseconds,
+    /// else the starting second. The engine reads `since` as `secs.nanos`, exactly and inclusively, so the answer
+    /// starts at the cursor line (which the `>` rule drops) and nothing the poll has seen before it is read again.
+    /// With the whole second of the cursor, a second that holds more than the read cap (8 MiB) of log was re-read from
+    /// its start every poll, the cut fell inside lines that were all seen, and the poll of that container stood still
+    /// for good (measured on a real engine: 300 015 lines in a burst, 72 880 delivered, the 15 written after it never).
+    pub(super) fn request_since_exact(&self) -> (i64, u32) {
+        match self.at {
+            Some(at) => (clock::unix_secs(at), clock::subsec_nanos(at)),
+            None => (self.since_unix, 0),
+        }
     }
 
     /// The cursor after an answer. `started_unix` is the second the poll began (before its request), `cap` the
     /// latest the cursor may stand at ([`cursor_cap`]). The second value says that the answer had lines and none of
     /// them a stamp, so the cursor fell back to the time of the read.
+    #[cfg(test)]
     pub(super) fn after(&self, window: &Window, started_unix: i64, cap: Timestamp) -> (Self, bool) {
-        if let Some(newest) = window.newest {
+        self.after_answer(window, started_unix, cap, None)
+    }
+
+    /// [`Self::after`] with the clock of the ENGINE (E-CONT-7): `engine_secs` is the `Date` of the answer. It is the
+    /// "time of the read" of the two rules that use one (the fallback of an answer with no stamp at all, and the
+    /// starting second after an empty answer), because the engine compares `since` with ITS clock: with the agent's
+    /// second, an engine that runs behind never returned the lines of its first seconds (F-QA6-2). `None` (the header
+    /// is missing) is the agent's second, as before.
+    pub(super) fn after_answer(
+        &self,
+        window: &Window,
+        started_unix: i64,
+        cap: Timestamp,
+        engine_secs: Option<i64>,
+    ) -> (Self, bool) {
+        let read_secs = engine_secs.unwrap_or(started_unix);
+        // With the engine's own clock (E-CONT-7) the cap says which stamps are NOT its own doing (a clock stepped back, a
+        // bad stamp), so those lines do not move the cursor at all: it goes to the newest stamp that is not past the cap
+        // and the far-future line stays after it, delivered again by each poll (counted: `Window::past_cap`), while
+        // every other line is read once and none is lost. Holding the cursor AT the cap, as the agent's clock alone must
+        // (`None`: the clock of the engine is not known), put it above the real time and dropped the lines written in the
+        // lead after each poll (F-QA6-7).
+        let newest = if engine_secs.is_some() {
+            window.newest_under_cap
+        } else {
+            window.newest
+        };
+        if let Some(newest) = newest {
             let at = self.at.map_or(newest, |c| c.max(newest)).min(cap);
             return (
                 Self {
@@ -107,7 +171,7 @@ impl Cursor {
         }
         if window.stamped == 0 && window.unstamped > 0 {
             // nothing in the answer says when it was written: the time of the read is all there is (the old rule)
-            let read = clock::from_unix(started_unix, 0).unwrap_or_default();
+            let read = clock::from_unix(read_secs, 0).unwrap_or_default();
             let at = self.at.map_or(read, |c| c.max(read)).min(cap);
             return (
                 Self {
@@ -121,7 +185,7 @@ impl Cursor {
         // may start where this one did, because nothing was seen after it
         let at = self.at.map(|c| c.min(cap));
         let since_unix = if at.is_none() && !window.held_back {
-            started_unix
+            read_secs
         } else {
             self.since_unix
         };
@@ -132,6 +196,16 @@ impl Cursor {
 /// The latest instant a cursor may stand at when the agent's clock reads `now`.
 pub(super) fn cursor_cap(now: Timestamp) -> Timestamp {
     clock::from_unix(clock::unix_secs(now) + CURSOR_LEAD_SECS, 0).unwrap_or(now)
+}
+
+/// The cap of the cursor when the engine answered at `engine_secs` (the `Date` of its answer): that second plus
+/// [`CURSOR_LEAD_SECS`], so an engine whose clock is ahead of the agent's, or behind it, by any amount is measured by
+/// ITS OWN clock and a steady skew costs nothing (E-CONT-7, F-QA6-1). With no `Date` (`None`) the agent's clock is all
+/// there is: [`cursor_cap`].
+pub(super) fn cap_for(engine_secs: Option<i64>, agent_now: Timestamp) -> Timestamp {
+    engine_secs
+        .and_then(|secs| clock::from_unix(secs.saturating_add(CURSOR_LEAD_SECS), 0))
+        .unwrap_or_else(|| cursor_cap(agent_now))
 }
 
 /// The engine's stamp at the front of a line and the rest of the line (`ts text`: one space after the stamp; a blank
@@ -185,7 +259,18 @@ fn without_chunk_stamps<'a>(rest: &'a str, token: &str) -> std::borrow::Cow<'a, 
 }
 
 /// Cut the text of an answer (the frames already taken out) into the lines the collector gets, against `cursor`.
+#[cfg(test)]
 pub(super) fn read_window(text: &str, cursor: Option<Timestamp>) -> Window {
+    read_window_capped(text, cursor, None)
+}
+
+/// [`read_window`] that also counts the new lines stamped past `cap` ([`Window::past_cap`]), the lines the cap holds the
+/// cursor below: the poll delivers each of them again until the engine's clock reaches it.
+pub(super) fn read_window_capped(
+    text: &str,
+    cursor: Option<Timestamp>,
+    cap: Option<Timestamp>,
+) -> Window {
     // the engine ends every line with a break: what follows the last one is a line cut in the middle
     let (whole, tail) = text.rsplit_once('\n').unwrap_or(("", text));
     let mut window = Window {
@@ -204,6 +289,12 @@ pub(super) fn read_window(text: &str, cursor: Option<Timestamp>) -> Window {
                 previous = Some(at);
                 if cursor.is_some_and(|c| at <= c) {
                     continue; // seen by an earlier poll
+                }
+                if cap.is_some_and(|cap| at > cap) {
+                    window.past_cap += 1;
+                } else {
+                    window.newest_under_cap =
+                        Some(window.newest_under_cap.map_or(at, |n| n.max(at)));
                 }
                 window.newest = Some(window.newest.map_or(at, |n| n.max(at)));
                 if !rest.is_empty() {
@@ -234,3 +325,8 @@ mod tests;
 #[cfg(test)]
 #[path = "streamweb_cursor_qa_tests.rs"]
 mod qa_tests;
+
+/// E-CONT-7 (the exact `since`, the clock of the engine, the count of what the cap costs), pure.
+#[cfg(test)]
+#[path = "streamweb_cursor_econt7_tests.rs"]
+mod econt7_tests;

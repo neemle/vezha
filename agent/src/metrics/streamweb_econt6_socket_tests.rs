@@ -36,11 +36,12 @@ fn lines_at(ts: i64, ns: u32, count: usize) -> Vec<LogLine> {
         .collect()
 }
 
-/// The `since` of every log request the fake has seen, in order.
-fn sinces(fake: &Fake) -> Vec<i64> {
+/// The `since` of every log request the fake has seen, in order, as (seconds, nanoseconds): since E-CONT-7 a request
+/// with a cursor carries its stamp, `secs.nanos` (701.1: this read a whole second before).
+fn sinces(fake: &Fake) -> Vec<(i64, u32)> {
     fake.log_requests()
         .iter()
-        .map(|r| query_of(r)["since"].parse().expect("a number"))
+        .map(|r| parse_since(&query_of(r)["since"]))
         .collect()
 }
 
@@ -105,11 +106,12 @@ async fn lines_in_the_boundary_second_are_delivered_exactly_once_across_two_poll
         let asked = sinces(&rig.fake);
         assert_eq!(asked.len(), 3);
         assert!(
-            asked[0] < t,
+            asked[0].0 < t,
             "the first poll starts a window behind the discovery"
         );
-        assert_eq!(asked[1], t, "tty {tty}: the second of the newest line seen");
-        assert_eq!(asked[2], t + 1);
+        // (E-CONT-7: the stamp of the newest line seen, to the nanosecond: 105 is the sixth line, 1 the second of t + 1)
+        assert_eq!(asked[1], (t, 105), "tty {tty}: the newest line seen");
+        assert_eq!(asked[2], (t + 1, 1));
     }
 }
 
@@ -217,7 +219,8 @@ async fn a_poll_that_returns_only_seen_lines_delivers_nothing_and_keeps_the_curs
         }
         // the engine really did send the seen lines again each time (the second of the cursor is inclusive)
         assert_eq!(rig.fake.log_requests().len(), 4);
-        assert_eq!(&sinces(&rig.fake)[1..], &[t, t, t]);
+        // (E-CONT-7: asked from the stamp of the newest line, the fifth: 4 ns)
+        assert_eq!(&sinces(&rig.fake)[1..], &[(t, 4), (t, 4), (t, 4)]);
     }
 }
 
@@ -448,8 +451,8 @@ async fn a_partial_last_line_is_held_back_and_read_whole_by_the_next_poll() {
         );
         assert_eq!(
             sinces(&rig.fake)[1],
-            t,
-            "it was asked from the second of the cursor"
+            (t, 2),
+            "it was asked from the stamp of the cursor (E-CONT-7: it was the second of it)"
         );
     }
 }
@@ -502,13 +505,16 @@ async fn a_stamp_far_in_the_future_does_not_stall_the_cursor_for_ever() {
     let mut rig = Rig::new(vec![web("clockstep001", true, log.clone())]);
     rig.reconcile().await;
     assert_eq!(rig.poll().await, 1);
-    let cap = rig.cursor().at.expect("a cursor");
-    assert!(
-        cap < crate::clock::from_unix(year_2099, 0).unwrap(),
-        "the cursor stopped at the clock plus the lead, not at the stamp"
+    // E-CONT-7 (701.1): with the engine's clock (`Date`) the far-future line does not move the cursor at all (it was held
+    // AT the cap, above the real time, and dropped the lines written in the lead after each poll: F-QA6-7); the poll
+    // starts again from the engine's second, so the line of 2099 comes again with every poll
+    assert_eq!(
+        rig.cursor().at,
+        None,
+        "the cursor did not follow the stamp, and did not stand at the cap either"
     );
-    // the present, a second after the cursor
-    let present = clock::unix_secs(cap) + 1;
+    // the present, a second after the engine's second
+    let present = rig.cursor().since_unix + 1;
     log.extend(lines_at(present, 0, 3));
     rig.fake.set(vec![web("clockstep001", true, log)]);
     // the three of the present, and the line of 2099 again (it is after the cursor, which is under it)
@@ -557,9 +563,14 @@ async fn a_window_over_the_cap_is_read_in_pieces_each_line_exactly_once() {
             delivered, total as i64,
             "tty {tty}: every line once, none lost"
         );
+        // E-CONT-7 (701.1): the pieces are read one after the other in the SAME cycle, so the first poll delivers the
+        // whole window (it was one piece a poll: `polls >= 3`) and the second finds nothing; the window still needed
+        // more than one read of the engine
+        assert_eq!(polls, 2, "tty {tty}: the first poll caught up");
         assert!(
-            polls >= 3,
-            "tty {tty}: the window needed more than one read ({polls})"
+            rig.fake.log_requests().len() >= 3,
+            "tty {tty}: the window needed more than one read ({})",
+            rig.fake.log_requests().len()
         );
     }
     assert!(

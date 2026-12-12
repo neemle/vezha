@@ -272,13 +272,16 @@ fn three_lines(ts: i64, ns: u32) -> Vec<LogLine> {
 /// F-QA6-1: an engine whose clock runs ahead of the agent's by more than the 5 s lead. The lines it stamps are past the cap,
 /// the cursor is held at the cap, and the next poll takes them again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-1: an engine clock 20 s ahead of the agent repeats the lines of every poll"]
 async fn qa6_repro_lines_of_an_engine_clock_ahead_are_delivered_again() {
+    // E-CONT-7 (F-QA6-1 FIXED, un-ignored, 701.1): the engine's clock is 20 s ahead and says so in its `Date` header,
+    // which the repro did not model (the lines were 20 s ahead and the header said "now": that is a stamp from the
+    // future, a different case, F-QA6-7)
     let mut rig = Rig::new(vec![web(
         "ahead0000001",
         false,
         three_lines(now_unix_seconds() + 20, 5),
     )]);
+    rig.fake.set_clock_skew(20);
     rig.reconcile().await;
     assert_eq!(rig.poll().await, 3, "the first poll");
     assert_eq!(
@@ -292,9 +295,10 @@ async fn qa6_repro_lines_of_an_engine_clock_ahead_are_delivered_again() {
 /// next request starts at the agent's second of that poll, the engine compares it with its own stamps and leaves out
 /// everything stamped before it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-2: an empty first poll with an engine clock 10 s behind loses the lines of the first seconds"]
 async fn qa6_repro_an_empty_first_poll_with_a_slow_engine_clock_loses_lines() {
+    // E-CONT-7 (F-QA6-2 FIXED, un-ignored, 701.1): the engine's clock is 10 s behind and its `Date` says so
     let mut rig = Rig::new(vec![web("behind000001", false, Vec::new())]);
+    rig.fake.set_clock_skew(-10);
     rig.reconcile().await;
     assert_eq!(rig.poll().await, 0, "nothing written yet");
     // written just now, stamped by an engine that is 10 s behind
@@ -313,7 +317,7 @@ async fn qa6_repro_an_empty_first_poll_with_a_slow_engine_clock_loses_lines() {
 /// F-QA6-3: a line appended to the log AFTER a line with a later stamp (two streams, two copiers) is dropped as seen by
 /// the poll that took the later one as its cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-3: a line appended late with an earlier stamp than the cursor is lost"]
+#[ignore = "repro of F-QA6-3, ACCEPTED in E-CONT-7 (documented in TESTING.md, VEZHA-208 E-CONT-7): a line appended late with an earlier stamp than the cursor is lost"]
 async fn qa6_repro_a_line_appended_late_with_an_earlier_stamp_is_lost() {
     let t = now_unix_seconds() + 1;
     let late = LogLine {
@@ -339,7 +343,7 @@ async fn qa6_repro_a_line_appended_late_with_an_earlier_stamp_is_lost() {
 /// F-QA6-4: a container renamed with `docker rename` keeps its id but gets a new key (the key of a container without
 /// compose labels is its NAME): the new entry starts a window behind and the lines of that window are counted twice.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-4: a renamed container's last window is counted twice"]
+#[ignore = "repro of F-QA6-4, ACCEPTED in E-CONT-7 (documented in TESTING.md, VEZHA-208 E-CONT-7): a renamed container's last window is counted twice"]
 async fn qa6_repro_a_renamed_container_is_not_replayed() {
     let log = three_lines(now_unix_seconds() - 5, 5);
     let mut rig = Rig::new(vec![web("rename000001", false, log.clone())]);
@@ -352,6 +356,8 @@ async fn qa6_repro_a_renamed_container_is_not_replayed() {
     assert_eq!(rig.poll().await, 0, "the same container, the same lines");
 }
 
+/// FIXED in E-CONT-7 (un-ignored, 701.1: only the `#[ignore]` went): the poll asks `since` with the stamp of its cursor.
+///
 /// F-QA6-0 (HIGH, measured on a real engine): `since` is the WHOLE SECOND of the cursor, so each poll re-reads the lines of
 /// that second that precede the cursor before it reaches a new one. When those alone are over the 8 MiB cap (one second
 /// of more than about 60 000 lines of 100 bytes) the answer is cut inside lines that are all seen, no new line is ever
@@ -359,7 +365,6 @@ async fn qa6_repro_a_renamed_container_is_not_replayed() {
 /// included (real engine: 300 015 lines written, 72 880 delivered, 0 of the 15 that followed). The fix the engine allows
 /// is to ask `since` with the cursor's own stamp (`secs.nanos`, exact and inclusive: measured), which this fake honours.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-0: a second with more than 8 MiB of log stalls the poll of that container for good"]
 async fn qa6_repro_a_second_with_more_than_the_cap_stalls_the_poll_for_good() {
     let t = 1_600_000_000_i64;
     let burst = 90_000usize; // about 14 MB with the stamps and frames: over the cap, all in ONE second
@@ -411,7 +416,7 @@ async fn qa6_repro_a_second_with_more_than_the_cap_stalls_the_poll_for_good() {
 /// new container wrote between its start and the next reconcile (up to one cycle, 60 s) are never counted. A new KEY
 /// starts a window behind for exactly this reason ("so the first cycle has data").
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-5: the first seconds of a redeployed container's log are never counted"]
+#[ignore = "repro of F-QA6-5, ACCEPTED in E-CONT-7 (documented in TESTING.md, VEZHA-208 E-CONT-7): the first seconds of a redeployed container's log are never counted"]
 async fn qa6_repro_a_recreated_container_keeps_its_own_first_lines() {
     let mut rig = Rig::new(vec![web(
         "old000000001",
@@ -430,11 +435,12 @@ async fn qa6_repro_a_recreated_container_keeps_its_own_first_lines() {
     assert_eq!(rig.poll().await, 3, "the new container's own lines");
 }
 
+/// FIXED in E-CONT-7 (un-ignored, 701.1: only the `#[ignore]` went): every call of the poll has a timeout.
+///
 /// F-QA6-6: the engine client has no timeout, so an engine (or a proxy, or a log driver) that accepts the connection and
 /// never answers holds `reconcile` for ever, and with it the whole collector thread (`block_on`: the `running` flag is
 /// never looked at again). The clock is PAUSED: the 10 virtual minutes cost no real time.
 #[tokio::test(start_paused = true)]
-#[ignore = "repro of F-QA6-6: an engine that never answers stalls the Stream Web collector for ever (no timeout on any engine call)"]
 async fn qa6_repro_an_engine_that_never_answers_stalls_the_collector() {
     let dir = tempfile::tempdir().expect("a temporary directory");
     let path = dir.path().join("docker.sock");

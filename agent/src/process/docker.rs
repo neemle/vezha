@@ -101,8 +101,14 @@ pub(crate) async fn docker_logs_at(
     // `Config.Tty` of its inspect: one extra inspect (counted, capped at 1 MiB like every inspect, after the id was
     // validated); without it the first-byte rule decides, as in the poll.
     let tty = log_command_tty(socket, id).await;
-    let resp = docker_get_response(socket, &path).await?;
-    let (bytes, dropped) = collect_tail(resp.into_body(), LOG_READ_MAX).await?;
+    // within the call timeout, and only a 200 is log text (E-CONT-7, F-QA6-6 and F-QA6-8): the 501 of a log driver
+    // that cannot be read is an error of the command, not a line of the log
+    let (bytes, dropped) = within_call_timeout("log read", async {
+        let (resp, _conn) = docker_get_response(socket, &path).await?;
+        let resp = require_ok_log(id, resp).await?;
+        collect_tail(resp.into_body(), LOG_READ_MAX).await
+    })
+    .await?;
     note_dropped_log_bytes(dropped, LOG_READ_MAX, &LOG_READS_TRUNCATED);
     if tty.is_none() {
         note_framing_guess(id, &bytes, &LOG_FRAMING_GUESSED, &LOG_FRAMING_NOTED);
@@ -635,12 +641,59 @@ pub(crate) fn note_unstamped_poll_of(id: &str, lines: usize) -> bool {
 /// 8 MiB are kept (whole frames, so the demux still reads them), the rest is not read, and the answer ends
 /// with a marker line (a stderr frame, or a line in TTY mode) so the collected data shows the cut.
 /// [`log_reads_truncated`] counts the cuts.
+#[cfg(test)]
 pub(crate) async fn fetch_logs_since_for(
     socket: &str,
     id: &str,
     since_unix: i64,
     tty: Option<bool>,
 ) -> Result<Vec<u8>, Box<dyn std::error::Error + Send + Sync>> {
+    Ok(fetch_log_piece(socket, id, (since_unix, 0), tty)
+        .await?
+        .bytes)
+}
+
+/// One read of the log of a container: what [`fetch_log_piece`] gets from the engine.
+pub(crate) struct LogPiece {
+    /// The answer as [`fetch_logs_since_for`] returns it (frames or plain text, the marker line when it was cut).
+    pub(crate) bytes: Vec<u8>,
+    /// The read stopped at [`LOG_READ_MAX`]: the log goes on after the last line of `bytes` (the next piece asks from
+    /// there).
+    pub(crate) cut: bool,
+    /// The engine's own clock when it answered, whole seconds since the epoch: its `Date` header (every answer of the
+    /// engine carries one). `None` when the header is missing or not an HTTP date.
+    pub(crate) engine_secs: Option<i64>,
+}
+
+/// The `since` the engine is asked for: `secs` alone, or `secs.nanos` (nine digits) when `nanos` is not 0. The real
+/// engine reads the fraction exactly and inclusively (measured on Docker 29.10.1: `since=<the stamp of a line>` returns
+/// that line and the later ones, one nanosecond more leaves it out).
+pub(crate) fn format_since(since: (i64, u32)) -> String {
+    match since {
+        (secs, 0) => secs.to_string(),
+        (secs, nanos) => format!("{secs}.{nanos:09}"),
+    }
+}
+
+/// [`fetch_logs_since_for`] with the `since` of the nanosecond and the facts the poll needs besides the bytes: whether
+/// the read was cut and what the engine's clock said (VEZHA-208 E-CONT-7). The call is within [`ENGINE_CALL_TIMEOUT`]
+/// and the answer must be a 200: any other status (the 501 of a log driver that cannot be read) is an
+/// [`AnswerError::Refused`], counted ([`log_reads_refused`]) and logged once per container, never log text.
+pub(crate) async fn fetch_log_piece(
+    socket: &str,
+    id: &str,
+    since: (i64, u32),
+    tty: Option<bool>,
+) -> Result<LogPiece, Box<dyn std::error::Error + Send + Sync>> {
+    within_call_timeout("log read", fetch_log_piece_inner(socket, id, since, tty)).await
+}
+
+async fn fetch_log_piece_inner(
+    socket: &str,
+    id: &str,
+    since: (i64, u32),
+    tty: Option<bool>,
+) -> Result<LogPiece, BoxError> {
     // No `tail`: the window is `since` and the read is capped at LOG_READ_MAX. The poll used to ask for `tail=0`, which
     // the REAL engine answers with NO lines at all (Docker 29.9.3: 0 bytes against 20 800 for the same 100-line log
     // without it): the Stream Web poll never returned a line there (VEZHA-208 E-CONT-5, QA finding F-QA4-1).
@@ -648,20 +701,135 @@ pub(crate) async fn fetch_logs_since_for(
     // (`2006-01-02T15:04:05.999999999Z `), which is what the poll's cursor is made of: `since` is inclusive by the
     // second and a cursor at the time of the read counted the lines of the boundary second twice. The caller cuts the
     // stamp off again (`streamweb_cursor`); the stamps are 31 bytes a line against the 8 MiB cap.
-    let path =
-        format!("/containers/{id}/logs?stdout=true&stderr=true&since={since_unix}&timestamps=true");
-    let resp = docker_get_response(socket, &path).await?;
+    let path = format!(
+        "/containers/{id}/logs?stdout=true&stderr=true&since={}&timestamps=true",
+        format_since(since)
+    );
+    let (resp, _conn) = docker_get_response(socket, &path).await?;
+    let engine_secs = engine_date_secs(resp.headers());
+    let resp = require_ok_log(id, resp).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
     if tty.is_none() {
         note_framing_guess(id, &bytes, &LOG_FRAMING_GUESSED, &LOG_FRAMING_NOTED);
     }
-    Ok(finish_prefix_for(
-        bytes,
+    Ok(LogPiece {
+        bytes: finish_prefix_for(bytes, cut, LOG_READ_MAX, &LOG_READS_TRUNCATED, tty),
         cut,
-        LOG_READ_MAX,
-        &LOG_READS_TRUNCATED,
-        tty,
-    ))
+        engine_secs,
+    })
+}
+
+/// How many log reads were refused with a status other than 200 since the agent started.
+static LOG_READS_REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The containers whose refused log read was already logged (bounded: [`WARNED_INSPECTS_MAX`]).
+static LOG_REFUSED_NOTED: std::sync::LazyLock<WarnedSet> =
+    std::sync::LazyLock::new(Default::default);
+
+/// The number of log reads (the poll's and the log command's) the engine answered with a status other than 200 since
+/// the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_reads_refused() -> u64 {
+    LOG_READS_REFUSED.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// A refused log read of `id` (VEZHA-208 E-CONT-7, F-QA6-8): counts it on `counter` and, the first time `noted` sees
+/// the container, logs at WARN what the engine said. Returns whether it logged (the counter and the set are parameters
+/// so the tests run on their own).
+pub(crate) fn note_refused_log(
+    id: &str,
+    status: u16,
+    message: &str,
+    counter: &std::sync::atomic::AtomicU64,
+    noted: &WarnedSet,
+) -> bool {
+    let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    if !remember_once(noted, id, WARNED_INSPECTS_MAX) {
+        return false;
+    }
+    tracing::warn!(
+        container = %id,
+        status,
+        message,
+        refused_reads_total = total,
+        "the engine refused to give the log of this container: its answer is not log text and is not read as such (a log driver that cannot be read, `none` or a remote one, answers 501)"
+    );
+    true
+}
+
+/// `resp` itself when its status is 200; else an [`AnswerError::Refused`] made of the status and the start of the
+/// body (an error message of the engine, 512 bytes at the most), counted and logged once per container. The body of a
+/// refused answer is never handed on as log text.
+async fn require_ok_log(
+    id: &str,
+    resp: hyper::Response<hyper::body::Incoming>,
+) -> Result<hyper::Response<hyper::body::Incoming>, BoxError> {
+    if resp.status() == hyper::StatusCode::OK {
+        return Ok(resp);
+    }
+    let status = resp.status().as_u16();
+    let message = match collect_prefix(resp.into_body(), 512).await {
+        Ok((bytes, _)) => {
+            let text = String::from_utf8_lossy(&bytes).into_owned();
+            serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v["message"].as_str().map(str::to_string))
+                .unwrap_or_else(|| text.trim().to_string())
+        }
+        Err(_) => String::new(),
+    };
+    note_refused_log(id, status, &message, &LOG_READS_REFUSED, &LOG_REFUSED_NOTED);
+    Err(AnswerError::Refused { status, message }.into())
+}
+
+/// The engine's clock from the `Date` header of its answer: whole seconds since the epoch. Go's HTTP server writes
+/// `Mon, 02 Jan 2006 15:04:05 GMT` on every answer (measured on Docker 29.10.1); `None` for a missing header or text
+/// that is not an HTTP date.
+pub(crate) fn engine_date_secs(headers: &hyper::HeaderMap) -> Option<i64> {
+    parse_http_date(headers.get(hyper::header::DATE)?.to_str().ok()?)
+}
+
+/// An HTTP date in the IMF-fixdate form (`Sun, 06 Nov 1994 08:49:37 GMT`) as seconds since the epoch. The weekday is
+/// not checked; the year must be 2000 to 2999 (an engine whose clock says otherwise is read as having no clock).
+pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
+    let (_weekday, rest) = text.trim().split_once(", ")?;
+    let mut parts = rest.split(' ');
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = parts.next()?;
+    let year: i64 = parts.next()?.parse().ok()?;
+    let time = parts.next()?;
+    if parts.next()? != "GMT" || parts.next().is_some() {
+        return None;
+    }
+    let month: i64 = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ]
+    .iter()
+    .position(|m| *m == month)? as i64
+        + 1;
+    let mut hms = time.split(':');
+    let (h, m, s): (i64, i64, i64) = (
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?,
+        hms.next()?.parse().ok()?,
+    );
+    if hms.next().is_some()
+        || !(2000..3000).contains(&year)
+        || !(1..=31).contains(&day)
+        || !(0..24).contains(&h)
+        || !(0..60).contains(&m)
+        || !(0..=60).contains(&s)
+    {
+        return None;
+    }
+    // days from the civil date (Howard Hinnant's algorithm)
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400);
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + h * 3600 + m * 60 + s)
 }
 
 /// [`fetch_logs_since_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
@@ -805,6 +973,12 @@ pub(super) enum AnswerError {
     TooLarge { max: usize },
     /// The connection or the body failed before the answer was whole.
     BrokeOff(String),
+    /// The engine did not answer a call in the time it is given ([`ENGINE_CALL_TIMEOUT`]): the call is dropped
+    /// (VEZHA-208 E-CONT-7, F-QA6-6).
+    TimedOut { what: &'static str, secs: u64 },
+    /// A log read answered with a status other than 200 (the 501 of a log driver that cannot be read, a 404, a 500):
+    /// its body is an error message, never log text (VEZHA-208 E-CONT-7, F-QA6-8). `message` is the start of that body.
+    Refused { status: u16, message: String },
 }
 
 impl std::fmt::Display for AnswerError {
@@ -812,6 +986,12 @@ impl std::fmt::Display for AnswerError {
         match self {
             Self::TooLarge { max } => write!(f, "the answer of the engine is over {max} bytes"),
             Self::BrokeOff(why) => write!(f, "the answer of the engine broke off: {why}"),
+            Self::TimedOut { what, secs } => {
+                write!(f, "the engine did not answer the {what} in {secs} s")
+            }
+            Self::Refused { status, message } => {
+                write!(f, "Docker API error {status}: {message}")
+            }
         }
     }
 }
@@ -823,10 +1003,14 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// Sends a GET to the engine and hands back the response, its body NOT yet read: the callers read it in the way
 /// their answer needs (capped as text, or a tail or a prefix of a log). On Windows the pipe is opened with the retry
 /// while it is busy ([`open_pipe`]).
+///
+/// The connection runs in a task of its own; the returned [`ConnGuard`] ends it when it is dropped, so a call that is
+/// given up (a timeout, a cut read) does not leave a task and a socket behind for an engine that never closes
+/// (VEZHA-208 E-CONT-7). The caller keeps the guard until it has read what it wants of the body.
 async fn docker_get_response(
     socket: &str,
     path: &str,
-) -> Result<hyper::Response<hyper::body::Incoming>, BoxError> {
+) -> Result<(hyper::Response<hyper::body::Incoming>, ConnGuard), BoxError> {
     use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -836,16 +1020,26 @@ async fn docker_get_response(
     #[cfg(windows)]
     let io = TokioIo::new(open_pipe(socket).await?);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
+    let guard = ConnGuard(tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::debug!("Docker connection error: {}", e);
         }
-    });
+    }));
     let req = Request::builder()
         .uri(path)
         .header("Host", "localhost")
         .body(Empty::<hyper::body::Bytes>::new())?;
-    Ok(sender.send_request(req).await?)
+    let resp = sender.send_request(req).await?;
+    Ok((resp, guard))
+}
+
+/// Ends the task of a connection to the engine when dropped.
+struct ConnGuard(tokio::task::JoinHandle<()>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 /// A GET that hands back the status with the body (a plain read of the body keeps only the body and so reads
@@ -857,10 +1051,92 @@ pub(super) async fn docker_get_status_max(
     path: &str,
     max: usize,
 ) -> Result<(hyper::StatusCode, String), BoxError> {
-    let resp = docker_get_response(socket, path).await?;
-    let status = resp.status();
-    let body = read_capped(resp.into_body(), max).await?;
-    Ok((status, body))
+    within_call_timeout("request", async {
+        let (resp, _conn) = docker_get_response(socket, path).await?;
+        let status = resp.status();
+        let body = read_capped(resp.into_body(), max).await?;
+        Ok((status, body))
+    })
+    .await
+}
+
+/// The longest ONE call to the engine may take, from the connection to the last byte of the answer (VEZHA-208
+/// E-CONT-7, QA finding F-QA6-6). The Stream Web collector and the log command used to wait for ever on an engine, a
+/// proxy or a log driver that accepts a connection and never answers, and the collector thread (a `block_on`, which
+/// looks at its `running` flag only between cycles) went with it. 30 s is far over an answer a healthy engine gives
+/// (a list or an inspect: milliseconds; a log read capped at 8 MiB: well under a second on a socket) and well under
+/// the cadence of the poll (60 s), so a hung call costs a poll a fraction of a cycle. Every call of the poll
+/// (the list, the inspect, the log read) and of the log command has it; container ACTIONS (`docker_post`: a stop
+/// waits for the container's own grace period) do not.
+pub(crate) const ENGINE_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// How many calls to the engine ran into [`ENGINE_CALL_TIMEOUT`] since the agent started.
+static ENGINE_CALL_TIMEOUTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// The number of calls to the engine dropped at [`ENGINE_CALL_TIMEOUT`] since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn engine_call_timeouts() -> u64 {
+    ENGINE_CALL_TIMEOUTS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test may shorten the timeout of the calls made on its own thread (a current-thread runtime): see
+    /// [`set_call_timeout_for_test`]. A paused clock cannot serve a test that needs a real answer AND a timeout (the
+    /// runtime jumps the paused clock to the next timer whenever it waits for the socket), so that test runs on the
+    /// real clock with a short timeout.
+    static CALL_TIMEOUT_OVERRIDE: std::cell::Cell<Option<std::time::Duration>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// Test only: the calls made from this thread time out after `timeout` until the returned guard is dropped.
+#[cfg(test)]
+pub(crate) fn set_call_timeout_for_test(timeout: std::time::Duration) -> impl Drop {
+    struct Restore;
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            CALL_TIMEOUT_OVERRIDE.with(|c| c.set(None));
+        }
+    }
+    CALL_TIMEOUT_OVERRIDE.with(|c| c.set(Some(timeout)));
+    Restore
+}
+
+fn call_timeout() -> std::time::Duration {
+    #[cfg(test)]
+    if let Some(timeout) = CALL_TIMEOUT_OVERRIDE.with(|c| c.get()) {
+        return timeout;
+    }
+    ENGINE_CALL_TIMEOUT
+}
+
+/// Runs one call to the engine within [`ENGINE_CALL_TIMEOUT`]; past it the call is dropped (its connection with it),
+/// counted ([`engine_call_timeouts`]) and logged at WARN on the 1st, 2nd, 4th, 8th ... timeout (a hung engine is
+/// hit by every call of every cycle: the log stays bounded), and the caller gets an [`AnswerError::TimedOut`].
+async fn within_call_timeout<T>(
+    what: &'static str,
+    call: impl std::future::Future<Output = Result<T, BoxError>>,
+) -> Result<T, BoxError> {
+    let limit = call_timeout();
+    match tokio::time::timeout(limit, call).await {
+        Ok(answer) => answer,
+        Err(_) => {
+            let total = ENGINE_CALL_TIMEOUTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if total.is_power_of_two() {
+                tracing::warn!(
+                    what,
+                    timeout_secs = limit.as_secs(),
+                    timeouts_total = total,
+                    "the engine did not answer a call in time: the call was dropped"
+                );
+            }
+            Err(AnswerError::TimedOut {
+                what,
+                secs: limit.as_secs(),
+            }
+            .into())
+        }
+    }
 }
 
 /// The most bytes of one answer of the engine that the agent reads for a LIST (VEZHA-208 E-CONT-2, QA finding F3).
@@ -1057,7 +1333,14 @@ pub(super) fn finish_prefix_for(
     tty: Option<bool>,
 ) -> Vec<u8> {
     if cut {
-        count_truncation(counter, max, "the rest of the poll window was not read");
+        // a cut piece of the poll is routine since E-CONT-7 (the poll reads the window in pieces within its cycle and
+        // says so at WARN when it cannot keep up: `streamweb`): counted, and logged below WARN
+        let total = counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        tracing::debug!(
+            cap_bytes = max,
+            truncated_reads_total = total,
+            "container log read cut at the cap: the poll goes on from the last line it kept"
+        );
         let mut marker =
             format!("{LOG_CUT_MARKER_PREFIX}{max} bytes; the rest of this read was not kept]\n");
         if log_is_framed(tty, &bytes) {

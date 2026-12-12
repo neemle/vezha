@@ -245,6 +245,18 @@ fn the_model_engine_every_line_exactly_once_whatever_the_schedule_of_the_polls()
 /// seconds after the agent's (negative: behind); the agent polls every 60 s of its own clock, the first one at
 /// `first_poll`. Returns (delivered, duplicated, missing) over the lines.
 fn skew_run(skew: i64, lines: i64, first_poll: i64) -> (usize, usize, usize) {
+    skew_run_with(skew, lines, first_poll, true)
+}
+
+/// [`skew_run`]; `date` says whether the engine's answers carry a `Date` header (E-CONT-7: with it the cap and the
+/// starting second are the ENGINE's clock, and `since` is exact to the nanosecond; without it they are the agent's,
+/// as before).
+pub(super) fn skew_run_with(
+    skew: i64,
+    lines: i64,
+    first_poll: i64,
+    date: bool,
+) -> (usize, usize, usize) {
     // the first window is as large as it needs to be: the lines before the first poll are not the question here
     let mut cursor = Cursor::starting_at(BASE - 100_000);
     let mut seen = vec![0usize; lines as usize];
@@ -254,13 +266,15 @@ fn skew_run(skew: i64, lines: i64, first_poll: i64) -> (usize, usize, usize) {
         let mut text = String::new();
         for t in 0..lines.min(poll_at + 1) {
             let secs = BASE + t + skew;
-            if secs >= cursor.request_since() {
+            if (secs, 1000) >= cursor.request_since_exact() {
                 text.push_str(&format!("{} l{t}\n", stamp(secs, 1000)));
             }
         }
         let window = read_window(&text, cursor.at);
-        let cap = cursor_cap(at(BASE + poll_at, 0));
-        let (next, _) = cursor.after(&window, BASE + poll_at, cap);
+        // the engine's clock when it answers: the agent's plus its skew
+        let engine = date.then_some(BASE + poll_at + skew);
+        let cap = cap_for(engine, at(BASE + poll_at, 0));
+        let (next, _) = cursor.after_answer(&window, BASE + poll_at, cap, engine);
         for l in &window.lines {
             let n: usize = l[1..].parse().unwrap();
             seen[n] += 1;
@@ -279,7 +293,11 @@ fn skew_run(skew: i64, lines: i64, first_poll: i64) -> (usize, usize, usize) {
 /// in the last fraction of the poll's second stands past the cap and is repeated. The table below measures it.)
 #[test]
 fn an_engine_clock_off_by_no_more_than_the_lead_loses_nothing_and_repeats_nothing() {
-    for skew in [-3600, -300, -30, -6, -1, 0, 1, 2, 3, 4] {
+    // E-CONT-7: the cap is the engine's own clock plus the lead, so the skew no longer has a limit: the table of the
+    // QA (+5 s 1%, +30 s 43%, +60 s 93%, +300 s 397% duplicated) is zero in every row
+    for skew in [
+        -3600, -300, -30, -6, -1, 0, 1, 2, 3, 4, 5, 6, 10, 30, 60, 65, 120, 300,
+    ] {
         let (delivered, dups, missing) = skew_run(skew, 600, 61);
         assert_eq!(
             (dups, missing, delivered),
@@ -303,21 +321,21 @@ fn qa6_measure_an_engine_clock_ahead_of_the_agent() {
     }
 }
 
-/// REPRO (ignored, failing; finding F-QA6-1): an engine whose clock is steadily ahead of the agent's by more than the
-/// 5 s lead has the stamps of its newest lines beyond the cap, so the cap holds the cursor below them and each poll
-/// delivers the lines of its last (skew - 5) seconds AGAIN.
+/// REPRO of F-QA6-1 (was ignored and failing; FIXED in E-CONT-7, un-ignored: 701.1): an engine whose clock is steadily
+/// ahead of the agent's by more than the 5 s lead had the stamps of its newest lines beyond the cap, so the cap held the
+/// cursor below them and each poll delivered the lines of its last (skew - 5) seconds AGAIN. The model now answers with
+/// the engine's own clock (`Date`), which is where the cap is taken from.
 #[test]
-#[ignore = "repro of F-QA6-1: an engine clock 30 s ahead of the agent repeats about (30-5)/60 of the lines"]
 fn qa6_repro_an_engine_clock_30_s_ahead_repeats_lines() {
     let (_, dups, _) = skew_run(30, 600, 61);
     assert_eq!(dups, 0, "lines delivered more than once");
 }
 
-/// REPRO (ignored, failing; finding F-QA6-2): the engine's clock BEHIND the agent's, and a first poll that finds nothing
-/// yet: the next request starts at the agent's second of that poll, the engine compares it with ITS stamps (30 s
-/// earlier), and the lines written in the first 30 s are never returned: lost for good.
+/// REPRO of F-QA6-2 (was ignored and failing; FIXED in E-CONT-7, un-ignored: 701.1): the engine's clock BEHIND the
+/// agent's, and a first poll that finds nothing yet: the next request started at the agent's second of that poll, the
+/// engine compares it with ITS stamps (30 s earlier), and the lines written in the first 30 s were never returned: lost
+/// for good. The model now asks from the `Date` of the empty answer (the engine's second) and with the exact `since`.
 #[test]
-#[ignore = "repro of F-QA6-2: an empty first poll plus an engine clock behind loses the lines of the first seconds"]
 fn qa6_repro_an_empty_first_poll_and_a_slow_engine_clock_loses_lines() {
     let skew = -30;
     let first_poll = 10; // the container has written nothing yet
@@ -331,14 +349,15 @@ fn qa6_repro_an_empty_first_poll_and_a_slow_engine_clock_loses_lines() {
             let written = 11 + t;
             if written <= visible_until {
                 let secs = BASE + written + skew;
-                if secs >= cursor.request_since() {
+                if (secs, 1000) >= cursor.request_since_exact() {
                     text.push_str(&format!("{} l{t}\n", stamp(secs, 1000)));
                 }
             }
         }
         let window = read_window(&text, cursor.at);
-        let cap = cursor_cap(at(BASE + poll_at, 0));
-        let (next, _) = cursor.after(&window, BASE + poll_at, cap);
+        let engine = Some(BASE + poll_at + skew); // the Date of the answer: the engine's clock
+        let cap = cap_for(engine, at(BASE + poll_at, 0));
+        let (next, _) = cursor.after_answer(&window, BASE + poll_at, cap, engine);
         for l in &window.lines {
             seen[l[1..].parse::<usize>().unwrap()] += 1;
         }
@@ -354,7 +373,7 @@ fn qa6_repro_an_empty_first_poll_and_a_slow_engine_clock_loses_lines() {
 /// streams at 1 000 lines/s each, 1 of 5.9 ms in 2 400). A poll that falls between the two takes the later stamp as
 /// its cursor and the earlier line, appended afterwards, is dropped as seen.
 #[test]
-#[ignore = "repro of F-QA6-3: a line stamped before the cursor that arrives after it is dropped"]
+#[ignore = "repro of F-QA6-3, ACCEPTED in E-CONT-7 (documented in TESTING.md, VEZHA-208 E-CONT-7): a line stamped before the cursor that arrives after it is dropped"]
 fn qa6_repro_a_line_that_is_appended_late_with_an_earlier_stamp_is_lost() {
     let far = at(BASE + 1_000_000, 0);
     let late = format!("{} stdout line\n", stamp(BASE, 5_000_000));
@@ -378,7 +397,7 @@ fn qa6_repro_a_line_that_is_appended_late_with_an_earlier_stamp_is_lost() {
 /// cursor, and the next poll asks the engine from the cursor's second, so they are never read: lost, a poll after a poll,
 /// for as long as the bad line stays in the log (the engine returns it every time, so the cursor is capped every time).
 #[test]
-#[ignore = "repro of F-QA6-7: while a future-stamped line is in the log, the 5 s after each poll are lost"]
+#[ignore = "repro of F-QA6-7, ACCEPTED and COUNTED in E-CONT-7 (documented in TESTING.md; the drop is counted by `log_lines_dropped_by_cap`, see the pure test of the count): while a future-stamped line is in the log, the 5 s after each poll are lost"]
 fn qa6_repro_a_future_stamped_line_makes_the_cap_drop_the_lines_written_after_the_poll() {
     let mut cursor = Cursor::starting_at(BASE - 100_000);
     let mut seen: Vec<String> = Vec::new();
