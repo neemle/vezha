@@ -335,6 +335,7 @@ agent/src/terminal/qa8_real_hostconfigs.json
 agent/src/terminal/qa8_tests.rs
 agent/src/thread_heap.rs
 agent/src/thread_heap_eview7_tests.rs
+agent/src/thread_heap_eview8_tests.rs
 agent/src/thread_heap_qa7_tests.rs
 agent/src/thread_heap_qa_tests.rs
 agent/src/thread_heap_scan_tests.rs
