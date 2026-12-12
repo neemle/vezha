@@ -79,7 +79,7 @@ async fn pg2c7_real_netfault_orphan_backends_four_pools_of_twenty_two_through_a_
             let pool = pool.clone();
             tasks.spawn(async move {
                 let mut conn = pool.get().await.expect("a connection");
-                let backend = pid(&mut *conn).await;
+                let backend = pid(&mut conn).await;
                 diesel::select(pg_sleep(0.5))
                     .execute(&mut *conn)
                     .await
@@ -99,9 +99,7 @@ async fn pg2c7_real_netfault_orphan_backends_four_pools_of_twenty_two_through_a_
         .map(i32::to_string)
         .collect::<Vec<_>>()
         .join(",");
-    let view_sql = format!(
-        "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())"
-    );
+    let view_sql = "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid())";
     let orphan_sql =
         format!("(SELECT count(*) FROM pg_stat_activity WHERE pid = ANY(ARRAY[{pid_list}]))");
     let started_sql = "(SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid() AND backend_start > now() - interval '1 second')";
@@ -165,7 +163,7 @@ async fn pg2c7_real_netfault_orphan_backends_four_pools_of_twenty_two_through_a_
             break;
         }
         let row: (i64, i64, i64) = diesel::select((
-            diesel::dsl::sql::<BigInt>(&view_sql),
+            diesel::dsl::sql::<BigInt>(view_sql),
             diesel::dsl::sql::<BigInt>(&orphan_sql),
             diesel::dsl::sql::<BigInt>(started_sql),
         ))
