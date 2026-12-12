@@ -57429,7 +57429,7 @@ The first run of the plants found a defect of my own SSE helper (it jumped again
 
 ### Judgement of the QA's notes
 
-* F-A (MEDIUM): fixed as proposed (the hook is the probe; a session open after an answered tick fails after `STEP`, and the plants are red). One limit, stated: the probe counts the watchdogs alive at the jump, so a watchdog that is not yet polled (a stream nobody has read from) is not counted and its tick is not in the round: the round then reads "answered" without it and the test fails where the old structure would also have failed (no later tick comes within the wait). The probe is per thread: a test that moved the watchdogs to other threads would see no round (it would then wait and re-jump as before the slice).
+* F-A (MEDIUM): fixed as proposed (the hook is the probe; a session open after an answered tick fails after `STEP`, and the plants are red). One limit, stated: the probe counts the watchdogs alive at the jump, so a watchdog that is not yet polled (a stream nobody has read from) is not counted and its tick is not in the round: the round then reads "answered" without it and the test fails where the old structure would also have failed (no later tick comes within the wait). The probe is per thread: a test that moved the watchdogs to other threads would see no round (it would then wait and re-jump as before the slice). [Corrected in `## VEZHA-36 O6f`: such a test reads as "over and answered" at once and fails after `STEP`, it does not wait.]
 * QA's F-B (adjacency rule on a multi-thread runtime) and F-D, F-F: not part of this slice.
 * The slow-reader flake: see above; the QA's number (5 of 5 at 3 s) did not hold at 40 runs.
 
@@ -57532,3 +57532,60 @@ Hosted CI (owner rule). The real-NATS runner, the agent suites and the frontend 
 * Containers: every `qao6e-*` container (the builds, the plants, the stability suites, the plain and db tiers, the gates, `qao6e-pg`, the short helpers) was started with `--rm` and is gone (`docker ps -a` lists none); one of mine (`qao6e-stBc05`, the `--cpus 0.5` slow-reader runs, stopped at run 10 by design) was stopped by name; `qao6e-ls` (a `du` of the volume I started and did not need) was stopped by name. No `-f`, no `kill`, none of another agent's touched, no volume removed, no anonymous volume made. The network `qao6e-net` was removed by name. One recursive `rm` I wrote for a scratch directory was refused by the hook and not worked around.
 * Disk: the cargo target dirs `tgt` (23.4 GB) and `tgt-gates` (2.6 GB) of the volume `vezha165-target` emptied with `cargo clean --target-dir` (the directories are gone), the two 1.1 GB test binaries (`clean.bin`, `plant.bin`) and the three source tarballs removed by name; C: has **86 GB** free after (81 GB before).
 * **Leftovers (for the owner; recursive removal is hook-blocked)**: in the volume `vezha165-target` under `/target/qao6e/` (3.1 MB): `logs/` (225 small log and result files) and the empty `bin/`. Outside the repository, in the scratchpad `.../scratchpad/qao6e/`: the scripts (`run.sh`, `sh/*.sh`, `sh/tests.txt`, `ignored.txt`, `sec.md`) and a 24 KB scratch directory `t/` (a dry run of the plant patch); the plant patch exists only there (`sh/plant.sh`) and in no committed file. The worktree `.claude/worktrees/qao6e` (branch `run8-o6e-qa`) stays for the orchestrator. The O6e dev's leftovers (`/target/o6e/logs`, `/target/o6e/bin`) and the earlier agents' `/target/qao6c`, `/target/qao6d`, `/target/o6d` are not mine and still there.
+
+## VEZHA-36 O6f
+
+Test-only follow-up of the O6e QA (`## VEZHA-36 O6e QA and TL review`): F-2 (two single-jump SSE sites of the 10 s shape that the O6e dev missed) and F-3 (the doc of `tick_probe`). Branch `run8-o6f`, cut from `run8-o6e-qa` (`813fab67`). Commits by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend, nothing pushed and nothing triggered on GitHub (owner rule). Rulebook 701.1: the orchestrator approved exactly these test edits; **no production code changed** (the only edit outside the test file is a doc comment on the `#[cfg(test)]` module `tick_probe`). Containers `o6f-*` (one heavy container at a time, `--memory 12g`, `--rm`, source on a tmpfs, target dir `/target/o6f/tgt` of the volume `o6f-target`), Postgres of `scripts/ci/start-postgres.sh` (`max_connections=200`) `o6f-pg` on the network `o6f-net`. The Docker VM was reset in the middle of this slice (every image, container and volume was gone; the worktree and the scratchpad survived): the worker image `o6f-live:1` was rebuilt from `rust:1.100.0-bookworm` (the pinned toolchain, plus `gawk` for the export scan (mawk does not do), `git`, `perl`, `python3`, `protobuf-compiler`, `jq`, `procps`, `rustfmt` and `clippy`), the crates were fetched once with network into the volume `o6f-cargo`, and everything else ran offline (except `check-waiver-scope.sh`, below). All numbers below were measured on that rebuilt worker; none of them was measured before the reset.
+
+### What changed
+
+* **F-2, the two sites.** `sse_historical_stream_is_cut_by_its_first_tick_and_not_before` (the `jump(25 s)` + `read_to_end(STEP, 6)` site) and `sse_historical_streams_of_two_members_only_the_removed_ones_is_cut` (`let_the_watchdog_run` + `read_to_end(STEP, 400)`) now read through the round of the probe. A new helper `rounds_to_the_end(stream, first_jump)` is the loop of `read_to_end_after_a_tick` with a first jump of its own and one entry of events per round; `read_to_end_after_ticks_keeping_every_round` flattens them; `read_to_end_after_a_tick` is now `rounds_to_the_end(stream, WATCHDOG_JUMP)` and its last round, the same behaviour as before for its eight sites. `WATCHDOG_JUMP` (61 s) names the literal that `let_the_watchdog_run` carried. Every assertion of the old loops is kept. The first site keeps "the stream stands at +40 s" (the 40 s jump and `sse_is_still_open`: no tick BEFORE the interval), then the 25 s jump through the round, `ended()` and "no data event after the held chunks", now over every round (stricter than the last round only). The second keeps the `removed_got` check (no `done` before the cut, in any round), the kept stream's whole history and `ended()`. An answered tick that leaves the stream open fails at the caller's `ended()` (the first answered tick must cut); an UNANSWERED first tick (the session is kept by design) earns another jump of 61 s, three at most.
+* **Any further site of the shape (grep).** Every `read_to_end(STEP, ..)` and `expect_end(.., STEP)` within 60 lines after a `jump(..)`, `let_the_watchdog_run()` or `tick_and_settle()`, in `http_characterization_streaming_tests.rs` and in the other files (`socket_harness.rs`, `stub_net.rs` and `ws_origin_tests.rs` also call `read_to_end`, none of them after a jump; the other files that jump the clock wait on tasks and timeouts, as the O6e QA found). The sites left are faulted-database scenarios whose subject is the kept tick, listed and not changed: `sse_historical_stream_survives_a_tick_nobody_answers...` (its last `let_the_watchdog_run()` + `read_to_end(STEP, 6)` after the network is back: "the first tick that can ask must end the stream") and the two blackhole tests with real sessions at the end of the file (`read_to_end(STEP, 8)` / `expect_end(.., STEP)` after `endpoint.restore()` and one jump). The other `read_to_end` sites after a tick are whole-history reads of a stream that must stay open (a different shape).
+* **A limit of the first site, measured, not removed.** `sse_historical_streams_of_two_members_only_the_removed_ones_is_cut` stays red under an unanswered tick, before and after (plant `un=1`: "the removed member's stream went on to its end: 202 events"): its history FLOWS (50 ms a chunk), so it is complete within the wait of the unanswered round and ends by itself after `done`. The sites whose stream is held at the gate survive such a tick; this one cannot, unless a round returned as soon as it is over and unanswered (a change of `events_until_the_round_is_over` and of the probe's visibility, for every user of the helper: not done, outside the approved edits; an option for the orchestrator). The comment at the site says so.
+* **F-3.** The doc comment of `tick_probe` (and the sentence of the O6e dev record above, marked as corrected) now says what the code does: a round with no counted watchdog reads as over AND answered at once (`a_round_with_no_watchdog_is_over_at_once_and_answered`), so a test that moved its watchdogs to other threads would fail after `STEP` ("still open ... after every tick was answered"), it would not wait; not reachable today, because the helpers call `tokio::time::pause`, which needs a current-thread runtime.
+
+### Stability (`--cpus 1`, six bounded busy loops of the container (`timeout`, killed by exact pid at the end of the script and gone with the container), `--test-threads 2`, one container)
+
+| What | Result |
+|---|---|
+| the two sites, 40 runs (both tests in each run) | **40 of 40 runs green, 80 of 80 test results** (31 to 33 s a run) |
+| the O6e QA on the old shape (same regime) | 20 of 20 and 20 of 20: the old shape was a latent flake only, so the 40 of 40 shows no regression; it is not a before/after of a measured flake |
+
+The binary measured was built from the tree before the last comment-only edit at the first site (the plain tier below ran on the final code).
+
+### Plants (throw-away build, never committed; the QA's switch `VEZHA_QA_PLANT="un=K;drop=N"` per watchdog on its End verdicts: the first K become UNANSWERED, the next N become answered Keep; re-created from the QA's patch, which is in the scratchpad `o6f/sh/plant.sh`, outside the repository. `--cpus 4`, no burners, one run each)
+
+The two sites and the control `sse_historical_stream_ends_at_the_next_tick_when_the_member_is_removed` (a site of the helper):
+
+| Plant | OLD shape (`813fab67` + plant) | NEW shape (`run8-o6f` + plant) |
+|---|---|---|
+| none | 3 of 3 green (14 s) | 3 of 3 green (14 s) |
+| `un=1` (the first revocation tick unanswered) | **site 2 RED** ("the first tick did not cut the stream"), site 1 RED ("went on to its end: 202 events"), control green | **site 2 GREEN**, control green, site 1 RED (the limit above, the same message as before) |
+| `un=2` / `un=3` | not run | site 2 and control green, site 1 red (42 s, 58 s) |
+| `un=4` (the re-jumps run out) | not run | all three RED (63 s) |
+| `drop=1` (an ANSWERED Keep: the revocation one tick late) | 3 of 3 red (20 s) | 3 of 3 red (14 s) |
+
+So the new shape survives an unanswered tick at the site whose stream is held (site 2: red before, green after), is red when the answers never come (`un=4`) and keeps failing on an answered Keep. The 20 filters (36 tests) of the O6e QA that go through the two helpers, on the new shape: none **36 of 36 green** (27 s), `un=1` **36 of 36 green** (140 s), `drop=1` **36 of 36 red** (64 s): the refactor of `read_to_end_after_a_tick` changed nothing for them.
+
+### Floors and gates (tree `88176301`, containers at `--cpus 4`, `FLOOR_SLACK=0`)
+
+| What | Result |
+|---|---|
+| plain tier (`cargo test --workspace --locked --no-fail-fast`, `--network none`, build included) | **4349 passed, 0 failed, 2330 ignored, 81 binaries**, 683 s: the floor **4349 is unchanged** (no test added or removed; the QA's expectation holds, measured); snapshot drift rc 0 |
+| db tier | NOT run in full. The changed file alone (`http_characterization_streaming_tests`, `--ignored`, `--test-threads 8`, `max_connections=200`): **263 passed, 0 failed**, 181 s. The db floor 2142 stays (no db test added). Measured, not summed with any other run. |
+| fmt (`fmt-gate.sh backend`) | OK |
+| clippy (`clippy-gate.sh backend`) | **114 in 33** = the baseline, no slack (290 s) |
+| arch (`arch-gate.sh`, ratchet) | **1070 in 189** = the baseline, no slack |
+| the nine `check-*-deps.sh` and their self-tests, `check-agent-ports.sh`, `check-ci-guards.sh`, `check-toolchain-pin.sh`, `check-rust-version.sh`, `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` | all rc 0 |
+| `check-waiver-scope.sh` | rc 0, run with network (it runs `cargo tree` on the agent manifest, whose crates are not in the offline worker; the first offline run failed for that reason only, and `arch-gate.sh` needed `tools/arch-check`'s crates the same way) |
+| `cargo check --locked -p vezha-backend` (production, no `cfg(test)`) | rc 0, clean |
+
+Rulebook 301/302 (functions measured on `813fab67` and `88176301`): no added line over 120 characters; the new functions are 13 and 10 lines; `read_to_end_after_a_tick` 13 -> 6; the second site 23 -> 25 lines (still within 30); the first site 35 -> 40 lines (already over 30 before: four comment lines and one call; not split, one scenario). No dead code, no placeholder.
+
+### NOT verified
+
+Hosted CI (owner rule). The full db tier (only the changed file ran), the real-NATS runner, the agent suites and the frontend (nothing in them changed). A before/after on a MEASURED flake (the old shape was 20 of 20 at 1 cpu; only the plants show the difference). `--cpus 0.5` (the slow-reader test, F-1 of the O6e QA, is not touched). The plants are on the two sites and the QA's 20 filters, not on the faulted-database tests. The stability binary predates the comment-only edit at the first site.
+
+### Cleanup and leftovers
+
+See the end of this section as committed: the last paragraph is written after the cleanup.
