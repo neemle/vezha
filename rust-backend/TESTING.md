@@ -68777,3 +68777,199 @@ Local main is `refactor/backend-hexagonal` = `74610c2a`: it has NOT moved past t
 * **Host.** The seven native test executables (`qaev6-dev-debug.exe`, `qaev6-dev-release.exe`, `qaev6-qa-debug.exe`, `qaev6-qa-release.exe`, `qaev6-hookoff-release.exe`, `qaev6-w1-debug.exe`, `qaev6-final-debug.exe`; 70 to 270 MB each) deleted by explicit name. Not elevated; nothing installed; no service, registry or firewall change by me; `vezha-agent install` never run; **no RDP login of any kind, port 3389 never dialled**. `VezhaAgent` pid 5312 (exe SHA-256 `E4F307A9A50E`) running before and after; the six files of `%APPDATA%\Vezha` have identical SHA-256 before and after (`75BDEDC608BA`, `F01FEE41A474`, `687D659B3954`, `22D821B6B340`, `1CB3893129B3`, `110D3761E05D`); `fDenyTSConnections` 0, `TermService` Running, firewall rules 707, all before and after. The controls grew a test process's private commit to about 5 GB for a few seconds (the unhooked pool and thread controls, a measurement of the leak); free physical memory was about 16 GB at the two moments I sampled it (of 63.7 GB, the Docker VM and the other agents included).
 * **Left behind** (the hook blocks recursive deletes): in the session scratchpad `...\scratchpad\qaev6\` my scripts, the native logs (`logs\`), the container logs (`container-logs\`) and these notes; 60 EMPTY run directories `%TEMP%\qaev6run-*` (each holds five empty sub-directories: the throw-away `TEMP`/`APPDATA`/... of the native runs; no file in them); in git: the worktree `.claude/worktrees/qaev6` and the branch `run8-fe-eview6-qa`.
 * **Rules.** No hook block was worked around: four Bash calls were refused by the CRR-3 hook (two heredocs whose bodies it read as command words, one `rm -rf` of a git directory inside a `bash -c` string, one `$VAR` as a command word inside a `bash -c` string) and one foreground `sleep` by the tool; each was redone with the file tool (`Write`) and a script that deletes nothing (new directory names instead of removing old ones, literal paths, background waits). No `sed -i` / `perl -pi`, no `git push`, no `docker rm -f`, no `pkill -f`. Two of my scripts restore a file after a plant with `cp` (`qaev6-w1.sh`: the restored `win_desktop.rs` was compared with `cmp` against the pristine tree; `qaev6-clippyguard.sh` works on a throw-away copy) and the plant runner restores from memory.
+
+## VEZHA-26 E-VIEW-7
+
+Micro slice after the E-VIEW-6 QA (verdict "approve with notes", comment `40263271-06e7-4c38-8844-e291a8abee56` on VEZHA-26): the thread guard goes to clippy, the uplink queue gets a count limit. Branch `run8-fe-eview7`, worktree `.claude/worktrees/eview7`, cut from `run8-fe-eview6-qa` (tip `7075da87` = local main `74610c2a` + the E-VIEW-6 dev commits and the QA's tests). Local main `refactor/backend-hexagonal` was still `74610c2a` (the merge base of the QA's branch; batch 13, `run8-be-int18`, was not merged yet) when this section was written, so the branch is a fast-forward over main and no merge of main was needed; the floors above are measured on this tree, not on a merge of batch 13. Local only: nothing pushed, no GitHub action, no history rewritten, commits by Pavlo Ratushnyi without attribution lines, staged by explicit path, `.claude/` not committed, `stack/` neither read nor listed. Production code changed: `agent/src/vnc/rdp.rs` (the uplink limit: two constants and one function), `agent/src/thread_heap.rs` (five `#[allow]` and the module doc), `agent/src/main.rs` (one inner attribute, test builds only); configuration: `agent/clippy.toml`, `agent/Cargo.toml` (`[lints.clippy]`); CI: `scripts/ci/check-agent-thread-lint.sh` (new), one step and `components: clippy` in the `Agent tests (Windows)` job of `ci.yml`, a paragraph of `ci/README.md`. Commits: `bc275fe9` (F1, F2: the clippy guard, the scanner), `4ad2c46a` (F4: the uplink limit), `3991d5c1` (floors, golden export list, scrub checklist), then this section.
+
+### Findings to fixes
+
+| # | Finding of the QA | Verdict and fix | Killing test or evidence |
+|---|---|---|---|
+| F1 | the guard test is a line-by-line substring scan: blind to `use std::thread as t`, `use std::thread::{spawn}`, renamed `Builder`s, rustfmt line breaks, code after `} // comment` of a test module | **fixed.** Primary guard: clippy `disallowed-methods` (8 paths, `deny` for the package, section 1). Backstop: the text scan rewritten (comments, strings and `#[cfg(test)]` items blanked at their matching brace; `use` statements read as a whole; a scope under any name; whitespace between tokens ignored; fails closed on a `cfg(test)` it cannot end). The QA's red repro is un-ignored and passes | `tests/clippy_disallowed_canary.rs` (8 canaries, 2 tests); `thread_heap::tests::qa::the_scanner_flags_every_way_to_start_a_thread`; plants 1 to 3 and mutants M1 to M14 below |
+| F2 | `ports/doubles.rs` is skipped by name but is "compiled into production" | **premise refuted, pins made honest.** `ports/mod.rs` has `#[cfg(test)]` on the line ABOVE `pub mod doubles;` (it has since VEZHA-208 S0, `git show 42cb4831:agent/src/ports/mod.rs`, and at `74610c2a`); the QA's pin matched the one line `pub mod doubles;` and never looked above it. Measured both ways in section 3: a raw `std::thread::spawn` planted in `doubles.rs` is not seen by the non-test clippy run (0 hits: the module is not in the binary), and with the `cfg` removed it is (1 hit). The exemption of `doubles.rs` in `every_skipped_file_is_test_code` is removed (it is checked like every other skipped file) and the pin that said "ships in production" is replaced by an exact one | `the_doubles_module_is_compiled_only_in_tests`, `every_skipped_file_is_test_code` (M5) |
+| F3 | `u32::MAX` / 1 MiB server packets cannot occur with the pinned `ironrdp-rdpeai 0.2` (it refuses `FramesPerPacket > 48 000` and packets over 192 000 bytes before the handler is called) | **documented only.** The 64 KiB cap, the 1 MiB deliverable maximum and the `u32::MAX` branch stay as defence in depth against another version of that crate. `the_real_client_never_opens_a_packet_over_192000_bytes` (12 Open PDUs through the real client) will fail on a bump that changes it, and says so | the QA's test, unchanged |
+| F4 | the uplink limit is 524 288 ITEMS for a 2-byte packet: about 167 MiB resident | **fixed**: at most 1 MiB of payload AND at most 4096 packets, named constants (section 4) | `vnc::rdp::eview7_tests` (9), M3, M4, M4b |
+| F5 | the current-thread runtime's hook on thread start survived every test | already fixed by the QA's two tests; still killed (`the_current_thread_hook_runs_when_the_thread_stops_not_when_it_starts` ran green in every run below) | none new |
+| F6 | `thread_heap` must stay a leaf | the QA's `thread_heap_stays_a_leaf_of_std_and_tokio` runs on the new scanner (it reads `production_lines`, now without comment text); the workspace-crate alternative of the QA's section 3 stays an option | unchanged, green |
+| F7 | one scoped-`tracing`-subscriber test per callsite | still true; the E-VIEW-7 tests install no subscriber (`a_drop_is_logged_with_its_reason_and_counts` is still the only one of `MicState::dropped`) | none |
+| F8 | `portable-pty`'s `WinChild` future starts an unhooked thread per poll | **documented only; cannot be guarded here.** It is dependency code: neither clippy's path list nor the text scan sees into a crate, and the agent never awaits the child (`terminal/pty_session.rs` calls `kill()` / `process_id()` only). A future `child.await` would leak one thread heap per poll on windows-gnu; whoever adds a `child.await` must avoid it or pin the dependency's behaviour | none |
+| F9 | the wiring of E6-2 (the uplink closure counts, the loop's `Cmd::Dvc` arm takes off) is proven by text pins only | **documented only.** `cmd_tx`/`cmd_rx` are made inside `run_session`; no behavioural test is possible without a seam. E-VIEW-7 adds no seam and no text pin (the closure and the arm are untouched; only the number `uplink_limit()` returns changed) | the QA's `the_uplink_counts_what_it_queues_and_the_loop_takes_it_off`, green |
+| F10 | MSVC, the hosted Windows job, a real RDP session and service mode are not verified | unchanged, see "Not verified" | the owner's runbook |
+
+### 1. The clippy guard
+
+`agent/clippy.toml` gains `disallowed-methods` (the existing `large-error-threshold = 177` line is untouched: `check-ci-guards.sh` reads it); `agent/Cargo.toml` gains `[lints.clippy] disallowed_methods = "deny"`:
+
+| path | what it starts |
+|---|---|
+| `std::thread::spawn` | a plain thread |
+| `std::thread::Builder::spawn`, `::spawn_scoped`, `::spawn_unchecked` | a named / scoped / unchecked thread (`spawn_unchecked` is stable in 1.100: checked with a one-line program; clippy refuses a path that does not exist, so a listed path is also a check on the toolchain) |
+| `std::thread::Scope::spawn` | a scoped thread, whatever the scope variable is called |
+| `tokio::runtime::Builder::new_current_thread`, `::new_multi_thread`, `tokio::runtime::Runtime::new` | a runtime and, with it, its blocking threads (and `#[tokio::main]`, which expands to one of these: flagged, plant `h`) |
+
+Not listed on purpose: `std::thread::scope` (it starts nothing: `Scope::spawn` does; listing it would put an allow in `probe.rs`, outside `thread_heap`), `Builder::new` (starts nothing), `tokio::runtime::Builder::build` (the builders the helpers return are built by the caller, hook registered; the five construction sites are the ones listed).
+
+**Where it is allowed**: `#[allow(clippy::disallowed_methods)]` on the five helpers of `thread_heap.rs` (`multi_thread_builder_with`, `current_thread_builder_with`, `spawn_guarded`, `spawn_named_guarded`, `spawn_scoped_guarded`), and nowhere else of the agent's sources but two documented test-only allowances: `#![cfg_attr(test, allow(clippy::disallowed_methods))]` in `main.rs` (the test harness of the binary starts raw threads of its own: 864 errors in `cargo clippy --all-targets` without it, M8) and `#![allow(clippy::disallowed_methods)]` in `tests/vezha61bq_run_refusal.rs` (the one integration test that reads a child's pipes on threads; one line, put on the former blank line so that no later line of the file moves). `the_thread_guard_is_allowed_only_in_thread_heap_and_for_test_code` pins the list (production text only, comments and strings blanked), `the_allows_of_thread_heap_sit_on_the_functions_that_start_threads` pins that the five sit on exactly those five functions.
+
+**Where it runs**:
+
+| run | covers | |
+|---|---|---|
+| `scripts/ci/clippy-gate.sh agent` (`--all-targets`, Linux; unchanged) | the Linux build; a hit is an `error` (the lint is `deny`), not a baseline entry | already in `lint-rust` |
+| `scripts/ci/check-agent-thread-lint.sh [args]` (new): `cargo clippy --locked --bins [args] -- -A clippy::all -D clippy::disallowed_methods`; refuses to run when `clippy.toml` has no `disallowed-methods` list or `Cargo.toml` no `deny` | the code that only exists on Windows (service, RDP bridge, wake lock): `--target x86_64-pc-windows-gnu` here, native in CI | new step of the `Agent tests (Windows)` job (with `components: clippy` for the toolchain); that job is skipped on pull requests (as before) |
+| the text scan (`no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`) | every `cfg`, so also macOS-only code, which no clippy run here compiles | `cargo test` |
+
+`check-ci-guards.sh` still OK (the threshold line and canary are untouched, the `ci.yml` edit is a step and a `with:` key). The new step is not pinned by that guard (no self-test case was added): deleting it is not noticed by CI; noted under leftovers.
+
+**The canary**: `agent/tests/clippy_disallowed_canary.rs` (a separate crate, so the `cfg_attr(test)` of the binary does not reach it) holds one `#[expect(clippy::disallowed_methods)]` function per path, same mechanism as `clippy_threshold_canary.rs`: a path deleted from the list, or a config that is no longer read, is an unfulfilled expectation, a new warning that the baseline gate rejects (M1: `+7 unfulfilled_lint_expectations`, M1b: `+1`). Two ordinary tests read the files: `the_config_lists_exactly_the_paths_of_the_canary` (every canary path is in `clippy.toml`, and no path is there without a canary) and `the_lint_is_denied_for_the_whole_package` (the `[lints.clippy]` line).
+
+**Clippy baseline, before and after** (same toolchain 1.100.0, `rust:1.100.0-bookworm`, crates `--locked`):
+
+| run | before (E-VIEW-6 QA tip) | after |
+|---|---|---|
+| `clippy-gate.sh agent`, Linux `--all-targets` | **22 in 16** (110 s), no slack | **22 in 16**, no slack |
+| the same lint set on `--target x86_64-pc-windows-gnu --all-targets` (not a gate; the baseline of that target was never kept: measured here) | **96 in 48** groups (dead_code, unused_imports, clashing_extern_declarations of the native test modules ...) | **96 in 48**, the 48 `(count, lint, file)` lines identical (`diff` empty) |
+| `check-agent-thread-lint.sh` | (did not exist) | Linux **OK**; `--target x86_64-pc-windows-gnu` **OK** |
+
+The config changes no count: the real tree has no disallowed call outside the five helpers (so the 22 sites of E-VIEW-6 all went through them, on Linux and on the Windows-only files).
+
+### 2. Plants for F1 (the four of the QA, and more)
+
+One build, twelve shapes appended to `src/wire.rs` of a copy (clippy: `-A clippy::all -D clippy::disallowed_methods`, the `HIT` lines are clippy's own; "scan" is `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` on the same tree):
+
+| plant | clippy | scan |
+|---|---|---|
+| a `use std::thread as t;` + `t::spawn` (the QA's Q1b) | HIT `std::thread::spawn` | flagged |
+| b `use std::thread::{Builder as TB};` + `TB::new().name(..).spawn(..)` (Q1c) | HIT `Builder::spawn` | flagged |
+| c `std::thread::Builder::new().name(..).spawn(..)` | HIT `Builder::spawn` | flagged |
+| d `std::thread::scope(\|sc\| { sc.spawn(..) })` (a scope not called `scope`) | HIT `Scope::spawn` | flagged |
+| e `std::thread::` newline `spawn(..)` (rustfmt) | HIT `std::thread::spawn` | flagged |
+| f `use tokio::runtime::{Builder as Rt};` + `Rt::new_current_thread()` | HIT `Builder::new_current_thread` | flagged |
+| g `tokio::runtime::Runtime::new()` | HIT `Runtime::new` | flagged |
+| h `#[tokio::main] async fn` | HIT `Builder::new_multi_thread` (the macro's expansion) | flagged |
+| i `use std::thread::{spawn};` + `spawn(..)` | HIT `std::thread::spawn` | flagged |
+| j `scope` newline `.spawn(..)` | HIT `Scope::spawn` | flagged |
+| k `tokio::runtime::Builder::new_multi_thread().build()` | HIT | flagged |
+| l production code AFTER `#[cfg(test)] mod x { } // end of tests` | HIT `std::thread::spawn` | flagged (E-VIEW-6: invisible) |
+
+12 of 12 flagged by each. The same twelve appended to `src/service/windows.rs` (compiled only on Windows): the Linux run (`cargo clippy --bins`): **0 hits, exit 0**; the `--target x86_64-pc-windows-gnu` run: **12 hits, exit 101**. That is why the Windows run exists. `spawn_unchecked` is not one of the twelve (it was added to the list after them): its flag is the canary `std_thread_builder_spawn_unchecked` (no unfulfilled expectation in the gate, and M1c below shows the expectation going unfulfilled when its path is deleted), and the scan flags it through a renamed import (`MISSED` row).
+
+### 3. F2: is `doubles.rs` in the binary?
+
+A raw `std::thread::spawn` appended to `ports/doubles.rs`: with `#[cfg(test)]` in `ports/mod.rs` as committed, the non-test clippy run reports **0** hits (the module is not compiled); with that attribute removed (mutant M5) it reports **1** (`src/ports/doubles.rs`). So the QA's reading of `pub mod doubles;` was wrong, and the scan's skip of `doubles.rs` by name is a skip of test code, as for every other kit.
+
+### 4. F4: the uplink queue
+
+`MIC_UPLINK_MAX_BYTES = MIC_BACKLOG_MAX` (1 MiB) and `MIC_UPLINK_MAX_ITEMS = 4096`; `uplink_limit()` = `(1 MiB / packet size).max(1).min(4096)`. Every packet handed to the uplink is exactly the server's packet size (`push` drains `pending` in whole packets), so the byte bound on the PAYLOAD is the count `1 MiB / size`, and the count bound is the second `min`; a counter of bytes beside `queued` would be redundant (and would have to measure the encoded messages the loop takes, which it cannot know). The two bounds meet at 256-byte packets (1 MiB / 4096). Drops are counted in `MicDrops` and logged on the 1st, 2nd, 4th ... drop (unchanged; reason `uplink`): the flood test (20 000 two-byte packets, 4096 queued, 15 904 dropped and counted) checks the line count stays under 14.
+
+| packet size | limit before | limit after | payload held |
+|---|---|---|---|
+| 2 bytes (smallest reachable) | 524 288 | **4096** | 8 KiB |
+| 96 | 10 922 | **4096** | 384 KiB |
+| 256 | 4096 | 4096 | 1 MiB |
+| 3840 (20 ms of 48 kHz stereo) | 273 | 273 | 1 MiB |
+| 192 000 (largest reachable) | 5 | 5 | 960 000 bytes |
+
+**Memory** (the QA's `measure_the_memory_of_a_full_uplink_queue_for_tiny_packets`, Linux RSS of the test process, debug build, glibc, `--test-threads=1`, 600 000 two-byte messages pushed against a loop that takes none; the real `RdpeaiClient` sink and a real unbounded channel as in `connect`):
+
+| | queued packets | payload | resident growth | per packet |
+|---|---|---|---|---|
+| before (QA, tip `7075da87`) | 524 288 | 1 024 KiB | 170 820 KiB | 333 bytes |
+| before (this slice, same tree, one run) | 524 288 | 1 024 KiB | 170 696 KiB | 333 bytes |
+| **after** (this slice, four runs: 3 348, 3 292, 3 392, 3 392 KiB) | 4096 | 8 KiB | **3 292 to 3 392 KiB** (about 3.3 MiB) | 823 to 848 bytes (a fixed cost of the first allocations and of the channel's blocks is spread over only 4096 packets) |
+
+Resident growth: 170 820 KiB (QA) / 170 696 KiB before, 3 348 KiB after: **about 50 times less**, and no longer a function of the viewer's speed or the number of messages (600 000 pushed in both runs).
+
+The measurement stays `#[ignore]`d: it reads the RSS of a process that runs other tests in parallel, so it is not deterministic (it now asserts `held == 4096` and a 16 MiB ceiling, which is 100 times the measured cost, and says to run it alone). What is deterministic is the count: `the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet`, `a_flood_of_two_byte_packets_queues_4096_and_drops_the_rest_counted`; the memory is that count times the measured 333 bytes (1.3 MiB, against 167 MiB).
+
+**The burst**: a 3 s burst (576 000 bytes) with a loop that takes nothing is still never dropped for every packet size from 141 bytes up (4096 packets hold it), in particular for the 3840-byte packet a Remote Desktop service asks for (150 packets) and for every size of the QA's table but 2, 4 and 96. Those three (a packet of under 0.8 ms of audio, which no real service asks for) now lose the rest of a burst to the item limit; that is the trade the finding asked for ("at most 4096 items"), asserted as such (`a_three_second_burst_is_never_dropped_for_a_reachable_packet_size`: for the three, 4096 queued, the rest dropped and counted, the books balance; `a_three_second_burst_is_not_dropped_whenever_it_fits_the_item_limit`, new, pins the boundary at 141/140 bytes). The E-VIEW-6 QA test stays, with that one branch.
+
+### 5. Planted mutations (701.1), each with the test that kills it
+
+Each on a fresh copy of the tree (`eview7-mutate.py`, a text replace that must match exactly once; `eview7-mutants.sh` runs them one build at a time). M1 to M14 ran on the tree with seven paths in the list, before `Builder::spawn_unchecked` was added; M1, M1b and M1c were repeated on the final tree (eight paths), M13 after its test was strengthened (below):
+
+| mutant | verdict | killed by |
+|---|---|---|
+| M1 the whole `disallowed-methods` array removed from `clippy.toml` | KILLED (test and gate) | `the_config_lists_exactly_the_paths_of_the_canary` ("does not disallow std::thread::spawn"); `clippy-gate.sh agent`: `30 in 17`, `+8 unfulfilled_lint_expectations tests/clippy_disallowed_canary.rs (0 -> 8)` (final tree; `29 in 17`, `+7` on the first tree of seven paths) |
+| M1b one path (`Scope::spawn`) removed | KILLED (test and gate) | the same test ("does not disallow std::thread::Scope::spawn"); gate `23 in 17`, `+1 unfulfilled_lint_expectations` (final tree and first tree alike) |
+| M1c one path (`Builder::spawn_unchecked`, the one that was not in the QA's prototype) removed | KILLED (test and gate) | the same test ("does not disallow std::thread::Builder::spawn_unchecked"); gate `23 in 17`, `+1 unfulfilled_lint_expectations` |
+| M2 `[lints.clippy]` removed from `Cargo.toml` | KILLED | `the_lint_is_denied_for_the_whole_package` |
+| M3 byte bound removed (`uplink_limit() = 4096`) | KILLED (9) | `eview7_tests::the_byte_limit_is_exact`, `::the_two_limits_meet_at_256_bytes`, `::the_uplink_holds_at_most_4096_packets_and_1_mib_for_every_packet_size`, `::the_uplink_limit_is_the_smaller_of_the_two`, `eview6_qa_tests::the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet`, `::a_stalled_loop_holds_the_limit_and_not_less`, `eview6_tests::a_drop_is_logged_with_its_reason_and_counts`, `::a_viewer_faster_than_the_bridge_loop_is_bounded_and_counted`, `::the_total_held_is_bounded_for_every_packet_size` |
+| M4 item bound removed (back to `1 MiB / size`) | KILLED (10) | `eview7_tests::a_flood_of_two_byte_packets_queues_4096_and_drops_the_rest_counted`, `::the_item_limit_is_exact`, `::the_two_limits_meet_at_256_bytes`, `::the_uplink_holds_at_most_4096_packets_and_1_mib_for_every_packet_size`, `::the_uplink_item_count_is_bounded_for_the_smallest_packet`, `::the_uplink_limit_is_the_smaller_of_the_two`, `::a_three_second_burst_is_not_dropped_whenever_it_fits_the_item_limit`, and three of the QA's |
+| M4b item bound 4097 | KILLED (3) | `eview7_tests::the_uplink_limits_are_one_mib_and_4096_items`, `::the_item_limit_is_exact`, `eview6_qa_tests::the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet` |
+| M5 `#[cfg(test)]` removed from `pub mod doubles;` | KILLED (2, and clippy: section 3) | `qa::the_doubles_module_is_compiled_only_in_tests`, `qa::every_skipped_file_is_test_code` |
+| M6 an `#[allow(clippy::disallowed_methods)]` outside `thread_heap.rs` | KILLED | `eview7::the_thread_guard_is_allowed_only_in_thread_heap_and_for_test_code` |
+| M7 `spawn_guarded` loses its allow | KILLED (clippy and 2 tests) | `check-agent-thread-lint.sh`: `error: use of a disallowed method std::thread::spawn`, exit 1; `eview7::the_allows_of_thread_heap_sit_on_the_functions_that_start_threads`, `::the_thread_guard_is_allowed_only_in_thread_heap_and_for_test_code` |
+| M8 the `cfg_attr(test, allow(..))` of `main.rs` removed | KILLED | `cargo clippy --all-targets`: `could not compile vezha-agent (bin "vezha-agent" test) due to 864 previous errors` (the test build starts raw threads of its own: `std::thread::spawn`, `Builder::spawn`, `Scope::spawn` ...); `eview7::the_thread_guard_is_allowed_only_in_thread_heap_and_for_test_code` |
+| M9 scanner: `use` statements not read | KILLED (2) | `qa::the_scanner_flags_every_way_to_start_a_thread`, `eview7::the_scanner_sees_the_spawners_of_thread_heap_itself` |
+| M10 scanner: `#[cfg(test)]` items not cut out | KILLED (8) | `eview7::a_test_module_ends_at_its_matching_brace_not_at_a_bare_line`, `::a_cfg_test_field_variant_or_arm_ends_at_its_comma_or_its_block`, `::a_cfg_test_on_an_unknown_target_stops_the_scan`, `::the_scanner_understands_every_file_of_the_agent`, `qa::the_scanner_does_not_cry_wolf_at_test_only_shapes_or_text`, `qa::the_scanner_still_does_what_the_dev_pinned`, `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones`, `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` |
+| M11 scanner: a scope variable under another name not followed | KILLED | `qa::the_scanner_flags_every_way_to_start_a_thread` |
+| M12 scanner: comments not blanked | KILLED (6) | `eview7::mask_blanks_comments_and_literals_and_keeps_the_lines`, `qa::the_scanner_does_not_cry_wolf_at_test_only_shapes_or_text`, the dev's `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones`, the guard on the real tree and two pins |
+| M13 scanner: a `cfg(test)` block ends at the FIRST `}` (the QA's F1 class: where a test module ends) | KILLED (2) after the first test of it was strengthened | `eview7::a_test_module_ends_at_its_matching_brace_not_at_a_bare_line`, the guard on the real tree. **The first version of that test survived M13** (its nested block sat after the spawn); a `if true { }` before the spawn makes it fail, shown by the rerun |
+| M14 `use std::thread as t; t::spawn(..)` in production code (`wake_lock.rs`) | KILLED (clippy and scan) | `check-agent-thread-lint.sh` exit 1; `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` |
+
+No mutant survived. No mutant was a compile error.
+
+### 6. The 701.1 changes, each against the fix it follows from
+
+* **`characterise_the_shapes_the_scanner_does_not_see` deleted**: it says of itself "when the scanner is fixed this test fails and is deleted together with the `#[ignore]` below". F1 is that fix; its content (the table `MISSED`) is now the table of the un-ignored repro.
+* **`the_scanner_flags_every_way_to_start_a_thread` un-ignored**, body unchanged (it is the QA's acceptance test of F1); the `MISSED` table gained one row (`spawn_unchecked` through a use list).
+* **`characterise_the_shapes_the_scanner_flags_without_a_thread` replaced** by `the_scanner_does_not_cry_wolf_at_test_only_shapes_or_text` over the same `CRIED` table, inverted (it said "update me when the scanner improves").
+* **`every_skipped_file_is_test_code`**: the exemption of `ports/doubles.rs` removed (F2: it is test code, and is checked as such, M5 shows it).
+* **`the_doubles_module_that_ships_in_production_holds_no_unhooked_thread` replaced** by `the_doubles_module_is_compiled_only_in_tests` (F2: its premise was false).
+* **The scanner** (`UNHOOKED`, `production_lines`, `unhooked_sites` of `thread_heap_tests.rs`) moved to `thread_heap_scan_tests.rs` and rewritten; the dev's `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones` and `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` are unchanged and green; the QA's `thread_heap_stays_a_leaf_of_std_and_tokio` is unchanged (it now reads comment-free text, which only removes its `///` exemption from play).
+* **`characterise_the_uplink_item_count_for_the_smallest_reachable_packet`** (524 288) became `the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet` (4096 and `limit * packet <= 1 MiB`, `limit <= 4096` for every reachable size): F4 is the fix it pinned the absence of.
+* **`a_three_second_burst_is_never_dropped_for_a_reachable_packet_size`**: one branch for the three sizes under 141 bytes (section 4); **`a_stalled_loop_holds_the_limit_and_not_less`**: "within one packet of 1 MiB" holds where the byte limit binds, and the held bytes are exactly `4096 * packet` where the item limit does; **`measure_the_memory_..._tiny_packets`** asserts 4096 (was 524 288), still `#[ignore]`d (section 4).
+* Nothing else of the E-VIEW-3/4/5/6 or E-STALL/E-STALL-2 tests is edited (`git diff 7075da87 -- agent/src/vnc` lists `rdp.rs`, `rdp_eview6_qa_tests.rs` and the new `rdp_eview7_tests.rs` only).
+
+### 7. Gates (measured, never summed; Linux in `eview7-w` = `rust:1.100.0-bookworm` + clippy, rustfmt, the `x86_64-pc-windows-gnu` target, `gcc-mingw-w64-x86-64-posix`, GNU awk 5.2, jq, python3, protoc; crates `--locked`; `--memory 12g`; one heavy container)
+
+| Gate | Result |
+|---|---|
+| agent, Linux, `scripts/ci/agent-tests.sh` (9 binaries: the 8 of E-VIEW-6 and `clippy_disallowed_canary`) | **2896 passed / 0 failed / 102 ignored** (490 s under a host load of 40); floor **2876 -> 2896** (both copies of `test-floor.txt`). The E-VIEW-6 QA tip had 2876 / 103 ignored: +9 `vnc::rdp::eview7_tests`, +9 `thread_heap::tests::eview7`, +2 canary tests; the two deleted characterisation tests and the two added (the un-ignored repro, the inverted `cry_wolf` test) net 0; ignored 103 -> 102 (the repro) |
+| native `agent-windows-rdp` | `vnc::rdp::` **214** + `vnc::rdp_host::` **166** = **380**; floor **371 -> 380** (both copies) |
+| clippy agent (`clippy-gate.sh agent`, `--all-targets`, Linux) | **22 in 16**, no slack (before and after) |
+| clippy, windows-gnu, `--all-targets` (not a gate) | **96 in 48**, identical before and after |
+| `check-agent-thread-lint.sh` | Linux OK, `--target x86_64-pc-windows-gnu` OK |
+| fmt agent (`fmt-gate.sh agent`) | **1029 in 22**, no slack (my new and changed files are rustfmt-clean; `main.rs` is in the baseline and its count did not move) |
+| arch gate (`arch-gate.sh`, ratchet) | **1023 in 186**, no slack |
+| `check-agent-ports.sh` | OK (13 port files, 151 adapter files), also on the final tree |
+| `test-agent-ports.sh` | **475 cases OK** (44 min 58 s under load, six groups: `rules_1_2 rules_3_4 rules_3b_3e rules_4_6 rules_3f_3g rules_3i`), run on the tree before the last two edits (the `spawn_unchecked` path and regex); those touch test files and `clippy.toml` only, and `check-agent-ports.sh` was rerun on the final tree |
+| `check-ci-guards.sh` | OK (its conformance sub-check is skipped in a throw-away repository without a base: nothing of `proto/` changed); `test-agent-tests.sh` (the floor gates' self-test): all cases behave as expected |
+| `export-standalone.sh --check-only` / `--update-manifest` | OK; **625 files** (+4: `thread_heap_eview7_tests.rs`, `thread_heap_scan_tests.rs`, `vnc/rdp_eview7_tests.rs`, `tests/clippy_disallowed_canary.rs`; `check-agent-thread-lint.sh` is not exported); the golden list regenerated by the script |
+| `gen-scrub-checklist.sh --check` | OK, **1199** entry lines (the 1187 of the E-VIEW-6 QA tip, net +12 `T01` entries: the tracker tags of the comments of the new and changed files, 44 added and 32 removed because many only moved; the 4 `H01` and 4 `I02` entries of `main.rs` moved by its six new lines); regenerated by the script, `--check` reproduces it |
+| Windows `cargo test --no-run --target x86_64-pc-windows-gnu` (debug, final tree) | OK |
+| `cargo test -p mock-agent` | not rerun (nothing it depends on changed) |
+
+### 8. Native Windows (this host, not elevated; debug windows-gnu `+crt-static` executable cross-built in `eview7-w` from the final tree and deleted by name; throw-away `TEMP`/`APPDATA`/`LOCALAPPDATA`/`ProgramData`/`ProgramFiles` and working directory per run, `VEZHA_AGENT_SRC` set, `--test-threads=1`, a 1500 s bound with `taskkill /T`)
+
+Two builds: the first before the last edits (`clippy.toml` gained `spawn_unchecked`, the scanner's regex and one table row), all seven filters; the second from the final tree, the four that matter to the floors:
+
+| filter | first build | final build |
+|---|---|---|
+| `vnc::rdp::` | **214** passed, 7 ignored (371 - 166 = 205 at the QA tip: +9 `eview7_tests`) | **214**, 7 ignored |
+| `vnc::rdp_host::` | **166** | **166** |
+| `vnc::input_queue::` | 40 passed, 2 ignored | 40, 2 ignored |
+| `thread_heap::` | **36** passed, 15 ignored (27 + 16 ignored at the QA tip: +9 `eview7`; the repro un-ignored) | **36**, 15 ignored (this includes the guard test over the real source and the clippy-config pins, which read `VEZHA_AGENT_SRC`) |
+| `vnc::bridge_guard_win_qa_tests::` / `vnc::eview5_qa_win_tests::` / `vnc::heap_hook_win_qa_tests::` | 11 (13 ignored) / 4 (8 ignored) / 0 (11 ignored) | not rerun (no file of them changed) |
+
+0 failed in every run. The native count of the floor, `vnc::rdp::` + `vnc::rdp_host::`, is **380**.
+
+Controls, before and after: not elevated; `VezhaAgent` service pid 5312, running, exe SHA-256 `E4F307A9A50E`; the six files of `%APPDATA%\Vezha` `agent.toml 75BDEDC608BA`, `ca.crt F01FEE41A474`, `cert_meta.json 687D659B3954`, `client.crt 22D821B6B340`, `client.key 1CB3893129B3`, `identity.secret 110D3761E05D`: identical; `fDenyTSConnections` 0; `TermService` Running; 707 firewall rules; **no RDP login of any kind, port 3389 never dialled, `vezha-agent install` never run**, no setting of the host changed.
+
+### 9. Not verified
+
+* **MSVC, the hosted `Agent tests (Windows)` job, macOS.** The new step of that job (`check-agent-thread-lint.sh` natively with the MSVC toolchain, `components: clippy`) was run here only as windows-gnu from Linux; the job is not run on pull requests and could not be run here (CI is not triggered). The macOS-only code is covered by the text scan only (no clippy run of it exists).
+* **Native floor on the hosted job.** `agent-windows-rdp 380` is counted on this host's debug gnu executable (214 + 166), as 362 and 371 were; not seen on MSVC.
+* **A real RDP session, service mode** (rules forbid them): unchanged since E-VIEW-6.
+* **The resident figure of the uplink queue after the fix** is Linux debug glibc RSS of a shared process; nothing was measured on Windows (the queue is the same Rust type; the count is what changed).
+* **Third-party threads** (F8) are outside both guards.
+* **`check-agent-thread-lint.sh` has no self-test** against a fake `cargo` (the plants above are real clippy runs on throw-away trees, not a CI case), and `check-ci-guards.sh` does not pin its step in `ci.yml`.
+
+### 10. Cleanup and leftovers
+
+* **Docker.** One container of mine, `eview7-w` (`rust:1.100.0-bookworm`, `--memory 12g`, `--cpus 8`), no volume (`docker inspect` shows no mount), no network, no image built; everything inside it (the throw-away trees `/src`, `/w3` to `/w5`, `/m`, `/m2`, `/m3-M13`, `/m4-*`, `/plant-*`, `/pd-*` and the target directories `/t/lin`, `/t/winc`, `/t/winD`, 11 GB) went with it: stopped (`docker stop eview7-w`) and removed (`docker rm eview7-w`) by name, one call each, no `-f`. No other container, image, volume or network was touched (the other agents' containers ran the whole time; host load 20 to 50). Docker `system df` after: images 9.96 GB (none mine), 14 volumes (none mine). Host `C:` free **272 GB** (273 GB at the start).
+* **Host.** Two native test executables (`eview7-dev-debug.exe`, `eview7-final-debug.exe`, 705 MB each) deleted by explicit name; not elevated; nothing installed; no service, registry or firewall change by me; `vezha-agent install` never run; **no RDP login of any kind, port 3389 never dialled**; the service, the six `%APPDATA%\Vezha` file hashes, `fDenyTSConnections`, `TermService` and the 707 firewall rules are as before (section 8).
+* **Left behind** (the hook blocks recursive deletes, and a loop of `Remove-Item` over the run directories was refused as such): 11 EMPTY directories `%TEMP%\eview7run-*` (each with six empty sub-directories: the throw-away `TEMP`/`APPDATA`/... of the native runs; checked: 0 entries inside them); in the session scratchpad `...\scratchpad\eview7\` my scripts (`eview7-plant-clippy.sh`, `eview7-mutate.py`, `eview7-mutants.sh`, `eview7-final.sh`, `eview7-native*.ps1`, `plants-linux.rs`, `testing-eview7.md`), `native\logs\`, `container-logs\` (the logs quoted above); in git: the worktree `.claude/worktrees/eview7` and the branch `run8-fe-eview7`. Not done: a self-test of `check-agent-thread-lint.sh` and a pin of its step in `check-ci-guards.sh`; the full cold `export-standalone.sh` run (cargo build and tests of the exported tree: the structural run `--check-only` passes and the same agent tree passed the Linux gates above).
+* **Rules.** No hook block was worked around: eight calls were refused by the CRR-3 hook (a `rm -rf` of a directory inside a `docker exec` string; three whose heredoc, `$t` loop variable or awk `$0` it read as command words; a `git checkout --` of one file; an `rm` of two files named together; two PowerShell calls, one with `Remove-Item` beside a `-Recurse` listing and the loop above); each was redone with the edit tool, a script file written with the file tool, or one command per call, or left as a leftover (the run directories); the `git checkout --` was never retried (the file was edited by hand). No `sed -i` / `perl -pi`, no `git push`, no `docker rm -f`, no `pkill -f`.
