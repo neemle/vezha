@@ -128,6 +128,8 @@ struct Engine {
     /// what its `Date` header says about it.
     skew_secs: i64,
     date: DateMode,
+    /// The engine reads `since` as whole seconds (its fraction is dropped); QA of E-CONT-7.
+    since_whole: bool,
 }
 
 /// The query of a request path as pairs.
@@ -172,7 +174,7 @@ fn parse_since(text: &str) -> (i64, u32) {
 /// the QA of E-CONT-4): `stdout` and `stderr` are false unless asked and at least one must be true; `tail=0` is NO lines
 /// at all (not "no limit"), `tail=N` the last N lines, no `tail` all of them; `since` keeps the lines from that second
 /// on; `timestamps=true` puts a time in front of each line.
-fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
+fn log_answer(c: &Cont, path: &str, since_whole: bool) -> (u16, Vec<u8>) {
     let q = query_of(path);
     let on = |key: &str| q.get(key).is_some_and(|v| v == "true");
     let (stdout, stderr, timestamps) = (on("stdout"), on("stderr"), on("timestamps"));
@@ -186,7 +188,12 @@ fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
             Err(_) => return message(400, "invalid tail"),
         },
     };
-    let since = q.get("since").map_or((0, 0), |s| parse_since(s));
+    let mut since = q.get("since").map_or((0, 0), |s| parse_since(s));
+    if since_whole {
+        // an engine that ignores the fraction of `since` (QA of E-CONT-7: the failure mode of E-CONT-6 and of any engine
+        // that reads whole seconds)
+        since.1 = 0;
+    }
     match &c.content {
         // a raw log has no times to put in front of its lines: with `timestamps=true` it is served as it is, i.e. WITHOUT
         // the stamps (the engine quirk the poll's fallback is for, VEZHA-208 E-CONT-6)
@@ -279,6 +286,11 @@ impl Fake {
     /// The engine's clock runs `secs` ahead of the real time (negative: behind), from now on.
     fn set_clock_skew(&self, secs: i64) {
         self.engine.lock().unwrap().skew_secs = secs;
+    }
+
+    /// From now on the engine ignores the fraction of `since` (QA of E-CONT-7).
+    fn set_since_whole(&self, whole: bool) {
+        self.engine.lock().unwrap().since_whole = whole;
     }
 
     /// What the `Date` header of the answers says from now on.
@@ -379,7 +391,7 @@ async fn serve(mut stream: UnixStream, engine: Arc<Mutex<Engine>>) {
                     engine.logs.push(id.to_string());
                     engine.log_requests.push(path.clone());
                     hang = matches!(c.content, Content::Hang);
-                    Some(log_answer(&c, &path))
+                    Some(log_answer(&c, &path, engine.since_whole))
                 }
                 _ => Some((404, br#"{"message":"no such container"}"#.to_vec())),
             }
@@ -1302,3 +1314,7 @@ mod econt6_qa;
 /// E-CONT-7), against the same fake engine.
 #[path = "streamweb_econt7_socket_tests.rs"]
 mod econt7;
+
+/// QA of E-CONT-7 (run8-agent-econt7-qa): repros, pins and the probes of the real engine.
+#[path = "streamweb_econt7_qa_socket_tests.rs"]
+mod econt7_qa;
