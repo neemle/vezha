@@ -28,6 +28,7 @@ fn entry_of(id: &str, name: &str) -> ContainerEntry {
         tty: Some(false),
         lag_warned: None,
         cap_warned: None,
+        oversize_warned: false,
     }
 }
 
@@ -46,9 +47,10 @@ fn timed(first: i64, count: usize, per_sec: usize) -> Vec<LogLine> {
 
 // ---- the `Date` header: every form a proxy or an engine may send --------------------------------------------------------------
 
-/// What `parse_http_date` reads and what it does not. Only the IMF-fixdate form (`Sat, 12 Dec 2026 03:05:43 GMT`, the
-/// one HTTP/1.1 requires and Go writes) is read; every other form is "no clock" and the agent's clock stands in
-/// (a fallback with the old price). The test pins both halves so that a change of the reader is a decision.
+/// What `parse_http_date` reads and what it does not. Since E-CONT-8 the three forms HTTP names are read (the IMF-fixdate,
+/// `Sat, 12 Dec 2026 03:05:43 GMT`, the one HTTP/1.1 requires and Go writes; RFC 850; asctime); every other form is
+/// "no clock" and the agent's clock stands in (a fallback with the old price). The test pins both halves so that a change
+/// of the reader is a decision (E-CONT-7 read the IMF-fixdate only: the other two were in the "not read" half).
 #[test]
 fn qaec7_the_date_header_forms_that_are_read_and_the_ones_that_are_not() {
     let t = 1_797_044_743_i64; // Sat, 12 Dec 2026 03:05:43 GMT
@@ -60,6 +62,9 @@ fn qaec7_the_date_header_forms_that_are_read_and_the_ones_that_are_not() {
         ("Mon, 12 Dec 2026 03:05:43 GMT", Some(t)),     // the weekday is not checked
         ("Sat, 12 Dec 2026 03:05:60 GMT", Some(t + 17)), // a leap second is read as the next minute
         ("Sat, 2 Dec 2026 03:05:43 GMT", Some(t - 10 * 86_400)), // a day without its zero
+        // E-CONT-8 (F-QA7-5): the other two forms HTTP names are read too (the decision this test was pinned for)
+        ("Saturday, 12-Dec-26 03:05:43 GMT", Some(t)), // RFC 850
+        ("Sat Dec 12 03:05:43 2026", Some(t)),        // asctime
     ] {
         assert_eq!(parse_http_date(text), want, "{text:?}");
     }
@@ -70,8 +75,6 @@ fn qaec7_the_date_header_forms_that_are_read_and_the_ones_that_are_not() {
         "Sat, 12 Dec 2026 03:05:43 UTC", // a zone name other than GMT
         "Sat, 12 Dec 2026 03:05:43 +0000", // RFC 1123 with a numeric zone (RFC 5322 style)
         "Sat, 12 Dec 2026 03:05:43.250 GMT", // fractional seconds
-        "Saturday, 12-Dec-26 03:05:43 GMT", // RFC 850
-        "Sat Dec 12 03:05:43 2026",      // asctime
         "sat, 12 dec 2026 03:05:43 gmt", // lower case
         "Sat,12 Dec 2026 03:05:43 GMT",  // no space after the comma
         "Sat, 12 Dec 2026  03:05:43 GMT", // two spaces
@@ -189,7 +192,6 @@ fn giant_line_log(secs: i64, pieces: usize, piece_bytes: usize, after: usize) ->
 /// in 27 polls. The suggested fix (step over the cursor's stamp by one nanosecond when a cut answer moved nothing) passes
 /// this test on the copy of the QA.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "repro of F-QA7-1 (QA of E-CONT-7): a line over the read cap stalls the poll of the container for good"]
 async fn qaec7_repro_a_line_over_the_read_cap_stalls_the_poll_for_good() {
     for tty in [false, true] {
         let secs = now_unix_seconds() - 30;
@@ -301,7 +303,6 @@ fn hung_engine() -> (tempfile::TempDir, String) {
 /// were current. The brief of the slice says "a hung log read of one container costs the cycle one timeout": true for one.
 /// Virtual time (a paused clock).
 #[tokio::test(start_paused = true)]
-#[ignore = "repro of F-QA7-3 (QA of E-CONT-7): the timeouts of a cycle add up per container"]
 async fn qaec7_repro_the_timeouts_of_a_cycle_add_up_per_container() {
     let (_dir, socket) = hung_engine();
     let snapshots: SnapshotCache = Arc::new(Mutex::new(Vec::new()));
@@ -328,10 +329,12 @@ async fn qaec7_repro_the_timeouts_of_a_cycle_add_up_per_container() {
     );
 }
 
-/// What a cycle costs when every container's read hangs, as measured (the number the repro above is about): ten
-/// containers, ten timeouts of 30 s, one after the other.
+/// What a cycle costs when every container's read hangs. E-CONT-7 pinned ten timeouts of 30 s one after the other (300
+/// virtual seconds); since E-CONT-8 (F-QA7-3) the reads of the poll share `POLL_DEADLINE`: the first read ends at its own
+/// timeout (30 s, counted as an engine timeout), the second is cut at the deadline (15 s later), the other eight are never
+/// started, and nothing is published.
 #[tokio::test(start_paused = true)]
-async fn qaec7_ten_hung_reads_cost_ten_timeouts_in_one_cycle() {
+async fn qaec7_ten_hung_reads_are_cut_by_the_deadline_of_the_poll() {
     let (_dir, socket) = hung_engine();
     let snapshots: SnapshotCache = Arc::new(Mutex::new(Vec::new()));
     let mut state = StreamWebState::on_socket(snapshots.clone(), &socket);
@@ -341,15 +344,15 @@ async fn qaec7_ten_hung_reads_cost_ten_timeouts_in_one_cycle() {
             entry_of(&format!("hung{n:08}"), &format!("hung{n}")),
         );
     }
-    let before = engine_call_timeouts();
+    let cuts = log_cycles_cut();
     let began = tokio::time::Instant::now();
     state.poll_and_snapshot().await;
-    assert_eq!(engine_call_timeouts() - before, 10);
     assert_eq!(
-        began.elapsed().as_secs(),
-        300,
-        "ten timeouts one after the other"
+        began.elapsed(),
+        POLL_DEADLINE,
+        "the poll ends at its deadline"
     );
+    assert!(log_cycles_cut() > cuts, "the cut is counted");
     assert!(snapshots.lock().unwrap().is_empty());
 }
 
@@ -429,7 +432,6 @@ async fn qaec7_a_failing_list_keeps_a_bounded_set_and_the_first_good_list_cleans
 /// opposite of what the E-CONT-7 fix of a failed list is for. Each container then starts again one window behind at its next
 /// listing, and the window it replays is counted twice. The fix: a missing socket is a failed list when the state is not empty.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "repro of F-QA7-4 (QA of E-CONT-7): a missing socket file reads as an empty list and drops every entry"]
 async fn qaec7_repro_a_missing_socket_file_does_not_drop_the_entries() {
     let mut c1 = cont_lines(
         "stale0000011",

@@ -81,6 +81,50 @@ enum DateMode {
     Absent,
     /// A `Date` header that is not an HTTP date.
     Garbage,
+    /// The engine's clock in the RFC 850 form (`Saturday, 12-Dec-26 03:05:43 GMT`; E-CONT-8).
+    Rfc850,
+    /// The engine's clock in the asctime form (`Sat Dec 12 03:05:43 2026`; E-CONT-8).
+    Asctime,
+    /// The header on the answer of the LIST only (a proxy that adds it to some answers; E-CONT-8).
+    ListOnly,
+    /// The header on the answers of the log reads only (E-CONT-8).
+    LogsOnly,
+    /// The header on every second answer of any kind, the first one (the list) included (E-CONT-8).
+    EveryOther,
+    /// The engine's clock on the answer of the LIST and a header that is not a date on the log reads (E-CONT-8).
+    ListThenGarbage,
+}
+
+/// `http_date(secs)` in the RFC 850 form, `Sunday, 06-Nov-94 08:49:37 GMT`.
+fn rfc850_date(secs: i64) -> String {
+    let imf = http_date(secs);
+    let (weekday, rest) = imf.split_once(", ").expect("an IMF date");
+    let weekday = match weekday {
+        "Mon" => "Monday",
+        "Tue" => "Tuesday",
+        "Wed" => "Wednesday",
+        "Thu" => "Thursday",
+        "Fri" => "Friday",
+        "Sat" => "Saturday",
+        _ => "Sunday",
+    };
+    let parts: Vec<&str> = rest.split(' ').collect();
+    format!(
+        "{weekday}, {}-{}-{} {} GMT",
+        parts[0],
+        parts[1],
+        &parts[2][2..],
+        parts[3]
+    )
+}
+
+/// `http_date(secs)` in the asctime form, `Sun Nov  6 08:49:37 1994` (the day padded with a space).
+fn asctime_date(secs: i64) -> String {
+    let imf = http_date(secs);
+    let (weekday, rest) = imf.split_once(", ").expect("an IMF date");
+    let parts: Vec<&str> = rest.split(' ').collect();
+    let day: u32 = parts[0].parse().expect("a day");
+    format!("{weekday} {} {day:2} {} {}", parts[1], parts[3], parts[2])
 }
 
 /// An HTTP date (IMF-fixdate, `Sun, 06 Nov 1994 08:49:37 GMT`) of `secs` since the epoch, as Go writes it.
@@ -130,6 +174,12 @@ struct Engine {
     date: DateMode,
     /// The engine reads `since` as whole seconds (its fraction is dropped); QA of E-CONT-7.
     since_whole: bool,
+    /// A line over 16 KiB is laid out the way the real engine does it (measured on Docker 29.10.1): in pieces of 16 384
+    /// bytes, EVERY piece with the stamp of the line in front of it (a frame each when framed), the line break after the
+    /// last piece only (E-CONT-8).
+    piece_long_lines: bool,
+    /// The answers given so far (for `DateMode::EveryOther`).
+    answers: u64,
 }
 
 /// The query of a request path as pairs.
@@ -174,7 +224,7 @@ fn parse_since(text: &str) -> (i64, u32) {
 /// the QA of E-CONT-4): `stdout` and `stderr` are false unless asked and at least one must be true; `tail=0` is NO lines
 /// at all (not "no limit"), `tail=N` the last N lines, no `tail` all of them; `since` keeps the lines from that second
 /// on; `timestamps=true` puts a time in front of each line.
-fn log_answer(c: &Cont, path: &str, since_whole: bool) -> (u16, Vec<u8>) {
+fn log_answer(c: &Cont, path: &str, since_whole: bool, piece_long: bool) -> (u16, Vec<u8>) {
     let q = query_of(path);
     let on = |key: &str| q.get(key).is_some_and(|v| v == "true");
     let (stdout, stderr, timestamps) = (on("stdout"), on("stderr"), on("timestamps"));
@@ -225,6 +275,24 @@ fn log_answer(c: &Cont, path: &str, since_whole: bool) -> (u16, Vec<u8>) {
             }
             let mut out = Vec::new();
             for l in keep {
+                if piece_long && timestamps && l.text.len() > 16 * 1024 {
+                    // the layout of the real engine for a line over its 16 KiB buffer: every piece carries the stamp
+                    let stamp = engine_stamp(l.ts, l.ns);
+                    let pieces: Vec<&[u8]> = l.text.as_bytes().chunks(16 * 1024).collect();
+                    for (i, piece) in pieces.iter().enumerate() {
+                        let mut data = format!("{stamp} ").into_bytes();
+                        data.extend_from_slice(piece);
+                        if i + 1 == pieces.len() {
+                            data.push(b'\n');
+                        }
+                        if *tty {
+                            out.extend_from_slice(&data);
+                        } else {
+                            out.extend(frame(l.stream, &data));
+                        }
+                    }
+                    continue;
+                }
                 let text = if timestamps {
                     format!("{} {}\n", engine_stamp(l.ts, l.ns), l.text)
                 } else {
@@ -293,6 +361,11 @@ impl Fake {
         self.engine.lock().unwrap().since_whole = whole;
     }
 
+    /// From now on a line over 16 KiB is laid out in stamped pieces, as the real engine does (E-CONT-8).
+    fn set_piece_long_lines(&self, on: bool) {
+        self.engine.lock().unwrap().piece_long_lines = on;
+    }
+
     /// What the `Date` header of the answers says from now on.
     fn set_date(&self, date: DateMode) {
         self.engine.lock().unwrap().date = date;
@@ -338,10 +411,26 @@ async fn serve(mut stream: UnixStream, engine: Arc<Mutex<Engine>>) {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs() as i64);
+        engine.answers += 1;
+        let (is_list, is_log) = (path == "/containers/json", path.contains("/logs?"));
+        let engine_now = now + engine.skew_secs;
         date_header = match engine.date {
-            DateMode::Clock => format!("Date: {}\r\n", http_date(now + engine.skew_secs)),
+            DateMode::Clock => format!("Date: {}\r\n", http_date(engine_now)),
             DateMode::Absent => String::new(),
             DateMode::Garbage => "Date: not a date\r\n".to_string(),
+            DateMode::Rfc850 => format!("Date: {}\r\n", rfc850_date(engine_now)),
+            DateMode::Asctime => format!("Date: {}\r\n", asctime_date(engine_now)),
+            DateMode::ListOnly if is_list => format!("Date: {}\r\n", http_date(engine_now)),
+            DateMode::LogsOnly if is_log => format!("Date: {}\r\n", http_date(engine_now)),
+            DateMode::EveryOther if engine.answers % 2 == 1 => {
+                format!("Date: {}\r\n", http_date(engine_now))
+            }
+            DateMode::ListThenGarbage if is_list => {
+                format!("Date: {}\r\n", http_date(engine_now))
+            }
+            DateMode::ListThenGarbage if is_log => "Date: not a date\r\n".to_string(),
+            DateMode::ListThenGarbage => String::new(),
+            DateMode::ListOnly | DateMode::LogsOnly | DateMode::EveryOther => String::new(),
         };
         if path == "/containers/json" {
             let list: Vec<_> = engine
@@ -391,7 +480,12 @@ async fn serve(mut stream: UnixStream, engine: Arc<Mutex<Engine>>) {
                     engine.logs.push(id.to_string());
                     engine.log_requests.push(path.clone());
                     hang = matches!(c.content, Content::Hang);
-                    Some(log_answer(&c, &path, engine.since_whole))
+                    Some(log_answer(
+                        &c,
+                        &path,
+                        engine.since_whole,
+                        engine.piece_long_lines,
+                    ))
                 }
                 _ => Some((404, br#"{"message":"no such container"}"#.to_vec())),
             }
@@ -1318,3 +1412,8 @@ mod econt7;
 /// QA of E-CONT-7 (run8-agent-econt7-qa): repros, pins and the probes of the real engine.
 #[path = "streamweb_econt7_qa_socket_tests.rs"]
 mod econt7_qa;
+
+/// E-CONT-8: the oversize line, the missing socket, the shared deadlines, the HTTP date forms and the date of earlier
+/// answers, against the same fake engine.
+#[path = "streamweb_econt8_socket_tests.rs"]
+mod econt8;

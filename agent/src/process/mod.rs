@@ -42,6 +42,8 @@ mod docker_econt4_socket_tests;
 mod docker_econt5_body_tests;
 #[cfg(test)]
 mod docker_econt7_tests;
+#[cfg(test)]
+mod docker_econt8_tests;
 pub mod docker_input;
 #[cfg(all(test, unix))]
 mod docker_logs_cap_tests;

@@ -52,9 +52,16 @@ fn an_http_date_is_read_in_the_form_go_writes_it() {
         parse_http_date("Sat, 31 Dec 2016 23:59:60 GMT"),
         Some(1_483_228_800)
     );
-    // the form of RFC 850 and asctime are not what a Go server writes: no clock
-    assert_eq!(parse_http_date("Monday, 02-Jan-06 15:04:05 GMT"), None);
-    assert_eq!(parse_http_date("Mon Jan  2 15:04:05 2006"), None);
+    // the form of RFC 850 and asctime are not what a Go server writes, and are read since E-CONT-8 (F-QA7-5; the three
+    // forms and what is still refused are pinned in `docker_econt8_tests.rs`)
+    assert_eq!(
+        parse_http_date("Monday, 02-Jan-06 15:04:05 GMT"),
+        Some(1_136_214_245)
+    );
+    assert_eq!(
+        parse_http_date("Mon Jan  2 15:04:05 2006"),
+        Some(1_136_214_245)
+    );
 }
 
 /// A refused read is counted every time and logged once per container (the counter and the set are the test's own).
