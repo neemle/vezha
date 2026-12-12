@@ -272,6 +272,7 @@ agent/src/metrics/streamweb_econt7_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt7_socket_tests.rs
 agent/src/metrics/streamweb_econt8_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt8_socket_tests.rs
+agent/src/metrics/streamweb_econt9_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt9_sock_tests.rs
 agent/src/metrics/webstats.rs
 agent/src/metrics/webstats/qa23_tests.rs
@@ -313,6 +314,7 @@ agent/src/process/docker_econt4_socket_tests.rs
 agent/src/process/docker_econt5_body_tests.rs
 agent/src/process/docker_econt7_tests.rs
 agent/src/process/docker_econt8_tests.rs
+agent/src/process/docker_econt9_qa_tests.rs
 agent/src/process/docker_econt9_tests.rs
 agent/src/process/docker_input.rs
 agent/src/process/docker_logs_cap_tests.rs
