@@ -5,12 +5,9 @@ pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;
 pub mod netfault;
-<<<<<<< HEAD
 pub mod policy_db;
-pub mod qa_s9b;
-=======
 pub mod qa_hole;
->>>>>>> run8-pg2c6-qa
+pub mod qa_s9b;
 
 use std::time::Duration;
 
