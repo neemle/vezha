@@ -237,6 +237,15 @@ impl InputTx {
         Ok(Accepted::Queued)
     }
 
+    /// Whether the bridge's end of the queue is gone (its [`InputRx`] was dropped: the bridge
+    /// thread is over): a closed route is no route (VEZHA-26 E-VIEW-3, QA F-QA-6), the viewer's
+    /// next login starts a new bridge. Same meaning as `is_closed` of tokio's unbounded sender,
+    /// which this queue replaced. A queue that was only ENDED (a refusal, a stall) is not closed:
+    /// its session is being torn down by [`super::end_for_input`], and a push says [`Refusal::Closed`].
+    pub(crate) fn is_closed(&self) -> bool {
+        self.0.lock().receiver_gone
+    }
+
     /// A handle that does not keep the queue open.
     pub(crate) fn downgrade(&self) -> WeakInputTx {
         WeakInputTx(Arc::downgrade(&self.0))

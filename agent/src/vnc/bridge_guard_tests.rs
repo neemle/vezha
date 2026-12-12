@@ -92,7 +92,7 @@ struct Stage {
     mgr: VncManager,
     capture: Arc<RecordingCapture>,
     // keeps the route alive: the guard holds only a weak handle to it
-    _route: mpsc::UnboundedSender<Vec<u8>>,
+    _route: input_queue::InputTx,
 }
 
 async fn stage() -> (Stage, EndOfBridge) {
@@ -101,7 +101,7 @@ async fn stage() -> (Stage, EndOfBridge) {
     let mgr = VncManager::for_test_with(tx.clone(), IdlePolicy::default(), platform);
     mgr.start_session("s", 50, 10).await;
     assert_eq!(capture.running(), 1, "the session streams");
-    let (route, _rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (route, _rx) = input_queue::channel();
     {
         // what `start_rdp` does when it accepts a login
         let mut map = mgr.sessions.write().await;

@@ -374,7 +374,7 @@ impl VncManager {
             // is not handled yet, so the login replaces it, and `bridge_ended` of the dead bridge
             // then finds a route that is not its own and does nothing
             if let Some(running) = entry.rdp_input.as_ref().filter(|tx| !tx.is_closed()) {
-                let _ = running.send(raw.to_vec());
+                self.deliver_to_bridge(session_id, running, raw);
                 return;
             }
             entry.capture_cancel.cancel();
@@ -500,24 +500,7 @@ impl VncManager {
                 }
             };
             if let Some(queue) = existing {
-                match queue.push(data) {
-                    Ok(_) => {}
-                    // the bridge is gone, or this queue's end was already reported
-                    Err(input_queue::Refusal::Closed) => {}
-                    // the queue refused for good: the session ends, from a task of its own (the
-                    // teardown awaits the uplink, and this is the command loop of every session)
-                    Err(refusal) => {
-                        let end = match refusal {
-                            input_queue::Refusal::TooLarge => rdp::InputEnd::TooLarge,
-                            _ => rdp::InputEnd::Backlog,
-                        };
-                        let (sessions, tx) = (self.sessions.clone(), self.tx.clone());
-                        let (sid, bridge) = (session_id.to_string(), queue.downgrade());
-                        tokio::spawn(async move {
-                            end_for_input(&sessions, &tx, sid, bridge, end).await;
-                        });
-                    }
-                }
+                self.deliver_to_bridge(session_id, &queue, data);
                 return;
             }
             if data.first() == Some(&b'{') {
@@ -540,6 +523,31 @@ impl VncManager {
         {
             let _ = (session_id, data);
             tracing::debug!("VNC input injection not available (enigo feature disabled)");
+        }
+    }
+
+    /// Hand one viewer message to the running bridge of `session_id` through its input `queue`:
+    /// the route of every message that comes while a bridge runs, and of the `rdp_login` that
+    /// `start_rdp` finds a bridge for (E-VIEW-3, QA F-QA-2). A queue that refuses for good ends the
+    /// session (E-STALL-2), from a task of its own: the teardown awaits the uplink, and this runs
+    /// in the command loop of every session (and, from `start_rdp`, under the registry lock).
+    #[cfg(any(windows, test))]
+    fn deliver_to_bridge(&self, session_id: &str, queue: &input_queue::InputTx, data: &[u8]) {
+        match queue.push(data) {
+            Ok(_) => {}
+            // the bridge is gone, or this queue's end was already reported
+            Err(input_queue::Refusal::Closed) => {}
+            Err(refusal) => {
+                let end = match refusal {
+                    input_queue::Refusal::TooLarge => rdp::InputEnd::TooLarge,
+                    _ => rdp::InputEnd::Backlog,
+                };
+                let (sessions, tx) = (self.sessions.clone(), self.tx.clone());
+                let (sid, bridge) = (session_id.to_string(), queue.downgrade());
+                tokio::spawn(async move {
+                    end_for_input(&sessions, &tx, sid, bridge, end).await;
+                });
+            }
         }
     }
 
@@ -683,7 +691,7 @@ struct EndOfBridge {
     agent_rt: tokio::runtime::Handle,
     sessions: Arc<RwLock<HashMap<String, VncSessionEntry>>>,
     sid: String,
-    bridge: mpsc::WeakUnboundedSender<Vec<u8>>,
+    bridge: input_queue::WeakInputTx,
     capture: Arc<dyn platform::Capture>,
     tx: mpsc::Sender<AgentToServer>,
 }

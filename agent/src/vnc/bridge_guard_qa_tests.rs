@@ -125,7 +125,7 @@ fn the_guard_of_a_runtime_that_is_gone_does_not_panic() {
         let (platform, capture, _b) = scripted_platform(BridgeScript::NeverConnects, true);
         let (tx, rx) = mpsc::channel(8);
         let mgr = VncManager::for_test_with(tx.clone(), IdlePolicy::default(), platform);
-        let (route, route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (route, route_rx) = input_queue::channel();
         let end = EndOfBridge {
             agent_rt: tokio::runtime::Handle::current(),
             sessions: mgr.sessions.clone(),
@@ -301,7 +301,7 @@ fn the_end_of_a_bridge_is_handled_while_a_blocking_task_of_its_runtime_still_run
         let (tx, _rx) = mpsc::channel(64);
         let mgr = VncManager::for_test_with(tx.clone(), IdlePolicy::default(), platform);
         mgr.start_session("s", 50, 10).await;
-        let (route, _route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (route, _route_rx) = input_queue::channel();
         {
             let mut map = mgr.sessions.write().await;
             let entry = map.get_mut("s").unwrap();
