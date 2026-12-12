@@ -45,23 +45,40 @@
 //! * The engine's clock is read from any of the three HTTP date forms, and an answer without a `Date` takes the clock of an
 //!   earlier answer of the cycle (the list of the reconcile, an earlier log read) carried forward by the time since.
 //!
-//! # Fair bounds (VEZHA-208 E-CONT-9)
+//! # Fair bounds (VEZHA-208 E-CONT-9, reworked in E-CONT-10)
 //!
 //! * **The order of a poll.** The reads of a poll share one deadline ([`POLL_DEADLINE`]), so the order they are made in decides
-//!   who is left out when it comes. The order is [`visit_order`]: the containers whose log read did NOT time out in the last
-//!   cycle that tried them go first, the ones that did (the call timeout, or cut in flight by the deadline) go LAST, and
-//!   inside each of the two groups the containers are in the order of their keys, turned by the cycle number (the first
-//!   one is the key at `cycle % size`, each cycle another). Two hung containers therefore cost the cycle their 45 s once
-//!   (the first cycle they hang in) and not for ever: from the next cycle the healthy ones are read first, a hung one is
-//!   still tried at the end of every cycle in which the deadline allows (two of them: the first at its own timeout, the
-//!   second until the deadline cuts it), and with more hung ones than a cycle can try, the turn goes round, so every
-//!   hung container is tried at least once in as many cycles as there are hung containers. A container that was not
-//!   started at all (the deadline came first) keeps the mark it had; one whose read answers, with a line or with an
-//!   error that is not a timeout, loses it.
+//!   who is left out when it comes. The order is [`visit_order`], in two groups. The first is every container that is NOT
+//!   marked hung, the second the marked ones (`timed_out_last`), and inside each group the containers are in the order of
+//!   their keys, starting AFTER the container the last poll reached last in that group (a [`Rotation`] kept between polls: it
+//!   RESUMES, it does not start over at a fixed place or at a place that depends on the number of the cycle).
+//! * **Who is marked hung (E-CONT-10, F-QA9-1).** Only a read that truly hung: its OWN call timeout
+//!   ([`crate::process::docker::ENGINE_CALL_TIMEOUT`], 30 s) ran out, or it was cut by the deadline of the poll after it had
+//!   been running for that long. A read that the shared deadline cuts after less than that says nothing (it may be a hung
+//!   one that started late, or an engine that is slow and would have answered): the container keeps the mark it had, is
+//!   NOT reached, and so is the first of the next poll, with the whole timeout for itself. A mark clears when the container
+//!   answers (with a line or with an error that is not a timeout). A container that was not started at all keeps its mark.
+//!   E-CONT-9 marked every read the deadline cut, and an engine whose reads were slow but not hung (12 containers at 4 s a
+//!   read, a deadline of 45 s) starved the containers that the deadline cut for as long as it was slow: the mark never
+//!   cleared, because the marked group came last and was cut again.
+//! * **What that gives**, with `N` containers that are not hung and `R` of their reads fitting the deadline (the reads are
+//!   one after the other): every one of them is reached within `ceil(N / R)` polls, with or without hung containers in the
+//!   second group (they come last and cost the healthy group nothing; at 4 s a read 12 containers are reached in 2 polls, at
+//!   10 s in 3). Two hung containers still cost a poll its whole deadline, but one container is told hung per poll (the
+//!   first of the group whose read runs into its own timeout; the next is cut before it can be told from a slow one and
+//!   is the first of the next poll), so `h` hung containers that all start unknown cost `h` polls and not `ceil(h / 2)`
+//!   as in E-CONT-9: the price of not demoting a slow one. A hung container is tried at the end of every poll that has
+//!   time left (two of them: the first at its own timeout, the second until the deadline cuts it); the second group has its
+//!   own [`Rotation`], so with more hung ones than a poll can try every one is tried within `ceil(h / 2)` polls, and a
+//!   container that comes back is read within as many. A poll whose healthy reads use the whole deadline (a very slow engine)
+//!   leaves no time for the second group: its containers are not retried while that lasts.
 //! * **The start of a container's cursor** is the engine's clock (the `Date` of the list the reconcile read) less one
-//!   window, or its second when the container is re-created; the agent's clock only when the list had no usable
-//!   `Date`. An engine that is more than a window behind the agent used to be asked for lines "from the future" and
-//!   answered none: the lines written before the first read were lost (F-QA8-2).
+//!   window; for a container that is re-created (a new id under the key) the moment it was CREATED (the `Created` of the list,
+//!   the engine's own clock) capped at that same window: the new id has a log of its own, so the history of the old one is not
+//!   at stake and every line it wrote before the reconcile that found it is read (E-CONT-10, F-QA9-2; E-CONT-9 started it at
+//!   the engine's now and lost up to a whole cycle). The agent's clock stands in only when the list had no usable `Date`. An
+//!   engine that is more than a window behind the agent used to be asked for lines "from the future" and answered none: the
+//!   lines written before the first read were lost (F-QA8-2).
 //! * **A list that keeps failing** keeps the entries (an engine restart is a failed list for a moment); past
 //!   [`MAX_FAILED_LISTS`] failed lists in a row AND [`STALE_ENTRY_MAX_AGE`] since the last good one the entries are
 //!   dropped, counted ([`log_stale_entries_dropped`]) and warned about: a container that was really removed, or a
@@ -76,8 +93,8 @@
 //!
 //! `reconcile()` runs on every cycle, re-lists running containers, and:
 //! * adds new entries for newly classified containers,
-//! * resets the cursor (and `since`) to `now` when a known key's ID changes
-//!   (a redeploy — don't reprocess the new container's history buffer),
+//! * resets the cursor when a known key's ID changes (a redeploy): the old cursor is dropped (the new container's log is
+//!   its own) and the new one starts at the container's creation, one window back at the most (see "Fair bounds"),
 //! * removes entries whose key is gone.
 //!
 //! # Skip rule
@@ -351,11 +368,13 @@ pub(crate) struct StreamWebState {
     /// The engine's clock as the answers of the CYCLE have given it (VEZHA-208 E-CONT-8, F-QA7-5): a log answer without
     /// a `Date` takes the clock of an earlier answer, carried forward by the time since.
     engine_clock: EngineClock,
-    /// The number of the poll (VEZHA-208 E-CONT-9): the turn of the order of [`visit_order`].
-    cycle: u64,
-    /// The keys of the containers whose log read timed out in the last cycle that tried them (E-CONT-9): they are read
-    /// last. Kept beside the entries, not in them, so that a key that is gone from the list takes its mark with it (the
-    /// reconcile prunes it).
+    /// Where the order of [`visit_order`] resumes in the next poll (VEZHA-208 E-CONT-10, F-QA9-1: it was the number of the
+    /// poll in E-CONT-9). Kept across reconciles and whatever the set of containers does: it is a place in the order of
+    /// the keys, not an entry.
+    rotation: Rotation,
+    /// The keys of the containers whose log read HUNG in the last poll that settled it (E-CONT-9; E-CONT-10: only a read that
+    /// ran into its own call timeout, not one that the deadline of the poll cut sooner): they are read last. Kept beside the
+    /// entries, not in them, so that a key that is gone from the list takes its mark with it (the reconcile prunes it).
     timed_out_last: HashSet<String>,
     /// The lists that failed in a row since the last good one (E-CONT-9, F-QA8-4), and when the last good one was.
     failed_lists: u32,
@@ -373,7 +392,7 @@ impl StreamWebState {
             socket: socket.to_string(),
             catch_up_budget: CATCH_UP_BUDGET,
             engine_clock: EngineClock::default(),
-            cycle: 0,
+            rotation: Rotation::default(),
             timed_out_last: HashSet::new(),
             failed_lists: 0,
             last_good_list: None,
@@ -474,7 +493,13 @@ impl StreamWebState {
                         tracing::info!(key = %key, old = %existing.id, new = %id,
                             "stream-web: container re-ID'd, resetting cursor");
                         existing.id = id;
-                        existing.cursor = cursor::Cursor::starting_at(engine_now);
+                        // the new id has a log of its own: nothing of the old container's is at stake, so it is read from
+                        // the beginning of ITS life (one window back at the most), not from the moment of this reconcile,
+                        // which lost every line it wrote before it (E-CONT-10, F-QA9-2)
+                        existing.cursor = cursor::Cursor::starting_at(recreated_start(
+                            engine_now,
+                            container["Created"].as_i64(),
+                        ));
                     }
                     existing.server_type = server_type;
                     existing.format = format;
@@ -555,6 +580,7 @@ impl StreamWebState {
         let dropped = self.containers.len();
         self.containers.clear();
         self.timed_out_last.clear();
+        self.rotation = Rotation::default();
         let total =
             LOG_STALE_ENTRIES_DROPPED.fetch_add(dropped as u64, Ordering::Relaxed) + dropped as u64;
         tracing::warn!(
@@ -577,7 +603,7 @@ impl StreamWebState {
             snapshots: published,
             catch_up_budget,
             engine_clock,
-            cycle,
+            rotation,
             timed_out_last,
             ..
         } = self;
@@ -589,19 +615,25 @@ impl StreamWebState {
             .filter(|e| e.bind_mount.is_none())
             .map(Some)
             .collect();
-        // the order of the reads (E-CONT-9, F-QA8-1): the ones that timed out last time go last, the turn goes round
+        // the order of the reads (E-CONT-9, F-QA8-1; E-CONT-10, F-QA9-1): the ones that hung last time go last, and each group
+        // goes on from where the last poll left it
         let marks: Vec<(&str, bool)> = live
             .iter()
             .flatten()
             .map(|e| (e.key.as_str(), timed_out_last.contains(&e.key)))
             .collect();
-        let order = visit_order(&marks, *cycle);
+        let order = visit_order(&marks, rotation);
+        let hung_before: Vec<bool> = marks.iter().map(|m| m.1).collect();
         let mut reads: Vec<CycleRead<'_>> = order
             .into_iter()
-            .filter_map(|i| live[i].take())
-            .map(|e| CycleRead::new(e).with_clock(engine_clock.clone()))
+            .filter_map(|i| {
+                live[i].take().map(|e| {
+                    CycleRead::new(e)
+                        .marked_before(hung_before[i])
+                        .with_clock(engine_clock.clone())
+                })
+            })
             .collect();
-        *cycle = cycle.wrapping_add(1);
 
         // Every container gets one piece in the first pass; the ones whose answer was cut at the read cap get the next
         // piece while the budget of the cycle lasts (VEZHA-208 E-CONT-7, F-QA6-9: one piece per cycle was a queue that
@@ -620,6 +652,7 @@ impl StreamWebState {
                     .await
                     .is_none()
                 {
+                    read.note_dropped();
                     cut_short = true;
                     break 'cycle;
                 }
@@ -633,15 +666,22 @@ impl StreamWebState {
             // the containers that still had a read to make when the deadline came (the one it cut included)
             note_cycle_cut("poll", reads.iter().filter(|r| r.more).count());
         }
-        // who timed out (the call timeout, or cut in flight by the deadline) goes last in the next poll; a container that
-        // was not tried keeps the mark it had (E-CONT-9, F-QA8-1)
-        for read in reads.iter().filter(|r| r.tried) {
-            if read.timed_out {
-                timed_out_last.insert(read.entry.key.clone());
-            } else {
-                timed_out_last.remove(&read.entry.key);
+        // who HUNG (its own call timeout ran out, or the deadline cut it after as long) goes last in the next poll; who answered
+        // loses the mark; a read that the deadline cut sooner says nothing, and neither does a container that was not tried:
+        // each keeps the mark it had (E-CONT-9, F-QA8-1; E-CONT-10, F-QA9-1)
+        for read in reads.iter() {
+            match read.verdict {
+                Some(true) => {
+                    timed_out_last.insert(read.entry.key.clone());
+                }
+                Some(false) => {
+                    timed_out_last.remove(&read.entry.key);
+                }
+                None => {}
             }
         }
+        // and the next poll goes on from where this one stopped
+        rotation.advance(&reads);
 
         let snapshots: Vec<StreamWebEntry> =
             reads.into_iter().filter_map(CycleRead::finish).collect();
@@ -701,27 +741,66 @@ const MAX_FAILED_LISTS: u32 = 5;
 /// good or a container that was removed, not a restart.
 const STALE_ENTRY_MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// The order the reads of one poll are made in (VEZHA-208 E-CONT-9, F-QA8-1). `marks` is, per container, its key and whether
-/// its log read timed out in the last cycle that tried it; the result is the indices of `marks` in the order to visit. The
-/// containers that did NOT time out come first, the ones that did come last; inside each group the containers are in the
-/// order of their keys (the same in every cycle, whatever the order of the map), turned by `cycle`: the group starts at the
-/// key at `cycle % size`. So hung containers cannot keep the healthy ones from the deadline cycle after cycle, and among
-/// the hung ones (more of them than the deadline has room to try) each has its turn at the front of its group.
-fn visit_order(marks: &[(&str, bool)], cycle: u64) -> Vec<usize> {
+/// Where the order of a poll goes on (VEZHA-208 E-CONT-10, F-QA9-1): per group of [`visit_order`], the key of the container
+/// that the last poll reached last. The next poll starts at the first key AFTER it (and goes round past the end), so what a
+/// poll had no time for is first in the next, and every container of a group has its turn within as many polls as the
+/// deadline needs to read the group once. A place in the order of the keys, not a pointer to an entry: it survives containers
+/// that come and go, and a key that is gone leaves it where it is.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct Rotation {
+    /// The last container of the group that is not marked hung whose first read of the poll CAME BACK (an answer, an error,
+    /// or its own call timeout); one that the deadline cut in flight did not come back and is not it.
+    healthy: Option<String>,
+    /// The last container of the group marked hung that a read was started for (cut or not: a hung one is judged by being
+    /// tried, and the next of its group is next).
+    hung: Option<String>,
+}
+
+impl Rotation {
+    /// Takes the end of a poll: `reads` are in the order they were visited in, the last one reached of each group is where
+    /// the next poll resumes. A group with no container reached stays where it was.
+    fn advance(&mut self, reads: &[CycleRead<'_>]) {
+        if let Some(last) = reads.iter().rev().find(|r| !r.marked_before && r.reached) {
+            self.healthy = Some(last.entry.key.clone());
+        }
+        if let Some(last) = reads.iter().rev().find(|r| r.marked_before && r.tried) {
+            self.hung = Some(last.entry.key.clone());
+        }
+    }
+}
+
+/// The order the reads of one poll are made in (VEZHA-208 E-CONT-9, F-QA8-1; E-CONT-10, F-QA9-1). `marks` is, per container,
+/// its key and whether it is marked hung; the result is the indices of `marks` in the order to visit. The containers that are
+/// NOT marked come first, the marked ones last; inside each group the containers are in the order of their keys (the same in
+/// every poll, whatever the order of the map), starting at the first key after the one `rotation` names for the group (the
+/// first key when it names none). So hung containers cannot keep the others from the deadline poll after poll, and a container
+/// that the deadline left out is first in the next poll instead of last for ever.
+fn visit_order(marks: &[(&str, bool)], rotation: &Rotation) -> Vec<usize> {
     let mut groups: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
-    for (i, (_, timed_out)) in marks.iter().enumerate() {
-        groups[usize::from(*timed_out)].push(i);
+    for (i, (_, hung)) in marks.iter().enumerate() {
+        groups[usize::from(*hung)].push(i);
     }
     let mut order = Vec::with_capacity(marks.len());
-    for mut group in groups {
+    for (mut group, after) in groups.into_iter().zip([&rotation.healthy, &rotation.hung]) {
         group.sort_by(|a, b| marks[*a].0.cmp(marks[*b].0));
-        if !group.is_empty() {
-            let turn = (cycle % group.len() as u64) as usize;
-            group.rotate_left(turn);
+        if let Some(after) = after {
+            // the keys at or before `after` go to the end: the group resumes at the first key past it
+            let from = group.partition_point(|i| marks[*i].0 <= after.as_str());
+            group.rotate_left(from);
         }
         order.extend(group);
     }
     order
+}
+
+/// The start of the cursor of a container that was re-created (a new id under a known key), E-CONT-10, F-QA9-2: the moment it was
+/// created (`created`, the `Created` of the list: the engine's own clock) so that the lines it wrote from its start are read,
+/// and never more than one window before the engine's clock `engine_now`, which is what a new key gets: a longer look back
+/// than the window is not wanted (an unbounded read of a log that is not its own is the reason for a bound), and a creation
+/// time in the engine's future is a clock that disagrees with itself, taken as now. Without a creation time: one window back.
+fn recreated_start(engine_now: i64, created: Option<i64>) -> i64 {
+    let window_start = engine_now - CYCLE_SECS as i64;
+    created.map_or(window_start, |at| at.clamp(window_start, engine_now))
 }
 
 const _: () = assert!(
@@ -896,12 +975,23 @@ struct CycleRead<'a> {
     engine_secs: Option<i64>,
     /// The engine's clock as the answers of the cycle gave it, shared by the reads of the poll (E-CONT-8, F-QA7-5).
     clock: EngineClock,
+    /// The container was marked hung when the poll began (E-CONT-10: which group of the order it was in).
+    marked_before: bool,
     /// A read of this container was started in this cycle (E-CONT-9).
     tried: bool,
-    /// The last read that was started did not come back: it ran into the call timeout, or the deadline of the poll dropped it
-    /// in flight (E-CONT-9). Set when a read starts, cleared when it comes back with an answer or an error that is not a
-    /// timeout; only meaningful when `tried`.
-    timed_out: bool,
+    /// The first read of this container in this cycle came back: with an answer, with an error, or by running into its own
+    /// call timeout. One that the deadline of the poll dropped in flight did not (E-CONT-10): the container was not reached
+    /// and is the first of the next poll.
+    reached: bool,
+    /// What this cycle says about the container's mark (E-CONT-10, F-QA9-1): `Some(true)` it HUNG (a read ran into its own
+    /// call timeout, or was dropped by the deadline after running that long), `Some(false)` it answered (with a line or with
+    /// an error that is not a timeout), `None` nothing was settled (not tried, or the only read was dropped sooner). The
+    /// latest settled read wins.
+    verdict: Option<bool>,
+    /// When the read in flight began; `None` between reads. A read that the deadline drops stays here until [`note_dropped`].
+    ///
+    /// [`note_dropped`]: CycleRead::note_dropped
+    in_flight: Option<tokio::time::Instant>,
 }
 
 impl<'a> CycleRead<'a> {
@@ -914,8 +1004,29 @@ impl<'a> CycleRead<'a> {
             cut: false,
             engine_secs: None,
             clock: EngineClock::default(),
+            marked_before: false,
             tried: false,
-            timed_out: false,
+            reached: false,
+            verdict: None,
+            in_flight: None,
+        }
+    }
+
+    /// The container was in the group of the marked (hung) ones when the poll began.
+    fn marked_before(mut self, marked: bool) -> Self {
+        self.marked_before = marked;
+        self
+    }
+
+    /// The deadline of the poll dropped the read in flight (E-CONT-10, F-QA9-1). That says the container hung only when the
+    /// read had been running as long as its own call timeout (a read that the timeout and the deadline end at the same moment
+    /// is a hung one whichever of the two timers is polled first); a read dropped sooner may be one that was about to answer, and
+    /// the container is not demoted for it.
+    fn note_dropped(&mut self) {
+        if let Some(began) = self.in_flight.take() {
+            if began.elapsed() >= crate::process::docker::call_timeout() {
+                self.verdict = Some(true);
+            }
         }
     }
 
@@ -928,9 +1039,10 @@ impl<'a> CycleRead<'a> {
     /// Reads the next piece of this container's log from its cursor and takes it into the totals.
     async fn read_piece(&mut self, socket: &str, clf_re: &Regex) {
         let entry = &mut *self.entry;
-        // until it comes back, a read that is dropped (the deadline of the poll) counts as one that timed out
+        // a read that the deadline of the poll drops stays "in flight" and settles nothing, unless it ran as long as the call
+        // timeout (`note_dropped`); one that comes back settles the verdict below
         self.tried = true;
-        self.timed_out = true;
+        self.in_flight = Some(tokio::time::Instant::now());
         // the second this read begins in: a line written after the request is at or after it
         let started_unix = now_unix_seconds();
         let piece = match crate::process::docker::fetch_log_piece(
@@ -945,13 +1057,17 @@ impl<'a> CycleRead<'a> {
             Err(e) => {
                 // (a timeout and a refused status are counted and warned about by the client)
                 tracing::debug!(id = %entry.id, %e, "stream-web: log fetch failed");
-                self.timed_out = crate::process::docker::is_call_timeout(&*e);
+                self.in_flight = None;
+                self.reached = true;
+                self.verdict = Some(crate::process::docker::is_call_timeout(&*e));
                 self.more = false;
                 self.cut = false;
                 return;
             }
         };
-        self.timed_out = false;
+        self.in_flight = None;
+        self.reached = true;
+        self.verdict = Some(false);
         self.read = true;
         // the engine's clock: this answer's `Date` (any HTTP date form), else the clock of an earlier answer of the cycle
         // carried forward (E-CONT-8, F-QA7-5); only when no answer of the cycle had one is the agent's clock the stand-in

@@ -178,6 +178,8 @@ fn pinned_defect_the_config_error_log_quotes_the_file() {
         "server_id = \"LEAKED-SERVER-ID-123\" garbage\n",
     )
     .unwrap();
+    // the one global subscriber of the test process first (E-CONT-10: see process/docker_econt4_body_tests.rs)
+    crate::config::install_global_log_capture();
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()

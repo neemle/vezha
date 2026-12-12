@@ -287,6 +287,8 @@ mod tests {
                 Ok(())
             }
         }
+        // the one global subscriber of the test process first (E-CONT-10: see process/docker_econt4_body_tests.rs)
+        crate::config::install_global_log_capture();
         let buf = Buf(Arc::new(Mutex::new(Vec::new())));
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()
@@ -418,6 +420,8 @@ mod tests {
     /// Captures this thread's log lines until the guard drops (the tests run on the current-thread
     /// runtime, so the client's work is on this thread too).
     fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+        // the one global subscriber of the test process first (E-CONT-10: see process/docker_econt4_body_tests.rs)
+        crate::config::install_global_log_capture();
         let buf = LogBuf(Default::default());
         let writer = buf.clone();
         let subscriber = tracing_subscriber::fmt()

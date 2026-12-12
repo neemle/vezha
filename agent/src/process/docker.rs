@@ -1224,7 +1224,9 @@ pub(crate) fn set_call_timeout_for_test(timeout: std::time::Duration) -> impl Dr
     Restore
 }
 
-fn call_timeout() -> std::time::Duration {
+/// The timeout a call to the engine has now ([`ENGINE_CALL_TIMEOUT`]; a test may shorten it, see
+/// [`set_call_timeout_for_test`]): Stream Web tells a read that hung from one that the deadline of the poll cut sooner by it.
+pub(crate) fn call_timeout() -> std::time::Duration {
     #[cfg(test)]
     if let Some(timeout) = CALL_TIMEOUT_OVERRIDE.with(|c| c.get()) {
         return timeout;

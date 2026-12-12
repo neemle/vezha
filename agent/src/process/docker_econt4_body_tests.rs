@@ -347,6 +347,10 @@ impl LogBuf {
 
 /// Captures this thread's log lines until the guard drops (a plain `#[test]` runs on one thread).
 fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+    // The one global subscriber of the test process first (VEZHA-208 E-CONT-10, the flake of `a_poisoned_set_still_warns`):
+    // with a scoped subscriber as the only one alive, a call site that a thread WITHOUT a subscriber reaches first is cached as
+    // "nobody listens", and this capture then loses the line (see `econt10_a_capture_survives_...` below).
+    crate::config::install_global_log_capture();
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -453,4 +457,65 @@ fn a_poisoned_set_still_warns() {
         &warned
     ));
     assert!(log.text().contains("container=cccc55556666"));
+}
+
+// ---- E-CONT-10: the flake of `a_poisoned_set_still_warns` ------------------------------------------------------------------
+
+/// The child of [`econt10_a_capture_survives_another_thread_reaching_the_call_site_first`]: the state of a call site is
+/// process-wide, so the order of events needs a process of its own. It captures with the helper of THIS module, lets a thread
+/// that has no subscriber of its own reach the `warn!` call site of the refused inspect FIRST (what a Stream Web test that does
+/// not capture does, in the middle of another test's capture), and then warns on the capturing thread.
+#[test]
+fn econt10_child_capture_order() {
+    if std::env::var_os("ECONT10_CHILD").is_none() {
+        return; // not a child: nothing to do
+    }
+    let (_guard, log) = capture_logs();
+    std::thread::spawn(|| {
+        let (counter, warned) = (AtomicU64::new(0), Warned::default());
+        note_refused_inspect("other0000001", 1 << 20, &counter, &warned);
+    })
+    .join()
+    .unwrap();
+    let (counter, warned) = (AtomicU64::new(0), Warned::default());
+    assert!(note_refused_inspect(
+        "capture00001",
+        1 << 20,
+        &counter,
+        &warned
+    ));
+    println!(
+        "ECONT10 CAPTURE_SAW_THE_WARNING={}",
+        log.text().contains("container=capture00001")
+    );
+}
+
+/// REGRESSION of the flake of `a_poisoned_set_still_warns` (E-CONT-4 code and test, found by the QA of E-CONT-9, F-QA9-5). `tracing`
+/// caches, per call site, whether anybody listens, decided at the first hit from the subscribers alive THEN; with a scoped
+/// subscriber (a test's capture) as the only one, a call site first reached by a thread that has no subscriber of its own is cached
+/// as "nobody listens" and the capture loses its line. The fix is in the test support: `capture_logs` installs the one global
+/// subscriber of the test process first (`crate::config::install_global_log_capture`, the repo's rule since VEZHA-165), so that the
+/// scoped capture is never the only subscriber. This runs the worst order in a child process (a thread without a subscriber hits
+/// the call site first, the capture warns second) with this module's own helper: red without the install, whatever the threads of
+/// the other tests do. (E-CONT-9's QA test, `econt9qa_a_call_site_first_reached_by_a_thread_without_a_subscriber_is_lost_to_a_capture`,
+/// proves the mechanism; this one proves the helper.)
+#[test]
+fn econt10_a_capture_survives_another_thread_reaching_the_call_site_first() {
+    let exe = std::env::current_exe().expect("this test binary");
+    let out = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "process::docker_econt4_body_tests::econt10_child_capture_order",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("ECONT10_CHILD", "1")
+        .output()
+        .expect("the child runs");
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    assert!(out.status.success(), "{text}");
+    assert!(
+        text.contains("CAPTURE_SAW_THE_WARNING=true"),
+        "the capture lost the line: {text}"
+    );
 }

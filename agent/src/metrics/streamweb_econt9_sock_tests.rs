@@ -16,63 +16,116 @@ use std::collections::BTreeSet;
 
 // ---- F-QA8-1: the order of a poll, pure -----------------------------------------------------------------------------------
 
-/// The containers that timed out last time go last; inside each group the keys are in order, turned by the cycle. (Plants: no
-/// rotation; the timed-out ones not last.)
-#[test]
-fn econt9_the_order_puts_the_timed_out_last_and_turns_by_the_cycle() {
-    // 0 = c, 1 = a (timed out), 2 = b, 3 = d (timed out)
-    let marks = [("c", false), ("a", true), ("b", false), ("d", true)];
-    assert_eq!(visit_order(&marks, 0), [2, 0, 1, 3], "b c, then a d");
-    assert_eq!(visit_order(&marks, 1), [0, 2, 3, 1], "c b, then d a");
-    assert_eq!(
-        visit_order(&marks, 2),
-        [2, 0, 1, 3],
-        "the turn is over after the size of the group"
-    );
-    assert_eq!(visit_order(&marks, 3), [0, 2, 3, 1]);
-    assert_eq!(visit_order(&[], 7), Vec::<usize>::new());
-    // one group only
-    let healthy = [("y", false), ("x", false), ("z", false)];
-    assert_eq!(visit_order(&healthy, 0), [1, 0, 2]);
-    assert_eq!(visit_order(&healthy, 1), [0, 2, 1]);
-    assert_eq!(visit_order(&healthy, 2), [2, 1, 0]);
-    let hung = [("y", true), ("x", true)];
-    assert_eq!(visit_order(&hung, 0), [1, 0]);
-    assert_eq!(visit_order(&hung, 1), [0, 1]);
+/// A rotation that resumes after `healthy` in the first group and after `hung` in the second.
+fn resume(healthy: Option<&str>, hung: Option<&str>) -> Rotation {
+    Rotation {
+        healthy: healthy.map(str::to_string),
+        hung: hung.map(str::to_string),
+    }
 }
 
-/// Over any `n` cycles in a row every container of a group is first in its group once, the cycle number being any number
-/// (a wrap of the counter included), and every container is in the order exactly once.
+/// The containers marked hung go last; inside each group the keys are in order, starting after the container the last poll
+/// reached last in that group (the first key when there is none). (Plants: no rotation; the marked ones not last; the rotation
+/// resumes AT the key it names and not after it.)
 #[test]
-fn econt9_every_container_has_its_turn_at_the_front_of_its_group() {
-    let marks: Vec<(String, bool)> = (0..7).map(|i| (format!("k{i}"), i % 3 == 0)).collect();
-    let marks: Vec<(&str, bool)> = marks.iter().map(|(k, h)| (k.as_str(), *h)).collect();
-    let healthy = marks.iter().filter(|m| !m.1).count();
-    let hung = marks.len() - healthy;
-    for start in [0u64, 5, u64::MAX - 3] {
-        let (mut first_healthy, mut first_hung) = (BTreeSet::new(), BTreeSet::new());
-        for step in 0..21u64 {
-            let order = visit_order(&marks, start.wrapping_add(step));
-            let mut sorted = order.clone();
-            sorted.sort_unstable();
-            assert_eq!(
-                sorted,
-                (0..marks.len()).collect::<Vec<_>>(),
-                "each exactly once"
-            );
-            assert!(
-                order[..healthy].iter().all(|i| !marks[*i].1),
-                "the healthy ones first"
-            );
-            first_healthy.insert(order[0]);
-            first_hung.insert(order[healthy]);
+fn econt9_the_order_puts_the_hung_last_and_resumes_after_the_last_reached() {
+    // 0 = c, 1 = a (hung), 2 = b, 3 = d (hung)
+    let marks = [("c", false), ("a", true), ("b", false), ("d", true)];
+    let order = |h: Option<&str>, g: Option<&str>| visit_order(&marks, &resume(h, g));
+    assert_eq!(order(None, None), [2, 0, 1, 3], "b c, then a d");
+    assert_eq!(
+        order(Some("b"), None),
+        [0, 2, 1, 3],
+        "after b: c b, then a d"
+    );
+    assert_eq!(
+        order(None, Some("a")),
+        [2, 0, 3, 1],
+        "b c, then after a: d a"
+    );
+    assert_eq!(order(Some("b"), Some("a")), [0, 2, 3, 1]);
+    assert_eq!(
+        order(Some("c"), Some("d")),
+        [2, 0, 1, 3],
+        "past the last key of the group the turn goes round"
+    );
+    // a key that is no longer in the group (it left, or it changed group) leaves the place where it was
+    assert_eq!(
+        order(Some("bb"), None),
+        [0, 2, 1, 3],
+        "between b and c: c first"
+    );
+    assert_eq!(
+        order(Some("a"), None),
+        [2, 0, 1, 3],
+        "before every key: the whole group, from b"
+    );
+    assert_eq!(order(Some("zzz"), Some("zzz")), [2, 0, 1, 3]);
+    assert_eq!(
+        visit_order(&[], &resume(Some("x"), Some("y"))),
+        Vec::<usize>::new()
+    );
+    // one group only
+    let healthy = [("y", false), ("x", false), ("z", false)];
+    assert_eq!(visit_order(&healthy, &resume(None, None)), [1, 0, 2]);
+    assert_eq!(visit_order(&healthy, &resume(Some("x"), None)), [0, 2, 1]);
+    assert_eq!(visit_order(&healthy, &resume(Some("y"), None)), [2, 1, 0]);
+    // the other group's place does not move this one
+    assert_eq!(
+        visit_order(&healthy, &resume(Some("x"), Some("y"))),
+        [0, 2, 1]
+    );
+    let hung = [("y", true), ("x", true)];
+    assert_eq!(visit_order(&hung, &resume(None, None)), [1, 0]);
+    assert_eq!(visit_order(&hung, &resume(None, Some("x"))), [0, 1]);
+    assert_eq!(
+        visit_order(&hung, &resume(Some("x"), None)),
+        [1, 0],
+        "the healthy place does not move the hung group"
+    );
+}
+
+/// A model of the poll: `k` reads fit the deadline, the order is the one `visit_order` gives, the first `k` containers of each
+/// group are reached and the rotation resumes after the last of them. For every size of a group and every `k`, every container
+/// is reached within `ceil(n / k)` polls, wherever the rotation starts (a place that is no key of the group included) and
+/// whatever its keys are; and it goes on for ever (the polls after that reach everybody again within the same bound).
+#[test]
+fn econt9_every_container_is_reached_within_ceil_n_over_k_polls() {
+    for n in 1..=9usize {
+        let keys: Vec<String> = (0..n).map(|i| format!("k{i}")).collect();
+        for k in 1..=n {
+            for start in [
+                None,
+                Some("a"),
+                Some("k0"),
+                Some("k3x"),
+                Some("k4"),
+                Some("z"),
+            ] {
+                let mut rotation = resume(start, None);
+                let mut last_reached = vec![0usize; n];
+                for poll in 1..=(4 * n) {
+                    let marks: Vec<(&str, bool)> =
+                        keys.iter().map(|k| (k.as_str(), false)).collect();
+                    let order = visit_order(&marks, &rotation);
+                    assert_eq!(order.len(), n);
+                    for i in &order[..k] {
+                        last_reached[*i] = poll;
+                    }
+                    rotation.healthy = Some(keys[order[k - 1]].clone());
+                    if poll >= n.div_ceil(k) {
+                        for (i, at) in last_reached.iter().enumerate() {
+                            assert!(
+                                poll - at < n.div_ceil(k),
+                                "n {n} k {k} from {start:?}: {} is {} polls without a read at poll {poll}",
+                                keys[i],
+                                poll - at
+                            );
+                        }
+                    }
+                }
+            }
         }
-        assert_eq!(
-            first_healthy.len(),
-            healthy,
-            "every healthy one had the front"
-        );
-        assert_eq!(first_hung.len(), hung, "every hung one had the front");
     }
 }
 
@@ -137,10 +190,10 @@ async fn cycle(
 }
 
 /// ACCEPTANCE of F-QA8-1: six containers, the first two in the order of the poll hang. The first cycle they hang in costs the
-/// whole deadline (nothing is known about them yet); in every cycle after it the healthy four are read FIRST and publish, and the
+/// whole deadline (nothing is known about them yet); in every cycle after it the healthy four are read and publish, and the
 /// two hung ones are still tried (each in every cycle: the first at its own 30 s timeout, the second until the deadline). The
 /// cycles go on for more than a full turn of the six (a plain rotation alone starves the healthy ones in the cycle that starts
-/// at the last container). (Plants: no rotation; rotation without the timed-out-last rule; the first-cycle rule the other way.)
+/// at the last container). (Plants: no rotation; rotation without the hung-last rule; the first-cycle rule the other way.)
 #[tokio::test(start_paused = true)]
 async fn econt9_healthy_containers_behind_two_hung_ones_are_read_in_every_cycle() {
     let n = 6usize;
@@ -171,12 +224,22 @@ async fn econt9_healthy_containers_behind_two_hung_ones_are_read_in_every_cycle(
                 "cycle {round}: the hung {id} is still tried: {reads:?}"
             );
         }
-        // the hung ones are the last two reads of the cycle
-        assert_eq!(
-            reads[reads.len() - 2..].iter().collect::<BTreeSet<_>>(),
-            hung_ids.iter().collect::<BTreeSet<_>>(),
-            "cycle {round}: the healthy ones came first: {reads:?}"
-        );
+        // E-CONT-10 (F-QA9-1): the first of the two is told hung in the first cycle (its own timeout), the second was cut by the
+        // deadline after 15 s, which says nothing, so it is the first of cycle 2 and is told in it; from cycle 3 both are
+        // marked and the hung ones are the last two reads of the cycle (in cycle 2 the second one is read first, then the
+        // healthy ones, then the first one)
+        if round >= 3 {
+            assert_eq!(
+                reads[reads.len() - 2..].iter().collect::<BTreeSet<_>>(),
+                hung_ids.iter().collect::<BTreeSet<_>>(),
+                "cycle {round}: the healthy ones came first: {reads:?}"
+            );
+        } else {
+            assert_eq!(
+                reads[0], hung_ids[1],
+                "cycle 2: the one that was cut is first: {reads:?}"
+            );
+        }
         assert!(
             at_the_deadline(took),
             "the second hung read is cut by the deadline: {took:?}"
@@ -201,7 +264,10 @@ async fn econt9_the_hung_containers_are_tried_in_turn() {
     for round in 1..=12 {
         let (published, reads, _) = cycle(&mut state, &snapshots, &fake).await;
         println!("ECONT9 cycle {round}: published {published:?}, reads {reads:?}");
-        if round >= 2 {
+        // E-CONT-10 (F-QA9-1): one hung container is told per cycle (the first of the unmarked: its own timeout; the next is cut
+        // by the deadline after 15 s and is the first of the next cycle), so the third is told in cycle 3 and the healthy
+        // ones are read from it on (E-CONT-9 told two a cycle, by marking every read the deadline cut)
+        if round >= 3 {
             assert_eq!(
                 published, healthy,
                 "cycle {round}: the healthy ones are read"
@@ -339,8 +405,8 @@ async fn econt9_without_a_date_the_cursor_starts_at_the_clock_of_the_agent() {
     }
 }
 
-/// A container that is re-created (a new id under the same key) starts at the engine's now, not the agent's: the lines written
-/// after the reconcile are read at any skew, and the history of the old container is not.
+/// A container that is re-created (a new id under the same key) starts at the engine's clock, not the agent's: the lines written
+/// after the reconcile are read at any skew, and a line older than the window (here: the history) is not.
 #[tokio::test(flavor = "current_thread")]
 async fn econt9_a_recreated_container_starts_at_the_clock_of_the_engine() {
     for skew in [-3600i64, -90, 0, 90, 3600] {
@@ -368,9 +434,12 @@ async fn econt9_a_recreated_container_starts_at_the_clock_of_the_engine() {
         rig.reconcile().await;
         assert_eq!(rig.entry().id, "econt9new00001");
         let since = rig.entry().cursor.since_unix;
+        // E-CONT-10 (F-QA9-2): one window behind the engine's clock, like a new key (the fake's list has no `Created`); it
+        // used to be the engine's now, which lost every line the new container wrote before the reconcile that found it. The
+        // history of the OLD container (a line 100 s old) is still not counted: it is older than the window
         assert!(
-            (engine_now - 1..=engine_now + 2).contains(&since),
-            "skew {skew}: a re-created container starts at the engine's now {engine_now}, not {since}"
+            (engine_now - 61..=engine_now - 58).contains(&since),
+            "skew {skew}: a re-created container starts one window behind the engine's now {engine_now}, not {since}"
         );
         let counted = rig.poll().await + rig.poll().await;
         assert_eq!(

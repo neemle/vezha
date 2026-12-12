@@ -102,7 +102,9 @@ async fn q_serve(mut stream: UnixStream, engine: Arc<Mutex<QEngine>>) {
                     .map(|c| {
                         serde_json::json!({
                             "Id": c.id, "Image": "nginx:alpine",
-                            "Names": [format!("/{}", c.name)], "Labels": {}
+                            "Names": [format!("/{}", c.name)], "Labels": {},
+                            // the engine's clock when the container was created (E-CONT-10): the real list has it
+                            "Created": c.born + e.list_skew
                         })
                     })
                     .collect();
@@ -518,8 +520,11 @@ async fn econt9qa_churn_the_rotation_neither_skips_nor_doubles_a_container() {
 
 /// 2, 3, 5 and 10 containers of 12 hang at once (placed first in key order, last, or spread): how many cycles until every healthy
 /// container is read in every cycle, how often each hung one is tried, what a cycle costs. The numbers are the rows of TESTING.md.
-/// Asserted: the healthy ones are read in every cycle from `ceil(h / 2) + 1` on (the deadline finds two unknown hung containers a
-/// cycle), and every hung container is tried at least once in any `h` cycles after that (the dev's claim).
+/// Asserted: the healthy ones are read in every cycle from cycle `h` on (E-CONT-10, F-QA9-1: ONE hung container is told per cycle,
+/// the first of the unmarked whose read runs into its own timeout; the next is cut by the deadline after 15 s, which says nothing,
+/// and is first in the next cycle. E-CONT-9 marked every read the deadline cut and told two a cycle, bound `ceil(h / 2) + 1`: the
+/// price of not demoting a slow container), and every hung container is tried at least once in any `h` cycles after that (the
+/// dev's claim; with the second rotation it is `ceil(h / 2)`, see the printed rows).
 #[tokio::test(start_paused = true)]
 async fn econt9qa_h_of_12_hung_converge_and_are_all_retried() {
     let n = 12usize;
@@ -578,11 +583,11 @@ async fn econt9qa_h_of_12_hung_converge_and_are_all_retried() {
             println!(
                 "ECONT9QA {h} of 12 hung, {placement}: healthy read in every cycle from cycle {} (bound {}), a hung container is retried at least every {max_gap} cycles after that (h = {h}); polls of the first cycles {first_unknown_cost:?} s, steady poll {} s",
                 converged + 1,
-                h.div_ceil(2) + 1,
+                h,
                 took.last().unwrap(),
             );
             assert!(
-                converged < h.div_ceil(2) + 1,
+                converged < h,
                 "{h} {placement}: converged at {}",
                 converged + 1
             );
@@ -696,13 +701,12 @@ async fn econt9qa_a_slow_engine_measure() {
     }
 }
 
-/// ACCEPTANCE (fails today, see the finding): an engine whose log reads take 10 s each is slow, not hung. Twelve containers cannot
-/// all be read in a 45 s poll, but with the cycles going on every container should be read now and then: the turn of the order
-/// should give each its place. Today the container that the deadline cuts in flight is marked "timed out" and goes last, the
-/// containers that were not reached are unmarked and keep the front, so the same four are read in every cycle and the other eight
-/// never are.
+/// ACCEPTANCE of F-QA9-1 (FIXED in E-CONT-10; un-ignored, 701.1: only the `#[ignore]` and the "fails today" wording went): an engine
+/// whose log reads take 10 s each is slow, not hung. Twelve containers cannot all be read in a 45 s poll, but with the cycles going
+/// on every container should be read now and then: the turn of the order should give each its place. In E-CONT-9 the container
+/// that the deadline cut in flight was marked "timed out" and went last, the containers that were not reached were unmarked and
+/// kept the front, so the same four were read in every cycle and the other eight never.
 #[tokio::test(start_paused = true)]
-#[ignore = "fails today on purpose: the acceptance test of QA finding F-QA9-1 (a slow, not hung, engine starves eight of twelve containers)"]
 async fn econt9qa_repro_a_slow_engine_starves_containers_for_ever() {
     let n = 12usize;
     let mut q = Q::start(answering(n));
@@ -761,8 +765,9 @@ async fn econt9qa_a_slow_healthy_container_among_hung_ones() {
 /// A new container that started `lag` seconds before the reconcile that lists it for the first time: its lines are one a second;
 /// how many of them are counted? (The cursor starts one window, 60 s, behind the engine's clock, so a container that is listed
 /// more than a window after it started loses the first lines; the cycle is a poll plus 60 s of sleep, so the poll's own time is
-/// what the window does not cover.) And for a container that is RE-CREATED (the same name, a new id): its cursor starts at the
-/// engine's NOW, not a window behind: it loses every line it wrote before the reconcile that found it.
+/// what the window does not cover.) And for a container that is RE-CREATED (the same name, a new id): since E-CONT-10 (F-QA9-2) its
+/// cursor starts at its creation, a window behind at the most, like a new key's; in E-CONT-9 it started at the engine's NOW and
+/// lost every line it wrote before the reconcile that found it.
 #[tokio::test(start_paused = true)]
 async fn econt9qa_pin_the_first_lines_of_a_container_that_is_listed_late() {
     // B (or the re-created container) is created one second into the first poll, which takes `d` seconds; it is first listed by the
@@ -813,11 +818,10 @@ async fn econt9qa_pin_the_first_lines_of_a_container_that_is_listed_late() {
             let counted = q.counted.get(who).copied().unwrap_or(0) - before;
             let lossless = last_read - born_b + 1;
             rows.push((d, recreate, lossless - counted));
-            let expected = if recreate {
-                d as i64 + 59
-            } else {
-                (d as i64 - 1).max(0)
-            };
+            // E-CONT-10 (F-QA9-2): a re-created container is read from its creation, one window back at the most, as a new key
+            // is (the engine's list says when it was created): both lose only what is older than the window. (E-CONT-9: the
+            // re-created one lost `d + 59`, everything before the reconcile that found it.)
+            let expected = (d as i64 - 1).max(0);
             assert!(
                 (lossless - counted - expected).abs() <= 1,
                 "poll {d} s, re-created {recreate}: lost {} lines, expected about {expected}",
@@ -991,7 +995,13 @@ async fn econt9qa_many_entries_are_dropped_at_once_and_cheaply() {
         .collect();
     let marks_ref: Vec<(&str, bool)> = marks.iter().map(|(k, h)| (k.as_str(), *h)).collect();
     let t = std::time::Instant::now();
-    let order = visit_order(&marks_ref, 12345);
+    let order = visit_order(
+        &marks_ref,
+        &Rotation {
+            healthy: Some("container:web05000".to_string()),
+            hung: None,
+        },
+    );
     let order_time = t.elapsed();
     assert_eq!(order.len(), n);
     // the drop
@@ -1115,3 +1125,7 @@ fn econt9qa_the_drop_warns_once_per_drop() {
         "two drops, two warnings: {text}"
     );
 }
+
+/// E-CONT-10 (the fixes for the findings of this QA) runs on the engine and the rig above.
+#[path = "streamweb_econt10_sock_tests.rs"]
+mod econt10;

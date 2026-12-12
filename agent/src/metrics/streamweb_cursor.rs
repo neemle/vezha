@@ -22,7 +22,9 @@
 //!   of the agent, so a container (or an engine VM) whose clock is behind or ahead of the agent's loses nothing by it.
 //! * An answer with no new line keeps the cursor (and an answer that is empty keeps it too).
 //! * The first poll of a container (no cursor) asks for one window behind its discovery (`CYCLE_SECS`, as before), a
-//!   recreated container (a new id) starts again at its discovery: no cursor, `since` = now. Every line of such a
+//!   recreated container (a new id) starts again with no cursor, at its creation (the `Created` of the list) and one window
+//!   behind its discovery at the most (VEZHA-208 E-CONT-10, F-QA9-2: it used to start at its discovery, `since` = now, and lost
+//!   what it wrote before the reconcile that found it). Every line of such a
 //!   first answer is delivered. "Behind its discovery" and "now" are the ENGINE's clock, the `Date` of the list the reconcile
 //!   read (carried forward by the time since; the agent's clock only when the list had no usable `Date`): the engine compares
 //!   `since` with its own clock, and an engine more than a window behind the agent's, asked from the agent's `now - 60`, was
