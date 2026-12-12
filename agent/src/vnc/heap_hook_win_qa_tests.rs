@@ -192,9 +192,10 @@ fn unhooked_runtime_capture_loops_leak() {
 
 // ---- the thread of an RDP bridge -------------------------------------------------------------------
 
-/// A bridge thread started the way `start_rdp` starts it, running a real JPEG-encoding capture as its
-/// bridge future, and joined.
-fn bridge_thread_once(heap_done: fn(), agent_rt: &tokio::runtime::Handle) {
+/// A bridge thread started the way `start_rdp` starts it, running `work` as its bridge future (a real
+/// JPEG-encoding capture, or nothing), and joined. The agent's runtime is a running one (as in the
+/// agent): the end of the bridge is handed to it and handled, not queued for ever.
+fn bridge_thread_once(heap_done: fn(), agent_rt: &tokio::runtime::Handle, work: fn()) {
     let (platform, _capture, _b) = scripted_platform(BridgeScript::NeverConnects, true);
     let (queue, _rx) = input_queue::channel();
     let end = EndOfBridge {
@@ -205,7 +206,7 @@ fn bridge_thread_once(heap_done: fn(), agent_rt: &tokio::runtime::Handle) {
         capture: platform.capture.clone(),
         tx: tokio::sync::mpsc::channel(1).0,
     };
-    spawn_bridge_thread(end, heap_done, || async { one_capture() })
+    spawn_bridge_thread(end, heap_done, move || async move { work() })
         .unwrap()
         .join()
         .unwrap();
@@ -213,16 +214,26 @@ fn bridge_thread_once(heap_done: fn(), agent_rt: &tokio::runtime::Handle) {
 
 fn nothing() {}
 
+fn agent_runtime() -> tokio::runtime::Runtime {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(1)
+        .enable_all()
+        .build()
+        .unwrap()
+}
+
 /// ACCEPTANCE (E4-1): bridge threads with the production hook keep the private commit flat.
 #[test]
 #[ignore = "native acceptance measurement of the E-VIEW-5 heap hook on the bridge thread, long, by hand"]
 fn bridge_threads_with_the_hook_are_flat() {
-    let agent = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let agent = agent_runtime();
     let handle = agent.handle().clone();
     let slope = commit_slope("bridge-thread-hooked", mem_loops(), || {
-        bridge_thread_once(crate::thread_heap::release_thread_heap, &handle)
+        bridge_thread_once(
+            crate::thread_heap::release_thread_heap,
+            &handle,
+            one_capture,
+        )
     });
     assert!(
         slope < 1_000,
@@ -235,14 +246,26 @@ fn bridge_threads_with_the_hook_are_flat() {
 #[test]
 #[ignore = "native control (the leak itself), long, by hand"]
 fn bridge_threads_without_a_hook_leak() {
-    let agent = tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap();
+    let agent = agent_runtime();
     let handle = agent.handle().clone();
     let slope = commit_slope("bridge-thread-unhooked", mem_loops(), || {
-        bridge_thread_once(nothing, &handle)
+        bridge_thread_once(nothing, &handle, one_capture)
     });
     println!("EV5 control slope {slope} KiB per loop (expected: thousands)");
+}
+
+/// BASELINE of the two above: the same bridge threads with the production hook and NOTHING encoded
+/// (the bridge future is empty): what the thread, its runtime, the guard and the handover of the end
+/// cost on their own.
+#[test]
+#[ignore = "native baseline (no encode), long, by hand"]
+fn bridge_threads_that_encode_nothing_baseline() {
+    let agent = agent_runtime();
+    let handle = agent.handle().clone();
+    let slope = commit_slope("bridge-thread-no-encode", mem_loops(), || {
+        bridge_thread_once(crate::thread_heap::release_thread_heap, &handle, nothing)
+    });
+    println!("EV5 baseline slope {slope} KiB per loop");
 }
 
 // ---- the growth bound: bursts of concurrent real loops ---------------------------------------------
