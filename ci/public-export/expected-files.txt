@@ -136,6 +136,10 @@ agent/src/adapters/declarative/pattern.rs
 agent/src/adapters/declarative/probe_tests.rs
 agent/src/adapters/declarative/qa_s3_tests.rs
 agent/src/adapters/declarative/qa_s4a_tests.rs
+agent/src/adapters/declarative/qa_s4c2_logrotate_tests.rs
+agent/src/adapters/declarative/qa_s4c2_tests.rs
+agent/src/adapters/declarative/qa_s4c3_tests.rs
+agent/src/adapters/declarative/qa_s4c4_tests.rs
 agent/src/adapters/declarative/qa_s4c_tests.rs
 agent/src/adapters/declarative/qa_tests.rs
 agent/src/adapters/declarative/rotation_tests.rs
@@ -143,6 +147,9 @@ agent/src/adapters/declarative/s3_tests.rs
 agent/src/adapters/declarative/s3b_tests.rs
 agent/src/adapters/declarative/s3bqa_tests.rs
 agent/src/adapters/declarative/s4a_tests.rs
+agent/src/adapters/declarative/s4c2_tests.rs
+agent/src/adapters/declarative/s4c3_tests.rs
+agent/src/adapters/declarative/s4c4_tests.rs
 agent/src/adapters/declarative/scrape_tests.rs
 agent/src/adapters/declarative/security_tests.rs
 agent/src/adapters/declarative/snmp/ber.rs
@@ -165,6 +172,7 @@ agent/src/adapters/declarative/snmp/walk.rs
 agent/src/adapters/declarative/snmp/walk_tests.rs
 agent/src/adapters/declarative/sources/file_identity.rs
 agent/src/adapters/declarative/sources/file_parse.rs
+agent/src/adapters/declarative/sources/file_shape.rs
 agent/src/adapters/declarative/sources/http_json.rs
 agent/src/adapters/declarative/sources/http_text.rs
 agent/src/adapters/declarative/sources/log_parse.rs

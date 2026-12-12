@@ -20,11 +20,15 @@
 //! the name again meanwhile: the tail asks its own handle (`FILE_STANDARD_INFO::DeletePending`) and lets go.
 //! A file that was renamed away or deleted with POSIX semantics (what `std::fs::remove_file` does on a
 //! current Windows 10 and later) has simply no path for a while: the tail goes on reading the handle until
-//! the path names a file again, as it does on Unix. (3) Long paths: std prefixes `\\?\` itself.
+//! the path names a file again, as it does on Unix. The two kinds of delete are told apart by the name the
+//! handle still has (S4c-4, [`Identify::own_name_held`]): the classic one keeps its own name (and holds it
+//! against a rotator that wants to create it again), the POSIX one, and a file replaced by a rename over it,
+//! has been moved under `\$Extend\$Deleted\` by the file system. (3) Long paths: std prefixes `\\?\` itself.
 //!
 //! What it does not do: it does not see a rotation that leaves the same identity (a copy over the old file
-//! that keeps the index, which is what `copytruncate` is: the shrink of the file is the signal of the tail,
-//! as before); on ReFS the 64 bit file index is the low half of a 128 bit id (a collision is not impossible
+//! that keeps the index, which is what `copytruncate` is: the signal of the tail is the shape of what it has
+//! read, `file_shape.rs`: a file that shrank, or whose bytes before the position are not the ones read, S4c-2);
+//! on ReFS the 64 bit file index is the low half of a 128 bit id (a collision is not impossible
 //! and is not defended against); the fingerprint cannot tell two files with the same creation time and the
 //! same first 64 bytes apart.
 
@@ -123,6 +127,21 @@ pub trait Identify {
     fn of_path(&self, path: &str) -> io::Result<Identity>;
     /// Whether the file under the handle was deleted and waits for its last handle (Windows).
     fn delete_pending(&self, file: &File) -> bool;
+    /// Whether the file under the handle was deleted the CLASSIC way (delete on close) and still has its
+    /// own name: it waits for its last handle with the name in place, and nobody can create that name again
+    /// until the handle closes (S4c-4). A file deleted with POSIX semantics, or replaced by a rename over it,
+    /// has lost its name already: the answer is false for it. Only Windows says true.
+    fn own_name_held(&self, _file: &File) -> bool {
+        false
+    }
+}
+
+/// Whether `path`, as `GetFinalPathNameByHandle` gives it for a handle, is the place where NTFS keeps a file
+/// that was deleted with POSIX semantics (or replaced by a rename over it) while handles are open on it:
+/// `\\?\C:\$Extend\$Deleted\<id>`. Such a file has no name any more. Plain logic, so Linux tests it.
+#[cfg(any(windows, test))]
+pub fn names_a_deleted_file(path: &str) -> bool {
+    path.to_ascii_lowercase().contains("\\$extend\\$deleted\\")
 }
 
 /// The system's own.
@@ -220,6 +239,11 @@ impl Identify for Native {
     fn delete_pending(&self, file: &File) -> bool {
         win::delete_pending(file)
     }
+
+    fn own_name_held(&self, file: &File) -> bool {
+        win::delete_pending(file)
+            && win::final_path(file).is_some_and(|p| !names_a_deleted_file(&p))
+    }
 }
 
 #[cfg(not(any(unix, windows)))]
@@ -245,7 +269,8 @@ pub mod win {
     use std::os::windows::io::AsRawHandle;
 
     use winapi::um::fileapi::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_STANDARD_INFO,
+        GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
+        FILE_STANDARD_INFO,
     };
     use winapi::um::minwinbase::FileStandardInfo;
     use winapi::um::winbase::GetFileInformationByHandleEx;
@@ -286,6 +311,33 @@ pub mod win {
             )
         };
         ok != 0 && info.DeletePending != 0
+    }
+
+    /// The path the file under the handle has now (`GetFinalPathNameByHandleW`, DOS volume name): the real
+    /// name of a file that waits for its handle after a classic delete, `\\?\C:\$Extend\$Deleted\<id>` for
+    /// one that was deleted with POSIX semantics. `None` when the system cannot say.
+    pub fn final_path(file: &File) -> Option<String> {
+        let mut buf = vec![0u16; 512];
+        for _ in 0..2 {
+            // SAFETY: the buffer and its length in UTF-16 units are passed; the handle is open
+            let n = unsafe {
+                GetFinalPathNameByHandleW(
+                    file.as_raw_handle().cast(),
+                    buf.as_mut_ptr(),
+                    buf.len() as u32,
+                    0,
+                )
+            } as usize;
+            if n == 0 {
+                return None;
+            }
+            if n < buf.len() {
+                return Some(String::from_utf16_lossy(&buf[..n]));
+            }
+            // too small: `n` is the size needed, with the terminator
+            buf = vec![0u16; n + 1];
+        }
+        None
     }
 
     /// The first bytes of the file, read without moving the position of the handle (a positional read on

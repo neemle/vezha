@@ -38,6 +38,7 @@ use super::definition::Definition;
 use super::discovery::{DiscoveryCollector, DiscoveryConfig, LocalSources};
 use super::naming::valid_id;
 use super::pack::{self, format::PackKeys};
+use super::sources::log_parse::{HandleBudget, MAX_OPEN_HANDLES};
 use crate::ports::collector::Collector;
 use crate::ports::config::ConfigStore;
 use crate::ports::registry::{CollectorRegistry, Registered};
@@ -193,6 +194,16 @@ pub fn load(store: &dyn ConfigStore) -> Loaded {
 pub fn load_with(
     store: &dyn ConfigStore,
     pack_keys: Result<PackKeys, pack::format::PackError>,
+) -> Loaded {
+    load_with_handles(store, pack_keys, HandleBudget::new(MAX_OPEN_HANDLES))
+}
+
+/// [`load_with`] with the books of the file handles given (S4c-3): the log collectors of this load all draw on
+/// `handles`, so that together they hold at most its ceiling. The tests give a small one.
+pub fn load_with_handles(
+    store: &dyn ConfigStore,
+    pack_keys: Result<PackKeys, pack::format::PackError>,
+    handles: Arc<HandleBudget>,
 ) -> Loaded {
     let mut out = Loaded::default();
 
@@ -413,7 +424,8 @@ pub fn load_with(
             continue;
         };
         let enabled = binding.enabled;
-        let built = Plan::new(&id, Arc::clone(&definition), binding).and_then(|plan| {
+        let built = Plan::new(&id, Arc::clone(&definition), binding).and_then(|mut plan| {
+            plan.handles = Arc::clone(&handles);
             let budget = plan.series_budget + OWN_POINTS;
             if enabled && enabled_budget + budget > TOTAL_BUDGET_CAP {
                 return Err(
