@@ -641,10 +641,13 @@ T01 agent/src/metrics/streamweb.rs:740
 T01 agent/src/metrics/streamweb.rs:744
 T01 agent/src/metrics/streamweb.rs:776
 T01 agent/src/metrics/streamweb_cursor.rs:1
+T01 agent/src/metrics/streamweb_cursor.rs:233
+T01 agent/src/metrics/streamweb_cursor_qa_tests.rs:1
 T01 agent/src/metrics/streamweb_cursor_tests.rs:1
 T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:1
-T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:132
-T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:1205
+T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:144
+T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:1217
+T01 agent/src/metrics/streamweb_econt6_qa_socket_tests.rs:1
 T01 agent/src/metrics/streamweb_econt6_socket_tests.rs:1
 T01 agent/src/metrics/webstats.rs:18
 T01 agent/src/metrics/webstats.rs:1228

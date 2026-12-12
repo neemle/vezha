@@ -251,8 +251,10 @@ agent/src/metrics/mod.rs
 agent/src/metrics/ssl.rs
 agent/src/metrics/streamweb.rs
 agent/src/metrics/streamweb_cursor.rs
+agent/src/metrics/streamweb_cursor_qa_tests.rs
 agent/src/metrics/streamweb_cursor_tests.rs
 agent/src/metrics/streamweb_econt5_socket_tests.rs
+agent/src/metrics/streamweb_econt6_qa_socket_tests.rs
 agent/src/metrics/streamweb_econt6_socket_tests.rs
 agent/src/metrics/webstats.rs
 agent/src/metrics/webstats/qa23_tests.rs
