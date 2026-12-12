@@ -784,3 +784,36 @@ async fn econt10qa_repro_a_recovered_slow_container_behind_a_hung_one_is_starved
         "{cut} came back (12 s a read) and was read {first_read:?} polls later; {still_hung} is still hung"
     );
 }
+
+// ---- the edge: the own timeout and the deadline end together --------------------------------------------------------------------
+
+/// A hung read that STARTS 15 s into the poll runs into its own 30 s timeout at the very second the 45 s deadline falls: it is a hung
+/// read, whichever timer the runtime polls first (the container is marked in the first poll). One that starts a second later (16 s) is
+/// cut by the deadline after 29 s, which settles nothing: nothing is marked in the first poll, it is the first read of the second poll
+/// and is marked there (its own 30 s run to the end, 30 s of the 45).
+#[tokio::test(start_paused = true)]
+async fn econt10qa_a_read_ending_with_the_deadline_is_hung_and_one_second_earlier_it_is_not() {
+    for (lead, marked_in_first_poll) in [(14u64, true), (15, true), (16, false), (17, false)] {
+        let n = 3usize;
+        let mut q = Q::start(answering(n));
+        q.set_modes(&[Mode::Slow(lead), Mode::Hang, Mode::Answer]);
+        let _ = q.cycle().await;
+        q.idle().await;
+        let after_first = q.marked();
+        let _ = q.cycle().await;
+        q.idle().await;
+        let after_second = q.marked();
+        println!(
+            "ECONT10QA the hung container starts {lead} s into the poll: marked after poll 1 {after_first:?}, after poll 2 {after_second:?}"
+        );
+        assert_eq!(
+            after_first.contains("web01"),
+            marked_in_first_poll,
+            "lead {lead}: {after_first:?}"
+        );
+        assert!(
+            after_second.contains("web01"),
+            "lead {lead}: told by the second poll at the latest: {after_second:?}"
+        );
+    }
+}
