@@ -253,7 +253,9 @@ reset
 add_line "$p/rust-backend/crates/vezha-application/Cargo.toml" dependencies 'vezha-adapter-crypto = { path = "../vezha-adapter-crypto" }'
 check "the application names the cipher crate" red "only vezha-backend"
 reset
-printf '\n[dev-dependencies]\nvezha-adapter-crypto = { path = "../vezha-adapter-crypto" }\n' >>"$p/rust-backend/crates/mock-agent/Cargo.toml"
+# mock-agent has its own [dev-dependencies] table since VEZHA-26 E-VIEW-3 (paused time): the plant goes INTO it
+# (a second table of the same name is a TOML error, exit 2, not the red this case means)
+awk -v l='vezha-adapter-crypto = { path = "../vezha-adapter-crypto" }' '{ print } /^\[dev-dependencies\]$/ { print l }' "$p/rust-backend/crates/mock-agent/Cargo.toml" >"$p/rust-backend/crates/mock-agent/Cargo.toml.new" && mv "$p/rust-backend/crates/mock-agent/Cargo.toml.new" "$p/rust-backend/crates/mock-agent/Cargo.toml"
 check "another crate names the cipher crate as a dev-dependency" red "only vezha-backend"
 
 # ---- red: the source of the crate
