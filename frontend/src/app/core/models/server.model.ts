@@ -55,7 +55,10 @@ export type IngestBlockedReason =
 export interface OtpResponse {
   otp: string;
   expiresAt: string;
-  serverId: string | null;
+  /** Reconnect code only: the server the code is for (the backend sends it since E-UX3; before it the
+   *  answer had no such field, so the page never decides the kind of a code from this field alone).
+   *  Absent on a join code. */
+  serverId?: string | null;
   /** VEZHA-208 E-UX1, join code only: this code voided a code that was still valid (a cluster holds one
    *  outstanding join code). Absent on a reconnect code and from a backend that does not say. */
   replacedPrevious?: boolean;

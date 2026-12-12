@@ -48,6 +48,9 @@ import {
   SERVER_ADMIN_ROLES,
 } from '../../core/utils/server-roles';
 
+/** What a code is for: the cluster (a join code) or one server (a reconnect code). */
+type CodeTarget = { kind: 'join' } | { kind: 'reconnect'; serverId: string };
+
 @Component({
   selector: 'app-server-list',
   standalone: true,
@@ -91,11 +94,20 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
    *  per page (E-UX2, F-2 of the E-UX1 QA): a second click on a code that does not exist yet used to send
    *  a second mint that voided the first, and when the two answers crossed the card showed the voided
    *  code. While it is set, the button is disabled and a repeated call does nothing. */
-  private readonly mintingFor = signal<string | null>(null);
-  readonly minting = computed(() => this.mintingFor() === this.id());
-  /** The card shows a join code that a mint in flight is about to replace: it is not drawn (it is, or
-   *  will be, voided), only a line that says a new code is being made. */
-  readonly replacingCode = computed(() => this.minting() && this.otpResult()?.serverId == null);
+  private readonly mintInFlight = signal<{ clusterId: string; target: CodeTarget } | null>(null);
+  readonly minting = computed(() => this.mintInFlight()?.clusterId === this.id());
+  /** The card shows the very code that the mint in flight is about to replace (a join code for a join
+   *  mint, the code of the same server for a reconnect mint): it is not drawn (it is, or will be,
+   *  voided), only a line that says a new code is being made. A mint of the OTHER kind does not touch
+   *  the code on the card (two tables, two kinds of code: E-UX3, Q3), so that code stays drawn. */
+  readonly replacingCode = computed(() => {
+    const mint = this.mintInFlight();
+    const card = this.otpResult();
+    if (!this.minting() || mint === null || card === null) return false;
+    return mint.target.kind === 'join'
+      ? card.serverId == null
+      : card.serverId === mint.target.serverId;
+  });
   /** The join code on the card voided another one that was still valid (the server said so). */
   readonly otpVoidedExpiry = computed<string | null>(() => {
     const result = this.otpResult();
@@ -332,13 +344,14 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   private mintJoinOtp(): void {
     if (this.minting()) return;
     const clusterId = this.id();
-    this.mintingFor.set(clusterId);
+    this.mintInFlight.set({ clusterId, target: { kind: 'join' } });
     this.serverService.generateJoinOtp(clusterId).pipe(finalize(() => this.endMint(clusterId))).subscribe({
       next: (result) => {
         this.joinCodes.remember(clusterId, result.expiresAt);
         // the card belongs to the cluster the page shows now: an answer that arrives after the page
-        // moved to another cluster is remembered (it voided a code) but not drawn
-        if (clusterId === this.id()) this.otpResult.set(result);
+        // moved to another cluster is remembered (it voided a code) but not drawn. A join code is the
+        // card of the join kind whatever the answer carries: never a `serverId` on it.
+        if (clusterId === this.id()) this.otpResult.set({ ...result, serverId: undefined });
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
@@ -350,19 +363,22 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
 
   /** The mint for `clusterId` is over (answered, failed or cancelled): the next one may start. */
   private endMint(clusterId: string): void {
-    if (this.mintingFor() === clusterId) this.mintingFor.set(null);
+    if (this.mintInFlight()?.clusterId === clusterId) this.mintInFlight.set(null);
   }
 
   generateReconnectOtp(serverId: string): void {
     if (this.minting()) return;
     const clusterId = this.id();
-    this.mintingFor.set(clusterId);
+    this.mintInFlight.set({ clusterId, target: { kind: 'reconnect', serverId } });
     this.serverService
       .generateReconnectOtp(clusterId, serverId)
       .pipe(finalize(() => this.endMint(clusterId)))
       .subscribe({
         next: (result) => {
-          if (clusterId === this.id()) this.otpResult.set(result);
+          // E-UX3 (Q2): the card is what the page ASKED for, not what the answer says. This is a
+          // reconnect code of this row's server whether or not the answer names the server (the real
+          // backend did not, until E-UX3): a join command for it is refused by the enrolment service.
+          if (clusterId === this.id()) this.otpResult.set({ ...result, serverId });
         },
         error: (err: unknown) => {
           if (err instanceof HttpErrorResponse) {

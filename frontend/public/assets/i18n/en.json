@@ -216,6 +216,7 @@
       "body": "This server has no active licence, so its agent is told to ignore its stream: no metrics are stored and the live view stays empty. If the agent is running, nothing is wrong with the agent or the network.",
       "trial": "A free 30-day trial licence is issued to the first server a customer enrols only; every further server needs a licence assigned to it.",
       "ended": "This server had a licence assigned, but none of its licences is active now (ended, paused or not yet started). Assign a licence that is active to start storing its metrics.",
+      "historyUnknown": "The licences assigned to this server could not be read just now, so it is not known whether it ever had one. Reload the page to try again.",
       "adminLink": "Open this server's licences",
       "askAdmin": "Ask a platform administrator to issue or assign a licence to this server."
     }

@@ -48,7 +48,7 @@ function server(over: Partial<Server>): Server {
 }
 
 function otp(over: Partial<OtpResponse>): OtpResponse {
-  return { otp: '111111', expiresAt: '2026-12-05T10:10:00Z', serverId: null, ...over };
+  return { otp: '111111', expiresAt: '2026-12-05T10:10:00Z', ...over };
 }
 
 describe('ServerListComponent, VEZHA-208 E-UX1', () => {

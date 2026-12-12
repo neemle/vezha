@@ -48,7 +48,6 @@ describe('ServerListComponent', () => {
   const mockOtp: OtpResponse = {
     otp: '123456',
     expiresAt: '2024-01-01T01:00:00Z',
-    serverId: null,
   };
 
   beforeEach(async () => {
@@ -157,7 +156,8 @@ describe('ServerListComponent', () => {
     component.generateReconnectOtp('server-1');
 
     expect(serverServiceSpy.generateReconnectOtp).toHaveBeenCalledWith('cluster-1', 'server-1');
-    expect(component.otpResult()).toEqual(mockOtp);
+    // E-UX3 (Q2): the card is the reconnect card of the server that was asked about, whatever the answer says
+    expect(component.otpResult()).toEqual({ ...mockOtp, serverId: 'server-1' });
   });
 
   it('should handle reconnect OTP error', () => {

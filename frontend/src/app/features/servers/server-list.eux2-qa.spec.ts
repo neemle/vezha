@@ -23,12 +23,14 @@ import { OtpResponse, Server } from '../../core/models/server.model';
  *    (`[0x000C0002] Invalid or expired OTP`, measured against the real enrolment service). Every
  *    unit spec of the reconnect card mocks an answer WITH `serverId`, which the backend never sends.
  *    Pre-existing (VEZHA-232 "fixed" it against a mock); it sits in the code the E-UX2 mint guard
- *    changed, so it is recorded here as an expected failure until the page builds the card from what it
+ *    changed, so it was recorded here as an expected failure until the page builds the card from what it
  *    asked for (the server id of the row) and not from what the answer carries.
+ *    FIXED in E-UX3 (Q2): the marker (`it.fails`) is a plain case now; the backend also answers `serverId`
+ *    since E-UX3, see `server-list.eux3.spec.ts` for the contract against the golden transcript.
  * 2. While a RECONNECT mint is in flight and a join code is on the card, the card says "Creating a new
  *    code. The code shown before is replaced and must not be used." A reconnect mint does not touch the
  *    join code (separate table, `server_reconnect_otps`): the code is still valid and the line tells the
- *    operator not to use a live code. Recorded as an expected failure.
+ *    operator not to use a live code. Recorded as an expected failure. FIXED in E-UX3 (Q3): a plain case now.
  */
 function server(over: Partial<Server>): Server {
   return {
@@ -100,7 +102,7 @@ describe('ServerListComponent, VEZHA-208 E-UX2 QA: the answers the real backend 
 
   afterEach(() => vi.useRealTimers());
 
-  it.fails(
+  it(
     'QA-1: a reconnect code as the real backend answers it (no serverId) is drawn as a RECONNECT card with a reconnect command',
     async () => {
       serverService.generateReconnectOtp.mockReturnValue(of(realAnswer('ABCDEF123456')));
@@ -115,7 +117,7 @@ describe('ServerListComponent, VEZHA-208 E-UX2 QA: the answers the real backend 
     },
   );
 
-  it('QA-1 (as it is today, so the marker above is not an accident of the harness): the card of a reconnect answer WITH serverId is the reconnect card', async () => {
+  it('QA-1 (the answer of the backend since E-UX3, with serverId): the card of a reconnect answer WITH serverId is the reconnect card', async () => {
     serverService.generateReconnectOtp.mockReturnValue(of({ ...realAnswer('ABCDEF123456'), serverId: 'srv-1' }));
     const el = await render();
     component.generateReconnectOtp('srv-1');
@@ -124,7 +126,7 @@ describe('ServerListComponent, VEZHA-208 E-UX2 QA: the answers the real backend 
     expect(el.querySelector('.join-command')!.textContent).toContain('vezha-agent reconnect');
   });
 
-  it.fails(
+  it(
     'QA-2: while a reconnect mint is in flight the join code on the card (a different, still valid code) is not declared replaced',
     async () => {
       serverService.generateJoinOtp.mockReturnValue(of({ ...realAnswer('JOIN00000001'), replacedPrevious: false }));

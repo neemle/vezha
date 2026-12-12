@@ -74,6 +74,10 @@ export class ServerDetailComponent implements OnInit {
   /** `my-role` answered 403 although the server loaded: a legacy access-grant holder. */
   readonly grantHolder = signal(false);
   readonly assignments = signal<ServerLicenseAssignment[]>([]);
+  /** Whether `assignments` is an ANSWER: 'loading' until the call returns, 'failed' when it could not be
+   *  read. An empty list means "this server never had a licence" only in 'loaded' (E-UX3, Q8): the licence
+   *  alert says nothing about the server's licence history in the other two states. */
+  readonly assignmentsState = signal<'loading' | 'loaded' | 'failed'>('loading');
   readonly licenseLog = signal<DailyLicenseLog[]>([]);
   readonly editingAlias = signal(false);
   readonly savingAlias = signal(false);
@@ -254,8 +258,13 @@ export class ServerDetailComponent implements OnInit {
 
   private loadLicenseData(serverId: string): void {
     const clusterId = this.clusterId();
+    this.assignmentsState.set('loading');
     this.serverService.getLicenseAssignments(clusterId, serverId).subscribe({
-      next: (a) => this.assignments.set(a),
+      next: (a) => {
+        this.assignments.set(a);
+        this.assignmentsState.set('loaded');
+      },
+      error: () => this.assignmentsState.set('failed'),
     });
     this.serverService.getLicenseLog(clusterId, serverId).subscribe({
       next: (l) => this.licenseLog.set(l),

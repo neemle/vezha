@@ -260,12 +260,18 @@
                   [nzDescription]="licenceDescription" />
         <ng-template #licenceDescription>
           <p>{{ 'servers.licenceRequired.body' | translate }}</p>
-          @if (assignments().length === 0) {
-            <p>{{ 'servers.licenceRequired.trial' | translate }}</p>
-          } @else {
-            <!-- VEZHA-208 E-UX2 (F-11): this server HAD a licence (its own trial included): the sentence
-                 about the trial of the first server would be wrong for it -->
-            <p data-testid="licence-ended">{{ 'servers.licenceRequired.ended' | translate }}</p>
+          @if (assignmentsState() === 'loaded') {
+            @if (assignments().length === 0) {
+              <p>{{ 'servers.licenceRequired.trial' | translate }}</p>
+            } @else {
+              <!-- VEZHA-208 E-UX2 (F-11): this server HAD a licence (its own trial included): the sentence
+                   about the trial of the first server would be wrong for it -->
+              <p data-testid="licence-ended">{{ 'servers.licenceRequired.ended' | translate }}</p>
+            }
+          } @else if (assignmentsState() === 'failed') {
+            <!-- VEZHA-208 E-UX3 (Q8): the list could not be read, so it is not known whether the server
+                 ever had a licence: neither sentence about its past is said -->
+            <p data-testid="licence-history-unknown">{{ 'servers.licenceRequired.historyUnknown' | translate }}</p>
           }
           @if (isPlatformAdmin()) {
             <a data-testid="licence-admin-link" [routerLink]="['/admin/servers', server()!.id, 'licenses']">

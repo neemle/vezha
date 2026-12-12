@@ -21,6 +21,7 @@ import { ServerLicenseAssignment } from '../../core/models/platform-admin.model'
  * empty signal until the answer of `getLicenseAssignments` arrives; the load has no error handler. So a
  * server whose own licence has ended is told the first-server-trial sentence (a claim about its past that
  * is false) while the list is on its way, and for good when that call fails. Two expected failures.
+ * FIXED in E-UX3 (Q8): both are plain cases now (the page keeps a tri-state: loading, loaded, failed).
  */
 const row: Server = {
   id: 'server-2',
@@ -88,13 +89,13 @@ describe('ServerDetailComponent, VEZHA-208 E-UX2 QA: the assignments are not kno
   const alertText = (el: HTMLElement) =>
     el.querySelector('[data-testid="licence-required-alert"]')!.textContent ?? '';
 
-  it.fails('QA-3: while the assignments are on their way the alert says nothing about whether the server ever had a licence', async () => {
+  it('QA-3: while the assignments are on their way the alert says nothing about whether the server ever had a licence', async () => {
     const el = await render(NEVER);
     expect(alertText(el)).not.toContain('servers.licenceRequired.trial');
     expect(alertText(el)).not.toContain('servers.licenceRequired.ended');
   });
 
-  it.fails('QA-3: when the assignments could not be read the alert does not claim that the server never had a licence', async () => {
+  it('QA-3: when the assignments could not be read the alert does not claim that the server never had a licence', async () => {
     // the page has no error handler on this call, so rxjs reports the error as an unhandled one (it would
     // be an uncaught exception of the whole test run): swallow that report for this case only
     const before = config.onUnhandledError;
