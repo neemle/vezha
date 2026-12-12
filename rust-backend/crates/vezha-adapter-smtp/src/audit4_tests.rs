@@ -73,7 +73,13 @@ fn a_bare_ipv6_sender_is_invalid_from_and_never_builds() {
 #[test]
 fn the_sender_is_judged_first_for_a_bare_ipv6_domain_too() {
     let bare = "a@::ffff:1.2.3.4";
-    for to in ["a@example.test", "not an address", "", bare, "ops@[1.2.3.4]"] {
+    for to in [
+        "a@example.test",
+        "not an address",
+        "",
+        bare,
+        "ops@[1.2.3.4]",
+    ] {
         assert_eq!(
             build_message(bare, &mail(to)).err(),
             Some(BuildFailure::InvalidFrom),

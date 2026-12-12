@@ -153,8 +153,11 @@ async fn names_that_postgres_can_store_are_still_stored_on_rename() {
     for (what, body) in [
         ("SOH", r#"{"name":"a\u0001b"}"#),
         ("tab and newline", r#"{"name":"a\tb\nc"}"#),
-        ("emoji", r#"{"name":"😀"}"#),
-        ("two hundred", &format!(r#"{{"name":"{}"}}"#, "x".repeat(200))),
+        ("emoji", "{\"name\":\"\\ud83d\\ude00\"}"),
+        (
+            "two hundred",
+            &format!(r#"{{"name":"{}"}}"#, "x".repeat(200)),
+        ),
         ("backslash and quote", r#"{"name":"a\\b\"c"}"#),
     ] {
         let r = call(&built, Some(Who::Owner), "PUT", GROUP, Some(body)).await;
