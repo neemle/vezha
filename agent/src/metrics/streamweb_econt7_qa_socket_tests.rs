@@ -158,57 +158,48 @@ fn qaec7_a_missing_date_on_one_answer_moves_the_cursor_back_by_the_skew() {
 
 // ---- F-QA7-1: one line over the read cap ---------------------------------------------------------------------------------------
 
-/// What the real engine answers for a log with ONE line of `bytes` bytes, then `after` ordinary lines: the long line is
-/// stored in pieces of 16 KiB and `timestamps=true` puts the line's stamp in front of EVERY piece (measured on 29.10.1);
-/// the ordinary lines come after it, in a later second.
-fn giant_line_answer(secs: i64, bytes: usize, after: usize) -> Vec<u8> {
-    let stamp = engine_stamp(secs, 123);
-    let mut out = Vec::new();
-    let mut left = bytes;
-    while left > 0 {
-        let n = left.min(16 * 1024);
-        let mut text = format!("{stamp} {}", "a".repeat(n));
-        if n == left {
-            text.push('\n');
-        }
-        out.extend(frame(1, text.as_bytes()));
-        left -= n;
-    }
-    for i in 0..after {
-        let text = format!("{} {}", engine_stamp(secs + 1, 100 + i as u32), clf(i));
-        out.extend(frame(1, text.as_bytes()));
-    }
-    out
+/// A log with ONE long line and `after` ordinary lines behind it, as a fake engine can serve it by `since`: the real engine
+/// stores a line over 16 KiB in pieces and, with `timestamps=true`, puts the line's stamp in front of EVERY piece (measured
+/// on 29.10.1: `qaec7-giant-*`); here the piece is a line of its own with the same stamp, which the cap and the cursor cannot
+/// tell apart (all of them are at the cursor's stamp, none after it). The ordinary lines come a second later.
+fn giant_line_log(secs: i64, pieces: usize, piece_bytes: usize, after: usize) -> Vec<LogLine> {
+    let mut lines: Vec<LogLine> = (0..pieces)
+        .map(|_| LogLine {
+            ts: secs,
+            ns: 123,
+            stream: 1,
+            text: "a".repeat(piece_bytes),
+        })
+        .collect();
+    lines.extend((0..after).map(|i| LogLine {
+        ts: secs + 1,
+        ns: 100 + i as u32,
+        stream: 1,
+        text: clf(i).trim_end().to_string(),
+    }));
+    lines
 }
 
 /// REPRO (F-QA7-1): a log whose line (with the lines the cursor holds before it) is longer than the 8 MiB read cap stops
 /// the poll of that container for good. The read of the next piece starts AT the cursor (inclusive: the cursor line comes
 /// back), so a line that the cap cuts moves the cursor onto its own stamp and the next read returns the same line again,
 /// cut at the same place, with nothing after it: no progress, every cycle re-reads 8 MiB, and the ordinary lines behind it
-/// are never read. Before E-CONT-6 the poll skipped such a line with its window. Real engine: `qaec7-giant-*`.
+/// are never read. Before E-CONT-6 the poll skipped such a line with its window. Measured on the real engine (Docker
+/// 29.10.1, framed and TTY): one line of 9 MiB, then 15 lines a second apart: 1 truncated line delivered, 0 of the 15,
+/// in 27 polls. The suggested fix (step over the cursor's stamp by one nanosecond when a cut answer moved nothing) passes
+/// this test on the copy of the QA.
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "repro of F-QA7-1 (QA of E-CONT-7): a line over the read cap stalls the poll of the container for good"]
 async fn qaec7_repro_a_line_over_the_read_cap_stalls_the_poll_for_good() {
     for tty in [false, true] {
         let secs = now_unix_seconds() - 30;
-        let bytes = giant_line_answer(secs, 9 * 1024 * 1024, 15);
-        let bytes = if tty {
-            // the same bytes as the plain text of a terminal
-            let mut plain = Vec::new();
-            let mut at = 0;
-            while at < bytes.len() {
-                let n = u32::from_be_bytes(bytes[at + 4..at + 8].try_into().unwrap()) as usize;
-                plain.extend_from_slice(&bytes[at + 8..at + 8 + n]);
-                at += 8 + n;
-            }
-            plain
-        } else {
-            bytes
-        };
-        let mut c = cont_lines("giant0000001", Inspect::Tty(tty), tty, Vec::new());
-        c.name = "web".to_string();
-        c.content = Content::Answers(Arc::new(Mutex::new(vec![bytes])));
-        let mut rig = Rig::new(vec![c]);
+        // 600 pieces of 16 000 bytes with the stamp of one line: 9.6 MB, over the 8 MiB read cap
+        let mut rig = Rig::new(vec![cont_lines(
+            "giant0000001",
+            Inspect::Tty(tty),
+            tty,
+            giant_line_log(secs, 600, 16_000, 15),
+        )]);
         rig.reconcile().await;
         rig.state.containers.get_mut(KEY).unwrap().cursor.since_unix = secs - 1;
         let mut counted = 0;
