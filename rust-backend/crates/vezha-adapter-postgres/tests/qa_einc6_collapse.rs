@@ -212,3 +212,195 @@ async fn qa6_ties_on_the_start_and_on_the_acknowledgement_are_broken_by_the_lowe
         .await;
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the_build_and_the_remedy_ends_clean()
+ {
+    // The previous release keeps running while the owner-run script does (its incidents carry no key). A keyless duplicate of
+    // a condition that it opens AFTER the collapse is keyed by the keying statement as a second open row of the key, so the
+    // unique index cannot be built: the build statement fails and leaves an INVALID index (this is where the first run ends,
+    // not at the keying, as the header of the script says), the check that ends the script names it, and the owner's
+    // `DROP INDEX CONCURRENTLY` followed by the script again folds the straggler and ends with a valid index.
+    let _ = NEEDS_DATABASE;
+    let admin_url = common::database_url();
+    let name = format!("vezha_qa6_{}", Uuid::new_v4().simple());
+    let mut admin = AsyncPgConnection::establish(&admin_url).await.unwrap();
+    exec(&mut admin, &format!("CREATE DATABASE {name}")).await;
+    let mut conn = AsyncPgConnection::establish(&url_for_database(&admin_url, &name))
+        .await
+        .unwrap();
+    exec(&mut conn, baseline_schema_sql()).await;
+    exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+    exec(&mut conn, &insert(&members())).await;
+    let all = statements(UP_SCRIPT);
+    assert_eq!(
+        all.len(),
+        8,
+        "three columns, collapse, keying, notice, build, check"
+    );
+    for statement in &all[..4] {
+        exec(&mut conn, statement).await; // through the collapse
+    }
+    // the straggler: a keyless open duplicate of condition X, opened now by the previous release
+    exec(
+        &mut conn,
+        &format!(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json) VALUES ('{}', '{CLUSTER}', '{SERVER}', 'w-straggler', 'MetricAlert', 'Warning', false, \
+             TIMESTAMPTZ '2026-03-02 00:00:00+00', \
+             '{{\"rule_id\":\"{RULE_X}\",\"dim_hash\":\"default\",\"threshold\":70,\"note\":\"straggler\"}}')",
+            uuid_of("f1")
+        ),
+    )
+    .await;
+    exec(&mut conn, &all[4]).await; // the keying
+    exec(&mut conn, &all[5]).await; // the notice
+    let build = conn
+        .batch_execute(&all[6])
+        .await
+        .expect_err("two open incidents of one key: the unique index cannot be built")
+        .to_string();
+    assert!(
+        build.contains("could not create unique index"),
+        "the build says why: {build}"
+    );
+    let valid = "SELECT count(*)::text AS text FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
+                 WHERE c.relname = 'idx_incidents_one_open_per_alert' AND x.indisvalid";
+    let present = "SELECT count(*)::text AS text FROM pg_class WHERE relname = 'idx_incidents_one_open_per_alert'";
+    assert_eq!(
+        text(&mut conn, present).await,
+        "1",
+        "the failed build left an index"
+    );
+    assert_eq!(text(&mut conn, valid).await, "0", "and it is INVALID");
+    let check = conn
+        .batch_execute(&all[7])
+        .await
+        .expect_err("the check at the end of the script fails")
+        .to_string();
+    assert!(
+        check.contains("INVALID") && check.contains("the owner must drop it"),
+        "the check names the index and the remedy: {check}"
+    );
+    // the owner's remedy, then the script again
+    exec(
+        &mut conn,
+        "DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert",
+    )
+    .await;
+    for statement in &all {
+        exec(&mut conn, statement).await;
+    }
+    assert_eq!(text(&mut conn, valid).await, "1", "rebuilt and valid");
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS text FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL \
+             AND alert_key = 'rule:e6000000-0000-4000-8000-0000000000a1:default'"
+        )
+        .await,
+        "1",
+        "one open incident of the key"
+    );
+    let line = survivor(&mut conn, "f1").await;
+    assert!(
+        line.contains("open=false"),
+        "the straggler is folded into the survivor: {line}"
+    );
+    exec(
+        &mut admin,
+        &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+    )
+    .await;
+}
+
+/// Four conditions, each a KEYED Warning survivor (threshold 70, note `kN`) and a keyless Critical duplicate, younger, whose
+/// threshold is a JSON string, a JSON null, absent, and a number.
+fn threshold_cases() -> String {
+    let rules = [
+        "e6000000-0000-4000-8000-0000000000c1",
+        "e6000000-0000-4000-8000-0000000000c2",
+        "e6000000-0000-4000-8000-0000000000c3",
+        "e6000000-0000-4000-8000-0000000000c4",
+    ];
+    let thresholds = [
+        r#","threshold":"85""#,
+        r#","threshold":null"#,
+        "",
+        r#","threshold":91"#,
+    ];
+    let mut sql = format!(
+        "INSERT INTO app_users (id, email, password, name) VALUES ('{OWNER}', 'a@qa6.test', 'x', 'a'); \
+         INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
+    );
+    for (n, (rule, threshold)) in rules.iter().zip(thresholds).enumerate() {
+        let n = n + 1;
+        sql.push_str(&format!(
+            " INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json, alert_key) VALUES ('{}', '{CLUSTER}', '{SERVER}', 'w-k{n}', 'MetricAlert', 'Warning', false, \
+             TIMESTAMPTZ '2026-03-01 00:00:00+00', \
+             '{{\"rule_id\":\"{rule}\",\"dim_hash\":\"default\",\"threshold\":70,\"note\":\"k{n}\"}}', \
+             'rule:{rule}:default'); \
+             INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json) VALUES ('{}', '{CLUSTER}', '{SERVER}', 'c-l{n}', 'MetricAlert', 'Critical', false, \
+             TIMESTAMPTZ '2026-03-01 00:05:00+00', \
+             '{{\"rule_id\":\"{rule}\",\"dim_hash\":\"default\"{threshold},\"note\":\"l{n}\"}}');",
+            uuid_of(&format!("b{n}")),
+            uuid_of(&format!("d{n}")),
+        ));
+    }
+    sql
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa6_only_a_numeric_threshold_is_carried_onto_a_keyed_survivor_in_both_forms() {
+    // A keyed survivor keeps its own metadata and takes only the NUMBER threshold of the newest Critical duplicate: a JSON
+    // string, a JSON null or no threshold at all leaves the survivor's own (70) in place. (A mutation that carries any
+    // present value overwrote the 70 with "85" or with null and no test of the E-INC-5 or E-INC-6 developers saw it.)
+    let _ = NEEDS_DATABASE;
+    let admin_url = common::database_url();
+    for owner_script in [true, false] {
+        let name = format!("vezha_qa6_{}", Uuid::new_v4().simple());
+        let mut admin = AsyncPgConnection::establish(&admin_url).await.unwrap();
+        exec(&mut admin, &format!("CREATE DATABASE {name}")).await;
+        let mut conn = AsyncPgConnection::establish(&url_for_database(&admin_url, &name))
+            .await
+            .unwrap();
+        exec(&mut conn, baseline_schema_sql()).await;
+        exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+        exec(&mut conn, &threshold_cases()).await;
+        if owner_script {
+            for statement in statements(UP_SCRIPT) {
+                exec(&mut conn, &statement).await;
+            }
+        } else {
+            exec(&mut conn, baseline_schema_sql()).await;
+        }
+        let form = if owner_script {
+            "owner-run script"
+        } else {
+            "start-up block"
+        };
+        for (n, thr) in [(1, "70"), (2, "70"), (3, "70"), (4, "91")] {
+            assert_eq!(
+                survivor(&mut conn, &format!("b{n}")).await,
+                format!(
+                    "Critical title=c-l{n} note=k{n} thr={thr} rep=1 ackby=- ackat=- open=true ev=0/1"
+                ),
+                "{form}: the keyed survivor of case {n}"
+            );
+            let dup = survivor(&mut conn, &format!("d{n}")).await;
+            assert!(
+                dup.contains("open=false"),
+                "{form}: the duplicate {n} is closed: {dup}"
+            );
+        }
+        exec(
+            &mut admin,
+            &format!("DROP DATABASE IF EXISTS {name} WITH (FORCE)"),
+        )
+        .await;
+    }
+}

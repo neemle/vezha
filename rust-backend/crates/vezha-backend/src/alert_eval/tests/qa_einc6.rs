@@ -319,6 +319,85 @@ async fn qa6_pin_a_rule_row_with_a_group_id_key_in_another_case_is_not_a_candida
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa6_a_group_id_with_the_shape_of_a_uuid_that_is_not_one_leaves_the_row_a_candidate() {
+    // The exclusion takes a row out of a rule key's candidates only when its `group_id` is a UUID, the pattern the judge
+    // refuses. A string of 36 characters with dashes where a uuid has them, or of 36 characters of any kind, is not one:
+    // the judge takes the row, so it has to stay a candidate behind a pile at every bound. (A mutation that loosened the
+    // pattern to "36 characters between the quotes" passed every test of the E-INC-6 developer.)
+    let w = world().await;
+    let spellings = [
+        "7a7a7a7a-7a7a-4a7a-8a7a-00000000000g",
+        "zzzzzzzz-zzzz-zzzz-zzzz-zzzzzzzzzzzz",
+        "7a7a7a7a7-a7a-4a7a-8a7a-00000000000a",
+        "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "7a7a7a7a-7a7a-4a7a-8a7a-0000000000 0",
+    ];
+    for (i, group_id) in spellings.iter().enumerate() {
+        assert_eq!(group_id.chars().count(), 36, "{group_id}");
+        let rule = rule_n(300 + i as u32);
+        group_pile(&w, &rule, 520).await;
+        let own = row_with(
+            &w,
+            &json!({"rule_id": rule, "group_id": group_id, "dim_hash": "default"}).to_string(),
+            300,
+        )
+        .await;
+        for cap in [500_i64, 50, 7] {
+            assert_eq!(
+                lookup(&w, &format!("rule:{rule}:default"), cap).await,
+                Some(own),
+                "a group id {group_id:?} that is no uuid keeps the row a candidate (bound {cap})"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa6_the_exclusion_is_not_limited_to_the_default_dimension() {
+    // A pile of rows that hold the rule id, a HASH dimension and a quoted uuid group id (the judge refuses every one of
+    // them for a rule key) must not hide the rule's own incident of that dimension either: the exclusion is not behind a
+    // `default` test. (No writer makes such a row; the plant that limited the exclusion to `default` passed every test of
+    // the E-INC-6 developer.)
+    let w = world().await;
+    let rule = rule_n(400);
+    let dim = "0123456789abcdef";
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
+                                    metadata_json)
+             SELECT gen_random_uuid(), $1, $2, 'hybrid pile', 'MetricAlert', 'Warning', false,
+                    NOW() - make_interval(secs => 10000.0 + g),
+                    '{\"rule_id\":\"' || $3::text || '\",\"group_id\":\"' || $4::text
+                        || '\",\"dim_hash\":\"' || $5::text || '\"}'
+             FROM generate_series(1, 520) g",
+            &[
+                &w.id("cluster_id"),
+                &w.id("server_id"),
+                &rule,
+                &GROUP,
+                &dim,
+            ],
+        )
+        .await
+        .unwrap();
+    let own = row_with(
+        &w,
+        &json!({"rule_id": rule, "dim_hash": dim, "threshold": 80}).to_string(),
+        300,
+    )
+    .await;
+    for cap in [500_i64, 50, 7] {
+        assert_eq!(
+            lookup(&w, &format!("rule:{rule}:{dim}"), cap).await,
+            Some(own),
+            "the hash condition is found behind 520 refused rows (bound {cap})"
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa6_a_start_up_read_whose_connection_is_gone_reads_possible_and_the_check_ends() {
     // N-1, the ERROR path of the one read (the timeout path is the developer's): the connection of the schema step is
     // killed by the server before the read; the read fails, the check hands back `None` (and reports nothing), the
