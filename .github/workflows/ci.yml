@@ -670,6 +670,7 @@ jobs:
         uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master, 2026-11-15
         with:
           toolchain: ${{ steps.rust-version.outputs.version }}
+          components: clippy
 
       - name: Install protoc
         uses: arduino/setup-protoc@c65c819552d16ad3c9b72d9dfd5ba5237b9c906b # v3.0.0 (v3), 2024-01-31
@@ -682,6 +683,13 @@ jobs:
           key: windows-tests
           cache-on-failure: true
           save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # VEZHA-26 E-VIEW-7: the thread guard (clippy `disallowed-methods`, agent/clippy.toml) for the code that
+      # only exists on Windows. The Linux gate (clippy-gate.sh agent) does not compile it. Only this one lint.
+      - name: Agent thread guard (clippy disallowed-methods, Windows code)
+        timeout-minutes: 15
+        shell: bash
+        run: bash scripts/ci/check-agent-thread-lint.sh
 
       # The step is only green when tests really ran and the Windows-only code was among them:
       # a `test result:` line, no failure, and at least one test of each RDP module (the VEZHA-54

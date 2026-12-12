@@ -20,10 +20,15 @@
 //!   RDP bridge's thread did it, and every other thread of the agent left its heap behind: the DNS
 //!   lookup of a declarative collector, an integrity scan, a pty reader, the Stream Web threads).
 //!
-//! The rule is pinned by a test that reads the source of the agent
-//! (`no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`, in `thread_heap_tests.rs`): a
-//! `std::thread::spawn`, a `thread::Builder`, a `scope.spawn` or a `Builder::new_*` anywhere else
-//! fails it, so that new code cannot forget the hook.
+//! The rule is held by clippy (VEZHA-26 E-VIEW-7): `disallowed-methods` in `agent/clippy.toml` lists
+//! `std::thread::spawn`, `Builder::spawn`, `spawn_scoped`, `spawn_unchecked`, `Scope::spawn`, the tokio
+//! `Builder::new_current_thread` / `new_multi_thread` and `Runtime::new`, and `Cargo.toml` denies the lint,
+//! so new code that starts a thread or a runtime any other way fails `cargo clippy` (the path of the call
+//! is resolved: a renamed import or a line break does not hide it). The five functions below carry the
+//! only `#[allow(clippy::disallowed_methods)]` of the agent (test code has one more, in `main.rs`; both
+//! are pinned by a test). A text scan of the whole source
+//! (`no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`, in `thread_heap_tests.rs`) is the
+//! backstop for code of another `cfg` than the one clippy was run for.
 //!
 //! Elsewhere (Linux, macOS, the tests) the allocator is the system one and the call is a no-op. The
 //! hook is a parameter of the `_with` constructors so that a test can see when it runs.
@@ -80,6 +85,7 @@ pub(crate) fn multi_thread_builder() -> Builder {
 }
 
 /// [`multi_thread_builder`] with a hook of the caller's.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn multi_thread_builder_with(done: fn()) -> Builder {
     let mut builder = Builder::new_multi_thread();
     builder.enable_all().on_thread_stop(done);
@@ -88,6 +94,7 @@ pub(crate) fn multi_thread_builder_with(done: fn()) -> Builder {
 
 /// The current-thread runtime of a thread the agent starts itself (the RDP bridge's), with a hook:
 /// the blocking threads it spawns call it as they stop (production passes `release_thread_heap`).
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn current_thread_builder_with(done: fn()) -> Builder {
     let mut builder = Builder::new_current_thread();
     builder.enable_all().on_thread_stop(done);
@@ -113,6 +120,7 @@ where
 
 /// [`spawn`] with the hook of the caller's (a test passes a recorder). The guard is the first local
 /// of the thread: it drops last, after everything `f` allocated and dropped, also in an unwind.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_guarded<F, T>(done: fn(), f: F) -> JoinHandle<T>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -132,6 +140,7 @@ where
 
 /// [`spawn_named`] with the hook of the caller's (the bridge thread passes its own, a test a
 /// recorder): the one place a `std::thread::Builder` of the agent is spawned.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_named_guarded<F, T>(name: &str, done: fn(), f: F) -> io::Result<JoinHandle<T>>
 where
     F: FnOnce() -> T + Send + 'static,
@@ -155,6 +164,7 @@ where
 }
 
 /// [`spawn_scoped`] with the hook of the caller's.
+#[allow(clippy::disallowed_methods)]
 pub(crate) fn spawn_scoped_guarded<'scope, 'env, F, T>(
     scope: &'scope Scope<'scope, 'env>,
     done: fn(),
