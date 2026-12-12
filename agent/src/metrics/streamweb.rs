@@ -108,11 +108,8 @@ const CYCLE_SECS: u64 = 60;
 ///
 /// Spawned unconditionally at agent startup (see `main.rs`).
 pub fn spawn_discovery_loop() {
-    std::thread::spawn(|| {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+    crate::thread_heap::spawn(|| {
+        let rt = match crate::thread_heap::runtime_builder().build() {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(%e, "web-discovery: tokio runtime build failed");
@@ -242,11 +239,8 @@ pub fn spawn_stream_web_collector(
     generations: Arc<AtomicU64>,
 ) {
     let generation = generations.fetch_add(1, Ordering::SeqCst) + 1;
-    std::thread::spawn(move || {
-        let rt = match tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-        {
+    crate::thread_heap::spawn(move || {
+        let rt = match crate::thread_heap::runtime_builder().build() {
             Ok(r) => r,
             Err(e) => {
                 tracing::warn!(%e, "stream-web: tokio runtime build failed");

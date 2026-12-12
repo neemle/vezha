@@ -364,12 +364,10 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
             // it has not within 5 s (a blocking task that keeps the runtime from dropping), leave
             // anyway. A stop is not a failure: exit 0, so that `Restart=on-failure` units do not
             // restart it. (A thread, not a task: the runtime drops its tasks first.)
-            let _ = std::thread::Builder::new()
-                .name("stop-watchdog".to_string())
-                .spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    std::process::exit(0);
-                });
+            let _ = thread_heap::spawn_named("stop-watchdog", || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                std::process::exit(0);
+            });
         }
     });
     metrics::streamweb::spawn_discovery_loop();

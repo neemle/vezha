@@ -295,13 +295,13 @@ pub fn resolve_counted(
     let name = host.to_string();
     let counter = Arc::clone(in_flight);
     let lookup = Arc::clone(lookup);
-    let spawned = std::thread::Builder::new()
-        .name("vezha-lookup".into())
-        .spawn(move || {
-            let found = lookup(&name, port);
-            counter.fetch_sub(1, Ordering::AcqRel);
-            let _ = tx.send(found.ok());
-        });
+    // through `thread_heap`: the thread of every lookup gives its allocator heap back when it ends
+    // (E-VIEW-6, E5-1: a lookup thread left 0.6 to 13 MiB behind on windows-gnu, once per lookup)
+    let spawned = crate::thread_heap::spawn_named("vezha-lookup", move || {
+        let found = lookup(&name, port);
+        counter.fetch_sub(1, Ordering::AcqRel);
+        let _ = tx.send(found.ok());
+    });
     if spawned.is_err() {
         in_flight.fetch_sub(1, Ordering::AcqRel);
         return Err(NetError("client"));
@@ -447,8 +447,7 @@ fn classify(e: &reqwest::Error) -> NetError {
 pub fn run<T>(
     future: impl std::future::Future<Output = Result<T, NetError>>,
 ) -> Result<T, NetError> {
-    let runtime = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
+    let runtime = crate::thread_heap::runtime_builder()
         .build()
         .map_err(|_| NetError("client"))?;
     let result = runtime.block_on(future);

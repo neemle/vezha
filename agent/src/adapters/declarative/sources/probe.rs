@@ -346,7 +346,7 @@ impl ProbeSource {
         {
             std::thread::scope(|scope| {
                 for (target, slot) in chunk.iter().zip(out.iter_mut()) {
-                    scope.spawn(move || {
+                    crate::thread_heap::spawn_scoped(scope, move || {
                         *slot = self.check_one(target, per_target);
                     });
                 }

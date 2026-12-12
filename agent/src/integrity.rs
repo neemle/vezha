@@ -187,7 +187,7 @@ pub fn request_shutdown() {
 }
 
 pub fn spawn_scheduler() {
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         // Migrate on first run after upgrade (no-op on fresh installs).
         if let Err(e) = migrate_legacy_layout() {
             tracing::warn!(%e, "integrity: legacy migration failed (continuing)");
@@ -392,7 +392,7 @@ pub fn cmd_watch_set(
 /// cycle will pick up the new watch on its next iteration (or the 4-h
 /// scheduler will).
 fn spawn_targeted_cycle(watch: WatchConfig) {
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         let Some(_guard) = SnapshotGuard::try_acquire() else {
             tracing::info!(
                 watch = %watch.id,
@@ -471,7 +471,7 @@ pub fn cmd_snapshot_run_now(watch_id: &str) -> serde_json::Value {
         return serde_json::json!({ "ok": true, "started": false, "busy": true });
     };
     let id = watch_id.to_string();
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         // Move the guard into the spawned thread so it drops there,
         // not when this function returns.
         let _guard = guard;
@@ -683,7 +683,7 @@ pub fn cmd_diff_start(watch_id: &str, from_ts: &str, to_ts: &str) -> serde_json:
 
     let from_label = from_ts.to_string();
     let to_label = to_ts.to_string();
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         let res = compute_diff(&from, &to, &from_label, &to_label)
             .and_then(|json| write_json(&temp_path, &json));
         let mut g = job.state.lock().unwrap_or_else(|e| e.into_inner());
