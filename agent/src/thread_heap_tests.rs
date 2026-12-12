@@ -481,3 +481,7 @@ mod qa7;
 // thread starters, the allows outside `src/`, the list of clippy.toml).
 #[path = "thread_heap_eview8_tests.rs"]
 mod eview8;
+
+// VEZHA-26 E-VIEW-8 QA: more shapes against the backstop scan, and the red repro of a masking bug.
+#[path = "thread_heap_qa8_tests.rs"]
+mod qa8;
