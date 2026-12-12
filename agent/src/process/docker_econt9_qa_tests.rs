@@ -434,6 +434,14 @@ fn econt9qa_child_capture_order() {
     let Ok(order) = std::env::var("ECONT9QA_ORDER") else {
         return; // not a child: nothing to do
     };
+    if order.ends_with("-global") {
+        // the fix: a process-wide subscriber that records nothing, installed once before any capture
+        let _ = tracing::subscriber::set_global_default(
+            tracing_subscriber::fmt()
+                .with_writer(std::io::sink)
+                .finish(),
+        );
+    }
     let buf = Buf::default();
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -441,7 +449,7 @@ fn econt9qa_child_capture_order() {
         .with_writer(move || writer.clone())
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    if order == "other-thread-first" {
+    if order.starts_with("other-thread-first") {
         // a thread that has no subscriber is the first to reach the `warn!` call site
         std::thread::spawn(|| {
             let (counter, warned) = (AtomicU64::new(0), Mutex::new(HashSet::<String>::new()));
@@ -459,8 +467,8 @@ fn econt9qa_child_capture_order() {
 /// while the capture of another test is the only scoped subscriber alive is cached as "nobody listens"; the capture of the test then
 /// misses the WARN it is looking for. The call site of `note_refused_inspect_for` is reached by tests that do not capture
 /// (the Stream Web tests with an inspect over the cap), so in a run with those tests the order of the threads decides whether the
-/// poisoned-set test finds its line. Two child processes: the capture's own thread reaches the call site first (seen), another
-/// thread without a subscriber does (lost). NOT a defect of the code under test: the fix is a process-wide subscriber that records
+/// poisoned-set test finds its line. Three child processes: the capture's own thread reaches the call site first (seen), another
+/// thread without a subscriber does (lost), and the same order after a process-wide subscriber was installed (seen: the fix). NOT a defect of the code under test: the fix is a process-wide subscriber that records
 /// nothing, installed once before any capture (the pattern of the RDP capture and `load_logged`, see TESTING.md).
 #[test]
 fn econt9qa_a_call_site_first_reached_by_a_thread_without_a_subscriber_is_lost_to_a_capture() {
@@ -491,4 +499,7 @@ fn econt9qa_a_call_site_first_reached_by_a_thread_without_a_subscriber_is_lost_t
         other.contains("CAPTURE_SAW_THE_WARNING=false"),
         "the capture lost the line: {other}"
     );
+    // the fix: with a process-wide recording subscriber in place first, the same order loses nothing
+    let fixed = run("other-thread-first-global");
+    assert!(fixed.contains("CAPTURE_SAW_THE_WARNING=true"), "{fixed}");
 }
