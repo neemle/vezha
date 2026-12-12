@@ -108,6 +108,7 @@ mod pg2c4_blackhole;
 mod pg2c4_bulkhead;
 mod pg2c4_channel_cut;
 mod qa_audit3_group_name;
+mod qa_audit4_group_name;
 mod qa_pg1q;
 mod qa_pg2a;
 mod qa_pg2a_diff;

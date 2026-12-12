@@ -41,3 +41,5 @@ mod qa_audit2_tests;
 mod qa_audit3_mime_tests;
 #[cfg(test)]
 mod qa_audit3_tests;
+#[cfg(test)]
+mod qa_audit4_tests;
