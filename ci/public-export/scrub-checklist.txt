@@ -820,11 +820,13 @@ T01 agent/src/thread_heap.rs:1
 T01 agent/src/thread_heap.rs:19
 T01 agent/src/thread_heap.rs:23
 T01 agent/src/thread_heap_eview7_tests.rs:1
+T01 agent/src/thread_heap_qa7_tests.rs:1
 T01 agent/src/thread_heap_qa_tests.rs:1
 T01 agent/src/thread_heap_scan_tests.rs:1
 T01 agent/src/thread_heap_tests.rs:1
 T01 agent/src/thread_heap_tests.rs:468
 T01 agent/src/thread_heap_tests.rs:472
+T01 agent/src/thread_heap_tests.rs:476
 T01 agent/src/thread_heap_win_qa_tests.rs:1
 T01 agent/src/thread_heap_win_real_tests.rs:1
 T01 agent/src/thread_heap_win_tests.rs:1
@@ -1007,6 +1009,7 @@ T01 agent/src/vnc/rdp.rs:2979
 T01 agent/src/vnc/rdp.rs:2984
 T01 agent/src/vnc/rdp.rs:2989
 T01 agent/src/vnc/rdp.rs:2994
+T01 agent/src/vnc/rdp.rs:2999
 T01 agent/src/vnc/rdp_estall2_qa_tests.rs:1
 T01 agent/src/vnc/rdp_estall2_tests.rs:1
 T01 agent/src/vnc/rdp_estall2_tests.rs:970
@@ -1020,6 +1023,7 @@ T01 agent/src/vnc/rdp_eview5_qa_tests.rs:1
 T01 agent/src/vnc/rdp_eview5_tests.rs:1
 T01 agent/src/vnc/rdp_eview6_qa_tests.rs:1
 T01 agent/src/vnc/rdp_eview6_tests.rs:1
+T01 agent/src/vnc/rdp_eview7_qa_tests.rs:1
 T01 agent/src/vnc/rdp_eview7_tests.rs:1
 T01 agent/src/vnc/rdp_host.rs:13
 T01 agent/src/vnc/rdp_host.rs:22

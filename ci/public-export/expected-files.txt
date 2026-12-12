@@ -332,6 +332,7 @@ agent/src/terminal/qa8_real_hostconfigs.json
 agent/src/terminal/qa8_tests.rs
 agent/src/thread_heap.rs
 agent/src/thread_heap_eview7_tests.rs
+agent/src/thread_heap_qa7_tests.rs
 agent/src/thread_heap_qa_tests.rs
 agent/src/thread_heap_scan_tests.rs
 agent/src/thread_heap_tests.rs
@@ -393,6 +394,7 @@ agent/src/vnc/rdp_eview5_qa_tests.rs
 agent/src/vnc/rdp_eview5_tests.rs
 agent/src/vnc/rdp_eview6_qa_tests.rs
 agent/src/vnc/rdp_eview6_tests.rs
+agent/src/vnc/rdp_eview7_qa_tests.rs
 agent/src/vnc/rdp_eview7_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
