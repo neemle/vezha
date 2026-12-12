@@ -233,7 +233,10 @@ async fn a_start_up_read_that_never_answers_is_unreadable_at_the_limit_and_the_e
 }
 
 #[test]
-fn the_start_up_read_passes_its_limit_and_the_composition_root_does_not_put_the_connection_back() {
+fn the_start_up_read_passes_its_limit_and_no_pooled_connection_is_put_back_busy() {
+    // E-INC-6 (701.1, N-1): the read is the schema step's, on that step's own connection, which is dropped when the
+    // step ends; the composition root of the evaluator takes no pooled connection for it any more (the discard that
+    // stood here is gone with the connection: `modes.rs` holds no start-up read, see `einc6.rs`)
     let utility = include_str!("../../bootstrap/utility.rs");
     let modes = include_str!("../../bootstrap/modes.rs");
     // (whitespace collapsed: the formatter may break the call over several lines)
@@ -245,9 +248,6 @@ fn the_start_up_read_passes_its_limit_and_the_composition_root_does_not_put_the_
         .split_whitespace()
         .collect::<Vec<_>>()
         .join(" ");
-    let asked = modes.find("legacy_adoption_at_start(&conn)");
-    let discarded = modes.find("conn.discard();");
-    let spawned = modes.find("alert_eval::run(business_db, metrics_db, nats, adoption)");
     let mut checks = Checks::default();
     checks.that(
         read.contains("bounded_read( START_UP_READ_LIMIT,")
@@ -263,8 +263,8 @@ fn the_start_up_read_passes_its_limit_and_the_composition_root_does_not_put_the_
         "the bound is a timeout of the runtime's clock",
     );
     checks.that(
-        matches!((asked, discarded, spawned), (Some(a), Some(d), Some(s)) if a < d && d < s),
-        "the connection is discarded after the read and before the evaluator starts",
+        !modes.contains("conn.discard()") && !modes.contains("business_db.get()"),
+        "the composition root of the evaluator takes no pooled connection for a start-up read",
     );
     checks.all_hold();
 }
@@ -715,7 +715,7 @@ async fn a_start_up_read_against_a_locked_incidents_table_is_unreadable_not_stuc
         .await
         .unwrap();
     assert_eq!(
-        crate::legacy_adoption_at_start(&reader).await,
+        crate::adoption_of(read_start_up_indexes(&reader).await),
         LegacyAdoption::Possible,
         "the index is absent: possible (and the read, with no lock, answers)"
     );

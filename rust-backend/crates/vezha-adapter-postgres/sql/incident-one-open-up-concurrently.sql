@@ -28,19 +28,31 @@
 --   5. the unique partial index, built CONCURRENTLY (writes continue). The previous release keeps running while this
 --      script runs: its incidents carry no key, so they are neither constrained nor touched. A keyless incident it
 --      opens between step 2 and step 3 that duplicates a key can still stop step 3 (`duplicate key value violates
---      unique constraint "idx_incidents_one_open_per_alert"`, nothing keyed by that statement): run the script again.
+--      unique constraint "idx_incidents_one_open_per_alert"`, nothing keyed by that statement): run the script again;
+--   6. a check (E-INC-6, N-2): the last statement FAILS (psql with ON_ERROR_STOP=1 exits with 3) when the index is
+--      INVALID, and says what the owner does, see the last paragraph; on a valid index it answers 1.
 -- The start-up block REFUSES to do this itself above 2000 open incidents (it warns and names this script; E-INC-3,
 -- QF-3: the inline form blocks every read and write of `incidents` for 13 s at 2000 open incidents on a table of
--- 500000 rows, this script blocks nothing: its worst write wait was 0.9 s); on such a table this script is the only way
--- to build the index. RUN IT BEFORE THE RELEASE on every installation that has more than 2000 open incidents: the
--- evaluator then finds every open incident keyed. Without it the service still starts and ADOPTS the keyless open
--- incidents at their first evaluation (E-INC-3, QF-1: they are keyed, not announced again), but the index is absent
--- until this script has run.
+-- 500000 rows); on such a table this script is the only way to build the index. It blocks no read or write of the TABLE
+-- (its worst write wait was 0.9 s), but the ROWS that a statement updates stay locked until that statement ends (a
+-- statement is one transaction): the collapse (step 2) locks the duplicates it closes and the survivors it changes, the
+-- keying (step 3) every open keyless incident it keys. An evaluator that touches such a row (a repeat, a raise) waits,
+-- and past its `lock_timeout` of 5 s it logs a lock timeout and repeats the touch with the next message; nothing is
+-- lost and nothing hangs. RUN IT IN A QUIET WINDOW: the evaluator may log lock timeouts during the run. Measured on a
+-- 500000-row table (E-INC-6, a loaded host): with 28895 open duplicates the first run takes 7 to 13 s and the longest
+-- wait of an update of a locked row was 1.7 to 2.8 s; with 57497 14 s and 2.8 s; with 114458 35 to 58 s and 5.6 s.
+-- (The collapse reads its rows once now; the form of E-INC-5 took 30 to 37 s with waits of 16 to 25 s, 90 to 109 s, and
+-- 6 to 11 minutes, growing with the square of the open duplicates.)
+-- RUN IT BEFORE THE RELEASE on every installation that has more than 2000 open incidents: the evaluator then finds
+-- every open incident keyed. Without it the service still starts and ADOPTS the keyless open incidents at their first
+-- evaluation (E-INC-3, QF-1: they are keyed, not announced again), but the index is absent until this script has run.
 -- The start-up block then finds the index and does nothing (it runs only while the index does not exist or is INVALID).
 --
 -- A build that was interrupted leaves an INVALID index under the same name, which `IF NOT EXISTS` takes for present
--- and which enforces nothing. Look for one, drop it and run this script again (the start-up block does the same
--- itself: it drops an INVALID index and builds again, inside its transaction):
+-- and which enforces nothing, so a run that ends here would otherwise look like a success (E-INC-6, N-2): the last
+-- statement of this script FAILS then (psql exits with 3), with the message that the index is INVALID. The owner drops
+-- the index (this script does not drop anything) and runs the script again; the start-up block does the same itself:
+-- it drops an INVALID index and builds again, inside its transaction:
 --
 --     SELECT indexrelid::regclass FROM pg_index
 --         WHERE NOT indisvalid AND indrelid = 'incidents'::regclass;
@@ -93,6 +105,20 @@ WITH parsed AS (
     SELECT gen_random_uuid(), d.survivor, 'SeverityRaised',
            'Severity raised to Critical: a duplicate open incident, closed as Superseded, was Critical'
     FROM dups d WHERE d.crit AND NOT d.was_crit
+), newest AS (
+    SELECT x.survivor, x.title, x.metadata_json,
+           CASE WHEN jsonb_typeof(m.meta -> 'threshold') = 'number'
+                THEN jsonb_build_object('threshold', m.meta -> 'threshold')
+                ELSE '{}'::jsonb END AS thr
+    FROM (SELECT DISTINCT ON (survivor) survivor, title, metadata_json
+          FROM ranked WHERE severity = 'Critical' ORDER BY survivor, t DESC, id) x
+    CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(x.metadata_json, 'jsonb')
+                                    THEN x.metadata_json::jsonb END AS meta) m
+), acks AS (
+    SELECT DISTINCT ON (survivor, severity = 'Critical') survivor, severity = 'Critical' AS crit,
+           acknowledged_at, acknowledged_by
+    FROM ranked WHERE acknowledged_at IS NOT NULL
+    ORDER BY survivor, severity = 'Critical', acknowledged_at DESC, id
 )
 UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 2147483647),
     severity = CASE WHEN d.crit THEN 'Critical' ELSE s.severity END,
@@ -104,22 +130,11 @@ UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 21474836
                          ELSE s.metadata_json END,
     acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
 FROM dups d
-LEFT JOIN LATERAL (SELECT r.title, r.metadata_json,
-                          CASE WHEN jsonb_typeof(m.meta -> 'threshold') = 'number'
-                               THEN jsonb_build_object('threshold', m.meta -> 'threshold')
-                               ELSE '{}'::jsonb END AS thr
-                   FROM ranked r
-                   CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
-                                                   THEN r.metadata_json::jsonb END AS meta) m
-                   WHERE r.survivor = d.survivor AND r.severity = 'Critical'
-                   ORDER BY r.t DESC, r.id LIMIT 1) c ON true
-LEFT JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
-                               THEN r.metadata_json::jsonb END AS meta
-                   FROM ranked r WHERE r.id = d.survivor) o ON true
-LEFT JOIN LATERAL (SELECT r.acknowledged_at, r.acknowledged_by FROM ranked r
-                   WHERE r.survivor = d.survivor AND r.acknowledged_at IS NOT NULL
-                     AND (r.severity = 'Critical') = d.crit
-                   ORDER BY r.acknowledged_at DESC, r.id LIMIT 1) a ON true
+LEFT JOIN newest c ON c.survivor = d.survivor
+LEFT JOIN (SELECT r.id, CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
+                             THEN r.metadata_json::jsonb END AS meta
+           FROM ranked r WHERE r.rn = 1) o ON o.id = d.survivor
+LEFT JOIN acks a ON a.survivor = d.survivor AND a.crit = d.crit
 WHERE s.id = d.survivor;
 UPDATE incidents i SET alert_key = CASE
     WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
@@ -141,3 +156,9 @@ WHERE ended_at IS NULL AND alert_key IS NOT NULL AND last_notified_at IS NULL;
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_incidents_one_open_per_alert
     ON incidents (cluster_id, server_id, alert_key)
     WHERE ended_at IS NULL AND alert_key IS NOT NULL;
+SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+                         WHERE c.relname = 'idx_incidents_one_open_per_alert'
+                           AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid)
+            THEN 1
+            ELSE (SELECT 'the index idx_incidents_one_open_per_alert is INVALID (an earlier CREATE INDEX CONCURRENTLY was interrupted) and enforces nothing: the owner must drop it (the header of this script has the statement) and run this script again')::int
+       END AS the_one_open_index_is_valid;

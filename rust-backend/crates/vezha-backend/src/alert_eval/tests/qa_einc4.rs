@@ -458,7 +458,7 @@ async fn qa4_an_invalid_one_open_index_reads_possible_at_start_up() {
     // INVALID index under the same name, which enforces nothing: the start-up read must not take it for the built one
     let w = world().await;
     assert_eq!(
-        crate::legacy_adoption_at_start(&w.biz).await,
+        crate::adoption_of(crate::read_start_up_indexes(&w.biz).await),
         LegacyAdoption::Settled
     );
     w.biz
@@ -495,7 +495,7 @@ async fn qa4_an_invalid_one_open_index_reads_possible_at_start_up() {
         "an INVALID index of that name is left behind"
     );
     assert_eq!(
-        crate::legacy_adoption_at_start(&w.biz).await,
+        crate::adoption_of(crate::read_start_up_indexes(&w.biz).await),
         LegacyAdoption::Possible
     );
 }

@@ -3,11 +3,21 @@
 //! "can an adoption still be needed" (`LegacyAdoption`), which key can have a legacy incident, the bound of the legacy
 //! lookup and the row the lookup answers. The two statements and `find_open` that sends them stay in `alert_eval.rs`,
 //! beside the evaluator's other statements. No database, no clock.
+//!
+//! E-INC-6 (F-QA5-1, the `default` residual of the dimension filter): `default` is the dimension of a rule whose series
+//! carry no label, the commonest, and the dimension text filter exempts it. The pile that hid it was not other
+//! dimensions of the rule but the open duplicates of an AND-group that LISTS the rule in `rule_ids` (520 of them filled
+//! the cut of 500 and the rule's own incident was found only at 701). The judge (the second half of
+//! `LEGACY_INCIDENT_SQL`) takes no row with a uuid `group_id` for a rule key, so the candidate set of a RULE key leaves
+//! out every row whose text holds `"group_id": "<uuid>"` (a text match, before any row is parsed); a group key is
+//! unaffected. Residual, unreachable from the writers (a rule's metadata carries no `group_id`): a row that spells the
+//! quoted pair NESTED, or twice with the last one not a uuid, is not a candidate for a rule key although the judge
+//! would take it.
 use uuid::Uuid;
 
 /// Can an open incident of the release before the keys still be waiting to be adopted? The composition root answers
 /// ONCE per evaluator process, at its start (`alert_eval::run` is given it; the answer is read from the start-up
-/// check of the unique index, `bootstrap::utility::legacy_adoption_at_start`): `Settled` when the one-open index is
+/// check of the unique index, `bootstrap::utility::adoption_of`): `Settled` when the one-open index is
 /// built (the start-up block or the owner-run script keyed or collapsed every incident a key can name before it), then
 /// the second statement of the lookup is never sent for the life of the process. `Possible` when the index is absent
 /// (the start-up refused to build it above 2 000 open incidents, or failed) or the check could not be read. A fresh

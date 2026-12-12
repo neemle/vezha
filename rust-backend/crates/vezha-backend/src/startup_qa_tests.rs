@@ -195,7 +195,10 @@ fn spawn_starts(url: &str, private: usize, pooled: usize) -> Vec<Start> {
     for _ in 0..private {
         let url = url.to_string();
         starts.push(tokio::spawn(async move {
-            apply_business_schema(&url, "business", &roomy()).await
+            // (E-INC-6: the step hands back its start-up read; these starts only need it to have succeeded)
+            apply_business_schema(&url, "business", &roomy())
+                .await
+                .map(|_| ())
         }));
     }
     for _ in 0..pooled {

@@ -172,8 +172,26 @@ type StartUpClient = tokio_postgres::Client;
 /// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
 /// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &StartUpClient) -> bool {
-    let Some((trial_index_is_there, one_open_absent, open)) = read_start_up_indexes(client).await
-    else {
+    report_start_up_read(read_start_up_indexes(client).await)
+}
+
+/// What the ONE start-up read of the indexes says (E-INC-6, N-1: the report and the evaluator's adoption flag are both
+/// made from it, so a database that does not answer costs one bound, not two): (the trial index exists, the one-open
+/// index is absent or INVALID, how many incidents are open when it is absent); `None` when it could not be read.
+pub(crate) type StartUpRead = Option<(bool, bool, i64)>;
+
+/// The start-up check of the indexes: ONE bounded read, reported (the warning and the error of
+/// [`report_missing_trial_index`]) and handed back, for the caller that needs more than the report (the auxiliary
+/// modes: [`adoption_of`] the read tells the alert evaluator whether an adoption can still be needed).
+pub(crate) async fn check_start_up_indexes(client: &StartUpClient) -> StartUpRead {
+    let read = read_start_up_indexes(client).await;
+    report_start_up_read(read);
+    read
+}
+
+/// What a start-up logs for the read: the one-open warning, the trial index error; the trial index is absent.
+pub(crate) fn report_start_up_read(read: StartUpRead) -> bool {
+    let Some((trial_index_is_there, one_open_absent, open)) = read else {
         return false;
     };
     if one_open_absent {
@@ -188,7 +206,7 @@ pub(crate) async fn report_missing_trial_index(client: &StartUpClient) -> bool {
 /// What [`START_UP_INDEXES_SQL`] says, in one read (the ONE call of that statement): whether the trial index exists,
 /// whether the one-open incident index is absent (or INVALID) and how many incidents are open (only when it is absent);
 /// `None` when the read failed (logged).
-pub(crate) async fn read_start_up_indexes(client: &StartUpClient) -> Option<(bool, bool, i64)> {
+pub(crate) async fn read_start_up_indexes(client: &StartUpClient) -> StartUpRead {
     let row = bounded_read(
         START_UP_READ_LIMIT,
         client.query_one(START_UP_INDEXES_SQL, &[]),
@@ -201,11 +219,13 @@ pub(crate) async fn read_start_up_indexes(client: &StartUpClient) -> Option<(boo
 /// awaited before the process binds its port and counts `incidents` when the one-open index is absent, so a lock held
 /// on that table (or a stalled connection) must not hold the start-up for ever. A read that runs out is an UNREADABLE
 /// one: `None`, which reads `Possible` for the evaluator (the answer that cannot lose an adoption) and "not absent" for
-/// the trial index (as any failed check does). Generous: the count of 500 000 incidents takes milliseconds.
+/// the trial index (as any failed check does). Generous: the count of 500 000 incidents takes milliseconds. E-INC-6
+/// (N-1 of the E-INC-5 QA review): the process makes this read ONCE (two reads, the report and the adoption flag, held
+/// the port up to twice the limit: 20.36 s measured), so the start-up waits at most this long for it.
 pub(crate) const START_UP_READ_LIMIT: StdDuration = StdDuration::from_secs(10);
 
-/// `read`, bounded by `limit`: its value, or `None` (logged) when it failed or did not answer in time. The failed read
-/// of a pooled connection is dropped with the connection by the caller (`modes.rs` discards it), never put back busy.
+/// `read`, bounded by `limit`: its value, or `None` (logged) when it failed or did not answer in time. The connection of
+/// a read that ran out is the schema step's own (E-INC-6: it is dropped when the step ends), never put back busy.
 pub(crate) async fn bounded_read<T, E: std::fmt::Display>(
     limit: StdDuration,
     read: impl std::future::Future<Output = Result<T, E>>,
@@ -226,18 +246,11 @@ pub(crate) async fn bounded_read<T, E: std::fmt::Display>(
     }
 }
 
-/// Can an adoption of the open incidents of the release before the keys still be needed (E-INC-4)? The same start-up
-/// read, asked where the composition root starts the evaluator: the one-open index PRESENT (built by the start-up block
-/// or the owner-run script, which key or collapse every incident a key can name before it is built) is `Settled`;
-/// ABSENT (the start-up refused above 2 000 open incidents, or failed) or an unreadable check is `Possible`.
-pub(crate) async fn legacy_adoption_at_start(
-    client: &StartUpClient,
-) -> crate::alert_eval::LegacyAdoption {
-    adoption_of(read_start_up_indexes(client).await)
-}
-
-/// The answer of [`legacy_adoption_at_start`] for what the start-up read returned.
-pub(crate) fn adoption_of(read: Option<(bool, bool, i64)>) -> crate::alert_eval::LegacyAdoption {
+/// Can an adoption of the open incidents of the release before the keys still be needed (E-INC-4)? Asked of the start-up
+/// read the schema step already made (E-INC-6, N-1: there is no second read): the one-open index PRESENT (built by the
+/// start-up block or the owner-run script, which key or collapse every incident a key can name before it is built) is
+/// `Settled`; ABSENT (the start-up refused above 2 000 open incidents, or failed) or an unreadable check is `Possible`.
+pub(crate) fn adoption_of(read: StartUpRead) -> crate::alert_eval::LegacyAdoption {
     match read {
         Some((_, false, _)) => crate::alert_eval::LegacyAdoption::Settled,
         _ => crate::alert_eval::LegacyAdoption::Possible,

@@ -585,6 +585,20 @@ BEGIN
             SELECT gen_random_uuid(), d.survivor, 'SeverityRaised',
                    'Severity raised to Critical: a duplicate open incident, closed as Superseded, was Critical'
             FROM dups d WHERE d.crit AND NOT d.was_crit
+        ), newest AS (
+            SELECT x.survivor, x.title, x.metadata_json,
+                   CASE WHEN jsonb_typeof(m.meta -> 'threshold') = 'number'
+                        THEN jsonb_build_object('threshold', m.meta -> 'threshold')
+                        ELSE '{}'::jsonb END AS thr
+            FROM (SELECT DISTINCT ON (survivor) survivor, title, metadata_json
+                  FROM ranked WHERE severity = 'Critical' ORDER BY survivor, t DESC, id) x
+            CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(x.metadata_json, 'jsonb')
+                                            THEN x.metadata_json::jsonb END AS meta) m
+        ), acks AS (
+            SELECT DISTINCT ON (survivor, severity = 'Critical') survivor, severity = 'Critical' AS crit,
+                   acknowledged_at, acknowledged_by
+            FROM ranked WHERE acknowledged_at IS NOT NULL
+            ORDER BY survivor, severity = 'Critical', acknowledged_at DESC, id
         )
         UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 2147483647),
             severity = CASE WHEN d.crit THEN 'Critical' ELSE s.severity END,
@@ -596,22 +610,11 @@ BEGIN
                                  ELSE s.metadata_json END,
             acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
         FROM dups d
-        LEFT JOIN LATERAL (SELECT r.title, r.metadata_json,
-                                  CASE WHEN jsonb_typeof(m.meta -> 'threshold') = 'number'
-                                       THEN jsonb_build_object('threshold', m.meta -> 'threshold')
-                                       ELSE '{}'::jsonb END AS thr
-                           FROM ranked r
-                           CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
-                                                           THEN r.metadata_json::jsonb END AS meta) m
-                           WHERE r.survivor = d.survivor AND r.severity = 'Critical'
-                           ORDER BY r.t DESC, r.id LIMIT 1) c ON true
-        LEFT JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
-                                       THEN r.metadata_json::jsonb END AS meta
-                           FROM ranked r WHERE r.id = d.survivor) o ON true
-        LEFT JOIN LATERAL (SELECT r.acknowledged_at, r.acknowledged_by FROM ranked r
-                           WHERE r.survivor = d.survivor AND r.acknowledged_at IS NOT NULL
-                             AND (r.severity = 'Critical') = d.crit
-                           ORDER BY r.acknowledged_at DESC, r.id LIMIT 1) a ON true
+        LEFT JOIN newest c ON c.survivor = d.survivor
+        LEFT JOIN (SELECT r.id, CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
+                                     THEN r.metadata_json::jsonb END AS meta
+                   FROM ranked r WHERE r.rn = 1) o ON o.id = d.survivor
+        LEFT JOIN acks a ON a.survivor = d.survivor AND a.crit = d.crit
         WHERE s.id = d.survivor;
         UPDATE incidents i SET alert_key = CASE
             WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'

@@ -196,7 +196,8 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
         );
     }
     assert!(
-        source.contains("spawn_aux_workers(mode).await?;"),
+        // (E-INC-6, N-1: it is given the start-up read of the indexes the schema step made)
+        source.contains("spawn_aux_workers(mode, start_up_read).await?;"),
         "the caller propagates the failure"
     );
 }

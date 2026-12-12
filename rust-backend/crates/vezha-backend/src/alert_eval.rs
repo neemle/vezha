@@ -1,9 +1,8 @@
 //! Alert evaluation worker.
 //!
-//! Subscribes to `vezha.telemetry.accepted` on NATS, evaluates alert rules
-//! against windowed metric averages (the in-memory `alert_window`, VEZHA-21: ONE evaluator
-//! process only, see there), and fires incidents when thresholds
-//! are breached.
+//! Subscribes to `vezha.telemetry.accepted` on NATS, evaluates alert rules against windowed metric averages (the
+//! in-memory `alert_window`, VEZHA-21: ONE evaluator process only, see there), and fires incidents when thresholds are
+//! breached.
 //!
 //! One open incident per condition (VEZHA-208 E-INC; VEZHA-110 for the key). The condition is `(cluster, server, rule
 //! id, dimension hash)` for a standalone rule (`compute_dim_hash` of the label set that breached, stored in the
@@ -107,7 +106,7 @@ const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NU
 /// can still be needed. Bounded (E-INC-4): the rows that hold the id (a text match, before any row is parsed: `qa110`,
 /// 27 s without it) and, E-INC-5 F-1, the dimension as a quoted JSON string (`"hash"`, so `d1` is not found in `d10`;
 /// `default`, a group key and a token JSON could spell differently filter nothing) are taken OLDEST FIRST, at most `$4`
-/// are parsed and judged; the cut is a prefix in the order that picks the survivor: the oldest incident or nothing.
+/// are parsed and judged (a prefix of the survivor's order); a rule key skips quoted-uuid `group_id` rows (E-INC-6).
 const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severity, acknowledged_at, \
          metadata_json, COALESCE(started_at, created_at) AS t FROM incidents \
          WHERE cluster_id = $1 AND server_id = $2 AND ended_at IS NULL AND alert_key IS NULL \
@@ -116,6 +115,8 @@ const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severit
            AND (split_part($3, ':', 3) IN ('', 'default') OR split_part($3, ':', 3) !~ '^[ -~]+$' \
                 OR translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3) \
                 OR metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%') \
+           AND (split_part($3, ':', 1) <> 'rule' \
+                OR metadata_json !~* '\"group_id\"\\s*:\\s*\"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\"') \
          ORDER BY t, id LIMIT $4) \
      SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
          0::DOUBLE PRECISION AS since_notice \

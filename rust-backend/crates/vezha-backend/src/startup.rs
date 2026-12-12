@@ -34,7 +34,10 @@ use std::time::Duration;
 use anyhow::{Context, Result, anyhow};
 
 use crate::pg_pool::{PgConn, TxOptions};
-use crate::{BUSINESS_SCHEMA_SQL, connect_postgres_within, report_missing_trial_index};
+use crate::{
+    BUSINESS_SCHEMA_SQL, StartUpRead, check_start_up_indexes, connect_postgres_within,
+    report_missing_trial_index,
+};
 
 /// The advisory lock of the start-up phases: transaction-scoped, one key for the whole database.
 /// The key is a name hashed by Postgres, like the other advisory locks of the code base
@@ -172,12 +175,13 @@ async fn schema_in(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
 
 /// Applies the business schema on a connection of its own (the `migrate` and `seed` commands, the
 /// gRPC modes, the auxiliary modes): connect (bounded), one transaction with the lock and the
-/// script, commit, then the check of the trial index.
+/// script, commit, then the check of the indexes: ONE bounded read, reported and handed back (E-INC-6, N-1: the alert
+/// evaluator takes its adoption flag from it, there is no second read).
 pub(crate) async fn apply_business_schema(
     connection: &str,
     label: &str,
     limits: &StartupLimits,
-) -> Result<()> {
+) -> Result<StartUpRead> {
     let mut client = connect_postgres_within(connection, label, limits.connect)
         .await
         .map_err(|e| unreachable_at_start(label, e))?;
@@ -191,13 +195,12 @@ pub(crate) async fn apply_business_schema(
         Ok(())
     })
     .await?;
-    report_missing_trial_index(&client).await;
-    Ok(())
+    Ok(check_start_up_indexes(&client).await)
 }
 
 /// [`apply_business_schema`] with the production limits: what every process of the stack that
 /// needs the business database runs before it serves.
-pub(crate) async fn apply_business_schema_at_start(connection: &str) -> Result<()> {
+pub(crate) async fn apply_business_schema_at_start(connection: &str) -> Result<StartUpRead> {
     apply_business_schema(connection, "business", &StartupLimits::production()).await
 }
 

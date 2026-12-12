@@ -61,8 +61,18 @@ fn statements(script: &str) -> Vec<String> {
 #[test]
 fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_word() {
     let block = the_block().split_whitespace().collect::<Vec<_>>().join(" ");
-    let script = statements(UP_SCRIPT);
-    assert_eq!(script.len(), 7, "{script:#?}");
+    let all = statements(UP_SCRIPT);
+    // E-INC-6 (701.1, N-2): an eighth statement ends the script, the check that the index is valid; it is the owner-run
+    // form's own (the start-up block builds the index inside its transaction, a failure there rolls everything back)
+    assert_eq!(all.len(), 8, "{all:#?}");
+    assert!(
+        all[7].starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c")
+            && all[7].contains("x.indisvalid")
+            && all[7].contains("INVALID"),
+        "the last statement of the script checks the index: {}",
+        all[7]
+    );
+    let script = all[..7].to_vec();
     for statement in &script {
         // the one word the owner-run form adds
         let in_block = statement.replace(" CONCURRENTLY", "");

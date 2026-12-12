@@ -224,7 +224,9 @@ fn run_is_given_the_answer_and_hands_it_to_every_evaluation() {
     let run = item(production(), "pub async fn run(");
     let answer = item(lookup_source(), "fn legacy_adoption(");
     let modes = include_str!("../../bootstrap/modes.rs");
-    let asked = modes.find("legacy_adoption_at_start(&conn)");
+    // E-INC-6 (701.1, N-1): the answer is made from the ONE start-up read the schema step made (`adoption_of`), not
+    // from a read of its own
+    let asked = modes.find("adoption_of(start_up_read)");
     let spawned = modes.find("alert_eval::run(business_db, metrics_db, nats, adoption)");
     let mut checks = Checks::default();
     checks.that(
@@ -245,8 +247,9 @@ fn run_is_given_the_answer_and_hands_it_to_every_evaluation() {
         "the composition root reads the start-up check before it starts the evaluator, and gives `run` the result",
     );
     checks.that(
-        modes.contains("Err(_) => alert_eval::LegacyAdoption::Possible"),
-        "a connection that cannot be had reads `Possible`",
+        modes.contains("let adoption = adoption_of(start_up_read);")
+            && adoption_of(None) == LegacyAdoption::Possible,
+        "an unreadable (or no) start-up read reads `Possible`",
     );
     checks.all_hold();
 }
@@ -730,14 +733,14 @@ async fn the_evaluator_adopts_inside_the_bound_and_opens_a_new_incident_for_a_co
 async fn the_start_up_read_settles_a_database_with_the_one_open_index_and_not_one_without() {
     let w = world().await;
     assert_eq!(
-        crate::legacy_adoption_at_start(&w.biz).await,
+        crate::adoption_of(crate::read_start_up_indexes(&w.biz).await),
         LegacyAdoption::Settled,
         "the schema script built the index"
     );
     // a start-up that refused (above 2 000 open incidents the index is not built): an adoption can still be needed
     refused_start_up(&w, 2_001).await;
     assert_eq!(
-        crate::legacy_adoption_at_start(&w.biz).await,
+        crate::adoption_of(crate::read_start_up_indexes(&w.biz).await),
         LegacyAdoption::Possible,
         "the refused start-up"
     );
@@ -751,7 +754,7 @@ async fn the_start_up_read_settles_a_database_with_the_one_open_index_and_not_on
         .await
         .unwrap();
     assert_eq!(
-        crate::legacy_adoption_at_start(&w.biz).await,
+        crate::adoption_of(crate::read_start_up_indexes(&w.biz).await),
         LegacyAdoption::Settled,
         "the next start built the index"
     );
@@ -767,7 +770,7 @@ async fn a_start_up_read_that_fails_says_possible() {
         .await
         .unwrap();
     assert_eq!(
-        crate::legacy_adoption_at_start(&client).await,
+        crate::adoption_of(crate::read_start_up_indexes(&client).await),
         LegacyAdoption::Possible
     );
 }

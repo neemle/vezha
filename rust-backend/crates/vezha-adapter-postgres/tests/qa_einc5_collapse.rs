@@ -8,8 +8,9 @@
 //!   and the two forms byte-identical;
 //! * the owner-run script restarted from EVERY statement boundary (an interrupted run leaves the state of one of
 //!   them: each statement is atomic) ends in the state of an uninterrupted run;
-//! * a PIN: an INVALID index an interrupted `CREATE INDEX CONCURRENTLY` left is NOT repaired by running the owner-run
-//!   script again (it says rc 0 and enforces nothing; its header names the remedy), while the start-up form repairs it.
+//! * an INVALID index an interrupted `CREATE INDEX CONCURRENTLY` left is NOT repaired by running the owner-run script
+//!   again; since E-INC-6 (N-2) the script ENDS with a failing check that names the remedy (it was a PIN: rc 0 and no
+//!   word), while the start-up form repairs it.
 //!
 //! Nothing here waits or reads a duration; the clock is never part of an expectation (every instant is an absolute
 //! timestamp written by the test).
@@ -449,7 +450,8 @@ async fn qa5_the_owner_run_script_restarted_after_any_statement_ends_where_an_un
     let members = table(60, 99);
     let expected = model(&members);
     let all = statements(UP_SCRIPT);
-    assert_eq!(all.len(), 7, "the seven statements of the script");
+    // (E-INC-6, 701.1: eight, the check of the index ends the script)
+    assert_eq!(all.len(), 8, "the eight statements of the script");
     for stopped_after in 0..=all.len() {
         let (mut conn, name, admin_url) = database_with(&members, true).await;
         for statement in &all[..stopped_after] {
@@ -467,16 +469,16 @@ async fn qa5_the_owner_run_script_restarted_after_any_statement_ends_where_an_un
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa5_pin_the_owner_run_script_does_not_repair_an_invalid_index_and_says_nothing_about_it() {
-    // PIN (the review's note on the script): an interrupted `CREATE INDEX CONCURRENTLY` leaves an INVALID index under
-    // the same name. The script's last statement is `IF NOT EXISTS`, so it takes the invalid one for present, builds
-    // nothing and the run ends with rc 0 and no word: the one-open rule is then enforced by nothing. The header names
-    // the remedy (look for an invalid index, drop it, run again); the start-up form repairs it by itself. If the
-    // script ever checks the index, this test changes on purpose.
+async fn qa5_the_owner_run_script_fails_on_an_invalid_index_and_leaves_it_as_it_was() {
+    // E-INC-6 (N-2, 701.1: this was the QA's PIN that the script said nothing): an interrupted `CREATE INDEX
+    // CONCURRENTLY` leaves an INVALID index under the same name. The build statement is `IF NOT EXISTS`, so it takes the
+    // invalid one for present and builds nothing; the script now ENDS with a check that fails (the owner's run, with
+    // `ON_ERROR_STOP`, has rc 3) and names the remedy, and the index stays as it was (the owner drops it: the header's
+    // statement). The start-up form repairs it by itself.
     let _ = NEEDS_DATABASE;
     let members = table(20, 3);
     let (mut conn, name, admin_url) = database_with(&members, true).await;
-    run_form(&mut conn, true).await;
+    run_form(&mut conn, true).await; // a valid index: the check passes
     exec(
         &mut conn,
         "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
@@ -484,13 +486,45 @@ async fn qa5_pin_the_owner_run_script_does_not_repair_an_invalid_index_and_says_
     .await;
     let valid = "SELECT x.indisvalid::text AS text FROM pg_index x \
                  WHERE x.indexrelid = 'idx_incidents_one_open_per_alert'::regclass";
-    run_form(&mut conn, true).await; // no error: rc 0
+    let all = statements(UP_SCRIPT);
+    for statement in &all[..7] {
+        exec(&mut conn, statement).await;
+    }
+    let failure = conn
+        .batch_execute(&all[7])
+        .await
+        .expect_err("the check of the index fails on an invalid index")
+        .to_string();
+    for word in [
+        "idx_incidents_one_open_per_alert",
+        "INVALID",
+        "the owner must drop it",
+        "run this script again",
+    ] {
+        assert!(
+            failure.contains(word),
+            "the message names `{word}`: {failure}"
+        );
+    }
     assert_eq!(
         text(&mut conn, valid).await,
         "false",
         "the owner-run script left the invalid index as it was"
     );
     assert!(UP_SCRIPT.contains("DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert"));
+    // the owner's remedy: drop it, run the script again: it builds the index and ends cleanly
+    exec(
+        &mut conn,
+        "DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert",
+    )
+    .await;
+    run_form(&mut conn, true).await;
+    assert_eq!(text(&mut conn, valid).await, "true", "rebuilt and valid");
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
     run_form(&mut conn, false).await;
     assert_eq!(
         text(&mut conn, valid).await,
