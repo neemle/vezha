@@ -118,7 +118,14 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
                 }
             };
             // no Redis here since VEZHA-21: the sliding windows are in this process (alert_window)
-            tokio::spawn(alert_eval::run(business_db, metrics_db, nats));
+            // E-INC-4: whether an adoption of the incidents of the release before the keys can still be needed, from
+            // the start-up read of the one-open index (the schema step of this mode ran just before); a failure reads
+            // `Possible`
+            let adoption = match business_db.get().await {
+                Ok(conn) => legacy_adoption_at_start(&conn).await,
+                Err(_) => alert_eval::LegacyAdoption::Possible,
+            };
+            tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));
             info!("AlertEvaluator worker spawned");
         }
         ServiceMode::Notifications => {

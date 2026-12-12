@@ -1,19 +1,20 @@
 //! VEZHA-208 E-INC-4: the cost of the open-incident lookup (F-1 of the E-INC-3 QA review). The keyed lookup is the hot
 //! path ALONE, the legacy lookup is a second, bounded statement that is sent only when no keyed incident exists and
-//! the start-up probe found keyless incidents (`LegacyAdoption`). A child module of the evaluator tests.
+//! the start-up check of the unique index left an adoption possible (`LegacyAdoption`, given to `run`). A child module
+//! of the evaluator tests.
 //!
 //! No test measures a duration. What the review measured (a plan with parallel workers for an arm that is never
 //! executed, a lookup that read the history of the server) is pinned by the TEXT of the statements, by the shape of
 //! their plans (`EXPLAIN`, never a time), by the number of rows the plan takes and by the answers of the lookup
 //! itself; the ratios of the lab are in rust-backend/TESTING.md, section `## VEZHA-208 E-INC-4`.
 
-use super::einc3::{old_incident, old_metadata};
+use super::einc3::{old_incident, old_metadata, refused_start_up};
 use super::qa_einc::{events_of, fire, open_count, subjects};
 use super::*;
+use crate::adoption_of;
 use crate::alert_pipeline::{Pipeline, create_metric_tables};
 use crate::cluster_fixture;
 use crate::pg_test_harness::TestDb;
-use vezha_domain::alerting_incident::legacy_alert_key;
 
 /// The text of the production part of the evaluator (everything before its tests).
 fn production() -> &'static str {
@@ -21,7 +22,7 @@ fn production() -> &'static str {
     &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
 }
 
-/// The text of the lookup module (`alert_eval/lookup.rs`: the two statements, the probe and the answer).
+/// The text of the lookup module (`alert_eval/lookup.rs`: the answer, the bound and the row).
 fn lookup_source() -> &'static str {
     include_str!("../lookup.rs")
 }
@@ -175,11 +176,11 @@ fn the_legacy_statement_judges_at_most_a_bounded_number_of_the_oldest_rows_that_
 
 #[test]
 fn the_legacy_statement_is_sent_second_and_only_when_it_can_be_needed() {
-    let source = lookup_source();
+    let source = production();
     let find = item(source, "async fn find_open(");
     let keyed = find.find("KEYED_INCIDENT_SQL");
     let legacy = find.find("LEGACY_INCIDENT_SQL");
-    let existing = item(production(), "async fn existing(");
+    let existing = item(source, "async fn existing(");
     let mut checks = Checks::default();
     checks.that(
         matches!((keyed, legacy), (Some(k), Some(l)) if k < l),
@@ -209,66 +210,77 @@ fn the_legacy_statement_is_sent_second_and_only_when_it_can_be_needed() {
             == 2,
         "the keyed statement is defined once and sent once",
     );
+    checks.that(
+        !source.contains("LEGACY_PROBE_SQL") && !source.contains("probe_legacy_adoption"),
+        "the evaluator holds no statement of its own for the answer (the start-up read gives it)",
+    );
     checks.all_hold();
 }
 
 #[test]
-fn the_evaluator_asks_the_probe_once_at_its_start_and_gives_the_answer_to_every_evaluation() {
+fn run_is_given_the_answer_and_hands_it_to_every_evaluation() {
     let run = item(production(), "pub async fn run(");
-    let probe = run.find("probe_legacy_adoption(&business_pool)");
-    let first_message = run.find("sub.next()");
     let answer = item(lookup_source(), "fn legacy_adoption(");
+    let modes = include_str!("../../bootstrap/modes.rs");
+    let asked = modes.find("legacy_adoption_at_start(&conn)");
+    let spawned = modes.find("alert_eval::run(business_db, metrics_db, nats, adoption)");
     let mut checks = Checks::default();
     checks.that(
-        matches!((probe, first_message), (Some(p), Some(m)) if p < m),
-        "the probe is asked at the start, before any message",
+        run.contains("adoption: LegacyAdoption)"),
+        "`run` is given the answer by the composition root",
     );
     checks.that(
-        run.matches("probe_legacy_adoption(").count() == 1,
-        "asked once per process, never again per message",
-    );
-    checks.that(
-        run.contains("LEGACY_ADOPTION.scope(legacy, evaluation)"),
-        "every evaluation runs inside the answer",
+        run.contains("LEGACY_ADOPTION.scope(adoption, evaluation)"),
+        "every evaluation runs inside the answer `run` was given",
     );
     // outside an evaluator that was given an answer the lookup keeps the answer that cannot lose an adoption
     checks.that(
         answer.contains("unwrap_or(LegacyAdoption::Possible)"),
         "no answer given reads `Possible`",
     );
+    checks.that(
+        matches!((asked, spawned), (Some(a), Some(s)) if a < s),
+        "the composition root reads the start-up check before it starts the evaluator, and gives `run` the result",
+    );
+    checks.that(
+        modes.contains("Err(_) => alert_eval::LegacyAdoption::Possible"),
+        "a connection that cannot be had reads `Possible`",
+    );
     checks.all_hold();
 }
 
 #[test]
-fn the_probe_counts_the_rows_a_key_can_name_and_reads_no_more_than_one() {
-    let probe = item(lookup_source(), "async fn probe_legacy_adoption(");
+fn the_start_up_read_settles_only_when_the_one_open_index_is_present() {
+    let utility = include_str!("../../bootstrap/utility.rs");
     let mut checks = Checks::default();
+    // what `read_start_up_indexes` returns: (trial index present, one-open index ABSENT, open incidents)
     checks.that(
-        LEGACY_PROBE_SQL.starts_with("SELECT EXISTS ("),
-        "the probe reads one row",
-    );
-    for needed in [
-        "i.ended_at IS NULL",
-        "i.alert_key IS NULL",
-        "i.type = 'MetricAlert'",
-        "i.server_id IS NOT NULL",
-        "pg_input_is_valid",
-        "group_id",
-        "rule_id",
-    ] {
-        checks.that(
-            LEGACY_PROBE_SQL.contains(needed),
-            &format!("the probe counts only rows with {needed}"),
-        );
-    }
-    // a failed probe, like an evaluator that was never given one, is `Possible`
-    checks.that(
-        probe.matches("LegacyAdoption::Possible").count() == 3,
-        "no connection, a row, a failed read: `Possible`",
+        adoption_of(Some((true, false, 0))) == LegacyAdoption::Settled,
+        "the one-open index present: settled",
     );
     checks.that(
-        probe.matches("LegacyAdoption::Settled").count() == 1,
-        "`Settled` only for an empty answer",
+        adoption_of(Some((false, false, 0))) == LegacyAdoption::Settled,
+        "the trial index does not matter",
+    );
+    checks.that(
+        adoption_of(Some((true, true, 29_000))) == LegacyAdoption::Possible,
+        "the start-up refused (the index is absent): possible",
+    );
+    checks.that(
+        adoption_of(Some((false, true, 0))) == LegacyAdoption::Possible,
+        "the index absent or INVALID: possible",
+    );
+    checks.that(
+        adoption_of(None) == LegacyAdoption::Possible,
+        "a check that could not be read: possible",
+    );
+    checks.that(
+        utility.matches("query_one(START_UP_INDEXES_SQL").count() == 1,
+        "the start-up statement has ONE call, for the report and for the answer alike",
+    );
+    checks.that(
+        utility.matches("START_UP_INDEXES_SQL").count() == 3,
+        "no second statement: the constant, its call and the doc that names it",
     );
     checks.all_hold();
 }
@@ -398,6 +410,13 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
     // oldest `candidates` of them: a condition inside the cut is adopted by ITS oldest row (the oracle's survivor), a
     // condition beyond it is not found (it opens a new incident, announced), and none is ever mistaken for another.
     let w = world().await;
+    // a sequential scan for this session (what the planner picks for a table this size is its business: with an index
+    // that happens to run in `started_at` order a cut with NO order would look right), so that the rows come in the
+    // order they are stored
+    w.biz
+        .batch_execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
+        .await
+        .unwrap();
     // stored YOUNGEST FIRST (d699 is the first row of the table), so that a cut that takes the first rows it meets
     // instead of the oldest ones (no order) is not the same as the right one
     let mut ids = vec![Uuid::nil(); 700];
@@ -536,7 +555,7 @@ async fn an_evaluator_that_was_told_nothing_is_waiting_adopts_and_one_that_was_t
         Some(&old_metadata(&rule, Some("default"))),
     )
     .await;
-    // the start-up probe said `Settled` (and the incident appeared after it: the answer is the process's, cached)
+    // the start-up check left `Settled` (the answer is the process's, for its whole life)
     LEGACY_ADOPTION
         .scope(
             LegacyAdoption::Settled,
@@ -675,228 +694,54 @@ async fn the_evaluator_adopts_inside_the_bound_and_opens_a_new_incident_for_a_co
 }
 
 // ---------------------------------------------------------------------------
-// Database tier: the start-up probe
+// Database tier: the start-up read
 // ---------------------------------------------------------------------------
 
-/// A raw row of the incident table: (title, type, open, has a server, key, metadata).
-type Raw<'a> = (
-    &'a str,
-    &'a str,
-    bool,
-    bool,
-    Option<&'a str>,
-    Option<&'a str>,
-);
-
-async fn insert_raw(w: &World, (title, kind, open, server, key, metadata): Raw<'_>) {
-    w.biz
-        .execute(
-            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
-                                    ended_at, metadata_json, alert_key)
-             VALUES (gen_random_uuid(), $1, CASE WHEN $2 THEN $3::UUID END, $8, $4, 'Warning', false, NOW(),
-                     CASE WHEN $5 THEN NULL ELSE NOW() END, $6, $7)",
-            &[
-                &w.id("cluster_id"),
-                &server,
-                &w.id("server_id"),
-                &kind,
-                &open,
-                &metadata,
-                &key,
-                &title,
-            ],
-        )
-        .await
-        .unwrap();
-}
-
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_probe_says_possible_only_for_an_open_keyless_metric_incident_that_a_key_can_name() {
+async fn the_start_up_read_settles_a_database_with_the_one_open_index_and_not_one_without() {
     let w = world().await;
-    let ask = || probe_legacy_adoption(&w.biz_pool);
-    assert_eq!(ask().await, LegacyAdoption::Settled, "an empty table");
-    let rule = format!(r#"{{"rule_id":"{R1}","dim_hash":"default"}}"#);
-    let group = format!(r#"{{"group_id":"{R2}"}}"#);
-    let key = format!("rule:{R1}:default");
-    // rows that can never be adopted do not count: closed, keyed, another type, no server, damaged or unnamed metadata
-    let never: Vec<Raw> = vec![
-        ("raw", "MetricAlert", false, true, None, Some(&rule)),
-        ("raw", "MetricAlert", true, true, Some(&key), Some(&rule)),
-        ("raw", "Connectivity", true, true, None, Some(&rule)),
-        ("raw", "Maintenance", true, true, None, Some(&group)),
-        ("raw", "MetricAlert", true, false, None, Some(&rule)),
-        (
-            "raw",
-            "MetricAlert",
-            true,
-            true,
-            None,
-            Some(r#"{"rule_id":"#),
-        ),
-        ("raw", "MetricAlert", true, true, None, Some("[1,2]")),
-        ("raw", "MetricAlert", true, true, None, Some("null")),
-        (
-            "raw",
-            "MetricAlert",
-            true,
-            true,
-            None,
-            Some(r#"{"rule_id":12}"#),
-        ),
-        (
-            "raw",
-            "MetricAlert",
-            true,
-            true,
-            None,
-            Some(r#"{"rule_id":"nope"}"#),
-        ),
-        (
-            "raw",
-            "MetricAlert",
-            true,
-            true,
-            None,
-            Some(r#"{"group_id":"nope","rule_id":7}"#),
-        ),
-        ("raw", "MetricAlert", true, true, None, Some("{}")),
-        ("raw", "MetricAlert", true, true, None, None),
-    ];
-    for row in &never {
-        insert_raw(&w, *row).await;
-    }
     assert_eq!(
-        ask().await,
+        crate::legacy_adoption_at_start(&w.biz).await,
         LegacyAdoption::Settled,
-        "{} rows that no key can name",
-        never.len()
+        "the schema script built the index"
     );
-    // one row that a key can name, of any of the shapes the migration keys, is enough
-    let upper = "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA";
-    for (label, metadata) in [
-        ("a rule", rule.clone()),
-        ("a group", group.clone()),
-        (
-            "an upper-case rule id",
-            format!(r#"{{"rule_id":"{upper}"}}"#),
-        ),
-        (
-            "a rule and a group",
-            format!(r#"{{"group_id":"{R2}","rule_id":"{R1}"}}"#),
-        ),
-    ] {
-        w.biz
-            .batch_execute("DELETE FROM incidents WHERE title = 'one'")
-            .await
-            .unwrap();
-        insert_raw(
-            &w,
-            ("one", "MetricAlert", true, true, None, Some(&metadata)),
-        )
-        .await;
-        assert_eq!(ask().await, LegacyAdoption::Possible, "{label}");
-    }
+    // a start-up that refused (above 2 000 open incidents the index is not built): an adoption can still be needed
+    refused_start_up(&w, 2_001).await;
+    assert_eq!(
+        crate::legacy_adoption_at_start(&w.biz).await,
+        LegacyAdoption::Possible,
+        "the refused start-up"
+    );
+    // the open incidents close with their series, the next start builds the index, nothing is left to adopt
     w.biz
-        .batch_execute("DELETE FROM incidents WHERE title = 'one'")
+        .batch_execute("UPDATE incidents SET ended_at = NOW() WHERE title = 'pad'")
+        .await
+        .unwrap();
+    w.biz
+        .batch_execute(crate::BUSINESS_SCHEMA_SQL)
         .await
         .unwrap();
     assert_eq!(
-        ask().await,
+        crate::legacy_adoption_at_start(&w.biz).await,
         LegacyAdoption::Settled,
-        "settled again without it"
+        "the next start built the index"
     );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_probe_never_says_settled_for_a_row_the_domains_legacy_key_can_name() {
-    // the probe and `legacy_alert_key` (the domain's reading of the same metadata, which the lookup and the migration
-    // agree with) over a table of shapes: wherever the domain can name a key the probe must say `Possible`, or an old
-    // incident would wait for an adoption that is never tried; the probe may say `Possible` for a row the domain
-    // cannot name (a dimension over 64 characters: a superset, never a lost adoption), never `Settled` for one it can
-    let w = world().await;
-    let long = "x".repeat(65);
-    let shapes = [
-        format!(r#"{{"rule_id":"{R1}"}}"#),
-        format!(r#"{{"rule_id":"{R1}","dim_hash":"abcd"}}"#),
-        format!(
-            r#"{{"rule_id":"{}"}}"#,
-            "AAAAAAAA-AAAA-4AAA-8AAA-AAAAAAAAAAAA"
-        ),
-        format!(r#"{{"group_id":"{R2}","rule_ids":["{R1}"]}}"#),
-        format!(r#"{{"group_id":"{R2}","rule_id":"{R1}"}}"#),
-        format!(r#"{{"group_id":"nope","rule_id":"{R1}"}}"#),
-        format!(r#"{{"group_id":7,"rule_id":"{R1}"}}"#),
-        format!(r#"{{"rule_id":"{R1}","dim_hash":5}}"#),
-        format!(r#"{{"rule_id":"{R1}","dim_hash":null}}"#),
-        format!(r#"{{"rule_id":"{R1}","dim_hash":"{long}"}}"#),
-        r#"{"rule_id":"nope"}"#.to_string(),
-        "{}".to_string(),
-        format!(r#"["{R1}"]"#),
-        r#"{"rule_id":"#.to_string(),
-    ];
-    for metadata in &shapes {
-        w.biz.batch_execute("DELETE FROM incidents").await.unwrap();
-        insert_raw(&w, ("s", "MetricAlert", true, true, None, Some(metadata))).await;
-        let named = legacy_alert_key("MetricAlert", Some(metadata)).is_some();
-        let answer = probe_legacy_adoption(&w.biz_pool).await;
-        if named {
-            assert_eq!(answer, LegacyAdoption::Possible, "{metadata}");
-        }
-        if !metadata.contains(R1) && !metadata.contains(R2) && !metadata.contains("AAAA") {
-            assert_eq!(answer, LegacyAdoption::Settled, "{metadata}");
-        }
-    }
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_probe_is_asked_again_at_the_next_start_and_is_settled_once_the_rows_are_keyed_closed_or_gone()
- {
-    // the owner-run script (or the start-up form) keys or collapses the keyless rows; the NEXT start asks again
-    let w = world().await;
-    let metadata = format!(r#"{{"rule_id":"{R1}","dim_hash":"default"}}"#);
-    for dim in ["a", "b", "c"] {
-        let one = metadata.replace("default", dim);
-        insert_raw(&w, ("k", "MetricAlert", true, true, None, Some(&one))).await;
-    }
-    assert_eq!(
-        probe_legacy_adoption(&w.biz_pool).await,
-        LegacyAdoption::Possible
-    );
-    // two are keyed, the third is still keyless: still possible
-    w.biz
-        .batch_execute(
-            "UPDATE incidents SET alert_key = 'rule:' || id || ':x'
-             WHERE id IN (SELECT id FROM incidents ORDER BY id LIMIT 2)",
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        probe_legacy_adoption(&w.biz_pool).await,
-        LegacyAdoption::Possible
-    );
-    // the third closes with its series: nothing is waiting any more
-    w.biz
-        .batch_execute("UPDATE incidents SET ended_at = NOW() WHERE alert_key IS NULL")
-        .await
-        .unwrap();
-    assert_eq!(
-        probe_legacy_adoption(&w.biz_pool).await,
-        LegacyAdoption::Settled
-    );
-}
-
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_probe_that_cannot_read_the_table_says_possible() {
-    // a database with no schema: the statement fails, and the answer is the one that cannot lose an adoption
+async fn a_start_up_read_that_fails_says_possible() {
+    // a database with no schema: the statement fails (it counts `incidents` when the index is absent), and the
+    // answer is the one that cannot lose an adoption
     let empty = TestDb::create_empty().await.expect("an empty database");
-    let pool = PgPool::new(empty.url(), "einc4-probe-no-schema")
+    let client = crate::connect_postgres(empty.url(), "einc4-start-up-no-schema")
         .await
         .unwrap();
-    assert_eq!(probe_legacy_adoption(&pool).await, LegacyAdoption::Possible);
+    assert_eq!(
+        crate::legacy_adoption_at_start(&client).await,
+        LegacyAdoption::Possible
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -904,10 +749,10 @@ async fn a_probe_that_cannot_read_the_table_says_possible() {
 // ---------------------------------------------------------------------------
 
 /// The real evaluator (`run`) on a fresh business database with one CPU rule and the old incident of that rule that
-/// the release before the keys left, where `before_start` says whether the old incident exists when the evaluator
-/// starts. Plays a breaching server and returns the (keyed incidents, keyless open incidents, `Adopted` events,
-/// `AlertTriggered` events) once the evaluator has acted on it.
-async fn real_run(before_start: bool) -> (i64, i64, i64, i64) {
+/// the release before the keys left (written before the evaluator starts), with the answer the composition root gives
+/// `run` (`adoption`). Plays a breaching server and returns the (keyed incidents, keyless open incidents,
+/// `Adopted` events, `AlertTriggered` events) once the evaluator has acted on it.
+async fn real_run(adoption: LegacyAdoption) -> (i64, i64, i64, i64) {
     let db = TestDb::create().await.expect("business database");
     let fixture = cluster_fixture::seed(&db).await;
     let metrics = TestDb::create_empty().await.expect("metrics database");
@@ -936,14 +781,8 @@ async fn real_run(before_start: bool) -> (i64, i64, i64, i64) {
         .await
         .unwrap()
         .get(0);
-    if before_start {
-        seed_old_incident(&biz, (cluster, server, rule)).await;
-    }
-    let pipeline = Pipeline::start(db.url(), metrics.url()).await;
-    if !before_start {
-        // the evaluator has started and asked: the table held nothing then; the old incident is written afterwards
-        seed_old_incident(&biz, (cluster, server, rule)).await;
-    }
+    seed_old_incident(&biz, (cluster, server, rule)).await;
+    let pipeline = Pipeline::start_with(db.url(), metrics.url(), adoption).await;
     for seq in 1..=8 {
         pipeline.send(
             server,
@@ -977,21 +816,20 @@ async fn real_run(before_start: bool) -> (i64, i64, i64, i64) {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_real_evaluator_that_found_an_old_incident_at_its_start_adopts_it() {
-    // the probe at the start found one keyless incident that a key can name: adoption is possible, the breach adopts
-    // it (keyed, an `Adopted` event, no `AlertTriggered`, no second incident)
-    let (keyed, keyless, adopted, triggered) = real_run(true).await;
+async fn the_real_evaluator_given_possible_adopts_the_old_incident() {
+    // the start-up check left an adoption possible: the breach adopts the old incident (keyed, an `Adopted` event, no
+    // `AlertTriggered`, no second incident)
+    let (keyed, keyless, adopted, triggered) = real_run(LegacyAdoption::Possible).await;
     assert_eq!((keyed, keyless, adopted, triggered), (1, 0, 1, 0));
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_real_evaluator_that_found_nothing_at_its_start_never_looks_for_an_old_incident_again()
-{
-    // the probe at the start found nothing, so the answer is `Settled` for the life of the process: an old incident
-    // that appears afterwards (the release before the keys still running during a deploy) is not looked for; the
+async fn the_real_evaluator_given_settled_never_looks_for_an_old_incident() {
+    // the start-up check found the index built, so `run` is given `Settled` for the life of the process: an old
+    // incident that is there anyway (the release before the keys still running during a deploy) is not looked for; the
     // breach opens a new, keyed and announced incident beside it, as a condition with none does
-    let (keyed, keyless, adopted, triggered) = real_run(false).await;
+    let (keyed, keyless, adopted, triggered) = real_run(LegacyAdoption::Settled).await;
     assert_eq!((keyed, keyless, adopted, triggered), (1, 1, 0, 1));
 }
 

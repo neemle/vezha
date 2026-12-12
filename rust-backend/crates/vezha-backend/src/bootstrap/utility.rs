@@ -155,6 +155,10 @@ const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FR
               ELSE (SELECT count(*) FROM incidents WHERE ended_at IS NULL) END \
      FROM one_open";
 
+/// The driver's client as the start-up checks take it (E-INC-4: ONE name for it in this file, so that the check that
+/// answers the evaluator adds no second mention of the driver's type).
+type StartUpClient = tokio_postgres::Client;
+
 /// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
 /// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
 /// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
@@ -167,22 +171,48 @@ const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FR
 /// refuses to build the one-open incident index above 2 000 open incidents is a database notice nobody reads): when
 /// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
 /// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
-pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
+pub(crate) async fn report_missing_trial_index(client: &StartUpClient) -> bool {
+    let Some((trial_index_is_there, one_open_absent, open)) = read_start_up_indexes(client).await
+    else {
+        return false;
+    };
+    if one_open_absent {
+        warn!("{}", one_open_index_warning(open));
+    }
+    if !trial_index_is_there {
+        log_trial_index_missing();
+    }
+    !trial_index_is_there
+}
+
+/// What [`START_UP_INDEXES_SQL`] says, in one read (the ONE call of that statement): whether the trial index exists,
+/// whether the one-open incident index is absent (or INVALID) and how many incidents are open (only when it is absent);
+/// `None` when the read failed (logged).
+async fn read_start_up_indexes(client: &StartUpClient) -> Option<(bool, bool, i64)> {
     match client.query_one(START_UP_INDEXES_SQL, &[]).await {
-        Ok(row) => {
-            if row.get::<_, bool>(1) {
-                warn!("{}", one_open_index_warning(row.get::<_, i64>(2)));
-            }
-            let trial_index_is_there = row.get::<_, bool>(0);
-            if !trial_index_is_there {
-                log_trial_index_missing();
-            }
-            !trial_index_is_there
-        }
+        Ok(row) => Some((row.get(0), row.get(1), row.get(2))),
         Err(err) => {
             warn!(%err, "could not check that the start-up indexes exist");
-            false
+            None
         }
+    }
+}
+
+/// Can an adoption of the open incidents of the release before the keys still be needed (E-INC-4)? The same start-up
+/// read, asked where the composition root starts the evaluator: the one-open index PRESENT (built by the start-up block
+/// or the owner-run script, which key or collapse every incident a key can name before it is built) is `Settled`;
+/// ABSENT (the start-up refused above 2 000 open incidents, or failed) or an unreadable check is `Possible`.
+pub(crate) async fn legacy_adoption_at_start(
+    client: &StartUpClient,
+) -> crate::alert_eval::LegacyAdoption {
+    adoption_of(read_start_up_indexes(client).await)
+}
+
+/// The answer of [`legacy_adoption_at_start`] for what the start-up read returned.
+pub(crate) fn adoption_of(read: Option<(bool, bool, i64)>) -> crate::alert_eval::LegacyAdoption {
+    match read {
+        Some((_, false, _)) => crate::alert_eval::LegacyAdoption::Settled,
+        _ => crate::alert_eval::LegacyAdoption::Possible,
     }
 }
 

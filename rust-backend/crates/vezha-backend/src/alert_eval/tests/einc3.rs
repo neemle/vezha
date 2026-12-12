@@ -46,7 +46,7 @@ pub(super) async fn old_incident(
 
 /// The next start-up of a service on a database with `padding` open incidents of another type (so that the count is
 /// over the refusal threshold), the one-open index missing: the schema script refuses and keys nothing.
-async fn refused_start_up(w: &World, padding: i32) {
+pub(super) async fn refused_start_up(w: &World, padding: i32) {
     w.biz
         .execute(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at)

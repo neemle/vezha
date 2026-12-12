@@ -23,9 +23,8 @@
 //! An agent that has not been seen for its cluster's offline threshold has its own incident
 //! (`offline_pass`, below), judged at the DATABASE's clock (`offline_tick`, E-INC-3). An open incident that the release
 //! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`LEGACY_INCIDENT_SQL`,
-//! `Touch::adopt`): keyed, given a last notice of now, and not announced again. The lookup is two statements (E-INC-4):
-//! the keyed one alone is the hot path, the legacy one is sent only when no keyed incident exists and the start-up
-//! probe found keyless incidents (`LegacyAdoption`), and it is bounded.
+//! `Touch::adopt`): keyed, given a last notice of now, and not announced again. Two statements (E-INC-4): the keyed one
+//! alone is the hot path; the legacy one is bounded and sent only while an adoption is possible (`LegacyAdoption`).
 //!
 //! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection
 //! for ONE step and gives it back before the next, and never holds one across a NATS publish or
@@ -98,6 +97,80 @@ macro_rules! sql_failure {
             db.and_then(|d| d.constraint()),
         )
     }};
+}
+
+/// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
+/// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock). The HOT path
+/// and this statement ALONE (E-INC-4, F-1): a statement that names an arm for legacy rows is planned, and on a long
+/// history launched on parallel workers, whether or not the arm is executed.
+const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
+     false AS legacy, \
+     EXTRACT(EPOCH FROM (NOW() - COALESCE(last_notified_at, started_at, created_at)))::DOUBLE PRECISION \
+     AS since_notice FROM incidents \
+     WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL LIMIT 1";
+
+/// The oldest open `MetricAlert` of the condition `$3` that the release before the keys stored WITHOUT a key (the
+/// rule or group and the dimension of its metadata, as `legacy_alert_key` reads them), to be ADOPTED (E-INC-3, QF-1):
+/// the SECOND statement, sent only when the keyed one found nothing, the key is a rule's or a group's and an adoption
+/// can still be needed. Bounded (E-INC-4): the rows that hold the id (a text match, before any row is parsed: `qa110`,
+/// 27 s without it) are taken OLDEST FIRST and at most `$4` are parsed and judged; the cut is a prefix in the order
+/// that picks the survivor: the condition's oldest incident is found, or nothing.
+const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severity, acknowledged_at, \
+         metadata_json, COALESCE(started_at, created_at) AS t FROM incidents \
+         WHERE cluster_id = $1 AND server_id = $2 AND ended_at IS NULL AND alert_key IS NULL \
+           AND type = 'MetricAlert' AND split_part($3, ':', 1) IN ('rule', 'group') \
+           AND metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
+         ORDER BY t, id LIMIT $4) \
+     SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
+         0::DOUBLE PRECISION AS since_notice \
+     FROM cand c CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(c.metadata_json, 'jsonb') \
+          THEN c.metadata_json::JSONB END AS meta) m \
+     WHERE CASE split_part($3, ':', 1) \
+         WHEN 'group' THEN lower(m.meta ->> 'group_id') = split_part($3, ':', 2) \
+         WHEN 'rule' THEN lower(m.meta ->> 'rule_id') = split_part($3, ':', 2) \
+              AND COALESCE(m.meta ->> 'group_id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' \
+              AND CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string' THEN m.meta ->> 'dim_hash' \
+                       ELSE 'default' END = split_part($3, ':', 3) AND char_length(split_part($3, ':', 3)) <= 64 \
+         ELSE false END \
+     ORDER BY c.t, c.id LIMIT 1";
+
+/// One read of the lookup: the row, or the failure logged and `return Err(())` (the caller keeps the incident quiet).
+macro_rules! read_open {
+    ($call:expr) => {
+        match $call.await {
+            Ok(row) => row,
+            Err(e) => {
+                warn!(failure = %sql_failure!(e), "alert_eval: could not read the open incident");
+                return Err(());
+            }
+        }
+    };
+}
+
+/// The open incident of the condition `key` of a server: the keyed one, and only when there is none, an adoption can
+/// still be needed and the key can have a legacy incident, the oldest legacy one (`cap` bounds the rows judged).
+async fn find_open(
+    db: &impl GenericClient,
+    (cluster_id, server_id, key): (Uuid, Uuid, &str),
+    adoption: LegacyAdoption,
+    cap: i64,
+) -> Result<Option<OpenIncident>, ()> {
+    let keyed = read_open!(db.query_opt(KEYED_INCIDENT_SQL, &[&cluster_id, &server_id, &key]));
+    let found = if keyed.is_some()
+        || adoption == LegacyAdoption::Settled
+        || !may_hold_a_legacy_incident(key)
+    {
+        keyed
+    } else {
+        read_open!(db.query_opt(LEGACY_INCIDENT_SQL, &[&cluster_id, &server_id, &key, &cap]))
+    };
+    Ok(found.map(|row| OpenIncident {
+        id: row.get("id"),
+        severity: row.get("severity"),
+        acked: row.get("acked"),
+        legacy: row.get("legacy"),
+        since_notice: row.get("since_notice"),
+    }))
 }
 
 /// A NEW incident: it has just notified (`last_notified_at`). `ON CONFLICT DO NOTHING` is the unique index of the key
@@ -619,14 +692,13 @@ async fn step_conn(pool: &DbPool, step: &str) -> Option<PgConn> {
     }
 }
 
-/// The most servers whose cluster the evaluator remembers between two sweeps of its lookup cache (moved out of `run`
-/// by E-INC-4, with the interval: the function must not grow).
+// The cluster lookup cache of `run`: the most servers it remembers, and how often it is flushed.
 const SERVER_CACHE_MAX: usize = 10_000;
-/// How often the cluster lookup cache is flushed.
 const SERVER_CACHE_SWEEP: std::time::Duration = std::time::Duration::from_secs(3600);
+type Bus = crate::nats_calls::SharedBus;
 
 /// Main entry point — runs forever, processing telemetry from NATS.
-pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_calls::SharedBus) {
+pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: Bus, adoption: LegacyAdoption) {
     info!("AlertEvaluator worker starting");
 
     // The sliding windows live in this process (VEZHA-21); see `alert_window` for why exactly one
@@ -636,8 +708,6 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
     // The offline condition of the agents (VEZHA-208 E-INC): a pass of its own, on the database, not on a message.
     let _offline = spawn_offline_watch(business_pool.clone(), nats.clone());
     let mut window_sweeper = IdleSweeper::new();
-    // Whether an adoption can still be needed (E-INC-4), asked once per process at its start
-    let legacy = probe_legacy_adoption(&business_pool).await;
 
     // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
     // cached rules at once (VEZHA-114). Ends with this function.
@@ -776,7 +846,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
                 &telemetry,
                 &rules,
             );
-            if let Err(e) = LEGACY_ADOPTION.scope(legacy, evaluation).await {
+            if let Err(e) = LEGACY_ADOPTION.scope(adoption, evaluation).await {
                 warn!(%e, "alert evaluation failed");
             }
         }
@@ -1917,7 +1987,7 @@ mod rule_cache;
 mod stored;
 
 use channel_selection::*;
-use lookup::*;
+pub(crate) use lookup::*;
 use malformed_filter::*;
 use stored::*;
 
