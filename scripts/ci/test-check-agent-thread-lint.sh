@@ -161,6 +161,13 @@ fresh; FAKE_FORCE_HITS='src\thread_heap.rs:129:5: warning: use of a disallowed m
 src\thread_heap.rs:151:10: warning: use of a disallowed method `std::thread::Builder::spawn`'; export FAKE_FORCE_HITS; run
 check "PASS only calls of the helpers, Windows path" 0 'OK'
 unset FAKE_FORCE_HITS
+# E-VIEW-8 QA: the report filter reads the one lint only: another warning of the same run (dead code, an unused
+# variable, a deprecation; the real run prints some) is not a call of a listed path and must not fail the run
+fresh; FAKE_FORCE_HITS='src/vnc/capture.rs:236:5: warning: variants `Ok` and `Retry` are never constructed
+src/thread_heap.rs:129:5: warning: use of a disallowed method `std::thread::spawn`
+src/wire.rs:9:9: warning: unused variable: `x`'; export FAKE_FORCE_HITS; run
+check "PASS other warnings of the --force-warn run are not reports of the lint" 0 'OK'
+unset FAKE_FORCE_HITS
 
 # the preconditions: no list, no deny. cargo must not be run at all
 fresh; edit clippy.toml '/^disallowed-methods/,/^\]/d'; run
