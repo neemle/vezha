@@ -649,6 +649,7 @@ T01 agent/src/metrics/streamweb_cursor.rs:324
 T01 agent/src/metrics/streamweb_cursor_econt7_tests.rs:1
 T01 agent/src/metrics/streamweb_cursor_qa_tests.rs:1
 T01 agent/src/metrics/streamweb_cursor_qa_tests.rs:376
+T01 agent/src/metrics/streamweb_cursor_qa_tests.rs:400
 T01 agent/src/metrics/streamweb_cursor_tests.rs:1
 T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:1
 T01 agent/src/metrics/streamweb_econt5_socket_tests.rs:192
@@ -739,12 +740,11 @@ T01 agent/src/process/docker.rs:736
 T01 agent/src/process/docker.rs:968
 T01 agent/src/process/docker.rs:977
 T01 agent/src/process/docker.rs:980
-T01 agent/src/process/docker.rs:1009
-T01 agent/src/process/docker.rs:1063
-T01 agent/src/process/docker.rs:1142
-T01 agent/src/process/docker.rs:1148
-T01 agent/src/process/docker.rs:1189
-T01 agent/src/process/docker.rs:1326
+T01 agent/src/process/docker.rs:1054
+T01 agent/src/process/docker.rs:1133
+T01 agent/src/process/docker.rs:1139
+T01 agent/src/process/docker.rs:1180
+T01 agent/src/process/docker.rs:1317
 T01 agent/src/process/docker_econt3_body_tests.rs:1
 T01 agent/src/process/docker_econt3_qa_socket_tests.rs:1
 T01 agent/src/process/docker_econt3_socket_tests.rs:1
