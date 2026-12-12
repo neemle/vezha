@@ -30,8 +30,11 @@
 //!   clock, whole seconds). The cap below and the starting second after an empty first answer are taken from it, so a
 //!   VM or a remote engine whose clock is ahead of the agent's or behind it by any amount costs nothing (E-CONT-6 took
 //!   the agent's clock: an engine 30 s ahead repeated 43% of the lines, 60 s ahead 93%; an engine behind lost the lines
-//!   of its first seconds after an empty first poll). Only when the header is missing or is not an HTTP date does the
-//!   agent's clock stand in for it, with the old rules and their old price (an engine far ahead repeats lines).
+//!   of its first seconds after an empty first poll). The header is read in any of the three HTTP date forms
+//!   (IMF-fixdate, RFC 850, asctime; E-CONT-8), and an answer without one takes the clock of an earlier answer of the
+//!   same cycle (the list of the reconcile, an earlier log read), carried forward by the time since. Only when NO answer
+//!   of the cycle had a usable header does the agent's clock stand in for it, with the old rules and their old price (an
+//!   engine far ahead repeats lines).
 //! * **A clock step.** The one exception to "forward only": the cursor is never allowed past the engine's clock plus
 //!   [`CURSOR_LEAD_SECS`] (the agent's, without a `Date`). A line stamped far in the future (the host clock stepped back
 //!   after it was written, or a container wrote a bad time) would otherwise hold the cursor there and every later
@@ -124,6 +127,29 @@ impl Cursor {
         match self.at {
             Some(at) => (clock::unix_secs(at), clock::subsec_nanos(at)),
             None => (self.since_unix, 0),
+        }
+    }
+
+    /// Moves the cursor ONE NANOSECOND past its stamp (VEZHA-208 E-CONT-8, F-QA7-1) and says whether there was a stamp to
+    /// move. The poll does this when an answer cut at the read cap made no progress: the read starts AT the cursor
+    /// (inclusive), so a line that the cap cuts, or a cursor line followed by one, came back from its start, cut at the same
+    /// place, with nothing behind it, for ever. The engine reads `since` exactly, so the next read starts after the stamp.
+    pub(super) fn step_past_stamp(&mut self) -> bool {
+        let Some(at) = self.at else {
+            return false;
+        };
+        let (secs, nanos) = (clock::unix_secs(at), clock::subsec_nanos(at));
+        let stepped = if nanos < 999_999_999 {
+            clock::from_unix(secs, nanos + 1)
+        } else {
+            clock::from_unix(secs + 1, 0)
+        };
+        match stepped {
+            Some(next) => {
+                self.at = Some(next);
+                true
+            }
+            None => false,
         }
     }
 

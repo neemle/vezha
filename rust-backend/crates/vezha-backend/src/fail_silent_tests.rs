@@ -299,6 +299,12 @@ async fn a_license_level_that_cannot_be_read_answers_503_not_free() {
         ) -> Result<Option<bool>, RepoError> {
             Err(RepoError::Internal("not read by this gate".into()))
         }
+        async fn account_standing(
+            &self,
+            _u: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+            Err(RepoError::Internal("not read by this gate".into()))
+        }
     }
     let app = TestApp::unconnected().await;
     let server = Uuid::new_v4();

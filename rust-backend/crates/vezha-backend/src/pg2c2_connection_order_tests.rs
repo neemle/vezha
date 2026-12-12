@@ -49,6 +49,21 @@ const GATES: &[&str] = &[
     "licence_level_through_port",
     "customer_of_server",
     "admin_gate",
+    // VEZHA-35 PG2c-3: the account standing of every authenticated request (the first read of a request) and the platform admin's
+    // reads of a target user wait for the directory pool too
+    "read_account_standing",
+    "reject_by_standing",
+    "reject_if_blocked_or_deleted",
+    "reject_if_blocked_deleted_or_paused",
+    "require_user",
+    "require_user_from_token",
+    "require_user_with",
+    "require_user_allowing_paused",
+    "require_admin",
+    "account_standing_of",
+    "customer_is_actionable",
+    "target_is_platform_admin",
+    "refuse_if_target_is_platform_admin",
 ];
 
 /// The fields of `Ports` that are persistence: a call on one of them is a wait on a pool.

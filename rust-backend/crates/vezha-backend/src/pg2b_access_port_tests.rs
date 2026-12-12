@@ -124,6 +124,14 @@ impl ClusterAccess for Script {
         self.record("licence_of_server_owner");
         Ok(None)
     }
+
+    async fn account_standing(
+        &self,
+        _user: Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+        self.record("account_standing");
+        Ok(None)
+    }
 }
 
 /// The directory of the same script: the owner's id only (the lookups of the handlers).

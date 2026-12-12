@@ -191,14 +191,15 @@ fn qa_tls_requirements_in_the_url_form() {
         let text = refused(&url).unwrap_or_else(|| panic!("`{query}` was accepted"));
         assert!(!text.contains(SECRET), "{text}");
     }
-    // percent-encoded key: the refusal does not decode, the DRIVER does (and with NoTls it fails the connect, loudly)
+    // percent-encoded key. FLIPPED in PG2c-7 (rulebook 701.1; it pinned "the refusal does not decode the key, the DRIVER does, and with
+    // NoTls the driver fails the connect, loudly"): the refusal now reads the query with the driver's own sequence (`conn_url`), which
+    // decodes a key as the driver does, so the encoded spelling is refused at the start as the plain one is, naming the key and never the
+    // value; nothing the driver would read as a TLS requirement is accepted by the refusal any more
     let encoded = format!("postgres://u:{SECRET}@db:5432/d?ssl%6Dode=require");
-    let accepted_by_the_refusal = refused(&encoded).is_none();
-    // `PgConfig::new` keeps the URL as given: only the connect decides
-    assert!(
-        accepted_by_the_refusal,
-        "pinned: a percent-encoded key is not decoded by the refusal (the driver fails the connect with NoTls)"
-    );
+    let text =
+        refused(&encoded).expect("a percent-encoded `sslmode` is refused like the plain one");
+    assert!(text.contains("sslmode"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
     for query in [
         "sslmode=disable",
         "sslmode=allow",
@@ -424,6 +425,7 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
         PgRepositories::lazy(
             &named_config(&db, &directory, 4),
             &named_config(&db, &favorites, 2),
+            &named_config(&db, &format!("f10-account-{tag}"), 2),
         )
         .unwrap(),
     );
@@ -453,6 +455,7 @@ async fn qa_the_repository_pool_opens_one_connection_at_connect_none_when_lazy_a
         PgRepositories::connect(
             &named_config(&db, &directory, 4),
             &named_config(&db, &favorites, 2),
+            &named_config(&db, &format!("f10-account-{tag}"), 2),
         )
         .await
         .unwrap(),
@@ -547,11 +550,13 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
     // `::lazy`, which built a pool of their own, are gone)
     // (PG2c-1: `connect` opens one connection per pool, two, which a role of ONE does not fit: the first replica takes its one
     // connection lazily, by its first call, as it always could)
-    let first = PgRepositories::lazy(&config, &config).unwrap().favorites;
+    let first = PgRepositories::lazy(&config, &config, &config)
+        .unwrap()
+        .favorites;
     // hold it: a second pool (a second replica) cannot connect
     let held = first.list(Uuid::new_v4()).await;
     assert!(held.is_ok(), "{held:?}");
-    let second = PgRepositories::connect(&config, &config).await;
+    let second = PgRepositories::connect(&config, &config, &config).await;
     let error = second
         .err()
         .expect("the second connection is refused by the role's limit");
@@ -572,7 +577,9 @@ async fn qa_53300_a_role_with_a_connection_limit_is_a_connect_cause_and_unavaila
         "{text}"
     );
     // through the port: the same error is `Unavailable` (the handler's 503), NOT a 500
-    let lazy = PgRepositories::lazy(&config, &config).unwrap().favorites;
+    let lazy = PgRepositories::lazy(&config, &config, &config)
+        .unwrap()
+        .favorites;
     // `first` still holds the only connection of the role while it is idle in ITS pool
     let refused = lazy.list(Uuid::new_v4()).await.unwrap_err();
     assert!(refused.is_unavailable(), "{refused:?}");
@@ -1070,23 +1077,21 @@ async fn qa_a_database_without_the_unique_index_still_answers_the_sequential_dup
     );
 }
 
-/// The refusal reads the KEY as written: a percent-encoded key (`ssl%6Dode`) is not seen by it. The DRIVER decodes it and, with
-/// no TLS connector, fails the connect: the link is never run in clear on that spelling. Measured here, so that the day the
-/// driver (or the connector) changes, this is the test that goes red.
+/// FLIPPED in PG2c-7 (rulebook 701.1; it was `qa_a_percent_encoded_sslmode_is_failed_by_the_driver_and_never_run_in_clear`): the refusal
+/// read the KEY as written, so a percent-encoded key (`ssl%6Dode`) was not seen by it, and only the DRIVER, which decodes it, failed the
+/// connect for want of a TLS connector. The refusal now reads the query as the driver does (`conn_url`), so the configuration itself is
+/// refused, loudly and before any connection, naming the key; and the property this test stands for (the link is never run in clear on
+/// that spelling) holds a step earlier. The pool is not built at all, so no connect is tried against the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_a_percent_encoded_sslmode_is_failed_by_the_driver_and_never_run_in_clear() {
+async fn qa_a_percent_encoded_sslmode_is_refused_at_the_configuration_and_never_run_in_clear() {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let encoded = format!("{}?ssl%6Dode=require", db.url());
-    let pool = vezha_adapter_postgres::PgPool::build(&common::config(&encoded, 1)).unwrap();
-    let got = pool.get().await;
-    eprintln!(
-        "qa percent-encoded sslmode=require: {:?}",
-        got.as_ref().err()
+    let refusal = vezha_adapter_postgres::PgConfig::new(&encoded, 1).expect_err(
+        "the percent-encoded `sslmode=require` was accepted: the link could run in clear",
     );
-    assert!(
-        got.is_err(),
-        "the percent-encoded `sslmode=require` connected: the link ran in clear although it asked for TLS"
-    );
+    eprintln!("qa percent-encoded sslmode=require: {refusal}");
+    assert!(refusal.is_tls_refusal());
+    assert!(refusal.to_string().contains("sslmode"));
 }

@@ -79,6 +79,23 @@ fn assert_busy(response: &HttpResponse, seconds: &str, context: &str) {
     assert_eq!(retry_after(response), Some(seconds), "{context}");
 }
 
+/// The 503 of the ACCOUNT read (VEZHA-35 PG2c-3): the first read of every authenticated request is on the directory pool now, so a role
+/// with no connection left answers the family's own 503 `0x00010028` (`Retry-After: 5`, the fixed text) where the route's first read
+/// used to be the pool's `0x00090001`: still a 503 to retry, never a 500, and nothing of the role in the answer.
+fn assert_account_busy(response: &HttpResponse, seconds: &str, context: &str) {
+    assert_eq!(
+        status_code_text(response),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "0x00010028".to_string(),
+            "account status temporarily unavailable".to_string()
+        ),
+        "{context}: {}",
+        response.text()
+    );
+    assert_eq!(retry_after(response), Some(seconds), "{context}");
+}
+
 /// A lock that is held for the whole five seconds of the `lock_timeout`: the create and the delete wait and answer the 503 at 5.0 s
 /// with `Retry-After: 5`, nothing is written, and the same two requests succeed when the lock is released. (Takes the real five
 /// seconds once: both writes wait at the same time.)
@@ -373,7 +390,7 @@ impl Drop for Role {
     }
 }
 
-/// 53300 at CONNECT time: the repositories' pool belongs to a role that may hold TWO connections (PG2c-1: the favourites route asks the directory pool for its access check and the favourites' pool for the list, one connection each) and other sessions hold them. The
+/// 53300 at CONNECT time: the repositories' pool belongs to a role that may hold THREE connections (PG2c-4: the account standing has a pool of its own, so one connection of each of three pools; it was TWO, PG2c-1: the favourites route asks the directory pool for its access check and the favourites' pool for the list, one connection each) and other sessions hold them. The
 /// route cannot get a connection: the pool's 503 with `Retry-After: 5` (what the routes answered before the move as well), the
 /// request is not a 500; when the place is free (and the pool's hold-off is over) the same request is a 200.
 #[tokio::test]
@@ -382,7 +399,7 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
  {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let role = Role::create(&built, "CONNECTION LIMIT 2").await;
+    let role = Role::create(&built, "CONNECTION LIMIT 3").await;
 
     // the repositories of the state, on the role's connection string (the composition root's own constructor: two pools, lazy)
     let ports = crate::bootstrap::config::open_pg_adapters(&role.url(), 4).expect("the adapters");
@@ -397,16 +414,21 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
     built.app.router = crate::build_router(state.clone(), false);
     built.app.state = state;
 
-    // other sessions take the two connections the role may have
+    // other sessions take the three connections the role may have (PG2c-4: the account standing, the cluster directory and the favourites
+    // each have a pool of their own, so the route needs one connection of each: the role of PG2c-3 held two)
     let holder = crate::connect_postgres(&role.url(), "pg2a-limit-holder")
         .await
         .expect("the first connection of the role");
     let second_holder = crate::connect_postgres(&role.url(), "pg2a-limit-holder-2")
         .await
         .expect("the second connection of the role");
+    let third_holder = crate::connect_postgres(&role.url(), "pg2a-limit-holder-3")
+        .await
+        .expect("the third connection of the role");
     for (method, body) in [("GET", None), ("POST", Some(create_body("pg2a limit")))] {
         let response = call(&built, Some(Who::Owner), method, FAVORITES, body.as_deref()).await;
-        assert_busy(&response, "5", method);
+        // (PG2c-3: the account read is the first read of the request and is on the role's directory pool too: the family's 503)
+        assert_account_busy(&response, "5", method);
         assert!(
             !response.text().contains(&role.name),
             "the role is not in the answer: {}",
@@ -415,6 +437,7 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
     }
     drop(holder);
     drop(second_holder);
+    drop(third_holder);
 
     // the places are free: after the pools' hold-off (3 s) the same request is served
     let mut served = None;
@@ -424,7 +447,14 @@ async fn a_role_with_no_connection_left_is_the_503_with_retry_after_and_the_rout
             served = Some(response);
             break;
         }
-        assert_busy(&response, "5", "while the pool is held off");
+        // (PG2c-4: the account pool holds off for 1 s and the repositories' pools for 3 s, so inside the window the request is refused at
+        // the account read with the family's 503 or, once the account pool has recovered, at the gate read with the pool's own: both
+        // are the 503 with `Retry-After: 5` this test is about; before PG2c-3 only the pool's `assert_busy` held)
+        if status_code_text(&response).1 == "0x00090001" {
+            assert_busy(&response, "5", "while the pool is held off");
+        } else {
+            assert_account_busy(&response, "5", "while the pool is held off");
+        }
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
     assert!(

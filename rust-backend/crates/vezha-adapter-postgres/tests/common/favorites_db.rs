@@ -414,6 +414,23 @@ impl vezha_application::testing::AccessFixture for RealAccessFixture {
         .await;
     }
 
+    async fn set_marks(&self, user: Uuid, deleted: bool, blocked: bool, paused: bool) {
+        let mark = |on: bool| if on { "NOW()" } else { "NULL" };
+        self.run(format!(
+            "UPDATE app_users SET deleted_at = {}, blocked_at = {}, platform_paused = {paused} WHERE id = '{user}'",
+            mark(deleted),
+            mark(blocked)
+        ))
+        .await;
+    }
+
+    async fn set_stored_admin(&self, user: Uuid, admin: bool) {
+        self.run(format!(
+            "UPDATE app_users SET is_admin = {admin} WHERE id = '{user}'"
+        ))
+        .await;
+    }
+
     async fn grants_table(&self, present: bool) {
         self.run("DROP TABLE IF EXISTS cluster_access_grants".to_string())
             .await;

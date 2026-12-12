@@ -4846,10 +4846,16 @@ fn the_customer_handlers_give_the_connection_back_before_the_first_keycloak_call
         .expect("customer_is_actionable moved or renamed");
     let helper = &main[helper_from..];
     let helper = &helper[..helper.find("\n}\n").unwrap()];
+    // (VEZHA-35 PG2c-3: the read before Keycloak is a call of the access port, one checkout of the directory pool that is given back
+    // with the answer; no connection of the in-tree pool is taken for it)
     assert_eq!(
         helper.matches("pool.get()").count(),
-        1,
-        "the read before Keycloak takes one connection and returns it with the answer"
+        0,
+        "the read before Keycloak takes no connection of the in-tree pool"
+    );
+    assert!(
+        helper.contains("account_standing_of("),
+        "the read before Keycloak is the access port's account read"
     );
 }
 

@@ -36,7 +36,7 @@ async fn qa_a_dropped_call_leaves_no_connection_in_a_transaction_and_the_pool_se
     let user = fixture.user().await;
     let cluster = fixture.cluster(user).await;
     // a pool of ONE place: the next call is served by whatever the dropped call left in it, or by a replacement
-    let repositories = PgRepositories::lazy(&db.config(1), &db.config(1)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(1), &db.config(1), &db.config(1)).unwrap();
     // warm it: one connection
     assert!(
         repositories

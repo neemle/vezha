@@ -1,6 +1,6 @@
 //! QA of the Stream Web cursor, pure functions (VEZHA-208 E-CONT-6, run8-agent-econt6-qa; tracker item T01). No engine and
 //! no clock: the instants are numbers and every case is the same on every run. The same rules through the real poll
-//! and a fake engine are in `streamweb_econt6_qa_socket_tests.rs`.
+//! and a fake engine are in `streamweb_econt6_qa_sock_tests.rs`.
 //!
 //! * the long-line layout of the REAL engine (Docker 29.10.1, measured by this QA: the engine cuts the line WITH its
 //!   break into pieces of 16 384 bytes, so a line of exactly 16 384 bytes ends in a stamp and an empty piece);
