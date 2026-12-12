@@ -110,11 +110,11 @@ async fn pg2c7_a_plain_role_gets_the_servers_dead_client_detection_through_the_s
     .expect("the role's attributes");
     assert!(!privileged, "premise: a role with LOGIN and nothing else");
     for (name, expected) in [
-        ("tcp_keepalives_idle", "10s"),
-        ("tcp_keepalives_interval", "5s"),
+        // (the server prints these four as bare numbers: seconds, seconds, a count, milliseconds)
+        ("tcp_keepalives_idle", "10"),
+        ("tcp_keepalives_interval", "5"),
         ("tcp_keepalives_count", "3"),
-        // sent as 30000 (milliseconds, the unit the server takes without a suffix); the server shows it in seconds
-        ("tcp_user_timeout", "30s"),
+        ("tcp_user_timeout", "30000"),
         // the bounds share the parameter and are still there
         ("statement_timeout", "15s"),
         ("lock_timeout", "2s"),
@@ -146,13 +146,17 @@ async fn pg2c7_the_startup_options_win_over_a_setting_made_for_the_role() {
         .expect("a connection");
     assert_eq!(
         plain_setting(&mut plain, "tcp_keepalives_idle").await,
-        "12min 57s"
+        "777"
+    );
+    assert_eq!(
+        plain_setting(&mut plain, "tcp_user_timeout").await,
+        "123456"
     );
     // with them the pool's value is the session's
     let pool = PgPool::build(&product_config(&role.url())).expect("the pool");
     let mut conn = pool.get().await.expect("a connection");
-    assert_eq!(setting(&mut conn, "tcp_keepalives_idle").await, "10s");
-    assert_eq!(setting(&mut conn, "tcp_user_timeout").await, "30s");
+    assert_eq!(setting(&mut conn, "tcp_keepalives_idle").await, "10");
+    assert_eq!(setting(&mut conn, "tcp_user_timeout").await, "30000");
 }
 
 /// The string of an operator who sets `options` is the operator's: the server-side detection is not added (nor are the bounds: the
@@ -171,11 +175,9 @@ async fn pg2c7_an_operators_own_options_are_used_as_they_are() {
         .with_socket_guard(SocketGuard::production());
     let pool = PgPool::build(&guarded).expect("the pool");
     let mut conn = pool.get().await.expect("a connection");
-    assert_eq!(setting(&mut conn, "tcp_keepalives_idle").await, "1min 39s");
+    assert_eq!(setting(&mut conn, "tcp_keepalives_idle").await, "99");
     assert_eq!(setting(&mut conn, "work_mem").await, "3MB");
-    assert_eq!(
-        setting(&mut conn, "tcp_keepalives_count").await,
-        "0",
-        "the operator's options are the whole server-side set: nothing of the pool's is added"
-    );
+    // the operator's options are the whole server-side set: nothing of the pool's is added (the count is the system's, not 3)
+    assert_ne!(setting(&mut conn, "tcp_keepalives_count").await, "3");
+    assert_ne!(setting(&mut conn, "tcp_user_timeout").await, "30000");
 }

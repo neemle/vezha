@@ -132,8 +132,8 @@ fn every_pool_of_the_composition_root_sends_the_servers_dead_client_detection() 
 }
 
 /// F-4 against a REAL server (database tier): a connection of the in-tree pool carries the four settings (the adapter's pool for a PLAIN
-/// role is `vezha-adapter-postgres/tests/pg2c7_server_keepalive.rs`). The server reports `tcp_user_timeout` in its own unit, so `30s` is the
-/// 30000 ms that were sent.
+/// role is `vezha-adapter-postgres/tests/pg2c7_server_keepalive.rs`). The server prints the four settings as bare numbers (seconds,
+/// seconds, a count, milliseconds).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn pg2c7_a_connection_has_the_servers_dead_client_detection_set() {
@@ -161,7 +161,7 @@ async fn pg2c7_a_connection_has_the_servers_dead_client_detection_set() {
     };
     assert_eq!(
         settings(client).await,
-        ["10s", "5s", "3", "30s"],
+        ["10", "5", "3", "30000"],
         "the in-tree pool's connection"
     );
 }
