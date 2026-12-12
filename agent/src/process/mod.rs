@@ -10,6 +10,7 @@ mod container_sweep_econt4_tests;
 #[cfg(all(test, windows))]
 mod container_sweep_qa2_pipe_tests;
 #[cfg(all(test, unix))]
+#[path = "container_sweep_qa2_sock_tests.rs"]
 mod container_sweep_qa2_socket_tests;
 #[cfg(test)]
 mod container_sweep_qa2_tests;

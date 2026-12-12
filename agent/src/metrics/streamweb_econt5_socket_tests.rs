@@ -1401,7 +1401,7 @@ mod econt6;
 
 /// QA of E-CONT-5 and E-CONT-6 (run8-agent-econt6-qa): a model of a growing log, repros of the QA findings, real-engine
 /// and memory probes.
-#[path = "streamweb_econt6_qa_socket_tests.rs"]
+#[path = "streamweb_econt6_qa_sock_tests.rs"]
 mod econt6_qa;
 
 /// The poll reads in pieces within its cycle, from the engine's clock, with timeouts and a status check (VEZHA-208
@@ -1410,7 +1410,7 @@ mod econt6_qa;
 mod econt7;
 
 /// QA of E-CONT-7 (run8-agent-econt7-qa): repros, pins and the probes of the real engine.
-#[path = "streamweb_econt7_qa_socket_tests.rs"]
+#[path = "streamweb_econt7_qa_sock_tests.rs"]
 mod econt7_qa;
 
 /// E-CONT-8: the oversize line, the missing socket, the shared deadlines, the HTTP date forms and the date of earlier
