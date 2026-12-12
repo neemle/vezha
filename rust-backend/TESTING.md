@@ -68548,3 +68548,77 @@ Mine (13), the killing test in brackets: Q-M1 realpath of the PARENT only instea
 * Containers `qaeux5-node`, `qaeux5-mnt`, `qaeux5-alp`: stopped and removed by name, none forced; no volume, network or image of mine remains (`node:24` and `node:24-alpine` were already there). Their trees (`/w`, `/t`, `/tmp/qaeux5`) went with them. `C:` 275 GB free after (277 GB before).
 * Branch `run8-fe-eux5-qa` and its worktree `.claude/worktrees/qaeux5` stay; the session scratchpad `qaeux5/` holds my scripts (`qaeux5-attack.mjs`, `qaeux5-fake-ng.js`, `qaeux5-race.mjs`, `qaeux5-realng.sh`, `qaeux5-plants.sh`, `qaeux5-plant10.sh`, `qaeux5-mnt.sh`, `qaeux5-gates*.sh`, `qaeux5-e2e.sh`, `qaeux5-runspecs.sh`) and the evidence logs `ev-*.txt`.
 * Deviations: a `rm -r` of the copied `stack` directory inside my own container was blocked by the CRR-3 hook and NOT worked around (the copy stayed unread and went with the container); every probe was written without any deletion (fresh directories per probe, `mv` of `dist`); one command with a regex containing `$` in a `grep -v` was refused as unclassifiable and rewritten; no push, no `git restore`/`checkout --`/`branch -D`, no `sed -i`.
+
+## VEZHA-208 E-UX6
+
+Tiny slice on `frontend/scripts/build.mjs`, branch `run8-fe-eux6` cut from `run8-fe-eux5-qa` (`39243d18`: the E-UX5 dev commit `d77e0d9b` plus the QA spec `build-wrapper.eux5-qa.spec.ts` with the `it.fails` for QA-E5-1; base is local main `74610c2a`). It closes the findings of `## VEZHA-208 E-UX5 QA` that the orchestrator put in scope (QA-E5-1, QA-E5-2 documented, QA-E5-3, QA-E5-4). Local only: nothing pushed, `release.yml` not run, `stack/` not read (it was excluded from the container copy), no Dockerfile and no workflow changed, **no backend or agent file touched**. Work ran in my own container `eux6-node` (`node:24`, `--memory 12g --cpus 4`, the worktree mounted read-only at `/src`, a container-local copy of the tree without `stack/`, `.git` and `.claude` at `/w/repo`, `npm ci` there), the gates as the non-root user `node` (uid 1000). The host has no `node`: nothing ran natively on Windows.
+
+### 1. What changed and why
+
+| Finding | Before | After |
+|---|---|---|
+| QA-E5-1 | `outputPath.browser` was taken from `angular.json` and the bundle was read from `<output>/<browser>`, but only `<output>` was emptied; `ng`'s schema accepts `browser` = `..`, so the bundle went to the PARENT of the emptied directory and an old good bundle there could stand in for a build that wrote nothing (a silent second build exited 0) | `bundleDirectory()`: `resolve(outDir, browser)` (as `ng` resolves it: an absolute name replaces the directory), made canonical with `realish`, must be the canonical output directory itself or STRICTLY below it; otherwise exit 1 with `build: refusing the bundle directory name '<x>' (outputPath.browser): the bundle directory must be the output directory <real> or strictly below it, so that the bundle found after the build is the one this build wrote ...; it resolves to <real>`. It runs BEFORE the emptying, so a refused name touches nothing and `ng` does not start (the first build with `..` is refused too: it used to exit 0 and write into `dist/`). A name that is not a string (number, object) is a `build:` line as well (it was a `TypeError` stack trace in `join`). The invariant is stated in the header comment. The empty name and `.` still mean "the output directory itself" |
+| QA-E5-2 | not documented | header comment: the check and the emptying are not atomic; a process that can write to `dist/` during the build and swaps the output directory or a parent for a link can make the wrapper delete same-named files outside `dist/` (QA measured 1 of 120 and 7 of 120 runs); Node has no `unlinkat`; the threat model is a hostile process with write access to `dist/` during the build, which can already alter the bundle itself. No code change (accepted residual) |
+| QA-E5-3 | `why()` said the code twice (`EACCES: EACCES: permission denied, scandir ...`: Node's message already starts with it) and kept the leading comma of the message of an error without a code (`sub (, Unknown error: Device or resource busy ...)`, the `rmSync` of Node 24 on a mount point) | `why()` drops leading commas and blanks of the message and puts the code in front only when the message does not already start with `<code>:`. Now `cannot read the output directory <dir>: EACCES: permission denied, scandir '<dir>'; nothing was removed` and `NOT removed ...: sub (Unknown error: Device or resource busy '<dir>/sub')`; an error whose message does not carry its code still gets it (`sub (EIO: boom of the disk)`) |
+| QA-E5-4 | the E-UX5 record above (sections 3 and 4 of `## VEZHA-208 E-UX5`) states two things that are wrong | corrected by the appended paragraph in section 5; the old section is not edited |
+
+Other details: `clearableOutput()` now returns `{ target, realTarget }` (the canonical output directory is the reference of the new check); the call is wrapped in `guarded('check the bundle directory', ...)`. A link at the place of the bundle directory (`dist/vezha/browser2 -> dist/other`) is judged on where it leads and is refused (conservative: the emptying would unlink it, but the rule is about canonical paths, which is also what the QA asked for).
+
+**The default path is byte-identical to the E-UX5 tip.** In the container copy, `npm run build` with the E-UX5 tip wrapper (`39243d18`, run first) and with the new wrapper: both rc 0, initial total 830.89 kB (216.91 kB transferred), **224 files, `sha256sum` of every file identical** (`cmp` of the two sorted lists), version `a0f7c6b3ed3c` in both. `git diff 39243d18 --stat`: `frontend/scripts/build.mjs`, `build-wrapper.eux5-qa.spec.ts`, the new `build-wrapper.eux6.spec.ts` and this file; `release.yml`, the Dockerfiles, `ci/` unchanged.
+
+### 2. Tests (701.1)
+
+* `build-wrapper.eux5-qa.spec.ts`: the QA's `it.fails` (QA-E5-1) is a plain `it`. Its body changed with the fix and says why in a comment: the first build with `browser: ".."` used to exit 0 (it wrote into `dist/`), now both the first and the silent second run are refused (rc 1, the `build:` line names the rule, `ng` not started, the tree unchanged except the stale file the test planted); it was not possible to keep "first run rc 0". The file header says the case is no longer open.
+* `build-wrapper.eux6.spec.ts` (new): **22 cases**. Refused: `..` (the rule named, tree unchanged, `ng` not started, no stack trace), `..` with a silent build and an old bundle in the parent, six names that leave the output directory (`../other` and `../vezha2` are SIBLINGS under `dist/`, `../../e2e`, `../../..`, `../../../outside`, `../../src`), an absolute name, a link at the bundle's place that leads to `dist/other`, a number and an object. Accepted (rc 0, the bundle written there, `dist/vezha` emptied, the sibling `dist/other` and `dist/keep-in-dist` untouched): `browser`, the empty name, `.`, `...`, `a.b`, `sub-dir_1`; the string form of `outputPath`. QA-E5-3: three cases (the doubled code, the comma, a code that the message lacks) with the EXACT message, produced by a `node --require` preload that makes `readdirSync` / `rmSync` throw what Node throws, so that they also run as root and on Windows (the real EACCES cases of E-UX5 still skip there).
+* The real `ng`: one case (22 includes it) writes a minimal Angular application (`@angular/build:application`, `node_modules` linked to the project's) with `outputPath: {base: 'dist/vezha', browser: '..'}` and runs `node ng.js build` directly: rc 0, `index.html` and `main*.js` are in `dist/`, none in `dist/vezha/` (only `3rdpartylicenses.txt` and `prerendered-routes.json` are); then the wrapper on the same `angular.json` is refused with the tree unchanged. It takes 2 to 3 s; it skips with the reason `node_modules/@angular/cli is not installed here` where the real `ng` is not there. This pins the PREMISE of the rule (the stand-in is right). What a real `ng` can not show is the QA's second step (a silent build): a real successful `ng` always writes.
+* Per file, as non-root `node` with the repository files present: `eux3-qa` 9, `eux4` 38, `eux4-qa` 27, `eux5` 26, `eux5-qa` 57, `eux6` 22: **179 passed, 0 skipped, 0 failed** (QA tip: 157 = 156 passed + 1 expected fail).
+
+### 3. Plants (701.1; one change per run to the container copy of `build.mjs`, the anchor checked to match exactly once, restored from `/src` and `cmp`ed identical after each; run against the six wrapper specs, 179 cases)
+
+| # | planted change | result | killing test (first) |
+|---|---|---|---|
+| P1 | the bundle-directory check removed (`if (false)`) | **killed, 12** | `outputPath.browser ".." is refused, naming the rule, before anything is touched`; the silent-build case; the six leaving names |
+| P2 | the check done on the unresolved path (`realDir = dir`) | **killed, 3** | `a bundle directory that is a LINK is judged on where it leads, not on its name` (and two E-UX5 QA cases whose OUTPUT directory is reached through a link inside `dist/`: with a lexical bundle path that is no longer below the canonical output) |
+| P3 | the check allows a sibling (anything below the PARENT of the output directory) | **killed, 3** | `a name that leaves the output directory is refused, a SIBLING under dist/ included: ../other` and `../vezha2`; the link case |
+| P4a | the message glitch back: the code always put in front | **killed, 1** | `an unreadable output directory says its code once` |
+| P4b | the message glitch back: the leading comma kept | **killed, 1** | `an entry that fails with no code and a message that starts with a comma ... has neither a stray comma nor an empty code` |
+| P5 | the output directory itself not accepted (`same()` always false) | **killed, 1** | `inside the output directory is accepted: "."` |
+| P6 | the not-a-string check removed | **killed, 1** | `a name that is not a string is a build: line, not a stack trace` |
+| P7 | the check moved AFTER the emptying | **killed, 13** | the refused cases assert that the tree is unchanged (first: `".." is refused ... before anything is touched`) |
+| P8 | `join` instead of `resolve` (an absolute name appended to the output directory) | **killed, 1** | `an absolute name is refused` |
+| P9 | the check compares with `dist/` instead of the output directory | **killed, 3** | the SIBLING cases and the link case |
+| P10 | (re-run of the E-UX5 plant, with a unique anchor, see section 5) the FIRST configuration wins | **killed, 8** | `the LATER configuration that sets outputPath wins, in both orders` and seven more |
+
+The four plants the orchestrator named: bundle-dir check removed (P1), check on the unresolved path (P2), check allows a sibling (P3, P9), message glitch back (P4a, P4b): all killed. The first run of P4b was "NOT APPLIED" by the script's own anchor guard (an escape error in my script, matched 0 places); it was corrected and re-run, and the line above is the re-run.
+
+### 4. Floors and gates (measured in the container copy of this tree, never summed; non-root `node`, repository files present)
+
+| what | result |
+|---|---|
+| frontend `npm run test:ci`, default (parallel) | **208 files, 3 825 passed, 8 expected fail, 0 skipped, 0 failed** (93 s vitest, 130 s wall). QA tip as non-root: 207 files, 3 802 passed, 9 expected fail: +1 file (`eux6`), +22 passed, +1 passed and -1 expected fail (the flipped `it.fails`) |
+| the same, ONE worker in REVERSE path order (a container-only runner config `vitest-reverse.config.ts` in the container copy, `--runner-config`; not part of the tree) | **208 files, 3 825 passed, 8 expected fail, 0 skipped, 0 failed** (219 s vitest, 254 s wall) |
+| `tsc -p tsconfig.app.json --noEmit` / `tsc -p tsconfig.spec.json --noEmit` | rc 0 / rc 0 |
+| `npm run build` | rc 0, initial 830.89 kB / 216.91 kB, 224 files, every sha-256 identical to the build with the E-UX5 tip wrapper (section 1), version `a0f7c6b3ed3c` |
+| `npm audit --omit=dev --audit-level=high` | found 0 vulnerabilities |
+| backend, agent tiers, `release.yml`, the Dockerfiles, `ci/` | not touched, not measured |
+| ci floors (`ci/baselines/test-floor.txt` and its export copy) | no frontend line: nothing to change |
+
+### 5. Correction of the E-UX5 record (QA-E5-4; appended, the old section is NOT edited)
+
+* In `## VEZHA-208 E-UX5` section 4 the row "the 3 skipped" says they are cases that read a repository file outside `frontend/`. That is wrong. The 3 skipped are the **three EACCES cases of `build-wrapper.eux5.spec.ts`** (`26 tests | 3 skipped`) that skip when run as ROOT (the full-suite measurement of E-UX5 was evidently made as root; the QA reproduced the same 3 skipped as root). As the non-root user with the repository files present the count is **0 skipped** (measured above: 208 files, 0 skipped, in both orders).
+* In section 3 the plant P10 ("the first configuration wins ... killed, 4") was written for the dev's plant script with the anchor `for (const name of names) {`, which matches THREE places of the committed `build.mjs`; that script's own guard did not apply it, so the "killed, 4" was not measured by it. With a unique anchor (`for (const name of names) {` followed by `const own =`, inside `configuredOutput`, changed to iterate `[...names].reverse()`) the plant IS killed: **8 failures** here (the QA measured 8 as well), so the claim stands; only the way it was measured and the count (4 vs 8) are corrected.
+
+### 6. Not verified
+
+* A native Windows `node` (unchanged from E-UX5): `realpathSync.native` for short names, junctions, the Win32 normalisation of trailing dots. The new check uses the same `realish` and the same case-fold on win32 and darwin as the allow rule; its Windows half is reasoned, not run. The `..` name itself is platform independent (`path.resolve`).
+* The real EBUSY of a mount point: the message fix is tested with a preload that throws the Node 24 error text quoted by the QA, not with a real mount (`docker run --tmpfs` not repeated).
+* A real `ng` with a silent success (it does not exist: a successful `ng` always writes) and `ng`'s own writes for `media` / `server` sub-directories and localized builds.
+* The TOCTOU residual (QA-E5-2) is documented, not closed or re-measured.
+* `release.yml`, hosted CI, `docker build` of the frontend stage (not run by rule; the default path is byte-identical, section 1).
+* The real-`ng` case needs `node_modules/@angular/cli` and an esbuild binary for the platform; where they are missing it skips with a reason, so a green run there does not exercise it.
+
+### 7. Leftovers
+
+* Own container `eux6-node`: stopped and removed by name at the end, no force; its trees (`/w`) go with it. No network, volume or image of mine. The disk figures are in the hand-back report.
+* The branch `run8-fe-eux6` and its worktree `.claude/worktrees/eux6` stay; no branch was deleted. The session scratchpad `eux6/` holds my scripts (`eux6-sync.sh`, `eux6-specs.sh`, `eux6-plants.mjs`, `eux6-gates.sh`, `eux6-build.sh`) and the gate output `gates.out`.
+* Deviations: none blocked by a hook; no deletion was run from a shell (every deletion under test happens inside the specs, in `os.tmpdir()` trees); no `sed -i`, no `perl -pi`, no `git restore`/`checkout --`/`branch -D`.
