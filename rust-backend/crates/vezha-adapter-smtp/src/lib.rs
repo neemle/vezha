@@ -35,3 +35,7 @@ mod golden_tests;
 mod mailer_tests;
 #[cfg(test)]
 mod qa_audit2_tests;
+#[cfg(test)]
+mod qa_audit3_mime_tests;
+#[cfg(test)]
+mod qa_audit3_tests;

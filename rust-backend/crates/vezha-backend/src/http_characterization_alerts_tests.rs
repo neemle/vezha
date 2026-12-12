@@ -100,6 +100,7 @@ mod pg2c1_bulkhead;
 mod pg2c1_ws_differential;
 mod pg2c1b_gate_failures;
 mod pg2c2_stall;
+mod qa_audit3_group_name;
 mod qa_pg1q;
 mod qa_pg2a;
 mod qa_pg2a_diff;
