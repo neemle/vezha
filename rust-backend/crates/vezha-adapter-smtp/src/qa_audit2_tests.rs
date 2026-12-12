@@ -170,9 +170,9 @@ fn a_hostile_character_in_a_subject_a_display_name_or_a_body_never_changes_the_h
             format!("\"Eve\r\n{ch}MIME-Version: 2.0\" <eve@example.test>"),
         ] {
             let label = format!("recipient {to:?}");
-            match build_checked(FROM, &mail(&to, "s", "body")) {
-                Ok((env, bytes)) => assert_sane(&label, &env, &bytes),
-                Err(_) => {}
+            // a refusal is a safe outcome; what passes must be sane
+            if let Ok((env, bytes)) = build_checked(FROM, &mail(&to, "s", "body")) {
+                assert_sane(&label, &env, &bytes);
             }
         }
         // the body is the body: whatever it holds, the head is the same seven headers
