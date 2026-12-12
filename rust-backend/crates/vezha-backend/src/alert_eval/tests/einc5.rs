@@ -8,7 +8,7 @@
 
 use super::dev133::{CPU, Feed};
 use super::einc3::{old_incident, old_metadata};
-use super::qa_einc::{events_of, open_count};
+use super::qa_einc::{events_of, fire, open_count, subjects};
 use super::*;
 use crate::pg_test_harness::TestDb;
 use crate::{START_UP_READ_LIMIT, adoption_of, bounded_read, read_start_up_indexes};
@@ -617,6 +617,77 @@ async fn the_real_evaluator_opens_a_second_incident_beside_an_old_keyless_one_an
         .await,
         1,
         "the straggler is the closed one, under the key it was closed with; nothing was deleted"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Database tier: N-4, the raise of a Warning incident counted exactly once
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sixty_four_racers_raise_a_warning_incident_exactly_once_whichever_critical_one_wins() {
+    // N-4 of the E-INC-4 QA review, the deterministic half: the creator is a WARNING breach (opened before the race, so
+    // that no racer's luck decides it; `qa_sixty_four_racers_...` leaves the creator to the lock). 64 racers then
+    // breach at once, one in three Critical, the rest Warning, all inside the cooldown: whichever Critical racer takes
+    // the lock first RAISES the incident, and nobody else does. A dropped raise leaves a Warning, a doubled one counts
+    // twice.
+    let w = world().await;
+    w.channels().await;
+    let rule = w
+        .rule("cpu.total", "Above", Some(80), Some(95), 300, None)
+        .await;
+    fire(&w, &rule, Severity::Warn, 85.0).await;
+    let mut tasks = Vec::new();
+    for i in 0..64 {
+        let (biz, met, bus, rule) = (
+            w.biz_pool.clone(),
+            w.met_pool.clone(),
+            w.bus.clone(),
+            rule.clone(),
+        );
+        let (server, cluster) = (w.id("server_id"), w.id("cluster_id"));
+        let severity = if i % 3 == 0 {
+            Severity::Crit
+        } else {
+            Severity::Warn
+        };
+        tasks.push(tokio::spawn(async move {
+            fire_incident(
+                &biz, &met, &bus, &rule, server, cluster, severity, 97.0, "default",
+            )
+            .await;
+        }));
+    }
+    for task in tasks {
+        task.await.unwrap();
+    }
+    assert_eq!(open_count(&w).await, 1, "one open incident");
+    assert_eq!(
+        events_of(&w, "SeverityRaised").await,
+        1,
+        "raised exactly once"
+    );
+    assert_eq!(events_of(&w, "AlertTriggered").await, 1);
+    assert_eq!(
+        events_of(&w, "AlertRepeated").await,
+        0,
+        "no repeat inside the cooldown"
+    );
+    let (severity, repeats): (String, i32) = {
+        let row = w
+            .biz
+            .query_one("SELECT severity, repeat_count FROM incidents", &[])
+            .await
+            .unwrap();
+        (row.get(0), row.get(1))
+    };
+    assert_eq!(severity, "Critical", "the incident ends Critical");
+    assert_eq!(repeats, 1, "the raise counts as ONE repeat");
+    assert_eq!(
+        subjects(&w).await.len(),
+        4,
+        "the opening and the raise, two channels each"
     );
 }
 
