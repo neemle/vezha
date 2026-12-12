@@ -30,6 +30,20 @@
 //! the answer of a log read must be a 200 (a 501 is never log text), and the clock of the cursor is the engine's own
 //! (its `Date` header), see `streamweb_cursor.rs`.
 //!
+//! # The bounds of a cycle (VEZHA-208 E-CONT-8)
+//!
+//! * A log line over the 8 MiB read cap cannot be read whole. When a read is cut and moves nothing (the read starts AT
+//!   the cursor, inclusive, so what comes back is the cursor line and the line the cap cuts), the cursor steps one
+//!   nanosecond past its stamp: the poll of that container goes on behind the line instead of standing on it for ever.
+//!   Counted ([`log_lines_oversize`]), warned about once per container.
+//! * A socket that is not there is a failed list, like a refused connection: the entries and their cursors stay (an engine
+//!   restart removes its socket file for a moment).
+//! * The calls of one poll share a deadline ([`POLL_DEADLINE`]) and the calls of one reconcile share one
+//!   ([`RECONCILE_DEADLINE`]): N hung containers cost one bound, not N call timeouts. A cut cycle is counted
+//!   ([`log_cycles_cut`]).
+//! * The engine's clock is read from any of the three HTTP date forms, and an answer without a `Date` takes the clock of an
+//!   earlier answer of the cycle (the list of the reconcile, an earlier log read) carried forward by the time since.
+//!
 //! # Churn resilience (important!)
 //!
 //! Containers are keyed by a **stable identity** (Compose service name →
@@ -284,6 +298,8 @@ struct ContainerEntry {
     /// most once per [`LAG_WARN_INTERVAL`] (the counters are exact; the log is rate-limited).
     lag_warned: Option<tokio::time::Instant>,
     cap_warned: Option<tokio::time::Instant>,
+    /// The warning for a log line over the read cap was given for this container (once per container, VEZHA-208 E-CONT-8).
+    oversize_warned: bool,
 }
 
 /// The `Config.Tty` to keep for a container after a reconcile. A fresh answer always wins. Without one (the inspect
@@ -309,6 +325,9 @@ pub(crate) struct StreamWebState {
     /// How long one cycle may go on reading further pieces of a window that was over the read cap
     /// ([`CATCH_UP_BUDGET`]; the tests set their own).
     catch_up_budget: Duration,
+    /// The engine's clock as the answers of the CYCLE have given it (VEZHA-208 E-CONT-8, F-QA7-5): a log answer without
+    /// a `Date` takes the clock of an earlier answer, carried forward by the time since.
+    engine_clock: EngineClock,
 }
 
 impl StreamWebState {
@@ -321,6 +340,7 @@ impl StreamWebState {
             snapshots,
             socket: socket.to_string(),
             catch_up_budget: CATCH_UP_BUDGET,
+            engine_clock: EngineClock::default(),
             containers: HashMap::new(),
             // Groups: 1=ip 2=time 3=method 4=path 5=status 6=bytes
             clf_re: Regex::new(
@@ -331,17 +351,34 @@ impl StreamWebState {
     }
 
     pub(crate) async fn reconcile(&mut self) {
-        let containers =
-            match crate::process::docker::list_running_containers_at(&self.socket).await {
-                Ok(c) => c,
-                Err(e) => {
-                    // an engine that cannot be listed (down, or no answer within the call timeout) says nothing about
-                    // the containers: the state, and the cursors in it, are kept (an empty list would drop every
-                    // entry, and the next good list would start each of them a window behind: a window counted twice)
-                    tracing::debug!(%e, "stream-web: list_running_containers failed");
-                    return;
-                }
-            };
+        // the calls of one reconcile share a deadline (E-CONT-8, F-QA7-3): N hung inspects cost one bound, not N timeouts
+        let deadline = tokio::time::Instant::now() + RECONCILE_DEADLINE;
+        // a reconcile starts a cycle: the clock of an answer of the cycle before is not "earlier in this cycle"
+        self.engine_clock.forget();
+        let listed = until(
+            deadline,
+            crate::process::docker::list_engine_containers_at(&self.socket),
+        )
+        .await;
+        let containers = match listed {
+            Some(Ok((containers, engine_secs))) => {
+                self.engine_clock.reading(engine_secs);
+                containers
+            }
+            Some(Err(e)) => {
+                // an engine that cannot be listed (down, a socket that is not there while the engine restarts, no
+                // answer within the call timeout) says nothing about the containers: the state, and the cursors in it,
+                // are kept (an empty list would drop every entry, and the next good list would start each of them a
+                // window behind: a window counted twice; E-CONT-8, F-QA7-4: a missing socket file is such a failure too)
+                tracing::debug!(%e, "stream-web: list_running_containers failed");
+                return;
+            }
+            None => {
+                note_cycle_cut("reconcile", self.containers.len());
+                return;
+            }
+        };
+        let mut cut_short = 0usize;
 
         let now_unix = now_unix_seconds();
         let mut seen_keys: Vec<String> = Vec::new();
@@ -362,13 +399,25 @@ impl StreamWebState {
 
             seen_keys.push(key.clone());
 
-            let inspect = crate::process::docker::inspect_container_for(
-                &self.socket,
-                &id,
-                crate::process::docker::InspectUse::StreamWeb,
-            )
-            .await
-            .ok();
+            // past the deadline an inspect is not made: it reads as a failed one (kept `tty`, no bind mount)
+            let inspect = if tokio::time::Instant::now() >= deadline {
+                cut_short += 1;
+                None
+            } else {
+                let answer = until(
+                    deadline,
+                    crate::process::docker::inspect_container_for(
+                        &self.socket,
+                        &id,
+                        crate::process::docker::InspectUse::StreamWeb,
+                    ),
+                )
+                .await;
+                if answer.is_none() {
+                    cut_short += 1;
+                }
+                answer.and_then(Result::ok)
+            };
             let bind_mount = inspect
                 .as_ref()
                 .and_then(|v| find_bind_mount(&server_type, v));
@@ -410,10 +459,15 @@ impl StreamWebState {
                             tty,
                             lag_warned: None,
                             cap_warned: None,
+                            oversize_warned: false,
                         },
                     );
                 }
             }
+        }
+
+        if cut_short > 0 {
+            note_cycle_cut("reconcile", cut_short);
         }
 
         // Drop disappeared keys.
@@ -428,12 +482,15 @@ impl StreamWebState {
             socket,
             snapshots: published,
             catch_up_budget,
+            engine_clock,
         } = self;
+        // the reads of one poll share a deadline (E-CONT-8, F-QA7-3): N hung containers cost one bound, not N timeouts
+        let deadline = began + POLL_DEADLINE;
         // file tailer owns the bind-mounted ones
         let mut reads: Vec<CycleRead<'_>> = containers
             .values_mut()
             .filter(|e| e.bind_mount.is_none())
-            .map(CycleRead::new)
+            .map(|e| CycleRead::new(e).with_clock(engine_clock.clone()))
             .collect();
 
         // Every container gets one piece in the first pass; the ones whose answer was cut at the read cap get the next
@@ -441,17 +498,30 @@ impl StreamWebState {
         // never emptied above ~770 lines a second). The passes go round the containers, so a container that writes a
         // lot cannot keep the others from their first piece.
         let mut first_pass = true;
-        loop {
+        let mut cut_short = false;
+        'cycle: loop {
             for read in reads.iter_mut().filter(|r| r.more) {
                 if !first_pass && began.elapsed() >= *catch_up_budget {
                     break;
                 }
-                read.read_piece(socket, clf_re).await;
+                // the deadline is over every read of the cycle, the first pass included; a read it cuts is dropped
+                // (a read changes the entry only when it has its answer, so a dropped one leaves the cursor alone)
+                if until(deadline, read.read_piece(socket, clf_re))
+                    .await
+                    .is_none()
+                {
+                    cut_short = true;
+                    break 'cycle;
+                }
             }
             first_pass = false;
             if began.elapsed() >= *catch_up_budget || !reads.iter().any(|r| r.more) {
                 break;
             }
+        }
+        if cut_short {
+            // the containers that still had a read to make when the deadline came (the one it cut included)
+            note_cycle_cut("poll", reads.iter().filter(|r| r.more).count());
         }
 
         let snapshots: Vec<StreamWebEntry> =
@@ -489,6 +559,118 @@ const MAX_LAG_SECS: i64 = 15 * 60;
 /// How often one container may have the same warning (the lag, the lines dropped by the cap): the counters are exact,
 /// the log is not a flood.
 const LAG_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The most time ONE poll (every log read of one cycle, all containers together) may take (VEZHA-208 E-CONT-8, F-QA7-3).
+/// Each call to the engine has its own timeout ([`crate::process::docker::ENGINE_CALL_TIMEOUT`], 30 s), and N containers
+/// whose reads hang cost N of them, one after the other (four hung containers: a poll of 120 s, the previous snapshot
+/// published as if it were current all that time). Past this bound the read in flight is dropped, the containers that have
+/// not been read are left for the next cycle, and the cut is counted ([`log_cycles_cut`]). It is over the catch-up budget
+/// ([`CATCH_UP_BUDGET`], 20 s) and over one call timeout (30 s), so a healthy engine never meets it and the FIRST hung
+/// call still ends at its own timeout (and is counted as one).
+const POLL_DEADLINE: Duration = Duration::from_secs(45);
+
+/// The same bound for one reconcile (the list and the inspects of one cycle): a hung list costs one call timeout, and the
+/// inspects that the bound leaves out read as failed ones (`tty` kept, no bind mount) for the cycle.
+const RECONCILE_DEADLINE: Duration = Duration::from_secs(45);
+
+const _: () = assert!(
+    POLL_DEADLINE.as_secs() > CATCH_UP_BUDGET.as_secs()
+        && POLL_DEADLINE.as_secs() > crate::process::docker::ENGINE_CALL_TIMEOUT.as_secs()
+        && RECONCILE_DEADLINE.as_secs() > crate::process::docker::ENGINE_CALL_TIMEOUT.as_secs()
+);
+
+/// Runs `call` until `deadline`; `None` when the deadline came first (the call is dropped, its connection with it) or had
+/// come already (the call is not started).
+async fn until<T>(
+    deadline: tokio::time::Instant,
+    call: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    if tokio::time::Instant::now() >= deadline {
+        return None;
+    }
+    tokio::time::timeout_at(deadline, call).await.ok()
+}
+
+/// How many cycles (a poll or a reconcile) the deadline of the cycle cut short since the agent started.
+static LOG_CYCLES_CUT: AtomicU64 = AtomicU64::new(0);
+
+/// The number of cycles the shared deadline of the cycle cut short since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_cycles_cut() -> u64 {
+    LOG_CYCLES_CUT.load(Ordering::Relaxed)
+}
+
+/// A `what` (`poll` or `reconcile`) was cut short by its deadline with `left` calls not made or not finished: counted, and
+/// warned about on the 1st, 2nd, 4th, 8th ... cut (an engine that hangs does it every cycle: the log stays bounded).
+fn note_cycle_cut(what: &'static str, left: usize) {
+    let total = LOG_CYCLES_CUT.fetch_add(1, Ordering::Relaxed) + 1;
+    if total.is_power_of_two() {
+        tracing::warn!(
+            what,
+            left,
+            cycles_cut_total = total,
+            "stream-web: the engine did not answer in time for a whole cycle: the calls of this {what} ran into the deadline of the cycle and the rest were left for the next one (the engine hangs or is very slow)"
+        );
+    }
+}
+
+/// The engine's clock as the answers of one cycle have given it (VEZHA-208 E-CONT-8, F-QA7-5): the `Date` of the latest
+/// answer that had one and the instant it came in, shared by the reads of the poll (and fed by the list of the reconcile
+/// before it). An answer without a `Date` takes the clock of an earlier answer carried forward by the time since, so one
+/// answer that lacks the header (a proxy that adds it to some answers only) does not put the cursor on the agent's clock
+/// and repeat the lines of the skew.
+#[derive(Clone, Default)]
+struct EngineClock(Arc<Mutex<Option<(i64, tokio::time::Instant)>>>);
+
+impl EngineClock {
+    /// What the engine's clock says now, given the `Date` of the answer in hand: that `Date` itself (remembered), else the
+    /// clock of an earlier answer carried forward, else `None`.
+    fn reading(&self, own: Option<i64>) -> Option<i64> {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let now = tokio::time::Instant::now();
+        match own {
+            Some(secs) => {
+                *last = Some((secs, now));
+                Some(secs)
+            }
+            None => last.map(|(secs, at)| {
+                secs.saturating_add(now.saturating_duration_since(at).as_secs() as i64)
+            }),
+        }
+    }
+
+    /// Forgets the clock: a new cycle starts.
+    fn forget(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    }
+}
+
+/// Lines of a container whose cut answer made no progress: one line (or a cursor line and the next one) over the read cap,
+/// stepped over by the cursor (E-CONT-8, F-QA7-1).
+static LOG_LINES_OVERSIZE: AtomicU64 = AtomicU64::new(0);
+
+/// The number of times the poll stepped over a log line that the read cap cuts since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_lines_oversize() -> u64 {
+    LOG_LINES_OVERSIZE.load(Ordering::Relaxed)
+}
+
+/// An answer of `entry` was cut at the read cap and moved nothing: the log line after the cursor is longer than the cap
+/// (F-QA7-1). The cursor has been stepped one nanosecond past its stamp by the caller; this counts it and warns, once per
+/// container.
+fn note_oversize(entry: &mut ContainerEntry) {
+    let total = LOG_LINES_OVERSIZE.fetch_add(1, Ordering::Relaxed) + 1;
+    if !entry.oversize_warned {
+        entry.oversize_warned = true;
+        tracing::warn!(
+            container = %entry.display_name,
+            key = %entry.key,
+            oversize_total = total,
+            cap_bytes = crate::process::docker::LOG_READ_MAX,
+            "stream-web: a log line of this container is longer than the read cap: it cannot be read whole, it is counted from what the cap kept (at most once) and the poll steps over it; the lines after it are read (counted in log_lines_oversize; this warning is given once per container)"
+        );
+    }
+}
 
 /// The most distinct client addresses that one container's window tracks as offenders (the window of a cycle of
 /// pieces can hold many more lines than one 8 MiB read did): an address beyond it is counted in the totals and the
@@ -548,6 +730,8 @@ struct CycleRead<'a> {
     cut: bool,
     /// The engine's clock at its last answer of this cycle.
     engine_secs: Option<i64>,
+    /// The engine's clock as the answers of the cycle gave it, shared by the reads of the poll (E-CONT-8, F-QA7-5).
+    clock: EngineClock,
 }
 
 impl<'a> CycleRead<'a> {
@@ -559,7 +743,14 @@ impl<'a> CycleRead<'a> {
             more: true,
             cut: false,
             engine_secs: None,
+            clock: EngineClock::default(),
         }
+    }
+
+    /// The reads of a poll share one [`EngineClock`] (the one of the state, which the reconcile of the cycle fed).
+    fn with_clock(mut self, clock: EngineClock) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// Reads the next piece of this container's log from its cursor and takes it into the totals.
@@ -585,11 +776,14 @@ impl<'a> CycleRead<'a> {
             }
         };
         self.read = true;
-        self.engine_secs = piece.engine_secs.or(self.engine_secs);
+        // the engine's clock: this answer's `Date` (any HTTP date form), else the clock of an earlier answer of the cycle
+        // carried forward (E-CONT-8, F-QA7-5); only when no answer of the cycle had one is the agent's clock the stand-in
+        let engine_secs = self.clock.reading(piece.engine_secs);
+        self.engine_secs = engine_secs.or(self.engine_secs);
 
         // the lines the collector has not seen, the engine's stamp cut off (VEZHA-208 E-CONT-6), and the cursor that
         // goes with them, by the engine's own clock (E-CONT-7)
-        let cap = cursor::cap_for(piece.engine_secs, clock::now());
+        let cap = cursor::cap_for(engine_secs, clock::now());
         let window = cursor::read_window_capped(
             &log_text_for(&piece.bytes, entry.tty),
             entry.cursor.at,
@@ -598,15 +792,23 @@ impl<'a> CycleRead<'a> {
         if window.past_cap > 0 {
             note_past_cap(entry, window.past_cap);
         }
-        let (next, unstamped) =
-            entry
-                .cursor
-                .after_answer(&window, started_unix, cap, piece.engine_secs);
+        let (next, unstamped) = entry
+            .cursor
+            .after_answer(&window, started_unix, cap, engine_secs);
         if unstamped {
             crate::process::docker::note_unstamped_poll_of(&entry.id, window.unstamped);
         }
         let progressed = next.at != entry.cursor.at;
         entry.cursor = next;
+
+        // A cut answer that moved nothing and has no line held back by the cap of the cursor: the read starts AT the
+        // cursor (inclusive), so what comes back is lines that were seen and, behind them, a line that the 8 MiB cap
+        // cuts. Read again it comes back cut at the same place for ever; the cursor steps one nanosecond past its stamp
+        // (the next read starts after it), the step is counted and warned about (E-CONT-8, F-QA7-1). `more` stays false:
+        // this cycle does not read the same answer again.
+        if piece.cut && !progressed && window.past_cap == 0 && entry.cursor.step_past_stamp() {
+            note_oversize(entry);
+        }
 
         self.acc.add(clf_re, entry.format, &window.lines);
         self.cut = piece.cut;
