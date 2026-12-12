@@ -348,11 +348,35 @@ check_report() {
 # scrub-checklist.txt: nothing but `RULE path:line` (or `RULE 0`) after the header, no value, and every rule family
 # the header names still has at least one entry or an explicit 0 line. The secret-shape and identity rules run
 # over the file in check_report.
+#
+# The "token-like path" heuristic (AUDIT-3): a path is token-like when it holds a run of 32 or more characters of
+# `[A-Za-z0-9_+=-]` (a path component or the part of one between dots), EXCEPT a run that is a snake_case NAME: only
+# lowercase letters, digits and underscores, no `_`-separated word longer than 20 characters (so a run of 32 or more
+# without an underscore, a digest or a pasted value, is never a name) and no word that looks like a hex token (12 or
+# more characters of `[0-9a-f]` that hold both a digit and a letter). A
+# test file named after what it checks (`container_sweep_qa2_socket_tests.rs`, 32 characters) is a name, not a value;
+# a digest, a value-sized word, anything with a capital, a dash, a plus or an equals sign, or a hex run still is
+# flagged. The program text is shared by `check_checklist` and by the self-test of the heuristic below.
+longrun_awk='
+    function hexish(w) { return length(w) >= 12 && w ~ /^[0-9a-f]+$/ && w ~ /[0-9]/ && w ~ /[a-f]/ }
+    function snake_name(r,   n, i, w) {
+      if (r !~ /^[a-z0-9_]+$/) return 0
+      n = split(r, w, "_")
+      for (i = 1; i <= n; i++) if (length(w[i]) > 20 || hexish(w[i])) return 0
+      return 1
+    }
+    function longrun(s,   r) {
+      while (match(s, /[A-Za-z0-9_+=-]+/)) {
+        r = substr(s, RSTART, RLENGTH)
+        if (RLENGTH >= 32 && !snake_name(r)) return 1
+        s = substr(s, RSTART + RLENGTH)
+      }
+      return 0
+    }'
 check_checklist() {
   local f="$1/$pub/scrub-checklist.txt" res kind arg
   [ -f "$f" ] || { fail "C: $pub/scrub-checklist.txt is missing"; return; }
-  res=$(awk '
-    function longrun(s) { while (match(s, /[A-Za-z0-9_+=-]+/)) { if (RLENGTH >= 32) return 1; s = substr(s, RSTART + RLENGTH) } return 0 }
+  res=$(awk "$longrun_awk"'
     /^#/ { if ($0 ~ /^#   [A-Z][A-Z0-9]*  /) { fam = substr($0, 5); sub(/  .*/, "", fam); if (!(fam in fams)) { fams[fam] = 1; nf++ } } next }
     /^[ \t]*$/ { next }
     $0 ~ /^[A-Z][A-Z0-9]+ [^ :]+:[0-9]+$/ { if (longrun($2)) { print "TOKEN " NR; next } cnt[$1]++; next }
@@ -548,6 +572,34 @@ if [ "$selftest" = 1 ]; then
   else
     echo "  skip  planted: invalid TOML (python3 >= 3.11 not available)"
   fi
+
+  # the heuristic of check C on its own (AUDIT-3): which paths it calls token-like. `flag` runs the program text that
+  # check_checklist uses on ONE path.
+  echo "== self-test of the token-like path heuristic (check C)"
+  flag() { printf '%s\n' "$1" | awk "$longrun_awk"' { print (longrun($0) ? "flagged" : "clean") }'; }
+  heur() { # heur EXPECTED PATH WHY
+    local got
+    got=$(flag "$2")
+    if [ "$got" = "$1" ]; then ok "heuristic: $3 -> $1"; else no "heuristic: $3: expected $1, got $got ($2)"; fi
+  }
+  # true positives: the shapes of a pasted value
+  heur flagged "agent/src/0123456789abcdef0123456789abcdef.rs" "a 32-digit hex digest as a file stem"
+  heur flagged "agent/src/9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08.rs" "a SHA-256 hex digest"
+  heur flagged "agent/x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7x7:12" "the value-sized lowercase run of the planted check (no underscore)"
+  heur flagged "agent/src/token_0123456789abcdef0123_89abcdef01234567.rs" "hex words joined by underscores"
+  heur flagged "agent/src/aaaa_bbbbbbbbbbbbbbbbbbbbbbbbb_cccc.rs" "one 25-character word inside an underscore name"
+  heur flagged "agent/src/ghp_AbCdEfGhIjKlMnOpQrStUvWxYz0123456789.rs" "a mixed-case token with one long word"
+  heur flagged "agent/src/Ab1Cd2Ef3Gh4_Ij5Kl6Mn7Op8_Qr9St0Uv1Wx2.rs" "a mixed-case token in short words joined by underscores"
+  heur flagged "agent/src/QWxhZGRpbjpvcGVuIHNlc2FtZQ+QWxhZGRpbjpvcGVuIHNlc2FtZQ==.rs" "a base64 text (+ and =)"
+  heur flagged "agent/src/a-name-with-dashes-that-is-quite-long-indeed.rs" "a dashed run of 32 or more (not an underscore name)"
+  heur flagged "agent/src/a-name-with-dashes_that-is-quite-long_indeed.rs" "dashed words joined by underscores"
+  # false positives seen: names of test files and snapshots made of lowercase words, digits and underscores
+  heur clean "agent/src/process/container_sweep_qa2_socket_tests.rs" "the 32-character stem that tripped check C (E-CONT-2 QA)"
+  heur clean "rust-backend/crates/vezha-adapter-smtp/tests/qa_audit3_group_name_in_mail.rs" "a 32-plus-character QA test name with qa3 in it"
+  heur clean "agent/src/vnc/rdp_host/qa_p521_ecdsa_windows_graph_tests.rs" "a long snake_case test name with digits"
+  heur clean "rust-backend/crates/vezha-backend/snapshots/alerts/create_group_accepts_an_empty_name_and_a_negative_cooldown.snap" "a snapshot named after its case"
+  heur clean "agent/src/short.rs" "a short path"
+  heur clean "agent/src/a1b2c3d4_e5f6a7b8_c9d0e1f2_deadbeef.rs" "hex words of 8 characters in an underscore name stay a name"
 fi
 
 # ---- optional: the real cargo-deny run and a planted GPL dependency --------------------------------------------
