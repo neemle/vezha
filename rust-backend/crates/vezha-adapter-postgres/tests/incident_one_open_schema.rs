@@ -74,6 +74,7 @@ fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_wor
     );
     assert!(
         all[5].starts_with("SELECT EXISTS (SELECT 1 FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL")
+            && all[5].contains("AND cluster_id IS NOT NULL AND server_id IS NOT NULL GROUP BY")
             && all[5].contains("GROUP BY cluster_id, server_id, alert_key HAVING count(*) > 1)")
             && all[5].ends_with("AS the_keys_collide"),
         "the statement after the keying asks whether a key is held twice, grouped as the index is: {}",
