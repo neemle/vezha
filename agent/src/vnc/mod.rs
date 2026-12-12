@@ -722,8 +722,10 @@ impl Drop for EndOfBridge {
 }
 
 /// The runtime of a bridge thread: one thread, its own. Its blocking threads give their allocator
-/// heap back as they stop (`thread_heap`).
-#[cfg(any(windows, test))]
+/// heap back as they stop (`thread_heap`). The agent builds it through [`spawn_bridge_thread`]
+/// (which passes the manager's hook); this is the production-hook form the tests of
+/// [`bridge_thread_main`] use.
+#[cfg(test)]
 fn build_bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
     build_bridge_runtime_with(thread_heap::release_thread_heap)
 }
