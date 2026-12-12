@@ -62494,7 +62494,9 @@ All on a worker copy of the tree, one at a time or in one switch build (the plan
 | `cargo fmt --all --check` | clean |
 | `arch-gate.sh` | **1024 in 186**, baseline 1023 in 186: **RED by exactly +1 finding, +0 groups**, `alert_eval.rs` `raw-sql-literal` 21 -> 22 (the number and the file are the developer's; `raw-sql-call` 21, `file-size` 0, 1 999 lines) |
 | `check-ci-guards.sh`, `check-waiver-scope.sh`, `check-rust-version.sh`, `check-toolchain-pin.sh`, `check-agent-ports.sh`, the nine `check-*-deps.sh`, `test-baseline-guard.sh`, `test-backend-tests.sh`, `test-ci-paths.sh` | all rc 0 (run on the tree of the developer's tip plus my test files, floors file untouched at that time) |
-| the committed tree of this branch: guards, `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check`, the plain tests that embed this file | GATES_FINAL_PLACEHOLDER |
+| the COMMITTED tree of this branch (a repository made of it, with this section and the floors): the 17 guards above again, `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` | the 17 guards rc 0; export **532 files**, `RESULT: PASS`, structure and floors in step (the ratchet did not move); scrub checklist **929 entries** reproduced exactly |
+| the plain tests that embed this file (`disk_usage_tests`, `enrolment_lockout_tests`, `http_characterization_alerts_tests`, `platform_admin_constraint_tests`, `remote_action_audit_tests`, `pg_test_harness` and `alert_eval::tests::einc`) | **117 passed, 0 failed**, run on the tree WITH this section |
+| trial merge of `run8-alert-einc5-qa` into local main `cb49e252` (`git merge-tree --write-tree`) and `cargo check --workspace --tests` of the merged tree | conflicts only in `ci/baselines/test-floor.txt` and `rust-backend/TESTING.md`; the merged tree (conflict markers left in those two files) compiles with 0 errors, 3 min 55 s cold |
 
 ### 6. For the owner
 
