@@ -1,0 +1,47 @@
+<div class="step" data-testid="step-download">
+  <h4>{{ (platform() === 'windows' ? 'agent.downloadPowershell' : 'agent.downloadInstall') | translate }}</h4>
+  @for (cmd of installCommands(); track cmd.label) {
+    @if (installCommands().length > 1) {
+      <p class="arch-label">{{ cmd.label }}</p>
+    }
+    <div class="code-block">
+      <pre data-testid="install-command">{{ cmd.text }}</pre>
+      <button nz-button nzType="text" nzSize="small" class="copy-btn"
+              [attr.aria-label]="'servers.copy' | translate"
+              (click)="copy(cmd.text)">
+        <span nz-icon nzType="copy"></span>
+      </button>
+    </div>
+  } @empty {
+    <p class="not-available" data-testid="not-available-note">
+      <span nz-icon nzType="info-circle" aria-hidden="true"></span>
+      {{ 'agent.notAvailableHint' | translate }}
+    </p>
+  }
+</div>
+
+<div class="step" data-testid="step-enrol">
+  <h4>{{ 'agent.enrollAgent' | translate }}</h4>
+  <p>{{ 'agent.enrollHint' | translate }}</p>
+  <div class="code-block">
+    <pre data-testid="enrol-command">{{ enrolCommand() }}</pre>
+    <button nz-button nzType="text" nzSize="small" class="copy-btn"
+            [attr.aria-label]="'servers.copy' | translate"
+            (click)="copy(enrolCommand())">
+      <span nz-icon nzType="copy"></span>
+    </button>
+  </div>
+  <p class="otp-note">{{ 'agent.otpEnvNote' | translate }}</p>
+</div>
+
+<div class="step" data-testid="step-service">
+  <h4>{{ 'agent.installService' | translate }}</h4>
+  <div class="code-block">
+    <pre data-testid="service-command">{{ serviceCommand() }}</pre>
+    <button nz-button nzType="text" nzSize="small" class="copy-btn"
+            [attr.aria-label]="'servers.copy' | translate"
+            (click)="copy(serviceCommand())">
+      <span nz-icon nzType="copy"></span>
+    </button>
+  </div>
+</div>

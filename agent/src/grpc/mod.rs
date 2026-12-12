@@ -1,4 +1,7 @@
 pub mod client;
+mod ingest_notice;
+#[cfg(test)]
+mod ingest_notice_tests;
 pub mod reconnect;
 pub mod renewal;
 pub mod stream;

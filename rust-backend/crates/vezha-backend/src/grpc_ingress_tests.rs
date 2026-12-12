@@ -82,6 +82,7 @@ mod policy_characterization_tests;
 mod policy_refresh_tests;
 mod qa_d34d2_lookup_tests;
 mod qa_d34d2_trace_tests;
+mod qa_eux1_tests;
 mod qa_vezha161;
 mod qa_vezha164;
 mod telemetry_ingest_tests;

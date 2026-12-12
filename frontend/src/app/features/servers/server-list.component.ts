@@ -1,7 +1,7 @@
 import {
   Component, computed, inject, signal, OnInit, OnChanges, OnDestroy, SimpleChanges, input,
 } from '@angular/core';
-import { Subscription } from 'rxjs';
+import { Subscription, finalize } from 'rxjs';
 import { Router } from '@angular/router';
 import { FormsModule } from '@angular/forms';
 import { NzCardModule } from 'ng-zorro-antd/card';
@@ -14,16 +14,31 @@ import { NzModalService } from 'ng-zorro-antd/modal';
 import { NzMessageService } from 'ng-zorro-antd/message';
 import { NzDropDownModule } from 'ng-zorro-antd/dropdown';
 import { NzMenuModule } from 'ng-zorro-antd/menu';
-import { TranslateModule } from '@ngx-translate/core';
+import { NzAlertModule } from 'ng-zorro-antd/alert';
+import { TranslateModule, TranslateService } from '@ngx-translate/core';
 import { HttpErrorResponse } from '@angular/common/http';
 import { LoadingSpinnerComponent } from '../../shared/components';
-import { EmptyStateComponent } from '../../shared/components';
+import { EmptyStateComponent, IngestStateComponent } from '../../shared/components';
 import { RelativeTimePipe, LocalDatetimePipe } from '../../shared/pipes';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
+import { JoinCodeTracker } from '../../core/api/join-code-tracker.service';
 import { Server, OtpResponse } from '../../core/models/server.model';
 import { grpcEndpoint } from '../../core/utils/grpc-endpoint';
+import { enrolmentCommand } from '../../core/utils/enrolment-command';
+import {
+  focusDialogControl,
+  guardDialogMotion,
+  labelConfirmDialog,
+  prefersReducedMotion,
+} from '../../core/utils/dialog-a11y';
 import { escapeHtml, escapedApiError } from '../../core/utils/escape-html';
+import {
+  INGEST_KIND_RANK,
+  ingestKindOf,
+  isIngesting,
+  type IngestKind,
+} from '../../core/utils/server-ingest';
 import {
   isGrantHolderAnswer,
   MyRole,
@@ -32,6 +47,9 @@ import {
   roleAllows,
   SERVER_ADMIN_ROLES,
 } from '../../core/utils/server-roles';
+
+/** What a code is for: the cluster (a join code) or one server (a reconnect code). */
+type CodeTarget = { kind: 'join' } | { kind: 'reconnect'; serverId: string };
 
 @Component({
   selector: 'app-server-list',
@@ -46,9 +64,11 @@ import {
     NzInputModule,
     NzDropDownModule,
     NzMenuModule,
+    NzAlertModule,
     TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
+    IngestStateComponent,
     RelativeTimePipe,
     LocalDatetimePipe,
   ],
@@ -61,6 +81,8 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   private readonly router = inject(Router);
   private readonly message = inject(NzMessageService);
   private readonly modal = inject(NzModalService);
+  private readonly translate = inject(TranslateService);
+  private readonly joinCodes = inject(JoinCodeTracker);
 
   readonly id = input.required<string>();
 
@@ -68,6 +90,31 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly loading = signal(false);
   readonly errorMessage = signal('');
   readonly otpResult = signal<OtpResponse | null>(null);
+  /** The cluster a code mint (join or reconnect) is in flight for, null when none is. One mint at a time
+   *  per page (E-UX2, F-2 of the E-UX1 QA): a second click on a code that does not exist yet used to send
+   *  a second mint that voided the first, and when the two answers crossed the card showed the voided
+   *  code. While it is set, the button is disabled and a repeated call does nothing. */
+  private readonly mintInFlight = signal<{ clusterId: string; target: CodeTarget } | null>(null);
+  readonly minting = computed(() => this.mintInFlight()?.clusterId === this.id());
+  /** The card shows the very code that the mint in flight is about to replace (a join code for a join
+   *  mint, the code of the same server for a reconnect mint): it is not drawn (it is, or will be,
+   *  voided), only a line that says a new code is being made. A mint of the OTHER kind does not touch
+   *  the code on the card (two tables, two kinds of code: E-UX3, Q3), so that code stays drawn. */
+  readonly replacingCode = computed(() => {
+    const mint = this.mintInFlight();
+    const card = this.otpResult();
+    if (!this.minting() || mint === null || card === null) return false;
+    return mint.target.kind === 'join'
+      ? card.serverId == null
+      : card.serverId === mint.target.serverId;
+  });
+  /** The join code on the card voided another one that was still valid (the server said so). */
+  readonly otpVoidedExpiry = computed<string | null>(() => {
+    const result = this.otpResult();
+    return result?.serverId == null && result?.replacedPrevious === true
+      ? (result.previousExpiresAt ?? '')
+      : null;
+  });
 
   /** The caller's role in this cluster (`my-role`), null while it loads and when it cannot be
    *  read, so every gated control is hidden (fail closed) until it is known (VEZHA-227).
@@ -105,12 +152,15 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   joinCommand(otp: OtpResponse): string {
     // VEZHA-232: --endpoint and --ingress-endpoint come from the same source as the Agent page;
     // without them a self-hosted agent would use the CLI default grpc.app.vezha.io.
-    const endpoint = grpcEndpoint();
-    const endpoints = ` \\\n  --endpoint ${endpoint} \\\n  --ingress-endpoint ${endpoint}`;
-    if (otp.serverId) {
-      return `vezha-agent reconnect \\\n  --server-id ${otp.serverId} \\\n  --otp ${otp.otp}${endpoints}`;
-    }
-    return `vezha-agent join \\\n  --cluster-id ${this.id()} \\\n  --otp ${otp.otp}${endpoints}`;
+    // VEZHA-208 E-UX1 (finding 8): the code goes in VEZHA_OTP, not in `--otp` (the agent calls that
+    // flag DEPRECATED: it shows in the process list and the shell history of every local user).
+    return enrolmentCommand({
+      target: otp.serverId
+        ? { kind: 'reconnect', serverId: otp.serverId }
+        : { kind: 'join', clusterId: this.id() },
+      otp: otp.otp,
+      endpoint: grpcEndpoint(),
+    });
   }
 
   async copyJoinCommand(otp: OtpResponse): Promise<void> {
@@ -129,7 +179,17 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
   readonly sortByName = (a: Server, b: Server): number => (a.name ?? '').localeCompare(b.name ?? '');
   readonly sortByHostname = (a: Server, b: Server): number => a.hostname.localeCompare(b.hostname);
   readonly sortByOs = (a: Server, b: Server): number => a.os.localeCompare(b.os);
-  readonly sortByIngestMode = (a: Server, b: Server): number => a.ingestMode.localeCompare(b.ingestMode);
+  readonly sortByIngestMode = (a: Server, b: Server): number =>
+    INGEST_KIND_RANK[ingestKindOf(a)] - INGEST_KIND_RANK[ingestKindOf(b)];
+
+  /** True while the server's telemetry is taken (the Running tag is drawn only then). */
+  isIngesting(server: Server): boolean {
+    return isIngesting(server);
+  }
+
+  ingestKind(server: Server): IngestKind {
+    return ingestKindOf(server);
+  }
   readonly sortByCreatedAt = (a: Server, b: Server): number => a.createdAt.localeCompare(b.createdAt);
 
   ngOnInit(): void {
@@ -246,10 +306,52 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
+  /**
+   * VEZHA-208 E-UX1 (finding 7): a cluster holds ONE outstanding join code, so a second mint voids
+   * the first (an agent that has not used it yet is refused). When this browser knows of a code that
+   * is still alive, the operator is asked first; the question shows its age and expiry, never the code.
+   */
   generateJoinOtp(): void {
-    this.serverService.generateJoinOtp(this.id()).subscribe({
+    if (this.minting()) return;
+    const clusterId = this.id();
+    const outstanding = this.joinCodes.outstanding(clusterId);
+    if (outstanding === null) {
+      this.mintJoinOtp();
+      return;
+    }
+    const now = Date.now();
+    const ageSeconds = Math.max(0, Math.floor((now - outstanding.mintedAt) / 1000));
+    const ref = this.modal.confirm({
+      nzTitle: this.translate.instant('servers.voidJoinCode.title'),
+      nzContent: this.translate.instant('servers.voidJoinCode.body', {
+        minutes: Math.floor(ageSeconds / 60),
+        seconds: ageSeconds % 60,
+        until: new Date(outstanding.expiresAt).toLocaleTimeString(),
+      }),
+      nzOkText: this.translate.instant('servers.voidJoinCode.confirm'),
+      nzOkDanger: true,
+      nzCancelText: this.translate.instant('common.cancel'),
+      // the focus starts on the safe answer (Cancel); the dialog has a name and a description (QA3-6)
+      nzAutofocus: 'cancel',
+      nzNoAnimation: prefersReducedMotion(),
+      nzOnOk: () => this.mintJoinOtp(),
+    });
+    labelConfirmDialog(ref);
+    guardDialogMotion(ref);
+    focusDialogControl(ref, '[cdkfocusinitial]');
+  }
+
+  private mintJoinOtp(): void {
+    if (this.minting()) return;
+    const clusterId = this.id();
+    this.mintInFlight.set({ clusterId, target: { kind: 'join' } });
+    this.serverService.generateJoinOtp(clusterId).pipe(finalize(() => this.endMint(clusterId))).subscribe({
       next: (result) => {
-        this.otpResult.set(result);
+        this.joinCodes.remember(clusterId, result.expiresAt);
+        // the card belongs to the cluster the page shows now: an answer that arrives after the page
+        // moved to another cluster is remembered (it voided a code) but not drawn. A join code is the
+        // card of the join kind whatever the answer carries: never a `serverId` on it.
+        if (clusterId === this.id()) this.otpResult.set({ ...result, serverId: undefined });
       },
       error: (err: unknown) => {
         if (err instanceof HttpErrorResponse) {
@@ -259,17 +361,31 @@ export class ServerListComponent implements OnInit, OnChanges, OnDestroy {
     });
   }
 
+  /** The mint for `clusterId` is over (answered, failed or cancelled): the next one may start. */
+  private endMint(clusterId: string): void {
+    if (this.mintInFlight()?.clusterId === clusterId) this.mintInFlight.set(null);
+  }
+
   generateReconnectOtp(serverId: string): void {
-    this.serverService.generateReconnectOtp(this.id(), serverId).subscribe({
-      next: (result) => {
-        this.otpResult.set(result);
-      },
-      error: (err: unknown) => {
-        if (err instanceof HttpErrorResponse) {
-          this.message.error(escapedApiError(err.error, 'Failed to generate reconnect OTP'));
-        }
-      },
-    });
+    if (this.minting()) return;
+    const clusterId = this.id();
+    this.mintInFlight.set({ clusterId, target: { kind: 'reconnect', serverId } });
+    this.serverService
+      .generateReconnectOtp(clusterId, serverId)
+      .pipe(finalize(() => this.endMint(clusterId)))
+      .subscribe({
+        next: (result) => {
+          // E-UX3 (Q2): the card is what the page ASKED for, not what the answer says. This is a
+          // reconnect code of this row's server whether or not the answer names the server (the real
+          // backend did not, until E-UX3): a join command for it is refused by the enrolment service.
+          if (clusterId === this.id()) this.otpResult.set({ ...result, serverId });
+        },
+        error: (err: unknown) => {
+          if (err instanceof HttpErrorResponse) {
+            this.message.error(escapedApiError(err.error, 'Failed to generate reconnect OTP'));
+          }
+        },
+      });
   }
 
   private showLicenseRequiredModal(feature: string): void {

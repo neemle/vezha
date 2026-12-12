@@ -2,7 +2,8 @@
   <div class="page-header">
     <h1>{{ 'servers.title' | translate }}</h1>
     @if (canMintOtp()) {
-      <button nz-button nzType="primary" (click)="generateJoinOtp()">
+      <button nz-button nzType="primary" data-testid="generate-join-otp"
+              [disabled]="minting()" [nzLoading]="minting()" (click)="generateJoinOtp()">
         <span nz-icon nzType="plus"></span>
         {{ 'servers.generateOtp' | translate }}
       </button>
@@ -12,8 +13,26 @@
   @if (otpResult()) {
     <!-- VEZHA-232: a reconnect code (serverId set, as in joinCommand) says "Reconnect OTP". -->
     <nz-card [nzTitle]="(otpResult()!.serverId ? 'servers.reconnectOtp' : 'servers.joinOtp') | translate" class="otp-card">
+      @if (replacingCode()) {
+        <!-- VEZHA-208 E-UX2 (F-2): a new join code is being made; the one on the card is (about to be)
+             voided, so it is not drawn and its command cannot be copied -->
+        <p class="otp-replacing" role="status" data-testid="otp-replacing">
+          <span nz-icon nzType="loading" aria-hidden="true"></span>
+          {{ 'servers.replacingCode' | translate }}
+        </p>
+      } @else {
       <div class="otp-display">{{ otpResult()!.otp }}</div>
       <p class="otp-expiry">{{ 'servers.expires' | translate }} {{ otpResult()!.expiresAt | localDatetime }}</p>
+      @if (otpVoidedExpiry() !== null) {
+        <!-- VEZHA-208 E-UX1 (finding 7): this code voided one that was still valid; say so, never show that code -->
+        <p class="otp-voided" role="status" data-testid="otp-voided">
+          <span nz-icon nzType="warning" aria-hidden="true"></span>
+          {{ 'servers.voidedNotice' | translate }}
+          @if (otpVoidedExpiry()) {
+            ({{ 'servers.voidedWouldExpire' | translate }} {{ otpVoidedExpiry() | localDatetime }})
+          }
+        </p>
+      }
       <!-- VEZHA-232: the same text for the join and the reconnect code; it never depends on the
            state of the code (a locked, wrong and expired code look alike on the server). -->
       <p class="otp-help" data-testid="otp-help">{{ 'servers.otpHelp' | translate }}</p>
@@ -28,6 +47,7 @@
           {{ 'servers.copy' | translate }}
         </button>
       </div>
+      }
 
       <div class="card-actions">
         <button nz-button (click)="otpResult.set(null)">{{ 'servers.dismiss' | translate }}</button>
@@ -53,6 +73,8 @@
       [title]="'servers.noServers' | translate"
       [message]="'servers.noServersHint' | translate" />
   } @else {
+    <!-- VEZHA-208 E-UX2 (F-3): a table wider than the screen scrolls inside this box, never the page -->
+    <div class="table-scroll" data-testid="servers-table-scroll">
     <nz-table
       #serverTable
       [nzData]="servers()"
@@ -64,13 +86,13 @@
       <thead>
         <tr>
           <th nzColumnKey="name" [nzSortFn]="sortByName">{{ 'servers.name' | translate }}</th>
-          <th nzColumnKey="hostname" [nzSortFn]="sortByHostname">{{ 'servers.hostname' | translate }}</th>
-          <th nzColumnKey="os" [nzSortFn]="sortByOs">{{ 'servers.os' | translate }}</th>
-          <th>{{ 'servers.ip' | translate }}</th>
+          <th class="col-hostname" nzColumnKey="hostname" [nzSortFn]="sortByHostname">{{ 'servers.hostname' | translate }}</th>
+          <th class="col-secondary" nzColumnKey="os" [nzSortFn]="sortByOs">{{ 'servers.os' | translate }}</th>
+          <th class="col-secondary">{{ 'servers.ip' | translate }}</th>
           <th>{{ 'servers.agentVersion' | translate }}</th>
           <th nzColumnKey="ingestMode" [nzSortFn]="sortByIngestMode">{{ 'servers.ingestMode' | translate }}</th>
-          <th>{{ 'servers.status' | translate }}</th>
-          <th nzColumnKey="createdAt" [nzSortFn]="sortByCreatedAt">{{ 'servers.createdAt' | translate }}</th>
+          <th class="col-status">{{ 'servers.status' | translate }}</th>
+          <th class="col-secondary" nzColumnKey="createdAt" [nzSortFn]="sortByCreatedAt">{{ 'servers.createdAt' | translate }}</th>
           <th>{{ 'common.actions' | translate }}</th>
         </tr>
       </thead>
@@ -78,9 +100,9 @@
         @for (server of serverTable.data; track server.id) {
           <tr class="clickable-row server-card" (click)="navigateToDetail(server.id)">
             <td>{{ server.name || server.hostname }}</td>
-            <td>{{ server.hostname }}</td>
-            <td>{{ server.os }}</td>
-            <td>{{ server.lastIp ?? server.pinnedIp ?? ('common.na' | translate) }}</td>
+            <td class="col-hostname">{{ server.hostname }}</td>
+            <td class="col-secondary">{{ server.os }}</td>
+            <td class="col-secondary">{{ server.lastIp ?? server.pinnedIp ?? ('common.na' | translate) }}</td>
             <td class="agent-version-cell" (click)="$event.stopPropagation()">
               @if (server.agentVersion) {
                 <span>{{ server.agentVersion }}</span>
@@ -97,19 +119,22 @@
               }
             </td>
             <td>
-              <span [class.active-mode]="server.ingestMode === 'Active'"
-                    [class.ignore-mode]="server.ingestMode !== 'Active'">
-                {{ server.ingestMode }}
-              </span>
+              <app-ingest-state [server]="server" [showLink]="true" />
             </td>
-            <td>
+            <td class="col-status">
               @if (server.platformPaused) {
                 <nz-tag nzColor="red">{{ 'servers.paused' | translate }}</nz-tag>
-              } @else {
+              } @else if (isIngesting(server)) {
                 <nz-tag nzColor="green">{{ 'servers.running' | translate }}</nz-tag>
+              } @else if (ingestKind(server) === 'unknown') {
+                <!-- VEZHA-208 E-UX2 (F-11): the licence lookup failed: neither "Running" nor "Not ingesting" -->
+                <nz-tag data-testid="unknown-status">{{ 'servers.ingestState.unknown' | translate }}</nz-tag>
+              } @else {
+                <!-- VEZHA-208 E-UX1: online but its agent sends nothing: never a green "Running" -->
+                <nz-tag nzColor="orange" data-testid="not-ingesting-status">{{ 'servers.notIngesting' | translate }}</nz-tag>
               }
             </td>
-            <td>{{ server.createdAt | relativeTime }}</td>
+            <td class="col-secondary">{{ server.createdAt | relativeTime }}</td>
             <td (click)="$event.stopPropagation()">
               <button nz-button nzType="text" nzSize="small"
                       nz-dropdown [nzDropdownMenu]="actionMenu"
@@ -184,5 +209,6 @@
         }
       </tbody>
     </nz-table>
+    </div>
   }
 </div>

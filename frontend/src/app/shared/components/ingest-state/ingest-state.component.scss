@@ -1,0 +1,52 @@
+.ingest-state {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 8px;
+  max-width: 100%;
+}
+
+// the long states ("Licence required - not ingesting") wrap inside a narrow header instead of
+// pushing the page wider than the screen
+nz-tag {
+  max-width: 100%;
+  margin-inline-end: 0;
+  white-space: normal;
+}
+
+.licences-link {
+  font-size: 12px;
+  white-space: nowrap;
+}
+
+// The default light tags of ng-zorro (orange text on a pale orange fill, 3.3:1) and the default
+// link blue on the page grey (2.9:1) do not reach 4.5:1 for 12 px text: the light theme gets darker
+// text colours of the same hues (measured 6.5:1 and more). The dark theme's defaults measure 7.0:1.
+// E-UX2 (F-11): the dark theme's red tag text (#e84749 on its dark red fill) measures 4.54:1; a lighter
+// red of the same hue measures 7.47:1 (the other dark tags measure 7.0 and more)
+:host-context(html[data-theme='dark']) {
+  .ingest-state[data-ingest-kind='platformPaused'] nz-tag,
+  .ingest-state[data-ingest-kind='ownerBlocked'] nz-tag {
+    color: #ff8583;
+  }
+}
+
+:host-context(html[data-theme='light']) {
+  .ingest-state[data-ingest-kind='ingesting'] nz-tag {
+    color: #135200;
+  }
+
+  .ingest-state[data-ingest-kind='platformPaused'] nz-tag,
+  .ingest-state[data-ingest-kind='ownerBlocked'] nz-tag {
+    color: #a8071a;
+  }
+
+  .ingest-state[data-ingest-kind='licenceRequired'] nz-tag,
+  .ingest-state[data-ingest-kind='ignored'] nz-tag {
+    color: #8a4600;
+  }
+
+  .licences-link {
+    color: #0050b3;
+  }
+}

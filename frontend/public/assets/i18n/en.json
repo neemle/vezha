@@ -186,7 +186,40 @@
     "inspectGroup": "Inspect",
     "webGroup": "Web",
     "forensicsGroup": "Forensics",
-    "accessGroup": "Access"
+    "accessGroup": "Access",
+    "notIngesting": "Not ingesting",
+    "replacingCode": "Creating a new code. The code shown before is replaced and must not be used.",
+    "voidedNotice":"This code replaced a join code that was still valid: the older code no longer works.",
+    "voidedWouldExpire": "it would have expired",
+    "voidJoinCode": {
+      "title": "Replace the current join code?",
+      "body": "A join code created {{minutes}} min {{seconds}} s ago is still valid until {{until}}. A cluster has one join code: a new code voids it, and an agent that has not used the old one yet will be refused. The old code is not shown here.",
+      "confirm": "Void it and create a new code"
+    },
+    "ingestState": {
+      "ingesting": "Ingesting",
+      "ingestingHint": "The agent sends telemetry and it is stored.",
+      "licenceRequired": "Licence required - not ingesting",
+      "licenceRequiredHint": "This server has no active licence, so its agent is told to ignore its stream: nothing is sent or stored.",
+      "ownerBlocked": "Refused - owner not active",
+      "ownerBlockedHint": "The owner of this cluster is blocked, paused or deleted, so the platform refuses the agent of this server: nothing is sent or stored.",
+      "unknown": "Status unknown",
+      "unknownHint": "The licence of this server could not be read just now, so it is not known whether its agent is ingesting. Reload the page to try again.",
+      "platformPaused": "Paused - not ingesting",
+      "platformPausedHint": "The platform paused this server: its agent is told to ignore its stream.",
+      "ignored": "Ignored - not ingesting",
+      "ignoredHint": "This server is set to ignore telemetry: its agent sends nothing.",
+      "licencesLink": "Licences"
+    },
+    "licenceRequired": {
+      "title": "No licence: this server's agent sends nothing",
+      "body": "This server has no active licence, so its agent is told to ignore its stream: no metrics are stored and the live view stays empty. If the agent is running, nothing is wrong with the agent or the network.",
+      "trial": "A free 30-day trial licence is issued to the first server a customer enrols only; every further server needs a licence assigned to it.",
+      "ended": "This server had a licence assigned, but none of its licences is active now (ended, paused or not yet started). Assign a licence that is active to start storing its metrics.",
+      "historyUnknown": "The licences assigned to this server could not be read just now, so it is not known whether it ever had one. Reload the page to try again.",
+      "adminLink": "Open this server's licences",
+      "askAdmin": "Ask a platform administrator to issue or assign a licence to this server."
+    }
   },
   "alertRules": {
     "title": "Alert Rules",
@@ -412,6 +445,8 @@
     "connecting": "Connecting...",
     "ingestNotActive": "Ingest is not active",
     "ingestHint": "This server is not actively ingesting telemetry. Live view data is unavailable.",
+    "licenceRequired": "Licence required",
+    "licenceRequiredHint": "This server has no active licence, so its agent sends nothing and there is nothing to draw. Assign a licence to start the live view.",
     "liveNote": "Charts update in real time as telemetry arrives.",
     "ingestMode": "Ingest Mode"
   },
@@ -615,14 +650,22 @@
     "windows": "Windows",
     "step1": "1. Download & install",
     "step2": "2. Enroll the agent",
-    "enrollHint": "Generate a Join OTP from the Servers page, then run:",
+    "enrollHint": "Generate a join code on the Servers page (it lives 10 minutes, and a new code voids the previous one), then run this with <CLUSTER_ID> and <OTP> replaced:",
     "step3": "3. Install as service & run",
     "download": "Download",
     "installInstructions": "Installation Instructions",
     "downloadInstall": "1. Download & install",
     "enrollAgent": "2. Enroll the agent",
     "installService": "3. Install as service & run",
-    "downloadPowershell": "1. Download (PowerShell)"
+    "downloadPowershell": "1. Download (PowerShell)",
+    "notAvailable": "Not available on this server",
+    "notAvailableHint": "This server has no download of the agent for this platform. Get the agent from your own distribution, then continue with step 2.",
+    "checkingDownloads": "Checking which agent downloads this server has...",
+    "downloadsFailed": "Could not read the list of agent downloads from this server.",
+    "retry": "Retry",
+    "noDownloads": "This server has no agent downloads",
+    "noDownloadsHint": "No agent binary is installed on this server, so there is nothing to download here. Get the agent from your own distribution, then follow the enrolment steps for your platform.",
+    "otpEnvNote": "The code goes in the VEZHA_OTP environment variable, so the process list does not show it the way it shows a command-line flag. It is still part of the line you type: your shell history keeps that line (remove it on a shared machine), and in PowerShell the variable stays in the session until it is removed, which the last line of the command does. The code works once and expires after 10 minutes. The --otp flag is deprecated."
   },
   "prometheus": {
     "title": "Prometheus Export",

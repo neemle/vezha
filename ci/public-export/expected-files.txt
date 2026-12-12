@@ -215,6 +215,8 @@ agent/src/events/mod.rs
 agent/src/events/storage.rs
 agent/src/grpc/client.rs
 agent/src/grpc/client/qa23_tests.rs
+agent/src/grpc/ingest_notice.rs
+agent/src/grpc/ingest_notice_tests.rs
 agent/src/grpc/mod.rs
 agent/src/grpc/reconnect.rs
 agent/src/grpc/renewal.rs
@@ -227,6 +229,7 @@ agent/src/grpc/stream/collectors_tests.rs
 agent/src/grpc/stream/dispatch_golden_tests.rs
 agent/src/grpc/stream/executor_tests.rs
 agent/src/grpc/stream/hello_signing_tests.rs
+agent/src/grpc/stream/ingest_wiring_tests.rs
 agent/src/grpc/stream/knobs_tests.rs
 agent/src/grpc/stream/mcp_tests.rs
 agent/src/grpc/stream/qa_probe_tests.rs

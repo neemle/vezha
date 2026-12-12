@@ -191,19 +191,6 @@ pub(crate) fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
-/// The effective license level of a server for DISPLAY: `None` for "no active license" and, as
-/// before, for a lookup that failed (an absent value is shown as "no data"). A gate that
-/// decides on the level must tell the two apart: [`try_effective_license_level`].
-pub(crate) async fn resolve_effective_license_level(
-    client: &tokio_postgres::Client,
-    server_id: Uuid,
-) -> Option<String> {
-    try_effective_license_level(client, server_id)
-        .await
-        .ok()
-        .flatten()
-}
-
 /// The effective license level of a server: `Ok(None)` when no license is active (the server
 /// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
 /// Decided by the same loader and resolver as the agent handshake (VEZHA-162): a paused, deleted,
@@ -258,6 +245,7 @@ pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
         ip_stick_mode: server.ip_stick_mode,
         created_at: to_rfc3339(server.created_at),
         effective_license_level: None,
+        ingest_blocked_reason: None,
         agent_version: server.agent_version.clone(),
         latest_agent_version: LATEST_AGENT_VERSION.to_string(),
         arch: server.arch.clone(),
@@ -285,10 +273,57 @@ pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
 pub(crate) async fn server_response_db(
     client: &tokio_postgres::Client,
     server: &Server,
+    owner_may_run_agents: Option<bool>,
 ) -> ServerResponse {
     let mut resp = server_to_response(server);
-    resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+    apply_licence_state(&mut resp, client, server, owner_may_run_agents).await;
     resp
+}
+
+/// Fills the two answers that come from the licence lookup: the displayed level and, since VEZHA-208
+/// E-UX1, `ingestBlockedReason` (why the agent of the server is told to ignore its telemetry, so the
+/// list can say "licence required - not ingesting" instead of a green "Active" next to an agent that
+/// sends nothing). One lookup serves both; a lookup that FAILED leaves the level absent, as before,
+/// and claims no missing licence (`ingest_block` is told `None`; since E-UX2 it then answers
+/// `licenceUnknown` when no other fact decides, so the page does not draw "ingesting").
+///
+/// E-UX2 (F-6): the owner's standing comes first. The caller reads it BEFORE it takes its connection of the
+/// in-tree pool ([`owner_may_run_agents_via_port`]: the directory pool, as every gate does, VEZHA-35 PG2c-1b
+/// QA F-1) and passes it in: `Some(true)` the owner may run agents, `Some(false)` the hello of its agents is
+/// refused, `None` not known.
+pub(crate) async fn apply_licence_state(
+    resp: &mut ServerResponse,
+    client: &tokio_postgres::Client,
+    server: &Server,
+    owner_may_run_agents: Option<bool>,
+) {
+    let lookup = try_effective_license_level(client, server.id).await.ok();
+    resp.ingest_blocked_reason = vezha_domain::policy::ingest_block(
+        owner_may_run_agents,
+        lookup.as_ref().map(|level| level.is_some()),
+        server.platform_paused,
+        &server.ingest_mode,
+    )
+    .map(|block| block.wire());
+    resp.effective_license_level = lookup.flatten();
+}
+
+/// The owner's standing as the agent side judges it (`OwnerState::may_run_agents`: the hello of a blocked,
+/// deleted or paused owner's agent is refused) of a cluster, through the access port (the directory pool, the
+/// read every gate uses; it never panics on an odd mark of the account the way `Row::get` does). `None` when
+/// the read failed or found no cluster (a failed read claims nothing: VEZHA-214's rule, E-UX2 F-6).
+pub(crate) async fn owner_may_run_agents_via_port(
+    state: &AppState,
+    cluster_id: Uuid,
+) -> Option<bool> {
+    state
+        .ports
+        .cluster_access
+        .owner(cluster_id)
+        .await
+        .ok()
+        .flatten()
+        .map(|owner| owner.state.may_run_agents())
 }
 
 /// Populate the web-discovery capability flags on a server response from

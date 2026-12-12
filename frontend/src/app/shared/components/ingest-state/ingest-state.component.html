@@ -1,0 +1,12 @@
+<span class="ingest-state" [attr.data-ingest-kind]="kind()">
+  <nz-tag [nzColor]="colour()" [title]="('servers.ingestState.' + kind() + 'Hint') | translate">
+    @if (kind() !== 'ingesting') {
+      <span nz-icon nzType="warning" aria-hidden="true"></span>
+    }
+    {{ ('servers.ingestState.' + kind()) | translate }}
+  </nz-tag>
+  @if (showLink() && kind() === 'licenceRequired') {
+    <a class="licences-link" data-testid="licences-link" [routerLink]="licencesLink()"
+       (click)="$event.stopPropagation()">{{ 'servers.ingestState.licencesLink' | translate }}</a>
+  }
+</span>

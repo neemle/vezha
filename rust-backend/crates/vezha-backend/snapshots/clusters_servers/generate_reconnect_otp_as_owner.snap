@@ -7,7 +7,8 @@ content-type: application/json
 
 {
   "expiresAt": "<ts>",
-  "otp": "<secret>"
+  "otp": "<secret>",
+  "serverId": "<server-web>"
 }
 
 database rows, before -> after the call:

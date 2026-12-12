@@ -45,6 +45,7 @@ pub(super) fn session_with_collectors(
             favorites: Arc::new(Mutex::new(Vec::new())),
         },
         collectors,
+        welcome_notice: None,
     };
     (session, ingest)
 }
