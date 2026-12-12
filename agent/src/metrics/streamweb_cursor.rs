@@ -23,7 +23,11 @@
 //! * An answer with no new line keeps the cursor (and an answer that is empty keeps it too).
 //! * The first poll of a container (no cursor) asks for one window behind its discovery (`CYCLE_SECS`, as before), a
 //!   recreated container (a new id) starts again at its discovery: no cursor, `since` = now. Every line of such a
-//!   first answer is delivered.
+//!   first answer is delivered. "Behind its discovery" and "now" are the ENGINE's clock, the `Date` of the list the reconcile
+//!   read (carried forward by the time since; the agent's clock only when the list had no usable `Date`): the engine compares
+//!   `since` with its own clock, and an engine more than a window behind the agent's, asked from the agent's `now - 60`, was
+//!   asked for lines from its own future, answered none and lost what the container wrote before the first read (E-CONT-9,
+//!   F-QA8-2: 541, 524 and 522 of 600 lines counted at -3600, -300 and -60 s).
 //! * **A restart of the agent loses the cursor** (it is memory, like the rest of the Stream Web state): the first poll
 //!   after it replays the last window once. That is the same as before this change, and it is a limit, not a rule.
 //! * **The clock is the engine's** (E-CONT-7, F-QA6-1 / -2): every answer of the engine carries a `Date` header (its own

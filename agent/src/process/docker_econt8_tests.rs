@@ -1,7 +1,7 @@
 //! The HTTP date forms the engine client reads (VEZHA-208 E-CONT-8, F-QA7-5; tracker item T01), pure. The calls themselves
 //! (the date of an earlier answer, the skew table), against a fake engine, are in `metrics/streamweb_econt8_socket_tests.rs`.
 
-use super::docker::{engine_date_secs, parse_http_date};
+use super::docker::{engine_date_secs, parse_http_date, parse_http_date_at};
 
 /// Sat, 12 Dec 2026 03:05:43 GMT
 const T: i64 = 1_797_044_743;
@@ -59,16 +59,24 @@ fn the_weekday_blanks_and_the_leap_second_are_the_same_in_every_form() {
     assert_eq!(parse_http_date("Sat Dec 12 03:05:60 2026"), Some(T + 17));
 }
 
-/// The two-digit year of RFC 850 is 20yy (the range of the reader is 2000 to 2999); the asctime year has four digits.
+/// The two-digit year of RFC 850 is 20yy while that is not more than 50 years ahead (the range of the reader is 2000 to 2999;
+/// the rule of RFC 9110 is in `docker_econt9_tests.rs`); the asctime year has four digits. (VEZHA-208 E-CONT-9, F-QA8-5: the
+/// year `99` was 2099 whatever the clock; with the clock of the agent given it is 2099 only from 2049 on, so it is read at 2090.)
 #[test]
 fn a_two_digit_year_is_20yy_and_a_year_out_of_range_is_no_clock() {
+    let in_2090 = 3_800_000_000; // 2090-05-09
     assert_eq!(
-        parse_http_date("Monday, 02-Jan-00 00:00:00 GMT"),
+        parse_http_date_at("Monday, 02-Jan-00 00:00:00 GMT", T),
         Some(946_684_800 + 86_400)
     );
     assert_eq!(
-        parse_http_date("Friday, 31-Dec-99 23:59:59 GMT"),
+        parse_http_date_at("Friday, 31-Dec-99 23:59:59 GMT", in_2090),
         Some(4_102_444_799), // 2099-12-31T23:59:59Z
+    );
+    assert_eq!(
+        parse_http_date_at("Friday, 31-Dec-99 23:59:59 GMT", T),
+        None,
+        "73 years ahead is 1999"
     );
     assert_eq!(parse_http_date("Sat Dec 12 03:05:43 1999"), None);
     assert_eq!(parse_http_date("Sat Dec 12 03:05:43 3000"), None);

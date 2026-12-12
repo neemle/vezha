@@ -912,7 +912,7 @@ async fn qaec7_real_collector_probe() {
                 log_lines_past_cap(),
                 log_reads_refused(),
                 engine_call_timeouts(),
-                log_lines_oversize(),
+                log_oversize_steps(),
                 log_cycles_cut()
             );
         }

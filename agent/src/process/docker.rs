@@ -805,13 +805,37 @@ pub(crate) fn engine_date_secs(headers: &hyper::HeaderMap) -> Option<i64> {
 
 /// An HTTP date as seconds since the epoch, in any of the three forms RFC 9110 (7.2 of RFC 7231) names: the IMF-fixdate
 /// (`Sun, 06 Nov 1994 08:49:37 GMT`, the one Go writes), the obsolete RFC 850 form (`Sunday, 06-Nov-94 08:49:37 GMT`, two
-/// digits of year: read as 20yy, the only century the range below allows for them) and asctime (`Sun Nov  6 08:49:37
-/// 1994`, no zone: UTC). The weekday is not checked; the year must be 2000 to 2999 (an engine whose clock says otherwise
-/// is read as having no clock). A zone other than `GMT`, fractional seconds, lower case and anything else is not an HTTP
-/// date (VEZHA-208 E-CONT-8, F-QA7-5: E-CONT-7 read the IMF-fixdate only).
+/// digits of year, see below) and asctime (`Sun Nov  6 08:49:37 1994`, no zone: UTC). The weekday is not checked; the year
+/// must be 2000 to 2999 (an engine whose clock says otherwise is read as having no clock). A zone other than `GMT`,
+/// fractional seconds, lower case and anything else is not an HTTP date (VEZHA-208 E-CONT-8, F-QA7-5: E-CONT-7 read the
+/// IMF-fixdate only). The agent's own clock is the "now" of the two-digit year, see [`parse_http_date_at`].
+///
+/// Since E-CONT-9 (F-QA8-5) the reader is as strict as the RFC where a wrong reading would put the engine's clock off: every
+/// number is plain digits (no sign: `+5` is not a day or a year), a date that does not exist (`31 Feb`, `29 Feb` of a year
+/// that is not a leap year, `31 Apr`) is not a date, and the hour is `00` to `23` (`24:00:00` is refused).
 pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
+    parse_http_date_at(text, now)
+}
+
+/// [`parse_http_date`] with the agent's clock given (`now_secs`, seconds since the epoch): what the two-digit year of the
+/// RFC 850 form is read against. RFC 9110 (5.6.7): "a timestamp that appears to be more than 50 years in the future" is read
+/// as "the most recent year in the past that had the same last two digits", so with `now` in 2026 the year `76` is 2076 and
+/// `77` is 1977, which is before the range of this reader: no clock (an engine does not write such a date; a year that far
+/// ahead is more likely a century that is wrong than a clock that is). E-CONT-8 read every two-digit year as 20yy.
+pub(crate) fn parse_http_date_at(text: &str, now_secs: i64) -> Option<i64> {
+    /// Plain ASCII digits only, `min` to `max` of them (`i64::from_str` also takes a leading `+`).
+    fn digits(text: &str, min: usize, max: usize) -> Option<i64> {
+        if text.len() < min || text.len() > max || !text.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        text.parse().ok()
+    }
     let text = text.trim();
-    let (day, month, year, time) = match text.split_once(", ") {
+    // (day, month, year, is the year two digits, time)
+    let (day, month, year, two_digits, time) = match text.split_once(", ") {
         Some((_weekday, rest)) => {
             let mut parts = rest.split(' ');
             let first = parts.next()?;
@@ -819,23 +843,23 @@ pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
                 // RFC 850: `06-Nov-94 08:49:37 GMT`
                 let mut date = first.split('-');
                 let (day, month, yy) = (date.next()?, date.next()?, date.next()?);
-                if date.next().is_some() || yy.len() != 2 {
+                if date.next().is_some() {
                     return None;
                 }
                 let time = parts.next()?;
                 if parts.next()? != "GMT" || parts.next().is_some() {
                     return None;
                 }
-                (day, month, 2000 + yy.parse::<i64>().ok()?, time)
+                (day, month, yy, true, time)
             } else {
                 // IMF-fixdate: `06 Nov 1994 08:49:37 GMT`
                 let month = parts.next()?;
-                let year: i64 = parts.next()?.parse().ok()?;
+                let year = parts.next()?;
                 let time = parts.next()?;
                 if parts.next()? != "GMT" || parts.next().is_some() {
                     return None;
                 }
-                (first, month, year, time)
+                (first, month, year, false, time)
             }
         }
         None => {
@@ -843,14 +867,14 @@ pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
             let mut parts = text.split_whitespace();
             let _weekday = parts.next()?;
             let (month, day, time) = (parts.next()?, parts.next()?, parts.next()?);
-            let year: i64 = parts.next()?.parse().ok()?;
+            let year = parts.next()?;
             if parts.next().is_some() {
                 return None;
             }
-            (day, month, year, time)
+            (day, month, year, false, time)
         }
     };
-    let day: i64 = day.parse().ok()?;
+    let day = digits(day, 1, 2)?;
     let month: i64 = [
         "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
     ]
@@ -858,28 +882,73 @@ pub(crate) fn parse_http_date(text: &str) -> Option<i64> {
     .position(|m| *m == month)? as i64
         + 1;
     let mut hms = time.split(':');
-    let (h, m, s): (i64, i64, i64) = (
-        hms.next()?.parse().ok()?,
-        hms.next()?.parse().ok()?,
-        hms.next()?.parse().ok()?,
+    let (h, m, s) = (
+        digits(hms.next()?, 2, 2)?,
+        digits(hms.next()?, 2, 2)?,
+        digits(hms.next()?, 2, 2)?,
     );
-    if hms.next().is_some()
-        || !(2000..3000).contains(&year)
-        || !(1..=31).contains(&day)
-        || !(0..24).contains(&h)
-        || !(0..60).contains(&m)
-        || !(0..=60).contains(&s)
-    {
+    if hms.next().is_some() || h >= 24 || m >= 60 || s > 60 {
         return None;
     }
-    // days from the civil date (Howard Hinnant's algorithm)
+    let year = if two_digits {
+        // RFC 9110: more than 50 years ahead of now (the same month, day and time, 50 years on) is the century before
+        let candidate = 2000 + digits(year, 2, 2)?;
+        if (candidate - 50, month, day, h, m, s) > civil_from_secs(now_secs) {
+            candidate - 100
+        } else {
+            candidate
+        }
+    } else {
+        digits(year, 4, 4)?
+    };
+    if !(2000..3000).contains(&year) || !(1..=days_in_month(year, month)).contains(&day) {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + h * 3600 + m * 60 + s)
+}
+
+/// The days a month of a year has (`month` 1 to 12).
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days since 1970-01-01 of a civil date (Howard Hinnant's algorithm; no check of the date).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
     let y = if month <= 2 { year - 1 } else { year };
     let era = y.div_euclid(400);
     let yoe = y.rem_euclid(400);
     let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day - 1;
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe - 719_468;
-    Some(days * 86_400 + h * 3600 + m * 60 + s)
+    era * 146_097 + doe - 719_468
+}
+
+/// The civil date and time (UTC) of `secs` since the epoch: year, month, day, hour, minute, second.
+fn civil_from_secs(secs: i64) -> (i64, i64, i64, i64, i64, i64) {
+    let (days, rest) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day, rest / 3600, rest % 3600 / 60, rest % 60)
+}
+
+/// Whether `e`, the error of a call to the engine, is the call timeout ([`AnswerError::TimedOut`], VEZHA-208 E-CONT-9): the
+/// Stream Web poll puts a container whose log read timed out at the end of the order of the next poll.
+pub(crate) fn is_call_timeout(e: &(dyn std::error::Error + Send + Sync + 'static)) -> bool {
+    matches!(
+        e.downcast_ref::<AnswerError>(),
+        Some(AnswerError::TimedOut { .. })
+    )
 }
 
 /// [`fetch_logs_since_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and

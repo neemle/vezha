@@ -1421,3 +1421,7 @@ mod econt8;
 /// QA of E-CONT-8 (run8-agent-econt8-qa): the probes of the real engine and the pins of what the QA measured.
 #[path = "streamweb_econt8_qa_sock_tests.rs"]
 mod econt8_qa;
+
+/// E-CONT-9: the order of the poll under hung containers, the start of a cursor by the engine's clock, the stale entries.
+#[path = "streamweb_econt9_sock_tests.rs"]
+mod econt9;
