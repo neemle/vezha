@@ -246,9 +246,12 @@ async fn qa4_many_duplicates_of_one_condition_are_adopted_by_their_oldest_row_fo
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa4_the_oldest_row_of_a_condition_decides_whether_it_is_inside_the_bound_not_its_younger_rows()
  {
-    // 700 rows of one rule, one dimension each, `c{r}` the r-th oldest (a sequential scan, stored youngest first).
-    // `x` has its oldest row at rank 500 (the last one inside) and a younger one at rank 650: found by the rank-500
-    // row. `y` has its oldest row at rank 501 and a younger one at 502: not found, although it exists twice.
+    // E-INC-5 (701.1, F-1): the candidates of a key are the rows that hold the rule's id AND the dimension's text, so
+    // the filler is given dimensions that CONTAIN the texts under test: 700 rows of one rule, `c{r}xy` the r-th oldest
+    // (a sequential scan, stored youngest first) hold both `x` and `y`. The row of dimension `x` at rank 500 (the last
+    // one inside) has a younger one at rank 650: found by the rank-500 row. `y` has its oldest row at
+    // rank 502 and a younger one at 503; `x`'s rank-500 row is not a candidate for `y` (it does not hold `y`), so
+    // `y`'s oldest row is the 501st candidate: outside the bound, although `y` exists twice.
     let w = world().await;
     w.biz
         .batch_execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
@@ -258,8 +261,8 @@ async fn qa4_the_oldest_row_of_a_condition_decides_whether_it_is_inside_the_boun
     for r in (1..=700_i32).rev() {
         let dim = match r {
             500 | 650 => "x".to_string(),
-            501 | 502 => "y".to_string(),
-            _ => format!("c{r}"),
+            502 | 503 => "y".to_string(),
+            _ => format!("c{r}xy"),
         };
         ids[(r - 1) as usize] = keyless_row(&w, &rule_meta(R1, &dim), 200_000 - r * 10).await;
     }
@@ -271,11 +274,11 @@ async fn qa4_the_oldest_row_of_a_condition_decides_whether_it_is_inside_the_boun
     assert_eq!(
         found(&w, &format!("rule:{R1}:y"), LEGACY_CANDIDATES_MAX).await,
         None,
-        "y has its oldest row at rank 501: outside, whatever else it has"
+        "y has its oldest row at candidate rank 501: outside, whatever else it has"
     );
     assert_eq!(
         found(&w, &format!("rule:{R1}:y"), 501).await,
-        Some(ids[500]),
+        Some(ids[501]),
         "with a bound of 501 it is found by its oldest"
     );
 }
@@ -294,27 +297,29 @@ async fn qa4_lookalike_ids_hold_no_text_of_the_rule_and_use_no_slot_of_the_bound
         found(&w, &format!("rule:{R1}:default"), LEGACY_CANDIDATES_MAX).await,
         Some(real)
     );
-    // the lookalike's own rows are found by their own key: 600 rows, the cut is the 500 oldest of them (d0 is older
-    // than d599), so d0 is inside it and a younger one is outside
+    // the lookalike's own rows are found by their own key. E-INC-5 (701.1, F-1): the youngest one, `d599`, used to be
+    // outside the cut (the 500 oldest rows that hold the RULE's id); the bound counts the rows of the CONDITION's
+    // dimension text now, `d599` is held by itself alone, so it is found like `d0`
     let own = |dim: &str| format!("rule:{R1_LOOKALIKE}:{dim}");
     assert!(found(&w, &own("d0"), LEGACY_CANDIDATES_MAX).await.is_some());
     assert!(
         found(&w, &own("d599"), LEGACY_CANDIDATES_MAX)
             .await
-            .is_none()
+            .is_some()
     );
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa4_pin_a_long_pile_of_duplicates_of_one_dimension_hides_the_other_dimensions_of_the_rule()
-{
-    // The shape the E-INC incident itself had (one open incident per cooldown while a breach persists): ONE dimension
-    // (`disk-a`) of a rule has 600 open keyless duplicates, older than the incidents of its other dimension (`disk-b`).
-    // The bound counts the rows that hold the RULE's id, not the condition's rows, so the 600 older rows fill the cut
-    // and `disk-b`'s own incident is not found: a new, announced incident opens for it (QA finding F-2 of E-INC-4).
-    // `disk-a` itself is found by its oldest row. An installation in this state is exactly one whose start-up
-    // REFUSED (more than 2 000 open incidents), the one the second statement is still sent for.
+async fn qa4_a_long_pile_of_duplicates_of_one_dimension_no_longer_hides_the_other_dimensions_of_the_rule()
+ {
+    // E-INC-5 (701.1, F-1 of the E-INC-4 QA review): this was `qa4_pin_a_long_pile_..._hides_the_other_dimensions`,
+    // which pinned the finding ("a change has to change them on purpose"). The shape the E-INC incident itself had (one
+    // open incident per cooldown while a breach persists): ONE dimension (`disk-a`) of a rule has 600 open keyless
+    // duplicates, older than the incident of its other dimension (`disk-b`). The bound used to count the rows that
+    // hold the RULE's id, so the 600 older rows filled the cut and `disk-b` was not found (a new, announced incident).
+    // It counts the condition's rows now: `disk-b` is found by its own row, `disk-a` by its oldest. An installation in
+    // this state is exactly one whose start-up REFUSED (more than 2 000 open incidents).
     let w = world().await;
     let mut oldest_a = Uuid::nil();
     for i in (0..600_i32).rev() {
@@ -330,13 +335,13 @@ async fn qa4_pin_a_long_pile_of_duplicates_of_one_dimension_hides_the_other_dime
     );
     assert_eq!(
         found(&w, &format!("rule:{R1}:disk-b"), LEGACY_CANDIDATES_MAX).await,
-        None,
-        "hidden by 600 older rows of the other dimension"
+        Some(b),
+        "not hidden by 600 older rows of the other dimension"
     );
     assert_eq!(
-        found(&w, &format!("rule:{R1}:disk-b"), 601).await,
+        found(&w, &format!("rule:{R1}:disk-b"), 1).await,
         Some(b),
-        "found by a bound that covers the pile"
+        "found with a bound of ONE row: it is the only row that holds its text"
     );
 }
 

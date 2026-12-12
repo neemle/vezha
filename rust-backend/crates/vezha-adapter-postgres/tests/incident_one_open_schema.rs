@@ -1230,3 +1230,183 @@ async fn the_collapse_adds_the_repeats_of_the_duplicates_to_the_survivors_own_an
         drop_database(&name, &admin_url).await;
     }
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// E-INC-5 (F-2 of the E-INC-4 QA review): keyless STRAGGLERS an older release writes after the index is built
+// ---------------------------------------------------------------------------------------------------------------------
+
+/// The incidents of the straggler tests: (n, server, severity, hours ago, repeat_count, threshold, key, note, acked).
+/// Server 1: the KEYED incident (n=1: 3 repeats, a note only its metadata carries, acknowledged) and two keyless
+/// stragglers of the same condition, one OLDER than it (n=2) and one newer and Critical (n=3, 2 repeats, threshold 95).
+/// Server 2: a straggler of a condition that has no keyed incident (n=4). Server 3: two stragglers of another new
+/// condition, the older Warning (n=5) and a newer Critical one (n=6). Server 4: an incident that is no metric alert
+/// (n=8).
+const F2_ROWS: [(u32, u32, &str, i64, i32, i32, bool, &str, bool); 7] = [
+    (1, 1, "Warning", 3, 3, 80, true, "keyed", true),
+    (2, 1, "Warning", 5, 0, 80, false, "", false),
+    (3, 1, "Critical", 2, 2, 95, false, "", false),
+    (4, 2, "Warning", 1, 0, 80, false, "", false),
+    (5, 3, "Warning", 4, 0, 80, false, "", false),
+    (6, 3, "Critical", 1, 0, 95, false, "", false),
+    (8, 4, "Warning", 1, 0, 80, false, "", false),
+];
+
+fn f2_insert() -> String {
+    let mut sql = format!(
+        "INSERT INTO app_users (id, email, password, name) VALUES ('{OWNER}', 'a@einc.test', 'x', 'a'); \
+         INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+         VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
+    );
+    for (n, srv, severity, hours, repeats, threshold, keyed, note, acked) in F2_ROWS {
+        let metadata = if n == 8 {
+            "NULL".to_string()
+        } else {
+            let at = format!("\"threshold\":{threshold}");
+            let mut meta = rule_meta(R1, Some("default")).replace("\"threshold\":80", &at);
+            if !note.is_empty() {
+                meta = meta.replace('}', &format!(",\"note\":\"{note}\"}}"));
+            }
+            format!("'{meta}'")
+        };
+        let kind = if n == 8 { "Maintenance" } else { "MetricAlert" };
+        let key = if keyed {
+            format!("'rule:{R1}:default'")
+        } else {
+            "NULL".to_string()
+        };
+        let (ack_at, ack_by) = if acked {
+            (
+                "NOW() - interval '1 hour'".to_string(),
+                format!("'{}'", id(1001)),
+            )
+        } else {
+            ("NULL".to_string(), "NULL".to_string())
+        };
+        sql.push_str(&format!(
+            " INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json, alert_key, repeat_count, acknowledged_at, acknowledged_by) \
+             VALUES ('{}', '{CLUSTER}', '{}', 't{n}', '{kind}', '{severity}', false, \
+             NOW() - interval '{hours} hours', {metadata}, {key}, {repeats}, {ack_at}, {ack_by});",
+            id(n),
+            server(srv)
+        ));
+    }
+    sql
+}
+
+/// Per incident: its key, counter, open flag, severity, title, the threshold and the note its metadata carries, who
+/// acknowledged it, its `Superseded` / `SeverityRaised` events; and whether it has a last notice.
+async fn f2_state(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        "SELECT string_agg(right(i.id::text, 2) || ' key=' || coalesce(i.alert_key, '-') || ' rep=' || i.repeat_count \
+         || ' open=' || (i.ended_at IS NULL)::text || ' sev=' || i.severity || ' title=' || i.title \
+         || ' thr=' || coalesce(i.metadata_json::jsonb ->> 'threshold', '-') \
+         || ' note=' || coalesce(i.metadata_json::jsonb ->> 'note', '-') \
+         || ' ack=' || coalesce(right(i.acknowledged_by::text, 4), '-') \
+         || ' ev=' || (SELECT count(*) FILTER (WHERE e.event_type = 'Superseded')::text || '/' \
+                       || count(*) FILTER (WHERE e.event_type = 'SeverityRaised')::text \
+                       FROM incident_events e WHERE e.incident_id = i.id) \
+         || ' notified=' || (i.last_notified_at IS NOT NULL)::text, E'\\n' ORDER BY i.id) AS text FROM incidents i",
+    )
+    .await
+}
+
+/// What the straggler rows end as, whichever form ran.
+fn f2_expected() -> String {
+    let k = format!("rule:{R1}:default");
+    [
+        // the KEYED incident survives although a straggler is older than it: it adds the repeats of the two (1 + 2) to
+        // its 3, keeps its own metadata (the note) and takes only the threshold of the Critical one; the Critical
+        // straggler's acknowledgement rules (none) clear the Warning's
+        format!("01 key={k} rep=6 open=true sev=Critical title=t3 thr=95 note=keyed ack=- ev=0/1 notified=true"),
+        // the closed duplicates carry the key they were closed under, as every collapse of this migration left them
+        format!("02 key={k} rep=0 open=false sev=Warning title=t2 thr=80 note=- ack=- ev=1/0 notified=false"),
+        format!("03 key={k} rep=2 open=false sev=Critical title=t3 thr=95 note=- ack=- ev=1/0 notified=false"),
+        // a condition with no keyed incident is keyed
+        format!("04 key={k} rep=0 open=true sev=Warning title=t4 thr=80 note=- ack=- ev=0/0 notified=true"),
+        // two stragglers of one new condition: the OLDEST survives (as it always did), carrying the Critical one
+        format!("05 key={k} rep=1 open=true sev=Critical title=t6 thr=95 note=- ack=- ev=0/1 notified=true"),
+        format!("06 key={k} rep=0 open=false sev=Critical title=t6 thr=95 note=- ack=- ev=1/0 notified=false"),
+        // not a metric alert: untouched
+        "08 key=- rep=0 open=true sev=Warning title=t8 thr=- note=- ack=- ev=0/0 notified=false".to_string(),
+    ]
+    .join("\n")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_stragglers_of_an_older_release_collapse_into_the_keyed_survivor_in_both_forms() {
+    // F-2 of the E-INC-4 QA review. After the index is built an older release can still write KEYLESS incidents. The
+    // owner-run script, run again, stopped at its keying UPDATE (`duplicate key value violates unique constraint
+    // "idx_incidents_one_open_per_alert"`, rc 3, nothing keyed). Now the collapse comes BEFORE the keying and its
+    // survivor is the incident that already has the key. (A) the owner-run script on a database whose index is built
+    // (the case of the finding); (B) the start-up form on the same data with the index absent. Both end in the SAME
+    // state, whose rows are written out above, and a second run changes nothing.
+    let _ = NEEDS_DATABASE;
+    let expected = f2_expected();
+    for owner_run in [true, false] {
+        let (url, name, admin_url) = empty_database().await;
+        let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+        exec(&mut conn, baseline_schema_sql()).await;
+        if !owner_run {
+            exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+        }
+        exec(&mut conn, &f2_insert()).await;
+        for _ in 0..2 {
+            if owner_run {
+                for statement in statements(UP_SCRIPT) {
+                    exec(&mut conn, &statement).await;
+                }
+            } else {
+                exec(&mut conn, baseline_schema_sql()).await;
+            }
+            assert_eq!(
+                f2_state(&mut conn).await,
+                expected,
+                "owner-run script: {owner_run}"
+            );
+        }
+        let valid = "SELECT count(*)::text AS text FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
+                     WHERE c.relname = 'idx_incidents_one_open_per_alert' AND x.indisvalid";
+        assert_eq!(
+            text(&mut conn, valid).await,
+            "1",
+            "the unique index is built and valid, owner-run script: {owner_run}"
+        );
+        drop_database(&name, &admin_url).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_keyless_straggler_alone_is_keyed_and_a_keyed_incident_with_no_duplicate_is_left_as_it_was()
+ {
+    // the other edges of the re-run: a straggler of a condition with nothing keyed is keyed, not closed; a keyed
+    // incident with no straggler is not touched at all (its counter, severity and metadata are the ones it had)
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, baseline_schema_sql()).await;
+    let mut sql = f2_insert();
+    // keep only server 1's keyed incident (n=1) and the straggler of server 2 (n=4)
+    sql.push_str(&format!(
+        " DELETE FROM incidents WHERE id NOT IN ('{}', '{}');",
+        id(1),
+        id(4)
+    ));
+    exec(&mut conn, &sql).await;
+    for statement in statements(UP_SCRIPT) {
+        exec(&mut conn, &statement).await;
+    }
+    let k = format!("rule:{R1}:default");
+    assert_eq!(
+        f2_state(&mut conn).await,
+        [
+            format!("01 key={k} rep=3 open=true sev=Warning title=t1 thr=80 note=keyed ack=1001 ev=0/0 notified=true"),
+            format!("04 key={k} rep=0 open=true sev=Warning title=t4 thr=80 note=- ack=- ev=0/0 notified=true"),
+        ]
+        .join("\n")
+    );
+    drop_database(&name, &admin_url).await;
+}

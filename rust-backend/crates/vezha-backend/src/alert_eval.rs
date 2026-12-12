@@ -5,48 +5,41 @@
 //! process only, see there), and fires incidents when thresholds
 //! are breached.
 //!
-//! One open incident per condition (VEZHA-208 E-INC; VEZHA-110 for the key). The condition is
-//! `(cluster, server, rule id, dimension hash)` for a standalone rule (`compute_dim_hash` of the
-//! label set that breached, stored in the incident's `metadata_json`), `(cluster, server, group id)`
-//! for an AND-group and `(cluster, server)` for an offline agent: its `alert_key` (see
-//! `vezha_domain::alerting_incident`). A breach that persists does NOT open another incident: once
-//! the cooldown of the rule or group has passed since the incident's last notice
-//! (`last_notified_at`, at least 60 s, `effective_cooldown_secs`, VEZHA-113: the ONE definition,
-//! used by firing, the metric snapshots and auto-resolve alike), the same incident notifies again
-//! (`repeat_count`, an `AlertRepeated` event) and stays open until it is positively clear. An
-//! incident with no rule to ask (a deleted rule, a group incident) closes after
-//! `ORPHAN_GRACE_SECS`, 300 s. A server with several breaching rules still opens one incident
-//! per rule (and per dimension). The state is the `incidents` table itself (there is no in-memory
-//! map, so a restart changes nothing), and a partial unique index (`idx_incidents_one_open_per_alert`)
-//! makes a second open incident of one key impossible whatever the replicas do; the check and the
-//! write of one key are also serialised by an advisory lock named after it (`lock_cooldown`).
-//! An agent that has not been seen for its cluster's offline threshold has its own incident
+//! One open incident per condition (VEZHA-208 E-INC; VEZHA-110 for the key). The condition is `(cluster, server, rule
+//! id, dimension hash)` for a standalone rule (`compute_dim_hash` of the label set that breached, stored in the
+//! incident's `metadata_json`), `(cluster, server, group id)` for an AND-group and `(cluster, server)` for an offline
+//! agent: its `alert_key` (see `vezha_domain::alerting_incident`). A breach that persists does NOT open another
+//! incident: once the cooldown of the rule or group has passed since the incident's last notice (`last_notified_at`, at
+//! least 60 s, `effective_cooldown_secs`, VEZHA-113: the ONE definition, used by firing, the metric snapshots and
+//! auto-resolve alike), the same incident notifies again (`repeat_count`, an `AlertRepeated` event) and stays open
+//! until it is positively clear. An incident with no rule to ask (a deleted rule, a group incident) closes after
+//! `ORPHAN_GRACE_SECS`, 300 s. A server with several breaching rules still opens one incident per rule (and per
+//! dimension). The state is the `incidents` table itself (there is no in-memory map, so a restart changes nothing), and
+//! a partial unique index (`idx_incidents_one_open_per_alert`) makes a second open incident of one key impossible
+//! whatever the replicas do; the check and the write of one key are also serialised by an advisory lock named after it
+//! (`lock_cooldown`). An agent that has not been seen for its cluster's offline threshold has its own incident
 //! (`offline_pass`, below), judged at the DATABASE's clock (`offline_tick`, E-INC-3). An open incident that the release
 //! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`LEGACY_INCIDENT_SQL`,
 //! `Touch::adopt`): keyed, given a last notice of now, and not announced again. Two statements (E-INC-4): the keyed one
 //! alone is the hot path; the legacy one is bounded and sent only while an adoption is possible (`LegacyAdoption`).
 //!
-//! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection
-//! for ONE step and gives it back before the next, and never holds one across a NATS publish or
-//! another wait that is not the database's: the business and the metrics connection are never held
-//! together (the metrics pool is small, and a step that held a business connection while it waited
-//! for a metrics one could starve both). The state changes are transactions on one business
-//! connection: an incident, its first event and the cooldown lock (a transaction lock, released by
-//! the commit or the rollback and never left behind on a pooled connection) are one unit, and so
-//! are the closing of an incident and its `AutoResolved` event. Everything that goes out (the
-//! `vezha.incident.*` events and the notification requests) is sent AFTER the commit, so a stored
-//! incident is announced and an announced one is stored. A step that is cancelled (the task is
-//! dropped) rolls back and closes its connection (`pg_pool::Tx`).
-//! Per message only one dimension of a rule fires (`triggers` is keyed by rule id). When several
-//! label sets of one rule breach in the same message, the WORST breach decides the incident's
-//! level, value and dimension (VEZHA-112), never the iteration order: see `is_worse_breach`
-//! (highest severity, then the largest breach distance, then the smallest dimension hash).
+//! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection for ONE step and
+//! gives it back before the next, and never holds one across a NATS publish or another wait that is not the database's:
+//! the business and the metrics connection are never held together (the metrics pool is small, and a step that held a
+//! business connection while it waited for a metrics one could starve both). The state changes are transactions on one
+//! business connection: an incident, its first event and the cooldown lock (a transaction lock, released by the commit
+//! or the rollback and never left behind on a pooled connection) are one unit, and so are the closing of an incident
+//! and its `AutoResolved` event. Everything that goes out (the `vezha.incident.*` events and the notification requests)
+//! is sent AFTER the commit, so a stored incident is announced and an announced one is stored. A step that is cancelled
+//! (the task is dropped) rolls back and closes its connection (`pg_pool::Tx`). Per message only one dimension of a rule
+//! fires (`triggers` is keyed by rule id). When several label sets of one rule breach in the same message, the WORST
+//! breach decides the incident's level, value and dimension (VEZHA-112), never the iteration order: see
+//! `is_worse_breach` (highest severity, then the largest breach distance, then the smallest dimension hash).
 //!
-//! Auto-resolve (VEZHA-133) closes an incident only when this message POSITIVELY established
-//! that its condition does not breach: the series was evaluated (a window average exists, the
-//! rule's metric and dimension filter matched) and the average is clear of the thresholds. A
-//! message that could not evaluate the series (the window of a new agent session reports nothing
-//! for its first two samples, the message carries no sample of the metric or dimension, ingest
+//! Auto-resolve (VEZHA-133) closes an incident only when this message POSITIVELY established that its condition does
+//! not breach: the series was evaluated (a window average exists, the rule's metric and dimension filter matched) and
+//! the average is clear of the thresholds. A message that could not evaluate the series (the window of a new agent
+//! session reports nothing for its first two samples, the message carries no sample of the metric or dimension, ingest
 //! dropped the sample) is INDETERMINATE and resolves nothing: see `Verdicts`.
 
 use crate::datetime::{self, Timestamp};
@@ -101,8 +94,7 @@ macro_rules! sql_failure {
 
 /// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
 /// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock). The HOT path
-/// and this statement ALONE (E-INC-4, F-1): a statement that names an arm for legacy rows is planned, and on a long
-/// history launched on parallel workers, whether or not the arm is executed.
+/// and this statement ALONE (E-INC-4, F-1): an arm for legacy rows is planned, on a long history on parallel workers.
 const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
      false AS legacy, \
      EXTRACT(EPOCH FROM (NOW() - COALESCE(last_notified_at, started_at, created_at)))::DOUBLE PRECISION \
@@ -113,13 +105,17 @@ const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NU
 /// rule or group and the dimension of its metadata, as `legacy_alert_key` reads them), to be ADOPTED (E-INC-3, QF-1):
 /// the SECOND statement, sent only when the keyed one found nothing, the key is a rule's or a group's and an adoption
 /// can still be needed. Bounded (E-INC-4): the rows that hold the id (a text match, before any row is parsed: `qa110`,
-/// 27 s without it) are taken OLDEST FIRST and at most `$4` are parsed and judged; the cut is a prefix in the order
-/// that picks the survivor: the condition's oldest incident is found, or nothing.
+/// 27 s without it) and, E-INC-5 F-1, the dimension (the 16-digit hash; `default`, a group key and a token JSON could
+/// spell differently filter nothing) are taken OLDEST FIRST, at most `$4` are parsed and judged; the cut is a prefix in
+/// the order that picks the survivor: the condition's oldest incident is found, or nothing.
 const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severity, acknowledged_at, \
          metadata_json, COALESCE(started_at, created_at) AS t FROM incidents \
          WHERE cluster_id = $1 AND server_id = $2 AND ended_at IS NULL AND alert_key IS NULL \
            AND type = 'MetricAlert' AND split_part($3, ':', 1) IN ('rule', 'group') \
            AND metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
+           AND (split_part($3, ':', 3) IN ('', 'default') OR split_part($3, ':', 3) !~ '^[ -~]+$' \
+                OR translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3) \
+                OR metadata_json ILIKE '%' || split_part($3, ':', 3) || '%') \
          ORDER BY t, id LIMIT $4) \
      SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
          0::DOUBLE PRECISION AS since_notice \
@@ -147,23 +143,32 @@ macro_rules! read_open {
     };
 }
 
-/// The open incident of the condition `key` of a server: the keyed one, and only when there is none, an adoption can
-/// still be needed and the key can have a legacy incident, the oldest legacy one (`cap` bounds the rows judged).
+/// The driver's parameter type, named once (the lookup and the batch insert of the metric samples).
+type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
+
+/// The open incident of the condition `key`: the keyed one, and only when there is none, an adoption can still be
+/// needed and the key can have a legacy incident, the oldest legacy one (`cap` bounds the rows judged). ONE call site.
 async fn find_open(
     db: &impl GenericClient,
     (cluster_id, server_id, key): (Uuid, Uuid, &str),
     adoption: LegacyAdoption,
     cap: i64,
 ) -> Result<Option<OpenIncident>, ()> {
-    let keyed = read_open!(db.query_opt(KEYED_INCIDENT_SQL, &[&cluster_id, &server_id, &key]));
-    let found = if keyed.is_some()
-        || adoption == LegacyAdoption::Settled
-        || !may_hold_a_legacy_incident(key)
-    {
-        keyed
-    } else {
-        read_open!(db.query_opt(LEGACY_INCIDENT_SQL, &[&cluster_id, &server_id, &key, &cap]))
-    };
+    let keyed: [Param; 3] = [&cluster_id, &server_id, &key];
+    let legacy: [Param; 4] = [&cluster_id, &server_id, &key, &cap];
+    let mut found = None;
+    for (sql, params) in [
+        (KEYED_INCIDENT_SQL, &keyed[..]),
+        (LEGACY_INCIDENT_SQL, &legacy[..]),
+    ] {
+        found = read_open!(db.query_opt(sql, params));
+        if found.is_some()
+            || adoption == LegacyAdoption::Settled
+            || !may_hold_a_legacy_incident(key)
+        {
+            break;
+        }
+    }
     Ok(found.map(|row| OpenIncident {
         id: row.get("id"),
         severity: row.get("severity"),
@@ -953,8 +958,7 @@ async fn write_metrics(
         let labels = &labels_jsons[chunk_start..chunk_end];
 
         let mut placeholders: Vec<String> = Vec::with_capacity(rows.len());
-        let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> =
-            Vec::with_capacity(rows.len() * 4);
+        let mut params: Vec<Param> = Vec::with_capacity(rows.len() * 4);
         for (i, m) in rows.iter().enumerate() {
             let base = i * 4;
             placeholders.push(format!(

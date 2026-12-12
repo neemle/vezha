@@ -122,7 +122,13 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
             // the start-up read of the one-open index (the schema step of this mode ran just before); a failure reads
             // `Possible`
             let adoption = match business_db.get().await {
-                Ok(conn) => legacy_adoption_at_start(&conn).await,
+                Ok(mut conn) => {
+                    let adoption = legacy_adoption_at_start(&conn).await;
+                    // E-INC-5 (N-1): the read is bounded; a read that ran out may still wait on the server, so this
+                    // connection is closed, never put back busy
+                    conn.discard();
+                    adoption
+                }
                 Err(_) => alert_eval::LegacyAdoption::Possible,
             };
             tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));

@@ -148,7 +148,7 @@ fn the_legacy_statement_judges_at_most_a_bounded_number_of_the_oldest_rows_that_
         "the candidate set is materialised",
     );
     checks.that(
-        candidates.contains("ILIKE"),
+        candidates.contains("ILIKE '%' || split_part($3, ':', 2) || '%'"),
         "the text filter on the id is in the candidate set",
     );
     checks.that(
@@ -186,12 +186,14 @@ fn the_legacy_statement_is_sent_second_and_only_when_it_can_be_needed() {
         matches!((keyed, legacy), (Some(k), Some(l)) if k < l),
         "the keyed statement is sent first",
     );
+    // E-INC-5 (701.1, the ARCH decision): the two sends are ONE call site in a loop over the two statements; "two
+    // statements, no more" is now "two statements in the loop, one call"
     checks.that(
-        find.matches("query_opt(").count() == 2,
+        find.matches("query_opt(").count() == 1 && find.matches("_INCIDENT_SQL").count() == 2,
         "two statements, no more",
     );
     for gate in [
-        "keyed.is_some()",
+        "found.is_some()",
         "adoption == LegacyAdoption::Settled",
         "!may_hold_a_legacy_incident(key)",
     ] {
@@ -406,9 +408,13 @@ async fn the_second_statement_is_sent_only_when_there_is_no_keyed_incident_and_a
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_younger_one_of_the_condition()
  {
-    // 700 open keyless incidents of ONE rule on one server, one dimension each, `d0` the oldest. The lookup judges the
-    // oldest `candidates` of them: a condition inside the cut is adopted by ITS oldest row (the oracle's survivor), a
-    // condition beyond it is not found (it opens a new incident, announced), and none is ever mistaken for another.
+    // E-INC-5 (701.1, F-1 of the E-INC-4 QA review): the old shape of this test, 700 dimensions of one rule `d0..d699`
+    // of which `d500..` were "beyond the bound", was the BUG: the bound counted the rule's rows, so a pile of other
+    // dimensions hid a condition. The candidate set now holds the rows of the CONDITION's dimension text, so every one
+    // of those 700 conditions is found (asserted below). What is still cut is a condition whose OWN text is held by
+    // more rows than the bound: here the dimension `ab` is contained in the 700 dimensions `ab0..ab699` (older), and
+    // `ab`'s own row, the youngest, is the 701st row that holds the text: not found with the production bound (a new,
+    // announced incident), found by a bound that covers the pile, and never mistaken for another condition.
     let w = world().await;
     // a sequential scan for this session (what the planner picks for a table this size is its business: with an index
     // that happens to run in `started_at` order a cut with NO order would look right), so that the rows come in the
@@ -417,48 +423,70 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
         .batch_execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
         .await
         .unwrap();
-    // stored YOUNGEST FIRST (d699 is the first row of the table), so that a cut that takes the first rows it meets
-    // instead of the oldest ones (no order) is not the same as the right one
+    // stored YOUNGEST FIRST (`ab`'s own row is the first row of the table, then ab699, ab698 ..), so that a cut that
+    // takes the first rows it meets instead of the oldest ones (no order) is not the same as the right one
+    let own = keyless(&w, R1, "ab", 10).await;
     let mut ids = vec![Uuid::nil(); 700];
     for i in (0..700_i32).rev() {
-        ids[i as usize] = keyless(&w, R1, &format!("d{i}"), 100_000 - i * 10).await;
+        ids[i as usize] = keyless(&w, R1, &format!("ab{i}"), 100_000 - i * 10).await;
     }
-    let key = |i: i32| format!("rule:{R1}:d{i}");
-    for i in [0, 1, 250, 498, 499] {
+    let key = |dim: String| format!("rule:{R1}:{dim}");
+    for i in [0, 1, 250, 498, 499, 500, 501, 699] {
         assert_eq!(
-            lookup(&w, &key(i), LegacyAdoption::Possible, LEGACY_CANDIDATES_MAX).await,
+            lookup(
+                &w,
+                &key(format!("ab{i}")),
+                LegacyAdoption::Possible,
+                LEGACY_CANDIDATES_MAX
+            )
+            .await,
             Some((ids[i as usize], true)),
-            "d{i} is inside the bound of {LEGACY_CANDIDATES_MAX}"
+            "ab{i} is found by its own row whatever the other dimensions of the rule are"
         );
     }
-    for i in [500, 501, 699] {
-        assert_eq!(
-            lookup(&w, &key(i), LegacyAdoption::Possible, LEGACY_CANDIDATES_MAX).await,
-            None,
-            "d{i} is beyond the bound of {LEGACY_CANDIDATES_MAX}"
-        );
-    }
-    // the bound is the argument: three candidates find d0..d2 and nothing else, five find d4 too; none finds nothing
-    for (candidates, found, missing) in [(3, 2, 3), (5, 4, 5), (0, -1, 0)] {
+    let ab = key("ab".to_string());
+    assert_eq!(
+        lookup(&w, &ab, LegacyAdoption::Possible, LEGACY_CANDIDATES_MAX).await,
+        None,
+        "`ab` is the 701st row that holds its text: beyond the bound of {LEGACY_CANDIDATES_MAX}"
+    );
+    assert_eq!(
+        lookup(&w, &ab, LegacyAdoption::Possible, 700).await,
+        None,
+        "700 rows are the pile, `ab` is the 701st"
+    );
+    assert_eq!(
+        lookup(&w, &ab, LegacyAdoption::Possible, 701).await,
+        Some((own, true)),
+        "found by a bound that covers the pile"
+    );
+    // the bound is the argument: three candidates still find ab0..ab2 (each is the first row that holds its own text),
+    // and none finds nothing
+    for (candidates, found) in [(3, 2), (5, 4), (0, -1)] {
         for i in 0..=found {
             assert_eq!(
-                lookup(&w, &key(i), LegacyAdoption::Possible, candidates)
-                    .await
-                    .map(|(id, _)| id),
+                lookup(
+                    &w,
+                    &key(format!("ab{i}")),
+                    LegacyAdoption::Possible,
+                    candidates
+                )
+                .await
+                .map(|(id, _)| id),
                 Some(ids[i as usize]),
-                "{candidates} candidates, d{i}"
+                "{candidates} candidates, ab{i}"
             );
         }
         assert_eq!(
-            lookup(&w, &key(missing), LegacyAdoption::Possible, candidates).await,
+            lookup(&w, &ab, LegacyAdoption::Possible, candidates).await,
             None,
-            "{candidates} candidates, d{missing}"
+            "{candidates} candidates, ab"
         );
     }
     // the plan hands exactly the bound of rows to the judging step (the `Limit` inside the candidate set), however it
-    // sorts them, and all 700 rows hold the id
+    // sorts them, and all 701 rows hold the id and the text of `ab`
     w.biz.batch_execute("ANALYZE incidents").await.unwrap();
-    let plan = lookup_plan_analyzed(&w, &key(699)).await;
+    let plan = lookup_plan_analyzed(&w, &ab).await;
     let lines: Vec<&str> = plan.lines().collect();
     let cte = lines
         .iter()

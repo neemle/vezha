@@ -188,11 +188,39 @@ pub(crate) async fn report_missing_trial_index(client: &StartUpClient) -> bool {
 /// What [`START_UP_INDEXES_SQL`] says, in one read (the ONE call of that statement): whether the trial index exists,
 /// whether the one-open incident index is absent (or INVALID) and how many incidents are open (only when it is absent);
 /// `None` when the read failed (logged).
-async fn read_start_up_indexes(client: &StartUpClient) -> Option<(bool, bool, i64)> {
-    match client.query_one(START_UP_INDEXES_SQL, &[]).await {
-        Ok(row) => Some((row.get(0), row.get(1), row.get(2))),
-        Err(err) => {
+pub(crate) async fn read_start_up_indexes(client: &StartUpClient) -> Option<(bool, bool, i64)> {
+    let row = bounded_read(
+        START_UP_READ_LIMIT,
+        client.query_one(START_UP_INDEXES_SQL, &[]),
+    )
+    .await?;
+    Some((row.get(0), row.get(1), row.get(2)))
+}
+
+/// How long the start-up read of the indexes may take (VEZHA-208 E-INC-5, N-1 of the E-INC-4 QA review): the read is
+/// awaited before the process binds its port and counts `incidents` when the one-open index is absent, so a lock held
+/// on that table (or a stalled connection) must not hold the start-up for ever. A read that runs out is an UNREADABLE
+/// one: `None`, which reads `Possible` for the evaluator (the answer that cannot lose an adoption) and "not absent" for
+/// the trial index (as any failed check does). Generous: the count of 500 000 incidents takes milliseconds.
+pub(crate) const START_UP_READ_LIMIT: StdDuration = StdDuration::from_secs(10);
+
+/// `read`, bounded by `limit`: its value, or `None` (logged) when it failed or did not answer in time. The failed read
+/// of a pooled connection is dropped with the connection by the caller (`modes.rs` discards it), never put back busy.
+pub(crate) async fn bounded_read<T, E: std::fmt::Display>(
+    limit: StdDuration,
+    read: impl std::future::Future<Output = Result<T, E>>,
+) -> Option<T> {
+    match tokio::time::timeout(limit, read).await {
+        Ok(Ok(value)) => Some(value),
+        Ok(Err(err)) => {
             warn!(%err, "could not check that the start-up indexes exist");
+            None
+        }
+        Err(_) => {
+            warn!(
+                limit_secs = limit.as_secs_f64(),
+                "the check of the start-up indexes did not answer in time"
+            );
             None
         }
     }

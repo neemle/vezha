@@ -12,16 +12,23 @@
 --
 -- Each statement is the start-up block's, word for word (a test compares them), and does what it says there:
 --   1. three additive columns (no table rewrite);
---   2. the key of every OPEN incident stored before the keys (rows lock one by one, no table lock);
---   3. every duplicate open incident of one key but the OLDEST is closed with a `Superseded` event (no row is deleted;
---      a closed one ends where it started, so it adds no duration; the survivor ADDS the repeats of the closed ones to
---      its own, each closed duplicate counting for its own `repeat_count` and at least one (the notice that opened
---      it), carries the highest severity of the group with the title and the metadata of the newest incident that
---      held it, and the latest acknowledgement given to an incident of that severity): re-running it changes nothing;
+--   2. every duplicate open incident of one key (the key of a keyless one is read from its metadata, as step 3 does)
+--      but ONE is closed with a `Superseded` event (no row is deleted; a closed one ends where it started, so it adds
+--      no duration). The survivor is the incident that ALREADY HAS the key, if there is one (E-INC-5, F-2: a keyless
+--      straggler an older release wrote after the index was built is folded into it), else the OLDEST. The survivor
+--      ADDS the repeats of the closed ones to its own, each closed duplicate counting for its own `repeat_count` and at
+--      least one (the notice that opened it), carries the highest severity of the group with the title and, when it was
+--      keyless, the metadata of the newest incident that held it (a keyed survivor keeps its own metadata and takes
+--      only that incident's `threshold`), and the latest acknowledgement given to an incident of that severity:
+--      re-running it changes nothing, and it is the remedy when an older release has written keyless stragglers;
+--   3. the key of every OPEN incident stored before the keys (rows lock one by one, no table lock; after step 2 no
+--      key is held twice, so the unique index never stops this step);
 --   4. every open keyed incident that never notified gets a last notice of NOW (a migrated incident is not told again
 --      at the first breach after the upgrade); only rows without a value, so a re-run changes nothing;
 --   5. the unique partial index, built CONCURRENTLY (writes continue). The previous release keeps running while this
---      script runs: its incidents carry no key, so they are neither constrained nor touched.
+--      script runs: its incidents carry no key, so they are neither constrained nor touched. A keyless incident it
+--      opens between step 2 and step 3 that duplicates a key can still stop step 3 (`duplicate key value violates
+--      unique constraint "idx_incidents_one_open_per_alert"`, nothing keyed by that statement): run the script again.
 -- The start-up block REFUSES to do this itself above 2000 open incidents (it warns and names this script; E-INC-3,
 -- QF-3: the inline form blocks every read and write of `incidents` for 13 s at 2000 open incidents on a table of
 -- 500000 rows, this script blocks nothing: its worst write wait was 0.9 s); on such a table this script is the only way
@@ -43,35 +50,37 @@
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEFAULT 0;
-UPDATE incidents i SET alert_key = CASE
-    WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-        THEN 'group:' || lower(m.meta ->> 'group_id')
-    WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
-         AND (jsonb_typeof(m.meta -> 'dim_hash') IS DISTINCT FROM 'string'
-              OR char_length(m.meta ->> 'dim_hash') <= 64)
-        THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
-             || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
-                     THEN m.meta ->> 'dim_hash' ELSE 'default' END
-    END
-FROM (SELECT id, CASE WHEN pg_input_is_valid(metadata_json, 'jsonb')
-                      THEN metadata_json::jsonb END AS meta
-      FROM incidents
-      WHERE ended_at IS NULL AND alert_key IS NULL AND type = 'MetricAlert') m
-WHERE i.id = m.id AND m.meta IS NOT NULL;
-WITH ranked AS (
-    SELECT id, severity, title, acknowledged_at, acknowledged_by, COALESCE(started_at, created_at) AS t,
-           repeat_count, metadata_json, row_number() OVER w AS rn, first_value(id) OVER w AS survivor
-    FROM incidents
-    WHERE ended_at IS NULL AND alert_key IS NOT NULL AND server_id IS NOT NULL
-    WINDOW w AS (PARTITION BY cluster_id, server_id, alert_key
-                 ORDER BY COALESCE(started_at, created_at), id)
+WITH parsed AS (
+    SELECT i.id, i.cluster_id, i.alert_key, i.severity, i.title, i.acknowledged_at, i.acknowledged_by,
+           i.server_id, COALESCE(i.started_at, i.created_at) AS t, i.repeat_count, i.metadata_json,
+           COALESCE(i.alert_key, CASE
+               WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                   THEN 'group:' || lower(m.meta ->> 'group_id')
+               WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                    AND (jsonb_typeof(m.meta -> 'dim_hash') IS DISTINCT FROM 'string'
+                         OR char_length(m.meta ->> 'dim_hash') <= 64)
+                   THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
+                        || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
+                                THEN m.meta ->> 'dim_hash' ELSE 'default' END
+               END) AS k
+    FROM incidents i
+    CROSS JOIN LATERAL (SELECT CASE WHEN i.alert_key IS NULL AND i.type = 'MetricAlert'
+                                         AND pg_input_is_valid(i.metadata_json, 'jsonb')
+                                    THEN i.metadata_json::jsonb END AS meta) m
+    WHERE i.ended_at IS NULL AND i.server_id IS NOT NULL AND (i.alert_key IS NOT NULL OR i.type = 'MetricAlert')
+), ranked AS (
+    SELECT id, severity, title, acknowledged_at, acknowledged_by, t, repeat_count, metadata_json, k,
+           alert_key IS NOT NULL AS keyed, row_number() OVER w AS rn, first_value(id) OVER w AS survivor
+    FROM parsed WHERE k IS NOT NULL
+    WINDOW w AS (PARTITION BY cluster_id, server_id, k ORDER BY alert_key IS NULL, t, id)
 ), dups AS (
     SELECT survivor, COALESCE(sum(GREATEST(repeat_count, 1)) FILTER (WHERE rn > 1), 0) AS repeats,
            bool_or(severity = 'Critical') AS crit,
-           COALESCE(bool_or(severity = 'Critical') FILTER (WHERE rn = 1), false) AS was_crit
+           COALESCE(bool_or(severity = 'Critical') FILTER (WHERE rn = 1), false) AS was_crit,
+           COALESCE(bool_or(keyed) FILTER (WHERE rn = 1), false) AS was_keyed
     FROM ranked GROUP BY survivor HAVING count(*) > 1
 ), closed AS (
-    UPDATE incidents i SET ended_at = r.t FROM ranked r WHERE i.id = r.id AND r.rn > 1
+    UPDATE incidents i SET ended_at = r.t, alert_key = r.k FROM ranked r WHERE i.id = r.id AND r.rn > 1
     RETURNING i.id
 ), noted AS (
     INSERT INTO incident_events (id, incident_id, event_type, message)
@@ -88,18 +97,45 @@ WITH ranked AS (
 UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 2147483647),
     severity = CASE WHEN d.crit THEN 'Critical' ELSE s.severity END,
     title = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.title, s.title) ELSE s.title END,
-    metadata_json = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.metadata_json, s.metadata_json)
+    metadata_json = CASE WHEN d.crit AND NOT d.was_crit
+                         THEN CASE WHEN d.was_keyed AND jsonb_typeof(o.meta) = 'object'
+                                   THEN (o.meta || c.thr)::text
+                                   ELSE COALESCE(c.metadata_json, s.metadata_json) END
                          ELSE s.metadata_json END,
     acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
 FROM dups d
-LEFT JOIN LATERAL (SELECT r.title, r.metadata_json FROM ranked r
+LEFT JOIN LATERAL (SELECT r.title, r.metadata_json,
+                          CASE WHEN jsonb_typeof(m.meta -> 'threshold') = 'number'
+                               THEN jsonb_build_object('threshold', m.meta -> 'threshold')
+                               ELSE '{}'::jsonb END AS thr
+                   FROM ranked r
+                   CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
+                                                   THEN r.metadata_json::jsonb END AS meta) m
                    WHERE r.survivor = d.survivor AND r.severity = 'Critical'
                    ORDER BY r.t DESC, r.id LIMIT 1) c ON true
+LEFT JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(r.metadata_json, 'jsonb')
+                               THEN r.metadata_json::jsonb END AS meta
+                   FROM ranked r WHERE r.id = d.survivor) o ON true
 LEFT JOIN LATERAL (SELECT r.acknowledged_at, r.acknowledged_by FROM ranked r
                    WHERE r.survivor = d.survivor AND r.acknowledged_at IS NOT NULL
                      AND (r.severity = 'Critical') = d.crit
                    ORDER BY r.acknowledged_at DESC, r.id LIMIT 1) a ON true
 WHERE s.id = d.survivor;
+UPDATE incidents i SET alert_key = CASE
+    WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+        THEN 'group:' || lower(m.meta ->> 'group_id')
+    WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+         AND (jsonb_typeof(m.meta -> 'dim_hash') IS DISTINCT FROM 'string'
+              OR char_length(m.meta ->> 'dim_hash') <= 64)
+        THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
+             || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
+                     THEN m.meta ->> 'dim_hash' ELSE 'default' END
+    END
+FROM (SELECT id, CASE WHEN pg_input_is_valid(metadata_json, 'jsonb')
+                      THEN metadata_json::jsonb END AS meta
+      FROM incidents
+      WHERE ended_at IS NULL AND alert_key IS NULL AND type = 'MetricAlert') m
+WHERE i.id = m.id AND m.meta IS NOT NULL;
 UPDATE incidents SET last_notified_at = NOW()
 WHERE ended_at IS NULL AND alert_key IS NOT NULL AND last_notified_at IS NULL;
 CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx_incidents_one_open_per_alert
