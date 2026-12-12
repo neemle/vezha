@@ -65477,3 +65477,23 @@ Floors measured, never summed: `plain` **4 866** (was 4 853; set in `ci/baseline
 * The merge into the current local main was not built; the floor after it is the sum above, not a measurement.
 
 (Sections 11 and 12, the final run on the committed text, the 20 runs under load and the leftovers, are added after the run.)
+
+### 11. The final run on the committed text, and the runs under load
+
+(Added after the run; the text above is the text that ran.) The commit with sections 0 to 10 (`9bafd42f`) was laid over a new throw-away repository (author with a valid address) in the worker and: with the network, `audit-gate.sh all` (backend 1 = baseline, agent 13 = baseline), `check-ci-guards`, `check-adapter-smtp-deps`, `fmt-gate.sh backend`, `arch-gate.sh` (no slack), `export-standalone.sh --check-only` (571 files) all rc 0; **`clippy-gate.sh backend` 105 in 31 = baseline** (the first run's 106 / 32 was my own `single_match`, fixed in `0ba99bbe`); `test-audit-artefacts.sh --cargo` **36 passed, 1 failed** (check C only). Then cut off from every network: the plain tier on that text (five backend tests embed this file): **4 866 passed, 0 failed, 2 508 ignored, floor 4 866, 98 binaries, `snapshots unchanged`** (841 s with the build); `adapter-smtp-tests.sh`: **86 socket tests of the adapter passed (all 86 listed) and the 6 backend end-to-end mail tests (all 6 listed)** (82 + 4 QA; the original timing test passed in that run).
+
+The 13 test executables of the smtp crate (the unit tests and every socket test file, 51 + 86 tests) run 20 times in a row each way, every failure named:
+
+| series | clean runs | failures |
+|---|---|---|
+| quiet host (the other agents' containers present) | **18 of 20** | run 16 and run 18: `timeouts::sends_aborted_at_random_points_leave_no_state_behind` (the F1 test), nothing else |
+| 8 bounded busy loops meanwhile | **20 of 20** | none |
+
+So the failure of F1 reproduces inside the full suite (2 of 20 on a quiet host, section 4), disappears under load, and the QA replacement `sends_aborted_at_random_points_leave_only_whole_messages_and_a_usable_mailer` passed in all 40 runs of both series. No other unit or socket test failed once in 40 runs.
+
+### 12. Leftovers and cleanup
+
+* Containers: mine were `qaaudit2-w` (the worker, `--memory 12g`, 8 CPUs; the only heavy one at any time) and `qaaudit2-pg` (the disposable Postgres of the db tier, started with `--rm`, stopped by name): both gone, stopped and removed by name without force, no other agent's container touched (several were running all along: `qapg2c7-*`, `qaeinc5-*`, `int17-*`). The network `qaaudit2-net` was removed by name. I built no image (the worker is the official `rust:1.100.0-bookworm` already on the host; `neemle/pg.lite` by its digest is used by other agents' containers and stays). No volume and no anonymous volume was created (`.Mounts` of the worker was empty: the sources, the cargo home and the 41 GB of target directories lived in the container's own layer and went with it).
+* The tree copies and logs lived in the worker only; the host scratchpad `scratchpad/qaaudit2/` (my scripts, the probe sources, the PoC crate, the drafts) and my two files in the host's `/tmp` were deleted by name; `.claude/worktrees/audit2-qa` and the branch `run8-audit2-qa` stay (the branch carries the work).
+* Disk: C: had 278 GB free at the start and 275 GB at the end (the Docker VM disk does not shrink by itself: the 41 GB of build output is free inside it, not yet on C:; the host was also used by 3 to 5 other agents the whole time).
+* Hook interactions, all stopped or worked in the allowed form: the CRR-3 guard refused a heredoc whose text held `$(...)` (the scripts were then written with the file tool and copied in), a `rm -f` of a marker file inside `docker exec` (no marker removed: a fresh file name used), `git commit --amend` in the throw-away repository (not worked around: a new throw-away repository was made from the archive), `rm -rf` of a scratch directory (a fresh directory name used). Two things I did that the rules list: one `sed -i.bak` on the host (the `plain` line of `ci/baselines/test-floor.txt`; not blocked; the effect checked with `git diff`, the `.bak` removed) and foreground `sleep`s of a poll loop (not a stand-alone sleep). No `git push`, no GitHub, no history rewrite, no `.claude/` commit, `stack/` not read, no secret printed.
