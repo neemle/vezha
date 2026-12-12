@@ -145,6 +145,10 @@ pub struct VncManager {
     platform: VncPlatform,
     /// How often every session sends its empty heartbeat frame (heartbeat.rs); `None` = none.
     heartbeat_every: Option<Duration>,
+    /// The threads an RDP bridge runs on: those of the capture loops, kept and reused (see
+    /// `capture::CaptureThreads`). A test can give its manager a pool of its own.
+    #[cfg(any(windows, test))]
+    capture_threads: &'static capture::CaptureThreads,
 }
 
 impl VncManager {
@@ -168,6 +172,8 @@ impl VncManager {
             shutdown: CancellationToken::new(),
             platform,
             heartbeat_every: Some(VNC_HEARTBEAT_INTERVAL),
+            #[cfg(any(windows, test))]
+            capture_threads: capture::capture_threads(),
         };
         mgr.spawn_idle_reaper(policy);
         mgr
@@ -201,6 +207,24 @@ impl VncManager {
 
     pub async fn start_session(&self, session_id: &str, quality: u8, fps: u32) {
         let (_, capture_cancel) = self.register_session(session_id, quality, fps).await;
+        self.start_registered(session_id, quality, fps, capture_cancel)
+            .await;
+    }
+
+    /// The rest of [`Self::start_session`], for a session that is registered: say `Started`, then
+    /// start its capture loop on `capture_cancel`, unless that token is cancelled already (E-VIEW-4:
+    /// a login that came in while `Started` was being sent has stopped the capture loop that was
+    /// not started yet, and its bridge may already have handed a NEW loop back; starting this one
+    /// then would run two loops, the overlap the strict capture of the resume tests counts). The
+    /// same for a session stopped or replaced meanwhile. The check and the start are one step under
+    /// the registry lock, which every cancel of a capture token (`start_rdp`) also takes.
+    async fn start_registered(
+        &self,
+        session_id: &str,
+        quality: u8,
+        fps: u32,
+        capture_cancel: CancellationToken,
+    ) {
         let tx = self.tx.clone();
         let sid = session_id.to_string();
 
@@ -217,7 +241,13 @@ impl VncManager {
         // the start, any other when the bridge takes it over (`start_rdp`). A session with a
         // running capture loop gets none, so a dead loop goes quiet and the viewer's 15 s stall
         // watchdog reconnects it, as before R4a.
-        let captured = self.run_capture(sid.clone(), quality, fps, capture_cancel);
+        let captured = {
+            let _registry = self.sessions.read().await;
+            if capture_cancel.is_cancelled() {
+                return;
+            }
+            self.run_capture(sid.clone(), quality, fps, capture_cancel)
+        };
         if !captured {
             self.begin_heartbeat(&sid).await;
         }
@@ -313,8 +343,14 @@ impl VncManager {
 
     /// Windows: start the loopback RDP bridge for this viewer after it sent
     /// an `rdp_login`. Replaces the legacy capture loop for the session.
+    ///
+    /// `raw` is the message `login` was parsed from. `handle_input` looked for a running bridge
+    /// under a READ lock and found none; another login of the same session can have started one
+    /// before this call got the WRITE lock below (VEZHA-26 E-VIEW-3, QA F-QA-2). The route is
+    /// looked at AGAIN under the write lock, and a login that finds a bridge is routed to it like
+    /// any message that comes while one runs (the live bridge handles one login).
     #[cfg(any(windows, test))]
-    async fn start_rdp(&self, session_id: &str, login: rdp::Login) {
+    async fn start_rdp(&self, session_id: &str, login: rdp::Login, raw: &[u8]) {
         let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
         // Identifies THIS bridge when it ends (see `clear_rdp_input`); weak, so it
         // does not keep the input channel open.
@@ -326,6 +362,13 @@ impl VncManager {
         let (cancel, quality, fps) = {
             let mut sessions = self.sessions.write().await;
             let Some(entry) = sessions.get_mut(session_id) else { return };
+            // a closed route is no route (QA F-QA-6): its bridge thread is over and only its end
+            // is not handled yet, so the login replaces it, and `bridge_ended` of the dead bridge
+            // then finds a route that is not its own and does nothing
+            if let Some(running) = entry.rdp_input.as_ref().filter(|tx| !tx.is_closed()) {
+                let _ = running.send(raw.to_vec());
+                return;
+            }
             entry.capture_cancel.cancel();
             entry.rdp_input = Some(rdp_tx);
             entry.bridge.set(progress.clone());
@@ -340,51 +383,50 @@ impl VncManager {
 
         let tx = self.tx.clone();
         let sid = session_id.to_string();
-        let sessions = self.sessions.clone();
         let host = self.platform.host.clone();
         let bridge_run = self.platform.bridge.clone();
-        let capture = self.platform.capture.clone();
-        // The end of the bridge restarts the capture loop, which must be spawned on the agent's
-        // runtime: the bridge thread's own runtime is gone when the thread ends.
-        let agent_rt = tokio::runtime::Handle::current();
+        // The end of the bridge (whatever it is: the login failed, the connection dropped, the
+        // viewer left, the thread panicked or never started) frees the viewer to try another
+        // login on the same WebSocket and gives it the desktop stream back. The guard is made
+        // HERE, before the thread exists, and moved into it: it runs when the thread's closure is
+        // dropped, which is on every way out, including a thread that cannot be spawned (VEZHA-26
+        // E-VIEW-3, QA F-QA-1).
+        let end = EndOfBridge {
+            // the capture loop it restarts must be spawned on the agent's runtime: the bridge
+            // thread's own runtime is gone when the thread ends
+            agent_rt: tokio::runtime::Handle::current(),
+            sessions: self.sessions.clone(),
+            sid: sid.clone(),
+            bridge,
+            capture: self.platform.capture.clone(),
+            tx: tx.clone(),
+        };
         // ironrdp's futures are not `Send`, so the bridge cannot go through
-        // `tokio::spawn`. Give each bridge its own thread with a
-        // current-thread runtime; tokio's channels and locks work across
-        // runtimes, so it talks to the gRPC stream normally.
-        let spawned = std::thread::Builder::new()
-            .name("vezha-rdp".to_string())
-            .spawn(move || {
-                let rt = match tokio::runtime::Builder::new_current_thread().enable_all().build() {
-                    Ok(rt) => rt,
-                    Err(e) => {
-                        tracing::error!("RDP bridge runtime: {}", e);
-                        return;
-                    }
-                };
-                let (run_sid, run_tx) = (sid.clone(), tx.clone());
-                rt.block_on(async move {
-                    bridge_run
-                        .run(platform::BridgeJob {
-                            sid: run_sid,
-                            tx: run_tx,
-                            login,
-                            quality,
-                            fps,
-                            cancel,
-                            input_rx: rdp_rx,
-                            host,
-                            progress,
-                        })
-                        .await;
-                });
-                // The bridge ended (the login failed, the connection dropped, the viewer left):
-                // allow the viewer to try another login on the same WebSocket, and give it the
-                // desktop stream back. Done on the agent's runtime, which a capture loop outlives.
-                agent_rt.spawn(async move {
-                    bridge_ended(&sessions, &sid, &bridge, capture.as_ref(), &tx).await;
-                });
-            });
+        // `tokio::spawn`. Give each bridge a thread with a current-thread
+        // runtime; tokio's channels and locks work across runtimes, so it
+        // talks to the gRPC stream normally. The thread is one of the kept
+        // capture threads, not a fresh one per bridge (E-VIEW-4, QA F-QA-13): the bridge
+        // encodes JPEG frames too, and a thread that ends leaves its allocator heap behind on
+        // the windows-gnu build (see `capture::CaptureThreads`).
+        let spawned = self.capture_threads.spawn(move || {
+            bridge_thread_main(end, build_bridge_runtime, move || async move {
+                bridge_run
+                    .run(platform::BridgeJob {
+                        sid,
+                        tx,
+                        login,
+                        quality,
+                        fps,
+                        cancel,
+                        input_rx: rdp_rx,
+                        host,
+                        progress,
+                    })
+                    .await;
+            })
+        });
         if let Err(e) = spawned {
+            // the closure was dropped with its guard: the end of the bridge is being handled
             tracing::error!("Could not start RDP bridge thread: {}", e);
         }
     }
@@ -434,7 +476,9 @@ impl VncManager {
                 let sessions = self.sessions.read().await;
                 match sessions.get(session_id) {
                     None => return,
-                    Some(entry) => entry.rdp_input.clone(),
+                    // a closed route (the bridge thread is over, its end not handled yet) is
+                    // no route: the login starts a bridge (QA F-QA-6)
+                    Some(entry) => entry.rdp_input.clone().filter(|tx| !tx.is_closed()),
                 }
             };
             if let Some(tx) = existing {
@@ -443,7 +487,7 @@ impl VncManager {
             }
             if data.first() == Some(&b'{') {
                 if let Some(login) = rdp::parse_login(data) {
-                    self.start_rdp(session_id, login).await;
+                    self.start_rdp(session_id, login, data).await;
                     return;
                 }
             }
@@ -591,6 +635,76 @@ async fn bridge_ended(
     }
 }
 
+/// What must happen when the thread of an RDP bridge is over, BY ANY ROUTE: `bridge_ended`, on the
+/// agent's runtime (VEZHA-26 E-VIEW-3, QA F-QA-1). The call used to follow `block_on` on the bridge
+/// thread, so a bridge that panicked unwound past it, and the two early returns (a runtime that
+/// could not be built, a thread that could not be spawned) skipped it: the session kept a dead
+/// input route (every later login went into a closed channel and was lost) and the capture loop
+/// never came back. This guard runs it from `Drop`, which runs on a normal end, on an unwind, on an
+/// early return and when the closure that owns it is dropped unrun (a failed spawn): once, because
+/// a value is dropped once.
+#[cfg(any(windows, test))]
+struct EndOfBridge {
+    agent_rt: tokio::runtime::Handle,
+    sessions: Arc<RwLock<HashMap<String, VncSessionEntry>>>,
+    sid: String,
+    bridge: mpsc::WeakUnboundedSender<Vec<u8>>,
+    capture: Arc<dyn platform::Capture>,
+    tx: mpsc::Sender<AgentToServer>,
+}
+
+#[cfg(any(windows, test))]
+impl Drop for EndOfBridge {
+    fn drop(&mut self) {
+        let (sessions, sid, bridge, capture, tx) = (
+            self.sessions.clone(),
+            std::mem::take(&mut self.sid),
+            self.bridge.clone(),
+            self.capture.clone(),
+            self.tx.clone(),
+        );
+        // `Handle::spawn` never panics, also when the runtime is shutting down (the task is then
+        // dropped: the agent is going away and so is its registry)
+        self.agent_rt.spawn(async move {
+            bridge_ended(&sessions, &sid, &bridge, capture.as_ref(), &tx).await;
+        });
+    }
+}
+
+/// The runtime of a bridge thread: one thread, its own.
+#[cfg(any(windows, test))]
+fn build_bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+}
+
+/// The body of a bridge thread: build the runtime, run the bridge on it to its end. The end of the
+/// bridge is handled whether this returns, returns early or unwinds, and BEFORE the thread's runtime
+/// is torn down, as the call was before E-VIEW-3 (QA F-QA-7): a runtime waits for its blocking
+/// tasks when it is dropped, and a blocking task that outlives the bridge's future must not hold up
+/// the freeing of the route and the restart of the stream. `end` is a parameter (dropped with the
+/// call when the runtime cannot be built, or `build_runtime` unwinds) and, once the runtime exists,
+/// moves into a local declared AFTER `rt`, which locals drop first. `build_runtime` and `run` are
+/// parameters so that each way out can be played by a test (the agent passes
+/// `build_bridge_runtime` and the bridge's own future, built on this thread: it is not `Send`).
+#[cfg(any(windows, test))]
+fn bridge_thread_main<F: std::future::Future<Output = ()>>(
+    end: EndOfBridge,
+    build_runtime: impl FnOnce() -> std::io::Result<tokio::runtime::Runtime>,
+    run: impl FnOnce() -> F,
+) {
+    let rt = match build_runtime() {
+        Ok(rt) => rt,
+        Err(e) => {
+            tracing::error!("RDP bridge runtime: {}", e);
+            return;
+        }
+    };
+    let _end = end; // declared after `rt`: dropped before it
+    rt.block_on(run());
+}
+
 /// The synchronous half of ending a session: stop the capture loop and the RDP
 /// bridge (children of `cancel`) and release the wake-lock (dropping the entry).
 fn teardown(entry: VncSessionEntry) {
@@ -720,6 +834,30 @@ mod bridge_resume_tests;
 #[cfg(test)]
 mod bridge_resume_qa_tests;
 
-// VEZHA-26 E-VIEW-2 QA: the restart with the REAL capture, native Windows only, ignored (handles, threads, GDI, the keep-frame rhythm).
+// VEZHA-26 E-VIEW-3 (QA F-QA-1, F-QA-2): the end of a bridge is handled on every way out of its thread; one bridge per session.
+#[cfg(test)]
+mod bridge_guard_tests;
+
+// VEZHA-26 E-VIEW-3 QA: the guard where the agent's runtime is gone, a storm of concurrent logins, two red repros (F-QA-6, F-QA-7).
+#[cfg(test)]
+mod bridge_guard_qa_tests;
+
+// VEZHA-26 E-VIEW-3 QA: attacks on `DesktopFollower::drop`, native Windows only.
+#[cfg(all(test, windows))]
+mod bridge_guard_win_qa_tests;
+
+// VEZHA-26 E-VIEW-2 QA, E-VIEW-3: the restart with the REAL capture, native Windows only (handles, threads, GDI; the long rhythm runs are ignored).
 #[cfg(all(test, windows))]
 mod bridge_resume_win_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the kept capture threads: growth bound, a loop that never returns, a lost payload, noise, the end of the process.
+#[cfg(test)]
+mod capture_pool_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the kept capture threads against the real GDI capture, and the alternatives to the pool; native Windows only.
+#[cfg(all(test, windows))]
+mod capture_pool_win_qa_tests;
+
+// VEZHA-26 E-VIEW-4 QA: the flaky-race fix (`start_registered`): check under the lock, no deadlock, every start path.
+#[cfg(test)]
+mod start_registered_qa_tests;

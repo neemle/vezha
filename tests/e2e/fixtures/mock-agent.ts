@@ -51,6 +51,8 @@ export interface MockAgentOptions {
   rdpBlack?: boolean;
   /** VEZHA-26 E-VIEW-2: with rdpInteractive, an agent from before the capture restart (the desktop stream never comes back after a sign-in ended). */
   rdpNoResume?: boolean;
+  /** VEZHA-26 E-VIEW-3: with rdpInteractive, the desktop never changes: the first frame, then only the 5 s keep-frame of the real capture loop. */
+  staticDesktop?: boolean;
   /** File the simulator appends what the viewer sent to (JSON lines). */
   rdpLog?: string;
   os?: string;
@@ -120,6 +122,7 @@ export async function startMockAgent(
   if (opts.rdpNoHello) args.push('--rdp-no-hello');
   if (opts.rdpBlack) args.push('--rdp-black');
   if (opts.rdpNoResume) args.push('--rdp-no-resume');
+  if (opts.staticDesktop) args.push('--static-desktop');
   if (opts.rdpLog) args.push('--rdp-log', opts.rdpLog);
   if (opts.os) args.push('--os', opts.os);
   if (opts.agentVersion) args.push('--agent-version', opts.agentVersion);

@@ -1,13 +1,16 @@
-//! VEZHA-26 E-VIEW-2 QA, NATIVE WINDOWS ONLY and `#[ignore]`d: the restart of the capture loop with
-//! the REAL GDI capture loop (`capture::capture_loop`) and a scripted bridge (no RDP, no registry, no logon).
+//! VEZHA-26 E-VIEW-2 QA, NATIVE WINDOWS ONLY: the restart of the capture loop with the REAL GDI
+//! capture loop (`capture::capture_loop`) and a scripted bridge (no RDP, no registry, no logon).
+//! The two leak tests (the follower, the restart cycles) are normal tests since VEZHA-26 E-VIEW-3;
+//! the long measurements (the burst, the keep-frame rhythm) stay `#[ignore]`d.
 //!
 //! It needs an interactive desktop (session 1), like `capture::smoke_tests`. The grabber reads the
 //! screen of the host: the frames are counted and dropped in memory, only sizes, counts and
-//! timings are printed; nothing is written or shown.
+//! timings are printed; nothing is written or shown. It is not in the hosted Windows job's sets.
 //!
-//! Run by hand (not elevated):
-//! `vezha-agent-tests.exe vnc::bridge_resume_win_qa_tests:: --ignored --nocapture --test-threads=1`
-//! Environment: `QAEVIEW2_CYCLES` (default 200), `QAEVIEW2_PACE_MS` (default 100: the time between
+//! Run by hand (not elevated), by the exact module path (the handle counts are per process):
+//! `vezha-agent-tests.exe vnc::bridge_resume_win_qa_tests:: --nocapture --test-threads=1`
+//! and with `--ignored` for the long ones.
+//! Environment: `QAEVIEW2_CYCLES` (default 40; the QA's long run was 200), `QAEVIEW2_PACE_MS` (default 100: the time between
 //! two sign-ins), `QAEVIEW2_STATIC_SECS` (default 60).
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
@@ -225,12 +228,18 @@ async fn wait_frames(sink: &Sink, n: usize, secs: u64) -> bool {
     false
 }
 
-/// 200 (default) failed sign-ins with the real capture, paced: the process must not hold more
-/// handles, GDI objects or threads afterwards than before, and every restart must produce a frame.
+/// Failed sign-ins with the real capture, paced (40 by default; `QAEVIEW2_CYCLES=200` is the
+/// QA's long run): the process must not hold more handles, GDI objects or threads afterwards than
+/// before, and every restart must produce a frame. It was red before VEZHA-26 E-VIEW-3 (QA F-QA-3:
+/// +1.05 kernel handles per restart, the desktop handle of every capture loop that ended).
+///
+/// It counts the handles of the whole PROCESS, so it belongs in a run of this module alone (the
+/// exact module path, as the other native tests here), not next to tests that open handles of
+/// their own on other threads; the leak it looks for is 40 handles in 40 cycles against an
+/// allowance of 8.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "native Windows, needs an interactive desktop: run by hand, see the module comment"]
 async fn qa_restart_cycles_with_the_real_capture_do_not_leak() {
-    let cycles = env_num("QAEVIEW2_CYCLES", 200) as usize;
+    let cycles = env_num("QAEVIEW2_CYCLES", 40) as usize;
     let pace = env_num("QAEVIEW2_PACE_MS", 100);
     let (mgr, bridge, sink) = manager(BridgeScript::NeverConnects).await;
     let idle = usage();
@@ -270,8 +279,9 @@ async fn qa_restart_cycles_with_the_real_capture_do_not_leak() {
         sink.max_gap_ms.load(Ordering::SeqCst)
     );
     println!(
-        "QAEVIEW2 growth per cycle after stop: handles {:+.2}, gdi {:+}, user {:+}, threads {:+}",
+        "QAEVIEW2 growth per cycle after stop: handles {:+.2} (since idle) {:+.2} (since the first loop), gdi {:+}, user {:+}, threads {:+}",
         (after_stop.handles as f64 - idle.handles as f64) / cycles as f64,
+        (after_stop.handles as f64 - warm.handles as f64) / cycles as f64,
         after_stop.gdi as i64 - idle.gdi as i64,
         after_stop.user as i64 - idle.user as i64,
         after_stop.threads as i64 - idle.threads as i64,
@@ -281,10 +291,14 @@ async fn qa_restart_cycles_with_the_real_capture_do_not_leak() {
         after_stop.gdi <= idle.gdi + 2,
         "GDI objects leaked: {idle:?} -> {after_stop:?}"
     );
+    // Counted from the WARM state (the first loop has run: the runtime's blocking thread and the
+    // first grabber have taken their one-off handles). The loops of the cycles are all over after
+    // the stop, so what is left above `warm` is what they leaked: before VEZHA-26 E-VIEW-3 that
+    // was 1.05 per restart (+42 over 40 cycles, +211 over 200), now it is the noise of a few.
     assert!(
-        after_stop.handles <= idle.handles + 8,
-        "handles leaked ({} per cycle): {idle:?} -> {after_stop:?}",
-        (after_stop.handles as f64 - idle.handles as f64) / cycles as f64
+        after_stop.handles <= warm.handles + 8,
+        "handles leaked ({} per cycle since the first loop): {warm:?} -> {after_stop:?}",
+        (after_stop.handles as f64 - warm.handles as f64) / cycles as f64
     );
     assert!(
         after_stop.threads <= idle.threads + 8,
@@ -383,20 +397,25 @@ async fn qa_the_loop_that_came_back_keeps_the_keep_frame_rhythm() {
     );
 }
 
-/// QA finding F-QA-3 (low): every capture loop that ends leaves ONE kernel handle behind. The 200-cycle
-/// test above measures +1.05 handles per restart (GDI objects, threads and memory are returned); this
-/// isolates the source: `DesktopFollower` (win_desktop.rs) keeps the handle of the input desktop it
-/// attached its thread to (`OpenInputDesktop`), has no `Drop`, and `FrameGrabber::cleanup` releases the
-/// DCs and the bitmap but not the follower. `CloseDesktop` of the desktop the thread is still attached
-/// to fails (busy), so a fix has to `SetThreadDesktop` back to another handle first: not a one-liner.
+/// QA finding F-QA-3 (low), fixed in VEZHA-26 E-VIEW-3: every capture loop that ended left ONE kernel
+/// handle behind. The restart test above measured +1.05 handles per restart (GDI objects, threads and
+/// memory were returned); this isolates the source: `DesktopFollower` (win_desktop.rs) keeps the
+/// handle of the input desktop it attached its thread to (`OpenInputDesktop`) and had no `Drop`.
+/// `CloseDesktop` of the desktop the thread is still attached to fails (busy), so the `Drop` moves
+/// the thread back to the desktop it was born on first.
+///
+/// 50 followers dropped in a row: before the fix +52 handles. The allowance of 20 absorbs handles
+/// that other tests of the same process open meanwhile (a run of this module alone sees +0).
 #[test]
-#[ignore = "QA finding F-QA-3: native Windows, needs an interactive desktop; red until the follower closes its desktop"]
 fn qa_a_dropped_desktop_follower_leaks_its_desktop_handle() {
     use super::win_desktop::DesktopFollower;
     let before = usage();
     for _ in 0..50 {
         let mut f = DesktopFollower::new();
-        f.follow();
+        assert!(
+            f.follow(),
+            "an interactive desktop is needed (see the module comment)"
+        );
         drop(f);
     }
     let after = usage();
@@ -405,8 +424,57 @@ fn qa_a_dropped_desktop_follower_leaks_its_desktop_handle() {
         (after.handles as f64 - before.handles as f64) / 50.0
     );
     assert!(
-        after.handles <= before.handles + 2,
+        after.handles <= before.handles + 20,
         "50 dropped followers left {} handles behind",
-        after.handles - before.handles
+        after.handles as i64 - before.handles as i64
+    );
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn GetThreadDesktop(thread_id: u32) -> isize;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetCurrentThreadId() -> u32;
+}
+
+/// The other half of the fix, per thread and so immune to what other tests do: while a follower
+/// is attached the thread sits on the follower's desktop handle, and dropping the follower puts it
+/// back on the desktop it was born on (a `Drop` that closed the handle without moving the thread
+/// first would fail with "busy", and one that moved it nowhere would leave it on a closed handle).
+/// A follower that never attached has nothing to give back.
+#[test]
+fn a_dropped_desktop_follower_puts_its_thread_back_where_it_was() {
+    use super::win_desktop::DesktopFollower;
+    // SAFETY: plain queries about the calling thread
+    let tid = unsafe { GetCurrentThreadId() };
+    let born_on = unsafe { GetThreadDesktop(tid) };
+    assert_ne!(born_on, 0, "the test thread has a desktop");
+    drop(DesktopFollower::new());
+    assert_eq!(
+        unsafe { GetThreadDesktop(tid) },
+        born_on,
+        "a follower that never attached moves nothing"
+    );
+
+    let mut f = DesktopFollower::new();
+    assert!(
+        f.follow(),
+        "an interactive desktop is needed (see the module comment)"
+    );
+    let attached = unsafe { GetThreadDesktop(tid) };
+    assert_ne!(
+        attached, born_on,
+        "the follower attached the thread to a handle of its own"
+    );
+    assert!(!f.follow(), "the same desktop again changes nothing");
+    assert_eq!(unsafe { GetThreadDesktop(tid) }, attached);
+    drop(f);
+    assert_eq!(
+        unsafe { GetThreadDesktop(tid) },
+        born_on,
+        "the thread is back on its own desktop"
     );
 }

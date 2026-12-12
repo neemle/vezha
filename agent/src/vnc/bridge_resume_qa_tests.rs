@@ -380,8 +380,17 @@ async fn mashing_the_sign_in_never_overlaps_two_capture_loops() {
     assert_eq!(strict.overlaps.load(Ordering::SeqCst), 0, "no overlap");
     assert_eq!(strict.live(), 1, "one loop at the end");
     assert!(bridge.runs() >= 1 && bridge.runs() <= 320);
-    // every accepted login was followed by exactly one restart
-    assert_eq!(strict.tokens.lock().unwrap().len(), bridge.runs() + 1);
+    // every bridge hands the stream back once, except a bridge whose closed route a later login
+    // replaced before its end was handled: it hands nothing back (E-VIEW-4, QA F-QA-6: a closed
+    // route is no route; the later login's bridge restarts the loop when IT ends). The session's own
+    // start counts one, and the last bridge always restarts the loop. (701.1: this was an equality,
+    // `runs + 1`, which held only while a login could be lost in the closed channel.)
+    let starts = strict.tokens.lock().unwrap().len();
+    assert!(
+        (2..=bridge.runs() + 1).contains(&starts),
+        "{starts} loop starts for {} bridges",
+        bridge.runs()
+    );
 }
 
 /// The same, with the end of a connected bridge and a stop interleaved: still no overlap.
@@ -495,14 +504,14 @@ async fn the_error_reaches_the_viewer_before_the_first_frame_of_the_loop_that_ca
     }
 }
 
-/// QA finding F-QA-2 (info; NOT reachable in the agent today): `handle_input` looks for a running
-/// bridge under a READ lock and `start_rdp` takes the WRITE lock afterwards, so two logins of one
-/// session that run CONCURRENTLY both find no route and start two bridges; the second replaces the
-/// route of the first, whose end then restarts nothing (it is no longer the session's own bridge:
-/// that part is right). The agent's command loop awaits every frame, so the frames of one session
-/// reach `handle_input` one after the other and the window is closed; it is a property of the
-/// caller, not of the manager.
-#[ignore = "QA finding F-QA-2 (info): two concurrent logins of one session start two bridges"]
+/// QA finding F-QA-2 (info; NOT reachable in the agent), FIXED in VEZHA-26 E-VIEW-3: `handle_input`
+/// looks for a running bridge under a READ lock and `start_rdp` took the WRITE lock afterwards, so
+/// two logins of one session that ran CONCURRENTLY both found no route and started two bridges; the
+/// second replaced the route of the first, whose end then restarted nothing (it is no longer the
+/// session's own bridge: that part was right). The agent's command loop awaits every frame, so the
+/// frames of one session reach `handle_input` one after the other and the window is closed by the
+/// caller; now it is closed by the manager as well: `start_rdp` looks at the route again under the
+/// write lock (`bridge_guard_tests` plays the window by hand).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn concurrent_logins_of_one_session_start_one_bridge() {
     for round in 0..100usize {
@@ -524,6 +533,9 @@ async fn concurrent_logins_of_one_session_start_one_bridge() {
         for t in tasks {
             t.await.unwrap();
         }
+        // the bridge runs on a thread of its own: wait until it has started (a fixed sleep alone
+        // is not enough on a loaded machine: QA E-VIEW-3 F-QA-10), then give a second one time to show
+        until("the bridge started", || bridge.runs() >= 1).await;
         tokio::time::sleep(Duration::from_millis(30)).await;
         assert_eq!(
             bridge.runs(),
@@ -544,14 +556,13 @@ impl Bridge for PanicBridge {
     }
 }
 
-/// QA finding F-QA-1 (low, robustness): the thread of a bridge that PANICS ends without running
-/// `bridge_ended` (the call follows `block_on` on the same thread and the panic unwinds past it):
-/// the session keeps a dead input route (every later login goes into a closed channel and is lost),
-/// the capture loop never comes back and the viewer is never told. Before E-VIEW-2 the route was
-/// stuck the same way; the restart does not cover it either. Same for a thread that cannot be
-/// spawned and a runtime that cannot be built (the early `return`s): not reproducible here.
-#[ignore = "QA finding F-QA-1: a panicking bridge leaves the route set and the loop stopped"]
-#[tokio::test]
+/// QA finding F-QA-1 (low, robustness), FIXED in VEZHA-26 E-VIEW-3: the thread of a bridge that
+/// PANICS ended without running `bridge_ended` (the call followed `block_on` on the same thread and
+/// the panic unwound past it): the session kept a dead input route (every later login went into a
+/// closed channel and was lost), the capture loop never came back and the viewer was never told.
+/// The end is now handled by the `Drop` of a guard (`EndOfBridge`); a runtime that cannot be built
+/// and a thread that cannot be spawned are played in `bridge_guard_tests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_bridge_that_panics_gives_the_desktop_stream_back_and_frees_the_route() {
     let base = platform().0;
     let capture = Arc::new(super::testing::RecordingCapture::with_screen());
