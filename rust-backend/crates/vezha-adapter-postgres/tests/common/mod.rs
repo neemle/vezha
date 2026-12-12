@@ -5,6 +5,7 @@ pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;
 pub mod netfault;
+pub mod qa_hole;
 
 use std::time::Duration;
 
