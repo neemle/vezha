@@ -84,6 +84,7 @@ use super::mail_stub::MailMode;
 use super::pg_test_harness::TestDb;
 
 mod audit3_group_name;
+mod audit4_group_name;
 mod berserk_s2g2;
 mod d33_d1;
 mod d33_d1_qa;

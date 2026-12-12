@@ -103,13 +103,13 @@ async fn every_kind_of_caller_gets_the_role_answer_before_the_bound_on_create_an
     );
 }
 
-/// F8 (QA of AUDIT-3): the rename now compares the sent name in SQL (`g.name = $2`) in the statement that loads the group, BEFORE the
-/// ownership gate. A name Postgres cannot store (a NUL: `"\u0000"` is valid JSON) therefore fails that first statement: a caller who may not
-/// update, and a group that does not exist, get the 500 of a failed load where they got 403 / 404 before the bound. This test PINS what the
-/// tree does (it is not what it should do: the expected answers are in the second half of each pair).
+/// N1 (QA of AUDIT-3, fixed in AUDIT-4): the rename used to compare the sent name in SQL (`g.name = $2`) in the statement that loads the
+/// group, BEFORE the ownership gate. A name Postgres cannot store (a NUL: `"\u0000"` is valid JSON) failed that first statement, so a caller who
+/// may not update, and a group that does not exist, got the 500 of a failed load where they got 403 / 404 before the bound. The pin of AUDIT-3
+/// is flipped: the answers are the role answer, the 404, and (for the caller who may write) the 400 of the name rules.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_name_with_a_nul_in_a_rename_is_answered_before_the_gate_pinned_as_finding_f8() {
+async fn a_name_with_a_nul_in_a_rename_is_answered_after_the_gate_and_the_404() {
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let nul = r#"{"name":"a\u0000b"}"#;
@@ -142,18 +142,26 @@ async fn a_name_with_a_nul_in_a_rename_is_answered_before_the_gate_pinned_as_fin
         unknown_nul.status,
         unknown_nul.text()
     );
-    // the owner, a NUL name, a group that exists: nothing is written either way
+    // the owner, a NUL name, a group that exists: nothing is written
+    let before = stored_name(&built).await;
     let owner_nul = call(&built, Some(Who::Owner), "PUT", GROUP, Some(nul)).await;
     eprintln!("owner, NUL name: {} {}", owner_nul.status, owner_nul.text());
-    let before = stored_name(&built).await;
     assert!(!before.contains('\0'));
     assert_eq!(
         (viewer_nul.status, unknown_nul.status, owner_nul.status),
         (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            StatusCode::INTERNAL_SERVER_ERROR
+            StatusCode::FORBIDDEN,
+            StatusCode::NOT_FOUND,
+            StatusCode::BAD_REQUEST
         ),
-        "the pinned defect: 500 where a plain name gets 403 and 404"
+        "a plain name gets 403 and 404, and so does a NUL name; the owner gets the 400"
+    );
+    assert_eq!(answer(&viewer_nul), answer(&viewer_plain));
+    assert_eq!(answer(&unknown_nul), answer(&unknown_plain));
+    assert_eq!(code_of(&owner_nul).as_deref(), Some(TOO_LONG));
+    assert_eq!(
+        stored_name(&built).await,
+        before,
+        "the refused rename wrote nothing"
     );
 }

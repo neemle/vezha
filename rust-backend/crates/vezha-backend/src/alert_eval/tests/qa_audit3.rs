@@ -115,11 +115,11 @@ fn a_name_that_is_nothing_but_white_space_or_marks_still_gives_a_notice_with_the
     }
 }
 
-/// F9 (QA of AUDIT-3): a bare IPv6 address as the domain of a channel's address. lettre 0.11.24 refused these at the parse; the adapter's literal check
-/// only sees `[`, so with 0.11.26 the backend's own check lets those that hold a `.` through. This test PINS the answers of the tree (it is not
-/// a claim that they are right).
+/// N2 (QA of AUDIT-3, fixed in AUDIT-4): a bare IPv6 address as the domain of a channel's address. lettre 0.11.24 refused these at the parse; the
+/// adapter's literal check saw only `[`, so with 0.11.26 the backend's own check let those that hold a `.` through (`a@::ffff:1.2.3.4`). The pin
+/// of AUDIT-3 is flipped: every bare IPv6 domain is refused, the bare IPv4 domain and the bracketed literals keep their answers.
 #[test]
-fn the_backend_address_check_on_a_bare_ipv6_domain_is_pinned_as_finding_f9() {
+fn the_backend_address_check_refuses_a_bare_ipv6_domain() {
     use crate::channel_config::is_mailable_address;
     let answers: Vec<(&str, bool)> = [
         "a@::1",
@@ -128,20 +128,25 @@ fn the_backend_address_check_on_a_bare_ipv6_domain_is_pinned_as_finding_f9() {
         "a@[::ffff:1.2.3.4]",
         "a@[1.2.3.4]",
         "a@1.2.3.4",
+        "Name <a@::ffff:1.2.3.4>",
+        "a@fe80::1.2",
+        "a@1:2:3:4:5:6:1.2.3.4",
     ]
     .iter()
     .map(|a| (*a, is_mailable_address(a)))
     .collect();
-    eprintln!("{answers:?}");
     assert_eq!(
         answers,
         vec![
             ("a@::1", false),
             ("a@2001:db8::1", false),
-            ("a@::ffff:1.2.3.4", true),
+            ("a@::ffff:1.2.3.4", false),
             ("a@[::ffff:1.2.3.4]", false),
             ("a@[1.2.3.4]", false),
             ("a@1.2.3.4", true),
+            ("Name <a@::ffff:1.2.3.4>", false),
+            ("a@fe80::1.2", false),
+            ("a@1:2:3:4:5:6:1.2.3.4", false),
         ]
     );
 }

@@ -1,6 +1,8 @@
 // VEZHA-37: alert rules, groups and incidents (slice H5).
 
-use crate::alert_eval::group_name::{GROUP_NAME_MAX_CHARS, group_name_too_long};
+use crate::alert_eval::group_name::{
+    GROUP_NAME_MAX_CHARS, group_name_too_long, group_name_unstorable,
+};
 use crate::*;
 use vezha_domain::alert_rule::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevel, AlertRuleCreateFields,
@@ -181,8 +183,17 @@ pub(crate) fn alert_rule_group_refusal() -> ApiError {
 /// is cut for display in the notice (`alert_eval::group_name::display_group_name`).
 pub(crate) fn alert_group_name_refusal() -> ApiError {
     ApiError::bad_request(
-        codes::ERR_GROUP_NAME_TOO_LONG,
+        codes::ERR_GROUP_NAME_INVALID,
         format!("name must be at most {GROUP_NAME_MAX_CHARS} characters"),
+    )
+}
+
+/// The refusal of a group `name` Postgres cannot store (a NUL, AUDIT-4), the same 400 and code as the bound; the text does not repeat the name.
+/// Like the bound it is answered AFTER the role gate and the 404, so that a caller who may not write, and an unknown id, never see it.
+pub(crate) fn alert_group_name_unstorable_refusal() -> ApiError {
+    ApiError::bad_request(
+        codes::ERR_GROUP_NAME_INVALID,
+        "name must not contain a NUL character",
     )
 }
 
@@ -1556,6 +1567,10 @@ pub(crate) async fn create_alert_rule_group(
         ));
     }
     // AUDIT-3: after the gate (an outsider learns nothing from the answer), before anything is written
+    // AUDIT-4: a name Postgres cannot store is the same 400 here and not the 500 of the insert
+    if group_name_unstorable(&payload.name) {
+        return Err(alert_group_name_unstorable_refusal());
+    }
     if group_name_too_long(&payload.name) {
         return Err(alert_group_name_refusal());
     }
@@ -1636,12 +1651,14 @@ pub(crate) async fn update_alert_rule_group(
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
         let read_client = &*read_guard;
-        // `name_unchanged`: the request carries the very name the group has (a client that sends the whole form back)
+        // The sent name is NOT a parameter of this statement (AUDIT-4, QA finding N1 of AUDIT-3): a comparison in SQL with a name Postgres cannot
+        // store (a NUL) failed the statement and answered 500 before the role gate and the 404. The stored name is read and compared in Rust,
+        // after both (below).
         read_client
             .query_opt(
-                "SELECT g.user_id, g.cluster_id, COALESCE(g.name = $2, FALSE) AS name_unchanged \
+                "SELECT g.user_id, g.cluster_id, g.name AS stored_name \
                  FROM alert_rule_groups g WHERE g.id = $1",
-                &[&group_id, &payload.name],
+                &[&group_id],
             )
             .await
             .map_err(|e| db_error("failed to load group", e))?
@@ -1667,9 +1684,13 @@ pub(crate) async fn update_alert_rule_group(
     .await?;
     // AUDIT-3: a rename past the bound is refused. A group whose stored name is already longer stays usable: it can be updated without a
     // `name`, with its own name sent back unchanged (what the form of the UI does), or renamed to a short one.
-    if payload.name.as_deref().is_some_and(group_name_too_long)
-        && !meta.get::<_, bool>("name_unchanged")
-    {
+    // AUDIT-4: a name Postgres cannot store is the 400 of the bound, here, after the gate and the 404 (never a 500 from the update)
+    if payload.name.as_deref().is_some_and(group_name_unstorable) {
+        return Err(alert_group_name_unstorable_refusal());
+    }
+    // `name_unchanged`: the request carries the very name the group has (a client that sends the whole form back); compared in Rust
+    let name_unchanged = payload.name.as_deref() == Some(meta.get::<_, &str>("stored_name"));
+    if payload.name.as_deref().is_some_and(group_name_too_long) && !name_unchanged {
         return Err(alert_group_name_refusal());
     }
 

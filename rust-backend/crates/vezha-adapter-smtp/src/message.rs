@@ -50,9 +50,13 @@ pub(crate) enum BuildFailure {
     BuildMessage,
 }
 
-/// Whether the domain of `mailbox` is an address literal (`[1.2.3.4]`, `[IPv6:::1]`): lettre >= 0.11.26 parses those, 0.11.24 did not.
+/// Whether the domain of `mailbox` is an address literal (`[1.2.3.4]`, `[IPv6:::1]`) or a bare IPv6 address (`::1`, `2001:db8::1`,
+/// `::ffff:1.2.3.4`): lettre >= 0.11.26 parses those, 0.11.24 did not. A host name never holds a `:` (a port or an IPv6 address is not part
+/// of a mail domain), so one test covers both: the bracket of a literal and the colon of an IPv6 address (AUDIT-4, QA finding N2 of AUDIT-3:
+/// the bracket test alone let the bare IPv6 domain through, which 0.11.24 refused at the parse).
 fn is_address_literal(mailbox: &Mailbox) -> bool {
-    mailbox.email.domain().starts_with('[')
+    let domain = mailbox.email.domain();
+    domain.starts_with('[') || domain.contains(':')
 }
 
 /// The lettre message of `mail` sent from `from`.

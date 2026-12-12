@@ -73,22 +73,15 @@ fn adapter_stage(role: &str, shape: &str) -> &'static str {
 }
 
 /// The differences from lettre 0.11.24 that are known, for every role: `(shape as written in the file, the adapter's stage as a prefix of the
-/// role's refusal: "Ok" or "Invalid")`, with the reason. Both groups were found by this test (AUDIT-3 QA, finding F9 for the second).
+/// role's refusal: "Ok" or "Invalid")`, with the reason.
 ///
 /// * `a@［1.2.3.4］` (full-width brackets): lettre 0.11.26 is stricter (internationalised domains must be host names), the adapter refuses
 ///   where 0.11.24 built: safe.
-/// * a BARE IPv6 address as the domain (`a@::1`, `a@2001:db8::1`, `a@::ffff:1.2.3.4`, `a@1::`, `a@::`): 0.11.24 refused them at the parse;
-///   0.11.26 reads them as a host name and the adapter's literal check (`starts_with('[')`) does not see them, so they BUILD. PINNED as it is.
-const KNOWN: &[(&str, &str)] = &[
-    ("a@［1.2.3.4］", "Invalid"),
-    ("a@::1", "Ok"),
-    ("a@2001:db8::1", "Ok"),
-    ("a@fe80::1", "Ok"),
-    ("a@::ffff:1.2.3.4", "Ok"),
-    ("a@1::", "Ok"),
-    ("a@::", "Ok"),
-    ("a@1:2:3:4:5:6:7:8", "Ok"),
-];
+///
+/// The second group of AUDIT-3 (a BARE IPv6 address as the domain: `a@::1`, `a@2001:db8::1`, `a@::ffff:1.2.3.4`, `a@1::`, `a@::`, which 0.11.24
+/// refused at the parse and 0.11.26 read as a host name) was listed here as "Ok" (finding N2 of the QA of AUDIT-3, pinned). AUDIT-4 refuses any
+/// domain that holds a `:`, so those shapes answer as 0.11.24 did and are no longer a difference (`audit4_tests.rs` has them on their own).
+const KNOWN: &[(&str, &str)] = &[("a@［1.2.3.4］", "Invalid")];
 
 fn shapes() -> Vec<(String, String)> {
     SHAPES

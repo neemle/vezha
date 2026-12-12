@@ -5,7 +5,8 @@
 //! with a million line feeds and make every alert mail of it two megabytes long: on lettre 0.11.24 that body cost 27.8 s of one core in
 //! `build_message` (RUSTSEC-2026-0666), on 0.11.26 it still is a 2 MiB mail. Two bounds, for two different things:
 //!
-//! * the API refuses a NEW or RENAMED name of more than [`GROUP_NAME_MAX_CHARS`] characters (400, `0x00050028`): the data stays small;
+//! * the API refuses a NEW or RENAMED name of more than [`GROUP_NAME_MAX_CHARS`] characters, or one Postgres cannot store (a NUL;
+//!   [`group_name_unstorable`], AUDIT-4) (400, `0x00050028`, after the role gate and the 404): the data stays small;
 //! * a notice SHOWS at most [`GROUP_NAME_DISPLAY_CHARS`] characters of a name ([`display_group_name`], an ellipsis for the cut): a name stored
 //!   before the bound, or written by a path that never went through the API, stays usable and cannot make a notice large. The display bound is
 //!   higher than the API bound so that no name the API accepts is ever cut.
@@ -22,6 +23,13 @@ pub(crate) const GROUP_NAME_DISPLAY_CHARS: usize = 256;
 pub(crate) fn group_name_too_long(name: &str) -> bool {
     // `nth` stops after `GROUP_NAME_MAX_CHARS + 1` characters: a 2 MiB name is not counted to its end
     name.chars().nth(GROUP_NAME_MAX_CHARS).is_some()
+}
+
+/// `true` when Postgres cannot store `name` in a `TEXT` column: a NUL (`"a\u0000b"` is valid JSON). AUDIT-4 (QA finding N1 of AUDIT-3): the name
+/// is judged in Rust, AFTER the role gate and the existence check, never as a comparison inside a statement that runs before them; the answer is
+/// the 400 of the bound (`0x00050028`), with a text of its own.
+pub(crate) fn group_name_unstorable(name: &str) -> bool {
+    name.contains('\0')
 }
 
 /// `name` as a notice shows it: unchanged up to [`GROUP_NAME_DISPLAY_CHARS`] characters, otherwise its first
