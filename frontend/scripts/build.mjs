@@ -22,6 +22,20 @@
 //
 // The guard covers `npm run build` only: `npx ng build --output-path <dir>` bypasses this wrapper and `ng` then
 // deletes and writes wherever it is told to. `ng` knows only `--output-path` (kebab case); `--outputPath` is refused.
+//
+// VEZHA-208 E-UX6 (QA-E5-1): INVARIANT: the directory the bundle is read from (`<output>/<browser>`) is the emptied
+// output directory or lies STRICTLY BELOW it, judged on canonical paths, so everything the check can find was written
+// by this build. `ng`'s schema accepts `outputPath.browser` = `..` (pattern `^[-\w.]*$`), which puts the bundle in the
+// PARENT of the emptied directory, where an old good bundle could stand in for a build that wrote nothing; such an
+// `angular.json` is refused (exit 1, a `build:` line naming the rule) before a file is touched.
+//
+// RESIDUAL (QA-E5-2), accepted and not closed here: the check of the output directory and its emptying are NOT atomic.
+// A process that can WRITE to `dist/` (or to a directory below it) while the build runs and swaps the output directory
+// or one of its parents for a link to another directory in that window makes the emptying delete same-named entries
+// in the link's target, outside `dist/` (the E-UX5 QA measured this in 1 of 120 and in 7 of 120 runs of a tight rename
+// loop against 3 000 entries). Node has no `unlinkat`/`openat`: every removal re-resolves the path. The threat model
+// is a hostile process with write access to `dist/` during the build; such a process can already alter the bundle
+// itself, so nothing is gained that it did not have. The guarantee is that of a quiet `dist/`.
 import { spawnSync } from 'node:child_process';
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
@@ -43,10 +57,15 @@ function refuse(message) {
 /** a path, shortened for a message (a name of 5 000 characters must not bury the reason) */
 const shown = (p) => (p.length > 160 ? p.slice(0, 160) + '... (' + p.length + ' characters)' : p);
 
-/** the reason of a file-system error as ONE line: its code and message, no stack */
+/**
+ * the reason of a file-system error as ONE line: its code and message, no stack. Node's message of a system error
+ * already starts with the code (`EACCES: permission denied, ...`): the code is not said twice; some errors (the
+ * `rmSync` of Node 24 on a mount point) carry no code and a message that starts with a comma: the comma is dropped.
+ */
 function why(e) {
-  const text = String(e && e.message !== undefined ? e.message : e).split('\n')[0];
-  return (e && e.code ? e.code + ': ' : '') + shown(text);
+  const text = String(e && e.message !== undefined ? e.message : e).split('\n')[0].replace(/^[\s,]+/, '');
+  const code = e && e.code ? String(e.code) : '';
+  return (code !== '' && !text.startsWith(code + ':') ? code + ': ' : '') + shown(text);
 }
 
 /** run `fn`; an error it throws (EBUSY, EACCES, ENAMETOOLONG, ENOENT, a NUL byte, ...) is a `build:` line, exit 1 */
@@ -187,7 +206,29 @@ function clearableOutput(base) {
     refuse("refusing to clear the output path '" + shown(base) + "': the name '" + shown(odd) + "' ends in a dot or a space or contains a colon, which some file systems read as another name");
   }
   if (statError) throw statError;
-  return target;
+  return { target, realTarget };
+}
+
+/**
+ * the directory the bundle is read from: `<outDir>/<browser>`, which must be the (emptied) output directory itself or
+ * STRICTLY BELOW it, judged on canonical paths (E-UX6 QA-E5-1: `browser` = `..` is a name `ng` accepts and puts the
+ * bundle OUTSIDE the directory this script empties). `realOut` is the canonical form of the output directory.
+ */
+function bundleDirectory(outDir, realOut, browser) {
+  if (browser === undefined || browser === null || browser === '') return outDir;
+  if (typeof browser !== 'string') refuse('refusing a bundle directory name that is not a string (it is ' + typeof browser + ')');
+  // `resolve`, like `ng` does it: an absolute name replaces the output directory instead of being appended to it
+  const dir = resolve(outDir, browser);
+  const realDir = realish(dir);
+  const same = (a, b) => (FOLDS_CASE ? a.toLowerCase() === b.toLowerCase() : a === b);
+  if (!same(realDir, realOut) && strictlyBelow(realOut, realDir) === undefined) {
+    refuse(
+      "refusing the bundle directory name '" + shown(browser) + "' (outputPath.browser): the bundle directory must be the output directory " +
+        shown(realOut) + ' or strictly below it, so that the bundle found after the build is the one this build wrote and not an old one the ' +
+        'emptying did not reach; it resolves to ' + shown(realDir),
+    );
+  }
+  return dir;
 }
 
 /** empty `dir` (its contents, never the directory itself); on a failure say what was and what was not removed */
@@ -225,8 +266,9 @@ const args = ['build', '--configuration', 'production', '--define', "I18N_VERSIO
 console.log('build: translation files version ' + version);
 
 const { base, browser } = outputOf(extra);
-const outDir = guarded('check the output path', () => clearableOutput(base));
-const bundleDir = browser ? join(outDir, browser) : outDir;
+const { target: outDir, realTarget } = guarded('check the output path', () => clearableOutput(base));
+// checked BEFORE a file is touched: a refused bundle directory leaves the tree as it was
+const bundleDir = guarded('check the bundle directory', () => bundleDirectory(outDir, realTarget, browser));
 emptyDirectory(outDir);
 
 const run = spawnSync(process.execPath, [ng, ...args], { cwd: root, stdio: 'inherit' });

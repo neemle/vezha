@@ -6,8 +6,9 @@
  * before and after one run of the REAL wrapper against a stand-in `ng`. A case passes when the only difference is
  * inside the output directory it names (or there is none at all, for a refused path).
  *
- * One case is an `it.fails` (an open finding, see `## VEZHA-208 E-UX5 QA` in rust-backend/TESTING.md): ng's schema
- * accepts `outputPath.browser` = `..`, which puts the bundle in the PARENT of the emptied directory.
+ * One case was an `it.fails` (the finding QA-E5-1, see `## VEZHA-208 E-UX5 QA` in rust-backend/TESTING.md): ng's schema
+ * accepts `outputPath.browser` = `..`, which puts the bundle in the PARENT of the emptied directory. E-UX6 fixed it
+ * (the bundle directory must be the output directory or strictly below it) and the case is a plain `it` (701.1).
  *
  * The spec tsconfig has no Node types: the Node modules are reached by a dynamic import with a minimal local type.
  */
@@ -341,14 +342,24 @@ describe('fail closed: a bundle found after the build is the bundle of THIS buil
     expect(fs.existsSync(join(t.root, 'dist', 'vezha', 'keepme'))).toBe(false);
   });
 
-  // OPEN FINDING (QA-E5-1): ng's schema accepts `outputPath.browser` = ".." (pattern ^[-\w.]*$), so the bundle is written to
-  // the PARENT of the emptied directory; the wrapper looks there and finds the stale good bundle of the earlier build.
-  it.fails('outputPath {base, browser: ".."}: a build that wrote nothing is not handed on because of an old bundle in the parent', () => {
+  // QA-E5-1, fixed in E-UX6 (701.1: the QA's `it.fails` is a plain `it`): ng's schema accepts `outputPath.browser` = ".."
+  // (pattern ^[-\w.]*$), so the bundle is written to the PARENT of the emptied directory; the wrapper used to look there
+  // and find the stale good bundle of the earlier build (a silent second build exited 0). Now such an angular.json is
+  // refused before anything is touched, so the first build is refused as well (it used to exit 0 and write into `dist/`).
+  it('outputPath {base, browser: ".."}: a build that wrote nothing is not handed on because of an old bundle in the parent', () => {
     const t = tree(angularWith({ base: 'dist/vezha', browser: '..' }));
+    const before = snapshot(t.top);
     const first = run(t, 'carries');
-    expect(first.rc, first.out).toBe(0);
-    expect(fs.existsSync(join(t.root, 'dist', 'main-ABCDEFGH.js'))).toBe(true);
+    expect(first.rc, first.out).toBe(1);
+    expect(first.out).toMatch(/^build: refusing the bundle directory name '\.\.'/m);
+    expect(ngRan(t)).toBe(false);
+    expect(fs.existsSync(join(t.root, 'dist', 'main-ABCDEFGH.js'))).toBe(false);
+    // an old good bundle in the parent (what the first run used to leave there) can not stand in for a silent build
+    fs.writeFileSync(join(t.root, 'dist', 'main-ABCDEFGH.js'), 'x.suffix=".json?v="+"stale";');
     const second = run(t, 'silent');
     expect(second.rc).toBe(1);
+    expect(second.out).toMatch(/^build: refusing the bundle directory name '\.\.'/m);
+    expect(ngRan(t)).toBe(false);
+    expect(damage(before, snapshot(t.top), 'app/dist/main-ABCDEFGH.js')).toEqual([]);
   });
 });
