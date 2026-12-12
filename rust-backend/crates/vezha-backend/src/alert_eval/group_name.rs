@@ -69,6 +69,8 @@ pub(crate) fn group_still_met_notice(
     let name = display_group_name(group_name);
     (
         format!("Alert Group: {name} ({label})"),
-        format!("Server {server_display}: all conditions in '{name}' still met ({stored}), {label}"),
+        format!(
+            "Server {server_display}: all conditions in '{name}' still met ({stored}), {label}"
+        ),
     )
 }

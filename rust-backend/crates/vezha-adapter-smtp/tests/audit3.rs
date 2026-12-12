@@ -42,8 +42,8 @@ async fn an_address_literal_recipient_is_invalid_to_and_nothing_is_connected() {
 async fn an_address_literal_sender_is_invalid_from_and_nothing_is_connected() {
     for from in LITERALS {
         let server = Server::start(Script::open()).await;
-        let settings =
-            SmtpSettings::new("127.0.0.1", server.port(), USER, PASS, from).plaintext_loopback_for_tests();
+        let settings = SmtpSettings::new("127.0.0.1", server.port(), USER, PASS, from)
+            .plaintext_loopback_for_tests();
         let err = mailer(settings)
             .send(&mail("a@example.test", "s", "b"), LIMITS)
             .await

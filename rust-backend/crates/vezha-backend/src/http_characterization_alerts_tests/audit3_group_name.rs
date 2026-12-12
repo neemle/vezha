@@ -202,7 +202,12 @@ async fn a_group_named_before_the_bound_stays_usable() {
         Some(&format!(r#"{{"name":"{long}","cooldownSeconds":50}}"#)),
     )
     .await;
-    assert_eq!(same.status, StatusCode::OK, "its own name back: {}", same.text());
+    assert_eq!(
+        same.status,
+        StatusCode::OK,
+        "its own name back: {}",
+        same.text()
+    );
     assert_eq!(stored_name(&built).await, long);
 
     let other_long = format!("{long}z");

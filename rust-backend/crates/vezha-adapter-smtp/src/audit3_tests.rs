@@ -121,7 +121,8 @@ fn parts(error: MailError) -> (MailStage, MailFailureClass) {
 /// The answer the PORT gives, through the real `SmtpMailer` (a closed loopback port: a send that got as far as the network would fail with
 /// a `Send` stage, never with these).
 #[tokio::test]
-async fn the_mailer_answers_a_literal_sender_with_invalid_from_and_a_literal_recipient_with_invalid_to() {
+async fn the_mailer_answers_a_literal_sender_with_invalid_from_and_a_literal_recipient_with_invalid_to()
+ {
     const LIMITS: MailLimits = MailLimits {
         connect_timeout: Duration::from_secs(1),
         total_timeout: Duration::from_secs(2),
@@ -185,7 +186,11 @@ fn with_mime_line(line: &str) -> Vec<u8> {
 
 #[test]
 fn verify_takes_the_one_good_mime_version_line_whatever_the_case_of_the_name() {
-    for line in ["MIME-Version: 1.0", "mime-version: 1.0", "MIME-VERSION: 1.0"] {
+    for line in [
+        "MIME-Version: 1.0",
+        "mime-version: 1.0",
+        "MIME-VERSION: 1.0",
+    ] {
         assert_eq!(verify(&with_mime_line(line), &envelope()), Ok(()), "{line}");
     }
     // the pin is on the MIME-Version line only: a folded subject (a long one is folded by lettre) is still a head `verify` takes

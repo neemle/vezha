@@ -421,7 +421,8 @@ fn the_error_table_maps_every_stage_to_its_code_and_the_fixed_text() {
 /// (`SMTP_FROM`) or as the recipient is refused with the codes lettre 0.11.24 gave (`0x00FF0008` and `0x00FF0009`, not `0x00FF000A`),
 /// and no connection is made for it.
 #[tokio::test]
-async fn an_address_literal_sender_or_recipient_is_refused_with_the_old_codes_and_nothing_is_sent() {
+async fn an_address_literal_sender_or_recipient_is_refused_with_the_old_codes_and_nothing_is_sent()
+{
     let stub = SmtpStub::start().await;
     let port = stub.port().to_string();
     let literals = [

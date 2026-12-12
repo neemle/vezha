@@ -5,11 +5,11 @@
 
 use std::borrow::Cow;
 
+use super::*;
 use crate::alert_eval::group_name::{
     GROUP_NAME_DISPLAY_CHARS, GROUP_NAME_MAX_CHARS, display_group_name, group_met_notice,
     group_name_too_long, group_still_met_notice,
 };
-use super::*;
 
 const ELLIPSIS: char = '\u{2026}';
 
@@ -103,7 +103,10 @@ fn a_new_name_is_too_long_from_the_201st_character_counted_in_characters_not_oct
             group_name_too_long(&unit.repeat(GROUP_NAME_MAX_CHARS + 1)),
             "{unit:?} x 201"
         );
-        assert!(group_name_too_long(&unit.repeat(1_000_000)), "{unit:?} x 1M");
+        assert!(
+            group_name_too_long(&unit.repeat(1_000_000)),
+            "{unit:?} x 1M"
+        );
     }
     // octets are not what is counted: 200 four-octet characters are 800 octets and fine, and 150 two-octet ones plus 51 ASCII are 201 characters
     assert!(!group_name_too_long(&"\u{1f600}".repeat(200)));
@@ -132,9 +135,7 @@ fn the_notices_of_a_group_show_the_cut_name_in_the_subject_and_the_text() {
     assert_eq!(subject, format!("Alert Group: {shown} (severity raised)"));
     assert_eq!(
         text,
-        format!(
-            "Server web-01: all conditions in '{shown}' still met (Warning), severity raised"
-        )
+        format!("Server web-01: all conditions in '{shown}' still met (Warning), severity raised")
     );
     // and a name of ordinary size reads exactly as before the bound existed
     assert_eq!(
@@ -241,7 +242,10 @@ async fn a_group_stored_with_a_huge_name_notifies_with_the_name_cut() {
     // the stored name itself is untouched (display only)
     let stored: String = w
         .biz
-        .query_one("SELECT name FROM alert_rule_groups WHERE id = $1", &[&group])
+        .query_one(
+            "SELECT name FROM alert_rule_groups WHERE id = $1",
+            &[&group],
+        )
         .await
         .unwrap()
         .get(0);
@@ -255,8 +259,7 @@ fn the_evaluator_writes_no_group_notice_text_of_its_own() {
     let source = include_str!("../../alert_eval.rs");
     let production = &source[..source.find("\n#[cfg(test)]").unwrap_or(source.len())];
     assert!(
-        production.contains("group_met_notice(")
-            && production.contains("group_still_met_notice("),
+        production.contains("group_met_notice(") && production.contains("group_still_met_notice("),
         "both notices come from group_name.rs"
     );
     for (n, line) in production.lines().enumerate() {
