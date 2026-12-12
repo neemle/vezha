@@ -1235,13 +1235,26 @@ async fn the_collapse_adds_the_repeats_of_the_duplicates_to_the_survivors_own_an
 // E-INC-5 (F-2 of the E-INC-4 QA review): keyless STRAGGLERS an older release writes after the index is built
 // ---------------------------------------------------------------------------------------------------------------------
 
-/// The incidents of the straggler tests: (n, server, severity, hours ago, repeat_count, threshold, key, note, acked).
+/// One incident of the straggler tests: (n, server, severity, hours ago, repeat_count, threshold, keyed, note, acked).
+type F2Row = (
+    u32,
+    u32,
+    &'static str,
+    i64,
+    i32,
+    i32,
+    bool,
+    &'static str,
+    bool,
+);
+
+/// The incidents of the straggler tests.
 /// Server 1: the KEYED incident (n=1: 3 repeats, a note only its metadata carries, acknowledged) and two keyless
 /// stragglers of the same condition, one OLDER than it (n=2) and one newer and Critical (n=3, 2 repeats, threshold 95).
 /// Server 2: a straggler of a condition that has no keyed incident (n=4). Server 3: two stragglers of another new
 /// condition, the older Warning (n=5) and a newer Critical one (n=6). Server 4: an incident that is no metric alert
 /// (n=8).
-const F2_ROWS: [(u32, u32, &str, i64, i32, i32, bool, &str, bool); 7] = [
+const F2_ROWS: [F2Row; 7] = [
     (1, 1, "Warning", 3, 3, 80, true, "keyed", true),
     (2, 1, "Warning", 5, 0, 80, false, "", false),
     (3, 1, "Critical", 2, 2, 95, false, "", false),
