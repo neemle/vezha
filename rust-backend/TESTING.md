@@ -68404,3 +68404,144 @@ After the floors were set (agent 2838, plain 4886, db 2326, `agent-windows-rdp` 
 * **Hook-blocked leftovers (for the owner: `docker volume rm int17-v int17-cargo`; the older `int16-v` and `int16-cargo` of batch 12a are still there as well):** the volumes `int17-v` (the throw-away tree `j17` with the merged and committed state, the logs `logs17`, my scripts `s`, and the frontend `node_modules` 514 MB, `dist` 6.5 MB and the npm cache 89 MB: a recursive delete is hook-blocked by the rules, so it was not attempted) and `int17-cargo` (the cargo registry, about 1.7 GB). The Windows test executable (190 MB) was deleted by name on the host and in the volume; the host scratchpad keeps my scripts and logs under `scratchpad/int17/` and the native-run folders `iso-*` of a few KB each (a recursive delete is hook-blocked).
 * The branch `run8-be-int17` (this integration, worktree `.claude/worktrees/int17`) stays in the repository; no branch was deleted and no merged branch was touched. **Nothing was pushed (owner rule); main was not fast-forwarded and the main checkout was not touched.**
 * Deviations: two commands with an unresolved variable as command word and one long heredoc (the hook cannot classify them) were refused by the CRR-3 hook and not repeated in that form (they were written with the file tool and run as scripts); no `sed -i` and no `perl -pi` was used on any file; no tracker ticket was made. The service-list hash of the Windows host differed between two snapshots taken before any run of mine (see section 3): a host service that changes state by itself.
+
+## VEZHA-26 E-VIEW-6
+
+Slice E-VIEW-6 of VEZHA-26 (DEV): the three open notes of the E-VIEW-5 QA (E5-1, E5-3, E5-4; the section `VEZHA-26 E-VIEW-5 QA and TL review` above). Branch `run8-fe-eview6`, cut from the LOCAL `refactor/backend-hexagonal` tip `74610c2a` (batch 12b: the whole vnc chain of E-VIEW-5 is in it), worktree `.claude/worktrees/eview6`. Agent only (`agent/`), the two ci floor files, the fmt baseline, the golden export list, the scrub checklist, the self-test of the ports guard and this section; `stack/`, `proto/`, `frontend/`, `rust-backend/` (other than this file) and `.claude/` are untouched. Nothing was pushed, no GitHub action, no history rewritten, commits by Pavlo Ratushnyi without attribution lines, staged by explicit path. The production target is MSVC; every native number below is windows-gnu (the goal is gnu dev and test builds that do not leak per thread, and no change of behaviour on MSVC).
+
+### 1. Findings and fixes
+
+| # | Finding (from the QA) | Fix | Where |
+|---|---|---|---|
+| E5-1 | every thread the agent starts outside the two hooked runtimes and the bridge thread, and every runtime built elsewhere, leaks its mimalloc heap on windows-gnu (plain thread 648 KiB to 13.5 MiB per thread, thread with its own runtime 2.4 to 14.7 MiB, unhooked pool +423 MiB per burst of 32) | ONE module for it: `thread_heap::spawn`, `spawn_named`, `spawn_named_guarded`, `spawn_scoped`, `runtime_builder` (and the existing `multi_thread_builder`). Every site of the agent goes through them (section 2); a test fails the build when a raw thread or runtime is added anywhere | `agent/src/thread_heap.rs` + 14 call-site files |
+| E5-3 | `MicState` buffers up to 16 x the SERVER's packet size; a server that announces `u32::MAX` makes the agent hold every byte the viewer sends | the backlog is sized by the packet size CAPPED to 64 KiB (`MIC_BACKLOG_PACKET_CAP`), so at most 1 MiB (`MIC_BACKLOG_MAX`); a server packet over the cap that is still deliverable (up to 1 MiB, `MIC_PACKET_DELIVER_MAX`) gets the packet plus the chunk that completes it, nothing more; anything over that is never completed. The packets already handed to the bridge loop are counted and limited too (section 4). Audio that does not fit is DROPPED, counted (`MicDrops`) and logged (`warn`, reason `backlog` or `uplink`, on the 1st, 2nd, 4th, 8th ... drop) | `agent/src/vnc/rdp.rs` |
+| E5-4 | `characterise_two_followers_on_one_thread_dropped_oldest_first` fails natively: a fresh thread gains handles INSIDE itself on its first use of user32 | the second half takes the thread's first use of user32 (one follower that comes and goes) BEFORE `h0` and compares the handles around the two followers: `h1 <= h0 + 1` is now a statement about the followers; measured natively: 161 -> 161 | `agent/src/vnc/bridge_guard_win_qa_tests.rs` |
+| E6-1 (new, low) | the declarative engine's rule 3f (`scripts/ci/check-agent-ports.sh`, `security_tests.rs`) forbids `crate::thread_heap`, and the engine starts three threads and one runtime of its own (the DNS lookup, the statsd listener, the probe checks, `net::run`) | the rule allows exactly `crate::thread_heap` (a leaf module: std and tokio, no subsystem), in the guard script, its header and its self-test (3 new cases: allowed, a longer module name that only starts with it is refused, a subsystem beside it is refused) and in the Rust rule test. **A decision for the TL**: the alternative is a port with a global hook, which the ports rule forbids (no `static` in ports); I judged one named leaf the smaller amendment | `scripts/ci/check-agent-ports.sh`, `test-agent-ports.sh`, `adapters/declarative/security_tests.rs` |
+| E6-2 (new, low) | found while bounding E5-3: the bridge loop's `cmd` channel (what the rdpeai uplink queues) is UNBOUNDED, and one microphone message of 64 KiB yields up to 16 384 packets for a small server packet while the loop takes one per turn | `MicState::queued`: the uplink closure of `connect` counts what it queues, the loop's `Cmd::Dvc` arm takes it off, `push` drops (counted, logged, reason `uplink`) a packet when `1 MiB / packet size` are waiting | `vnc/rdp.rs` |
+
+### 2. E5-1: every thread and runtime of the agent
+
+`thread_heap` is the one place `mi_thread_done` is called from. New API (all `pub(crate)`):
+
+| helper | replaces | guard |
+|---|---|---|
+| `spawn(f)` | `std::thread::spawn` | a `ThreadHeap` guard declared FIRST in the closure of the thread, so it drops last (after `f` and everything `f` owned, also in an unwind) |
+| `spawn_named(name, f)` / `spawn_named_guarded(name, hook, f)` | `std::thread::Builder::new().name(..).spawn(..)`; the second takes the hook of the caller (the bridge thread passes its own, a test a recorder) | same |
+| `spawn_scoped(scope, f)` / `spawn_scoped_guarded(scope, hook, f)` | `scope.spawn` of `std::thread::scope` | same |
+| `runtime_builder()` | `tokio::runtime::Builder::new_current_thread().enable_all()` | `on_thread_stop(release_thread_heap)` (the blocking threads of the runtime) |
+| `multi_thread_builder()` | (E-VIEW-5) the agent's runtime | unchanged |
+
+The sites (22 threads and 4 runtimes; `grep` of the whole agent, tests and test kits excluded):
+
+| file | what | helper |
+|---|---|---|
+| `adapters/declarative/net.rs` | the `vezha-lookup` thread of EVERY DNS lookup; the per-call runtime of `net::run` | `spawn_named`, `runtime_builder` |
+| `adapters/declarative/sources/statsd.rs` | the `vezha-statsd` listener | `spawn_named` |
+| `adapters/declarative/sources/probe.rs` | the scoped threads of the probe checks | `spawn_scoped` |
+| `adapters/collectors/process.rs`, `services.rs` | the two collector threads | `spawn` |
+| `integrity.rs` | the scheduler, the targeted cycle, the forced cycle, the diff job (4) | `spawn` |
+| `metrics/streamweb.rs` | the discovery thread and the collector thread, each with its runtime | `spawn` + `runtime_builder` |
+| `metrics/webstats.rs` | the collector thread, the forensic scan thread, the docker discovery runtime | `spawn`, `spawn`, `runtime_builder` |
+| `terminal/pty_session.rs` | the pty reader, the keepalive thread, the echo-mode sampler | `spawn` (3) |
+| `vnc/rdp_host.rs` | the restore retry thread, the pipe reader of a child process | `spawn_named`, `spawn` |
+| `vnc/mod.rs` | the bridge thread (E-VIEW-5; its own guard now comes from the helper) | `spawn_named_guarded` |
+| `service/windows.rs`, `wake_lock.rs`, `main.rs` | the service's agent thread, the wake-lock thread, the stop watchdog (unix) | `spawn_named` (3) |
+
+Not changed, on purpose: the `spawn_blocking` calls (`dirwatch`, `forensics`, the scheduler's run, the MCP runner, the capture loop, `rdp_host`'s acquire): they run on the blocking threads of the agent's own runtime, which is `multi_thread_builder()` (E-VIEW-5; pinned by the text pins `main_builds_its_runtime_through_the_hooked_builder` and `the_service_runtime_is_built_through_the_hooked_builder`). `net::run` builds its runtime on such a thread (the scheduler's); the runtime's own blocking threads are hooked by `runtime_builder`.
+
+**The guard against the next one** (`thread_heap::tests::no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`): reads every production `.rs` file of `agent/src` (test files, test kits, `#[cfg(test)]` modules found by their indentation, and comment lines are skipped; at least 100 files must have been scanned) and fails on `thread::spawn`, `thread::Builder`, `scope.spawn(`, `s.spawn(`, `.spawn_scoped(`, `Builder::new_current_thread`, `Builder::new_multi_thread`, `Runtime::new(` or `tokio::main` anywhere but `thread_heap.rs`. It REPLACES the QA's `every_runtime_builder_of_the_agent_is_hooked_or_on_the_known_unhooked_list` (flipped: the list is empty and the patterns cover threads, not only runtimes). `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones` pins the scanner itself (11 constructs flagged, 10 shapes passed, the test-module skip, the attribute between `#[cfg(test)]` and `mod`, `#[cfg(test)]` on a function). `VEZHA_AGENT_SRC` points the scan at the source on a machine other than the builder's (a cross-built test executable has the builder's path baked in).
+
+**MSVC.** By the QA's reading (the `.CRT$XLB` callbacks of mimalloc's own, which GCC ignores) MSVC builds already free the heap of an ending thread; the guard and the `on_thread_stop` hook then call `mi_thread_done` a second time, which is a no-op when the thread's heap is gone (it checks `mi_theap_is_initialized`; measured by the QA as safe called 4 times on one thread). The change adds one such call per thread end (the recorder of the tests is compiled in test builds only); no thread, runtime or ordering changes. Not measured on MSVC (no toolchain).
+
+### 3. Native acceptance (this host, release windows-gnu `+crt-static` test executable cross-built in the container; non-elevated, one test thread, throw-away `TEMP`/`APPDATA`, 60 loops per curve, work 16 / 256 / 3072 KiB per thread; private commit; process handle count 161 to 164 and flat throughout)
+
+KiB of private commit left behind PER THREAD (a pool: per burst of 32 blocking tasks of 3 MiB):
+
+| thread shape (what it is in the agent) | before: built as the agent built it | after: through the helper |
+|---|---|---|
+| plain `std::thread` (collector threads, integrity scans, pty readers, forensic scan, pipe reader) | **649 / 9 886 / 13 478** | `spawn`: **0 / 0 / 0**; `spawn_named`: **0 / 0 / 0**; `spawn_scoped` (per thread): **0 / 0 / 0** |
+| std thread with its own current-thread runtime (`streamweb.rs`, the shape) | **2 445 / 11 105 / 14 694** | `spawn` + `runtime_builder`: **0 / 0 / 0** |
+| the REAL `vezha-lookup` thread of `Lookups::resolve` with a resolver that grows `kib` of heap (production code, measured on `74610c2a` plus the test file alone, and on this tree) | **778 / 9 500 / 13 091** | **1 / 5 / 0** |
+| the blocking pool of a current-thread runtime, six bursts of 32 x 3 MiB (`net::run`, `webstats`, `streamweb`) | **+423 MiB per burst** (2 538 MiB over six) | `runtime_builder()`: +1 MiB on the first burst, **0** on the next five (1 MiB over six) |
+
+The "before" rows of the first, second and fourth shape are the controls `ev6_control_*` of `thread_heap_win_tests.rs` (the shape built by hand, which is exactly what the sites were before); they reproduce the QA's numbers (648 / 9.9 MiB / 13.5 MiB; 2.4 / 11.1 / 14.7 MiB; +423 MiB). The third row is the real code on both trees: `thread_heap::win_real_tests::ev6_real_lookup_thread_per_lookup_cost` uses production code only, so it builds on the tree before the slice (the `before` executable is that tree plus the one test file): it FAILS there (13 091 KiB per lookup) and passes here (worst 5 KiB). The "after" tests assert flatness (at most 64 KiB per thread; at most 32 MiB over six bursts) and are `#[ignore]`d measurements run by hand, one test thread, by the exact module paths `thread_heap::win_real_tests::` and `thread_heap::win_tests::` (a process-wide commit cannot be measured next to other tests).
+
+### 4. E5-3: the microphone buffer
+
+* `backlog_limit` (per announced packet size P): 16 x P for P <= 64 KiB (as before); 1 MiB for 64 KiB < P <= 1 MiB (or P + one 65 532-byte chunk when that is more: so that a 1 MiB packet, which the E-VIEW-5 test pins, still assembles); 1 MiB for P > 1 MiB (never completed). `pending` can never exceed `MIC_HOLD_MAX` (1 MiB + one chunk); the check is made BEFORE the message is appended (a message into a full backlog does not make the buffer grow past the limit, not even for an instant: `a_message_that_does_not_fit_is_not_appended_first` sees it through the capacity).
+* `uplink_limit` = `MIC_BACKLOG_MAX / P` packets (at least one): the packets that wait for the bridge loop hold at most the same 1 MiB. Together at most about 2 MiB for any server.
+* The QA's red repro `a_huge_server_packet_does_not_let_the_agent_buffer_without_a_bound` is un-ignored and passes; its characterisation twin now records the NEW number: of 200 chunks of 65 532 bytes, 13 are held (852 KB, was 200 = 13 MB), 11 backlogs of 17 chunks were dropped and counted, nothing was delivered (the server asked for 4 GiB).
+* The server still gets ITS packet size: 64 KiB and 1 MiB through the real `MicIn::open` (E-VIEW-5's test), and 64 KiB + 4, 100 KiB, 512 KiB, 1 MiB in `a_server_packet_over_the_cap_is_still_delivered_whole`; the viewer is still told `min(P, 65 532)` (all E-VIEW-5 announcement tests unchanged and green).
+
+### 5. 701.1: changes to existing tests
+
+* **Deleted:** `vnc::eview5_qa_tests::every_runtime_builder_of_the_agent_is_hooked_or_on_the_known_unhooked_list`; replaced by `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` (section 2: stricter, the list is empty). Killed by plants H1, H2, H3, H3b, H3c.
+* **Un-ignored:** the QA's red repro `a_huge_server_packet_does_not_let_the_agent_buffer_without_a_bound` (body unchanged).
+* **Changed expectation:** `characterise_what_a_huge_server_packet_makes_the_agent_hold` (same input, same name): from "all 200 chunks held" to "13 held, 11 drops, nothing delivered" (the characterisation of the old behaviour became the characterisation of the bound).
+* **Changed (E5-4):** `characterise_two_followers_on_one_thread_dropped_oldest_first`, second half: the thread's own first use of user32 is taken before `h0`; the assertion is the same `h1 <= h0 + 1` and now says how many handles the followers left behind. Plant W1 (below) kills it.
+* **Mechanical:** the two `MicState { .. }` literals of `rdp.rs` (`mic_rechunks_into_fixed_packets`, `a_stalled_microphone_uplink_drops_its_backlog`) gain `..Default::default()` for the two new fields; their assertions are untouched and both pass.
+* **Rule test:** `rule_the_engine_imports_of_the_rest_of_the_agent_only_the_ports_and_the_contract` accepts `thread_heap` (E6-1).
+* Nothing else was deleted, renamed, weakened or newly ignored: every E-VIEW-3/4/5 and E-STALL/E-STALL-2 test of `vnc::` and `thread_heap::` is green.
+
+### 6. Tests added
+
+* `thread_heap_tests.rs` (Linux and native, 9): `spawn_gives_the_heap_back_once_on_its_own_thread`, `spawn_named_names_the_thread_and_gives_the_heap_back`, `spawn_scoped_gives_the_heap_back_before_the_scope_ends`, `the_heap_goes_back_after_what_the_closure_owned_is_dropped`, `a_helper_thread_that_panics_gives_the_heap_back`, `runtime_builder_hooks_the_blocking_threads_of_a_current_thread_runtime`, `multi_thread_builder_hooks_the_blocking_threads_with_the_production_hook`, `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`, `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones`. They observe the PRODUCTION hook off Windows through `thread_heap::seen_in_tests` (a log of the thread ids it ran on once a test has switched it on; a thread id is never reused, so a test only sees its own threads): no wall clock, a runtime is joined by its drop.
+* `vnc/rdp_eview6_tests.rs` (Linux and native, 11): the constants, the limit for 13 packet sizes up to `usize::MAX / 32`, a server packet over the cap delivered whole, a packet that cannot be held never growing the buffer, the message not appended first, the uplink bound and its resumption, the total held for six packet sizes, the take from an empty queue, the log on powers of two, the log line itself (a captured `tracing` subscriber: reason, counts, no third line), the text pin on the uplink wiring in `connect` and the loop.
+* `thread_heap_win_real_tests.rs` (native, 1 ignored measurement) and `thread_heap_win_tests.rs` (native, 8 ignored: 5 flat-curve acceptance tests and 3 `ev6_control_*`).
+* `test-agent-ports.sh`: 3 cases (471 in all, green).
+
+### 7. Planted mutations (one per build, on a copy of the tree in the container, the filters `thread_heap::`, `eview`, `vnc::rdp::`; each restored from the pristine copy and compared afterwards)
+
+22 plants, **all killed**; none survived; none was a compile error.
+
+| plant | killed by |
+|---|---|
+| H1 a runtime builder left unhooked (`streamweb` discovery) | `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` |
+| H2 a raw `std::thread::spawn` (integrity scheduler); H3 the lookup thread by a raw `Builder`; H3b `net::run` builds a bare runtime; H3c a raw `scope.spawn` (probe) | the same test (each) |
+| H4 `spawn` does not call the hook | `spawn_gives_the_heap_back_once_on_its_own_thread` |
+| H5 `spawn_named` does not call the hook | `spawn_named_names_the_thread_and_gives_the_heap_back` |
+| H6 `spawn_scoped` does not call the hook | `spawn_scoped_gives_the_heap_back_before_the_scope_ends` |
+| H7 `runtime_builder()` registers no hook; H7b `multi_thread_builder()` registers none | `runtime_builder_hooks_the_blocking_threads_of_a_current_thread_runtime`; `multi_thread_builder_hooks_the_blocking_threads_with_the_production_hook` |
+| H8 the hook runs BEFORE the work | `the_heap_goes_back_after_what_the_closure_owned_is_dropped` and `spawn_gives_the_heap_back_once_on_its_own_thread` |
+| H10 the scanner is blind to `Builder::new_current_thread` | `the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones` |
+| M1 the cap removed (16 x the server's size again) | the QA's repro `a_huge_server_packet_does_not_let_the_agent_buffer_without_a_bound` and 4 more (the characterisation, `a_packet_the_backlog_cannot_hold_never_grows_it`, `the_backlog_limit_follows_the_server_only_up_to_the_cap`, `a_message_that_does_not_fit_is_not_appended_first`) |
+| M2a the cap applied to the packet the server is GIVEN (re-chunking by the capped size) | `a_server_packet_over_the_cap_is_still_delivered_whole` and E-VIEW-5's `the_server_still_gets_packets_of_the_size_it_asked_for` and 3 more |
+| M2b the cap applied to the server's packet size at `open` | E-VIEW-5's `the_server_still_gets_packets_of_the_size_it_asked_for` and the characterisation |
+| M3 no limit on the uplink queue | `a_viewer_faster_than_the_bridge_loop_is_bounded_and_counted`, `the_total_held_is_bounded_for_every_packet_size`, `a_drop_is_logged_with_its_reason_and_counts` |
+| M4a drops are not counted; M4b counted but never logged | 6 tests; `a_drop_is_logged_with_its_reason_and_counts` |
+| M5 the message is appended before the limit is checked | `a_message_that_does_not_fit_is_not_appended_first` (alone) |
+| L1 the loop does not take the message off the uplink count; L2 the uplink closure does not count | `the_uplink_counts_what_it_queues_and_the_loop_takes_it_off` (a text pin: the wiring is inside an async function that needs a real connection) |
+| **W1 (native)** `DesktopFollower::drop` closes a null handle instead of its own (a leak of one handle per follower) | `characterise_two_followers_on_one_thread_dropped_oldest_first` ("the two followers left 2 handles behind (before 269, after 271)") and 4 more tests of `bridge_guard_win_qa_tests` (a debug test executable cross-built from the plant) |
+
+### 8. Gates (measured on the committed tree `6ae55155` unless a line says otherwise; never summed)
+
+| Gate | Result |
+|---|---|
+| agent, Linux, `scripts/ci/agent-tests.sh` (8 binaries) **2858 passed / 0 failed / 101 ignored** in 261 s on the committed tree (the same number on the tree before the last three commits, 356 s); floor 2838 -> **2858** (both copies). main's 2838 + 9 (`thread_heap`) + 11 (microphone) + 1 (the QA's repro, un-ignored) - 1 (the QA's list test, replaced) = 2858 |
+| native `agent-windows-rdp`, debug windows-gnu executable, non-elevated, throw-away dirs | `vnc::rdp::` **196** passed (6 ignored) + `vnc::rdp_host::` **166** = **362** (E-VIEW-5 QA: 184 + 166 = 350; +12 = my 11 tests and the un-ignored repro); `vnc::input_queue::` **40** passed (2 ignored); `thread_heap::` **18** passed (9 ignored; the scan with `VEZHA_AGENT_SRC`); native floor 350 -> **362**. The Linux counts of the same filters are 197 / 192 / 40 / 18 |
+| native Windows QA tests, default | `vnc::bridge_guard_win_qa_tests::` + `vnc::eview5_qa_win_tests::` + `vnc::heap_hook_win_qa_tests::` (`--test-threads=1`): **15 passed**, 32 ignored measurements, 0 failed (the two-followers test among them) |
+| `cargo test -p mock-agent` | **49 passed** |
+| clippy agent | **22 in 16** = baseline, no slack (committed tree) |
+| fmt agent | **1029 in 22**; the baseline goes DOWN (`webstats.rs` 256 -> 253: the runtime builder that rustfmt flagged is one line now); my new files are rustfmt-clean; the baseline of `main` is 1032 in 22 |
+| arch gate | **1023 in 186** = baseline, no slack |
+| `check-agent-ports.sh` / `test-agent-ports.sh` | OK (13 port files, 151 adapter files) / OK (471 cases) |
+| `export-standalone.sh --check-only` (throw-away git repo of the committed tree, GNU awk) / `gen-scrub-checklist.sh --check` | OK, **618 files** (615 + the three new test files; `--update-manifest`) / **1182 entry lines** (1175 + 7 tracker tags in comments; regenerated by the script, `--check` reproduces it exactly) |
+| Windows `cargo check --tests --target x86_64-pc-windows-gnu --locked` (committed tree) OK: 0 errors (`Finished dev profile` in 1 m 31 s; the existing warnings of the native test modules, among them the QA's `GetThreadDesktop` redeclaration, are unchanged) |
+| the release and the debug windows-gnu test executables | cross-built, `cargo test --no-run`, the debug one from the code of this section (before the rustfmt of one test file and a doc comment: no semantic difference); the release one from the code before those and the formatting of three files |
+
+### 9. Not verified
+
+* **MSVC.** No toolchain here; the claim that the change is a second, idempotent call on MSVC is the QA's reading of mimalloc plus the idempotence of `mi_thread_done` (measured on windows-gnu: 0 KiB per loop with the hook, guard and manual calls mixed). The hosted Windows job does not run the new native tests (CI policy: not run); the Windows job's `agent-windows-rdp` floor of 362 is counted on this host's debug gnu executable and has not been seen on the hosted MSVC job.
+* **The real flow of the microphone bound.** A real RDP session (the uplink closure, the loop's `Cmd::Dvc` arm, a server that stops reading) needs an RDP login, which is not allowed here and was not attempted (port 3389 never dialled): the bound is proven on `MicState` with a sink that plays the uplink, and the wiring by text pins and plants L1 and L2.
+* **Real threads whose code needs the whole agent:** `streamweb` (needs Docker, sleeps 60 s per cycle), the pty readers (ConPTY), the integrity scans (a file tree), `webstats`: measured by SHAPE (`spawn`, `spawn` + `runtime_builder`) and held by the scanner, not by running the functions. The real one that CAN run alone, the lookup thread, is measured on both trees.
+* **Service mode (session 0):** the service thread now starts through `spawn_named`; it cannot be run without installing the service (not allowed). Its text pin and the compile on windows-gnu hold.
+* **The `webstats` threads on Windows** return at once ("skipped on Windows"); they go through the helper for the scanner's sake.
+* **The race and flake series** of E-VIEW-4/5 were not re-run (no code of that path changed); `vnc::` ran in the 2858 and in each plant.
+* Frontend, backend, Playwright, the hosted macOS and MSVC jobs: not touched, not run.
+
+### 10. Deviations, cleanup and leftovers
+
+* **Deviations from the rules, for the record:** (1) ONE `sed -i` was run by me on `thread_heap.rs` (a doc-comment link, 1 line) before I noticed the rule; the file was read again and the doc block re-wrapped with the edit tool; nothing else was edited that way. (2) Two commands were refused by the CRR-3 hook and not repeated in that form: a script that contained a recursive delete of a directory that did not exist (rewritten without it) and a `git commit -m` whose message text contained the word "restore" next to `git` (the message was written with the file tool and committed with `-F`). No hook block was worked around.
+* **Docker.** One container, `eview6-w` (from `rust:1.100.0-bookworm`, `--memory 12g`, 12 CPUs; clippy, rustfmt, the `x86_64-pc-windows-gnu` target, `gcc-mingw-w64-x86-64-posix`, `gawk`, crates `--locked`), no volume, no network, no image built; the throw-away trees (`/src`, `/src0` the baseline, `/srcw`, `/srcf`, `/srcg`, `/srcp0`), the target directories and the Windows test executables lived in its filesystem only and went with it. At the end it was stopped (`docker stop eview6-w`) and removed (`docker rm eview6-w`) by name, each in a call of its own, no `-f`; no other container was touched, no image of mine (`rust:1.100.0-bookworm` is not mine), no volume, no network; the Docker VM's volumes are the nine that were there before (none mine). Docker `system df` after: images 8.2 GB, volumes 8.4 GB (nine, none mine), build cache 7.6 GB (not mine; `docker builder prune` is blocked).
+* **Host.** The five native test executables (700 MB debug x 3, the plant's among them, and 74 MB release x 2; the first debug one and the plant's were deleted as soon as they had run, the other three at the end) were deleted by explicit name; `...\scratchpad\eview6\exe\` is empty. Not elevated; nothing installed; no service, registry or firewall change by me; `vezha-agent install` never run; **no RDP login of any kind, port 3389 never dialled** (the native tests allocate, start threads and runtimes, open and close desktop handles, and encode nothing for a session). `VezhaAgent` pid 5312 (exe SHA-256 `E4F307A9A50E`) running before and after; the six files of `%APPDATA%\Vezha` have identical SHA-256 before and after (`75BDEDC608BA`, `F01FEE41A474`, `687D659B3954`, `22D821B6B340`, `1CB3893129B3`, `110D3761E05D`); `fDenyTSConnections` 0 and `TermService` Running both times; firewall rules 707 both times. The controls grew a test process's private commit to about 6 GB for a few seconds (the unhooked pool and thread controls: a measurement of the leak); the host was never short of memory. `C:` free 274.4 GB (276.9 GB at the start).
+* **Left behind** (the hook blocks recursive deletes): in the session scratchpad `...\scratchpad\eview6\` the native logs and run folders (`native\`), the container logs, my scripts and this text; `/tmp` of the Git Bash holds nothing of mine. In git: the worktree `.claude/worktrees/eview6` and the branch `run8-fe-eview6`.
