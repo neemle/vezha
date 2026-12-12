@@ -792,10 +792,9 @@ impl<'a> CycleRead<'a> {
         if window.past_cap > 0 {
             note_past_cap(entry, window.past_cap);
         }
-        let (next, unstamped) =
-            entry
-                .cursor
-                .after_answer(&window, started_unix, cap, engine_secs);
+        let (next, unstamped) = entry
+            .cursor
+            .after_answer(&window, started_unix, cap, engine_secs);
         if unstamped {
             crate::process::docker::note_unstamped_poll_of(&entry.id, window.unstamped);
         }

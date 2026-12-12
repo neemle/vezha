@@ -485,6 +485,32 @@ fn econt8_the_timeouts_and_the_cuts_are_counted_exactly() {
     assert_eq!(line, "[(0, 0), (1, 0), (2, 1), (3, 2)]");
 }
 
+/// `until`: a call that answers before the deadline is not touched, one that does not is dropped AT the deadline, and a call
+/// is not even started when the deadline is behind. (Plant: no pre-check; a deadline that is ignored.)
+#[tokio::test(start_paused = true)]
+async fn a_call_is_cut_at_its_deadline_and_not_started_after_it() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let past = tokio::time::Instant::now();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    let started = Arc::new(AtomicBool::new(false));
+    let flag = started.clone();
+    let late = until(past, async move {
+        flag.store(true, Ordering::SeqCst);
+        1
+    })
+    .await;
+    assert_eq!(late, None);
+    assert!(
+        !started.load(Ordering::SeqCst),
+        "a call is not started after its deadline"
+    );
+    let soon = tokio::time::Instant::now() + Duration::from_secs(5);
+    assert_eq!(until(soon, async { 7 }).await, Some(7));
+    let began = tokio::time::Instant::now();
+    assert_eq!(until(soon, std::future::pending::<u8>()).await, None);
+    assert_eq!(began.elapsed(), Duration::from_secs(5));
+}
+
 #[test]
 fn the_deadlines_are_over_one_call_timeout_and_the_catch_up_budget() {
     assert!(POLL_DEADLINE > ENGINE_CALL_TIMEOUT);
@@ -564,6 +590,78 @@ async fn an_answer_without_a_date_takes_the_clock_of_an_earlier_answer_of_the_cy
             "{date:?}: every line once"
         );
     }
+}
+
+/// The clock of an earlier answer serves the cursor the way the clock of the answer itself does: a far-future line does not
+/// move the cursor (it stays below it, and the line itself comes again, counted), so a line written in the lead after the
+/// poll is delivered. With the cursor held AT the cap instead (the rule of an unknown clock) the lead line is dropped.
+/// (Plant: the cursor update takes the own `Date` of the answer only.)
+#[tokio::test(flavor = "current_thread")]
+async fn a_far_future_line_leaves_the_cursor_below_it_with_the_clock_of_an_earlier_answer() {
+    let now = now_unix_seconds();
+    let mut lines = timed(now - 30, 10, 10);
+    lines.push(LogLine {
+        ts: now + 3600,
+        ns: 1,
+        stream: 1,
+        text: fat(900),
+    });
+    let mut rig = Rig::new(vec![web("lead00000001", false, lines.clone())]);
+    rig.fake.set_date(DateMode::ListOnly);
+    rig.reconcile().await;
+    rig.state.containers.get_mut(KEY).unwrap().cursor.since_unix = now - 31;
+    assert_eq!(rig.poll().await, 11, "ten lines and the far-future one");
+    // a line written 3 s ahead of the clock (inside the lead), after the poll
+    lines.insert(
+        10,
+        LogLine {
+            ts: now + 3,
+            ns: 5,
+            stream: 1,
+            text: fat(901),
+        },
+    );
+    rig.fake.set(vec![web("lead00000001", false, lines)]);
+    assert_eq!(
+        rig.poll().await,
+        2,
+        "the line written in the lead, and the far-future line that comes again"
+    );
+}
+
+/// The lag of a cycle is measured by the engine's clock even when the LAST answer of the cycle has no `Date`, from an earlier
+/// answer: an engine 2 000 s ahead, a cycle that ends cut, the poll more than the hard bound behind by ITS clock, so it
+/// jumps. (Plant: the lag takes the own `Date` of the answers only.)
+#[tokio::test(flavor = "current_thread")]
+async fn the_lag_is_measured_by_the_clock_of_an_earlier_answer_when_the_last_has_none() {
+    let first = now_unix_seconds() - 100;
+    let mut rig = Rig::new(vec![web(
+        "lagclock0001",
+        false,
+        timed(first, 160_000, 1000),
+    )]);
+    rig.fake.set_clock_skew(2_000);
+    rig.fake.set_date(DateMode::ListOnly);
+    rig.reconcile().await;
+    rig.state.containers.get_mut(KEY).unwrap().cursor.since_unix = first - 1;
+    let (socket, clf_re) = (rig.state.socket.clone(), rig.state.clf_re.clone());
+    let engine_clock = rig.state.engine_clock.clone();
+    {
+        let entry = rig.state.containers.get_mut(KEY).unwrap();
+        let mut read = CycleRead::new(entry).with_clock(engine_clock);
+        read.read_piece(&socket, &clf_re).await;
+        read.read_piece(&socket, &clf_re).await;
+        assert!(
+            read.cut,
+            "the cycle ends cut (160 000 lines are three pieces)"
+        );
+        read.finish().expect("an entry");
+    }
+    assert_eq!(
+        rig.entry().cursor.at,
+        None,
+        "by the engine's clock the poll is far behind: it jumped"
+    );
 }
 
 /// A header that is missing or garbled on EVERY answer leaves the agent's clock as the stand-in, with its old price (an

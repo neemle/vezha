@@ -64,7 +64,7 @@ fn qaec7_the_date_header_forms_that_are_read_and_the_ones_that_are_not() {
         ("Sat, 2 Dec 2026 03:05:43 GMT", Some(t - 10 * 86_400)), // a day without its zero
         // E-CONT-8 (F-QA7-5): the other two forms HTTP names are read too (the decision this test was pinned for)
         ("Saturday, 12-Dec-26 03:05:43 GMT", Some(t)), // RFC 850
-        ("Sat Dec 12 03:05:43 2026", Some(t)),        // asctime
+        ("Sat Dec 12 03:05:43 2026", Some(t)),         // asctime
     ] {
         assert_eq!(parse_http_date(text), want, "{text:?}");
     }
@@ -900,7 +900,7 @@ async fn qaec7_real_collector_probe() {
                 firsts.entry(e.container_name.clone()).or_insert(cycle);
             }
             println!(
-                "QAEC7C cycle {cycle} {} count {} 2xx {} reconcile_ms {} poll_ms {} behind {} skips {} skipped_s {} past_cap {} refused {} timeouts {}",
+                "QAEC7C cycle {cycle} {} count {} 2xx {} reconcile_ms {} poll_ms {} behind {} skips {} skipped_s {} past_cap {} refused {} timeouts {} oversize {} cycles_cut {}",
                 e.container_name,
                 e.requests_per_min,
                 e.status_2xx,
@@ -911,7 +911,9 @@ async fn qaec7_real_collector_probe() {
                 log_lag_skipped_secs(),
                 log_lines_past_cap(),
                 log_reads_refused(),
-                engine_call_timeouts()
+                engine_call_timeouts(),
+                log_lines_oversize(),
+                log_cycles_cut()
             );
         }
         if entries
