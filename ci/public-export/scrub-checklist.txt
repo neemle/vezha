@@ -687,6 +687,7 @@ T01 agent/src/metrics/streamweb_econt6_qa_sock_tests.rs:419
 T01 agent/src/metrics/streamweb_econt6_socket_tests.rs:1
 T01 agent/src/metrics/streamweb_econt7_qa_sock_tests.rs:1
 T01 agent/src/metrics/streamweb_econt7_socket_tests.rs:2
+T01 agent/src/metrics/streamweb_econt8_qa_sock_tests.rs:1
 T01 agent/src/metrics/streamweb_econt8_socket_tests.rs:1
 T01 agent/src/metrics/webstats.rs:18
 T01 agent/src/metrics/webstats.rs:1228

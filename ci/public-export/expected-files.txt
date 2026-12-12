@@ -270,6 +270,7 @@ agent/src/metrics/streamweb_econt6_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt6_socket_tests.rs
 agent/src/metrics/streamweb_econt7_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt7_socket_tests.rs
+agent/src/metrics/streamweb_econt8_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt8_socket_tests.rs
 agent/src/metrics/webstats.rs
 agent/src/metrics/webstats/qa23_tests.rs
