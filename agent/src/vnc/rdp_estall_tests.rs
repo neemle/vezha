@@ -283,7 +283,18 @@ async fn read_to_the_end(peer: TcpStream) -> Vec<u8> {
 /// `got` is WHOLE frames of the series, in order from the first, then at most a PREFIX of the
 /// next one (the write the cancel cut short), nothing else; and not the whole input. Returns the
 /// number of whole frames.
+///
+/// E-STALL-2 QA: a GOODBYE frame at the very end is allowed too. The kernel may free buffer space
+/// at any moment (a delayed ACK) while the session is being cancelled; a write that was parked then
+/// completes, the loop reaches its cancel arm and writes its goodbye, which the kernel takes, so the
+/// peer reads whole frames and then the goodbye. That is the documented best-effort goodbye, not a
+/// defect: without this the helper failed on about one run in forty (3 in 25 when the process also
+/// ran the queue stress tests), in `qa_two_bridges_stalled_at_once_end_each_with_its_own_cancel_only`
+/// and `a_bridge_stalled_on_its_peer_does_not_hold_up_another_bridge_or_the_agents_stream`, on the
+/// unmutated E-STALL tip as well.
 fn assert_frames_then_a_prefix(got: &[u8], table: &[Vec<u8>]) -> usize {
+    let goodbye = goodbye_frame();
+    let got = got.strip_suffix(goodbye.as_slice()).unwrap_or(got);
     let flen = table[0].len();
     let whole = got.len() / flen;
     assert!(whole < FLOOD, "the whole input got through a stalled peer");
