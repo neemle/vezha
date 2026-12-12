@@ -30,15 +30,17 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
     assert_eq!(REPOSITORY_STATEMENT_TIMEOUT, Duration::from_secs(15));
     let url = repository_pool_config("postgres://u@h/d", 10).unwrap();
     assert_eq!(url.statement_timeout, Some(REPOSITORY_STATEMENT_TIMEOUT));
-    // (PG2c-1b: the DIRECTORY pool's connections carry the `lock_timeout` of 2 s in the same `options`, after the statement bound)
+    // (PG2c-1b: the DIRECTORY pool's connections carry the `lock_timeout` of 2 s in the same `options`, after the statement bound.
+    // PG2c-7, rulebook 701.1, FLIPPED: the production guard brings the SERVER's dead-client detection into the same `options` after the
+    // bounds, so the string had ended with the lock bound and now ends with the four settings of `ServerKeepalive::production`)
     assert_eq!(
         url.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000"
     );
     let key_value = repository_pool_config(&dotnet("SSL Mode=Disable"), 10).unwrap();
     let dialled = key_value.dial_string().unwrap();
     assert!(
-        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000'"),
+        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000'"),
         "{dialled}"
     );
     let short = repository_pool_config_with("postgres://u@h/d", 4, Duration::from_secs(1)).unwrap();
@@ -60,18 +62,56 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
 fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acquire_bound_and_the_favourites_do_not()
  {
     use crate::bootstrap::config::{
-        DIRECTORY_ACQUIRE_TIMEOUT, DIRECTORY_LOCK_TIMEOUT, FAVORITES_POOL_MAX_SIZE,
-        REPOSITORY_POOL_MAX_SIZE, favorites_pool_config,
+        ACCOUNT_POOL_MAX_SIZE, ACCOUNT_RECONNECT_BACKOFF, DIRECTORY_ACQUIRE_TIMEOUT,
+        DIRECTORY_LOCK_TIMEOUT, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
+        account_pool_config, favorites_pool_config,
     };
-    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8);
+    // VEZHA-35 PG2c-4 (the F-4 of the PG2c-3 QA): the directory pool has SIX connections and the account standing a pool of TWO of its own,
+    // carved out of the eight (the 22 per replica do not change)
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 6);
+    assert_eq!(ACCOUNT_POOL_MAX_SIZE, 2);
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE, 8);
     assert_eq!(FAVORITES_POOL_MAX_SIZE, 2);
     assert_eq!(DIRECTORY_LOCK_TIMEOUT, Duration::from_secs(2));
-    assert_eq!(DIRECTORY_ACQUIRE_TIMEOUT, Duration::from_secs(2));
-    // the accounting of one business-api replica: the in-tree pool's default (10) and the two repository pools
-    assert_eq!(10 + REPOSITORY_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE, 20);
+    // VEZHA-35 PG2c-3 (the F-5 of the PG2c-2 QA, decided with the burst measurements of TESTING.md `## VEZHA-35 PG2c-3`, section 7): 3 s,
+    // above the lock bound (a caller queued behind a wave of reads that wait for a lock is not refused at the instant the wave ends) and
+    // below the in-tree pool's 5 s
+    assert_eq!(DIRECTORY_ACQUIRE_TIMEOUT, Duration::from_secs(3));
+    assert!(DIRECTORY_ACQUIRE_TIMEOUT > DIRECTORY_LOCK_TIMEOUT);
+    assert!(DIRECTORY_ACQUIRE_TIMEOUT < Duration::from_secs(5));
+    // the accounting of one business-api replica: the in-tree pool's default (10) and the two repository pools; with the notification
+    // pool of 2 (VEZHA-208 S7b-2) the replica holds **22** (the owner's DEPLOY.md line, TESTING.md `## VEZHA-35 PG2c-3`, section 11)
+    assert_eq!(
+        10 + REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE,
+        20
+    );
+    assert_eq!(
+        10 + REPOSITORY_POOL_MAX_SIZE
+            + ACCOUNT_POOL_MAX_SIZE
+            + FAVORITES_POOL_MAX_SIZE
+            + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE,
+        22
+    );
 
     let directory = repository_pool_config("postgres://u@h/d", 10).unwrap();
-    assert_eq!(directory.max_size, 8);
+    assert_eq!(directory.max_size, 6);
+    // the account pool: its own size, the directory pool's bounds (a lock bound under the acquire bound) and its own, shorter hold-off
+    let account = account_pool_config("postgres://u@h/d", 10).unwrap();
+    assert_eq!(account.max_size, 2);
+    assert_eq!(account.lock_timeout, Some(DIRECTORY_LOCK_TIMEOUT));
+    assert_eq!(account.acquire_timeout, DIRECTORY_ACQUIRE_TIMEOUT);
+    assert_eq!(account.reconnect_backoff, ACCOUNT_RECONNECT_BACKOFF);
+    assert_eq!(ACCOUNT_RECONNECT_BACKOFF, Duration::from_secs(1));
+    assert!(account.reconnect_backoff < directory.reconnect_backoff);
+    assert_eq!(
+        account.statement_timeout,
+        Some(REPOSITORY_STATEMENT_TIMEOUT)
+    );
+    assert_eq!(
+        account_pool_config("postgres://u@h/d", 1).unwrap().max_size,
+        1,
+        "DB_POOL_MAX_SIZE makes it smaller too"
+    );
     assert_eq!(directory.lock_timeout, Some(DIRECTORY_LOCK_TIMEOUT));
     assert_eq!(directory.acquire_timeout, DIRECTORY_ACQUIRE_TIMEOUT);
     assert_eq!(
@@ -94,8 +134,8 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
     );
     assert_eq!(
         favorites.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000",
-        "the favourites' connections carry the statement bound alone"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000",
+        "the favourites' connections carry the statement bound alone (PG2c-7, flipped: and the server's dead-client detection, no lock bound)"
     );
     // `DB_POOL_MAX_SIZE` makes both smaller
     assert_eq!(

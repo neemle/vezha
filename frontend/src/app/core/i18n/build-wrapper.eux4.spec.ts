@@ -139,33 +139,33 @@ function oldGoodDist(root: string, dir: string[]): string {
 describe('the wrapper checks the directory the build really writes to (VEZHA-208 E-UX4, QF-1)', () => {
   it('--output-path <dir>: a versioned bundle there is handed on (rc 0), and nothing is looked for in dist/', () => {
     const { root } = tree();
-    const { rc, out } = run(root, 'carries', ['--output-path', 'elsewhere']);
+    const { rc, out } = run(root, 'carries', ['--output-path', 'dist/elsewhere']);
     expect(rc, out).toBe(0);
-    expect(fs.existsSync(bundle(root, 'elsewhere', 'browser'))).toBe(true);
-    expect(fs.existsSync(join(root, 'dist'))).toBe(false);
+    expect(fs.existsSync(bundle(root, 'dist', 'elsewhere', 'browser'))).toBe(true);
+    expect(fs.existsSync(join(root, 'dist', 'vezha'))).toBe(false);
   });
 
   it('--output-path=<dir> (one argument) is read the same way', () => {
     const { root } = tree();
-    const ok = run(root, 'carries', ['--output-path=elsewhere']);
+    const ok = run(root, 'carries', ['--output-path=dist/elsewhere']);
     expect(ok.rc, ok.out).toBe(0);
-    const bad = run(tree().root, 'plain', ['--output-path=elsewhere']);
+    const bad = run(tree().root, 'plain', ['--output-path=dist/elsewhere']);
     expect(bad.rc).toBe(1);
     expect(bad.out).toContain('does not carry the translation version');
   });
 
   it('an unversioned bundle in the --output-path directory is refused (rc 1), the message names that directory', () => {
     const { root } = tree();
-    const { rc, out } = run(root, 'plain', ['--output-path', 'elsewhere']);
+    const { rc, out } = run(root, 'plain', ['--output-path', 'dist/elsewhere']);
     expect(rc).toBe(1);
-    expect(out).toContain(join(root, 'elsewhere', 'browser'));
+    expect(out).toContain(join(root, 'dist', 'elsewhere', 'browser'));
   });
 
   it('the LAST --output-path wins, as it does for ng', () => {
     const { root } = tree();
-    const { rc, out } = run(root, 'carries', ['--output-path', 'first', '--output-path', 'second']);
+    const { rc, out } = run(root, 'carries', ['--output-path', 'dist/first', '--output-path', 'dist/second']);
     expect(rc, out).toBe(0);
-    expect(fs.existsSync(bundle(root, 'second', 'browser'))).toBe(true);
+    expect(fs.existsSync(bundle(root, 'dist', 'second', 'browser'))).toBe(true);
   });
 
   it('an --output-path without a value is refused before ng runs', () => {
@@ -177,38 +177,38 @@ describe('the wrapper checks the directory the build really writes to (VEZHA-208
   });
 
   it('without the argument, outputPath of angular.json (a string) is the directory', () => {
-    const { root } = tree(angularWith('out/app'));
+    const { root } = tree(angularWith('dist/app'));
     const ok = run(root, 'carries');
     expect(ok.rc, ok.out).toBe(0);
-    expect(fs.existsSync(bundle(root, 'out', 'app', 'browser'))).toBe(true);
-    expect(fs.existsSync(join(root, 'dist'))).toBe(false);
+    expect(fs.existsSync(bundle(root, 'dist', 'app', 'browser'))).toBe(true);
+    expect(fs.existsSync(join(root, 'dist', 'vezha'))).toBe(false);
   });
 
   it('a stale bundle in the directory of angular.json is not handed on when this build wrote nothing', () => {
-    const { root } = tree(angularWith('out/app'));
-    const old = oldGoodDist(root, ['out', 'app']);
+    const { root } = tree(angularWith('dist/app'));
+    const old = oldGoodDist(root, ['dist', 'app']);
     expect(run(root, 'silent').rc).toBe(1);
     expect(fs.existsSync(old)).toBe(false);
   });
 
   it('outputPath of angular.json as {base, browser}: the bundle is in <base>/<browser>, an empty browser means <base>', () => {
-    const named = tree(angularWith({ base: 'out/obj', browser: 'client' }));
+    const named = tree(angularWith({ base: 'dist/obj', browser: 'client' }));
     const a = run(named.root, 'carries');
     expect(a.rc, a.out).toBe(0);
-    expect(fs.existsSync(bundle(named.root, 'out', 'obj', 'client'))).toBe(true);
-    const flat = tree(angularWith({ base: 'out/flat', browser: '' }));
+    expect(fs.existsSync(bundle(named.root, 'dist', 'obj', 'client'))).toBe(true);
+    const flat = tree(angularWith({ base: 'dist/flat', browser: '' }));
     const b = run(flat.root, 'carries');
     expect(b.rc, b.out).toBe(0);
-    expect(fs.existsSync(bundle(flat.root, 'out', 'flat'))).toBe(true);
+    expect(fs.existsSync(bundle(flat.root, 'dist', 'flat'))).toBe(true);
   });
 
   it('a configuration may carry its own outputPath: --configuration development reads that one', () => {
-    const dev = angularWith('out/prod', { configurations: { development: { outputPath: 'out/dev' } } });
+    const dev = angularWith('dist/prod', { configurations: { development: { outputPath: 'dist/dev' } } });
     const { root } = tree(dev);
     const { rc, out } = run(root, 'carries', ['--configuration', 'development']);
     expect(rc, out).toBe(0);
-    expect(fs.existsSync(bundle(root, 'out', 'dev', 'browser'))).toBe(true);
-    expect(fs.existsSync(join(root, 'out', 'prod'))).toBe(false);
+    expect(fs.existsSync(bundle(root, 'dist', 'dev', 'browser'))).toBe(true);
+    expect(fs.existsSync(join(root, 'dist', 'prod'))).toBe(false);
   });
 
   it('with no argument and no angular.json the directory is dist/vezha', () => {
@@ -231,8 +231,8 @@ describe('the output directory is emptied before the build, so an old bundle can
 
   it('the same for a build that writes nothing into a --output-path directory with an old good bundle in it', () => {
     const { root } = tree();
-    const old = oldGoodDist(root, ['elsewhere']);
-    const { rc } = run(root, 'silent', ['--output-path', 'elsewhere']);
+    const old = oldGoodDist(root, ['dist', 'elsewhere']);
+    const { rc } = run(root, 'silent', ['--output-path', 'dist/elsewhere']);
     expect(rc).toBe(1);
     expect(fs.existsSync(old)).toBe(false);
   });
@@ -353,11 +353,16 @@ describe('the wrapper never deletes anything but a directory strictly inside the
     expect(ngRan(t.root)).toBe(false);
   });
 
-  it('a nested directory inside the project that is not one of its own is fine (out/a/b)', () => {
+  it('a nested directory strictly under dist/ is fine (dist/a/b); the same under out/ is not (VEZHA-208 E-UX5 allow rule)', () => {
     const t = tree();
-    const { rc, out } = run(t.root, 'carries', ['--output-path', 'out/a/b']);
+    const { rc, out } = run(t.root, 'carries', ['--output-path', 'dist/a/b']);
     expect(rc, out).toBe(0);
-    expect(fs.existsSync(bundle(t.root, 'out', 'a', 'b', 'browser'))).toBe(true);
+    expect(fs.existsSync(bundle(t.root, 'dist', 'a', 'b', 'browser'))).toBe(true);
+    const u = tree();
+    const refused = run(u.root, 'carries', ['--output-path', 'out/a/b']);
+    expect(refused.rc, refused.out).toBe(1);
+    expect(refused.out).toContain('allow rule');
+    expect(ngRan(u.root)).toBe(false);
   });
 });
 

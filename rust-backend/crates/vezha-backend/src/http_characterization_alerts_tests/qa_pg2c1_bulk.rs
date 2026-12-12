@@ -46,6 +46,8 @@ fn rewire(
         .and_then(|v| v.parse::<u64>().ok())
     {
         directory.acquire_timeout = Duration::from_millis(ms);
+        // (PG2c-4, F-8: a deadline is `min(acquire, connect)`, so the connect bound is raised with it)
+        directory.connect_timeout = directory.connect_timeout.max(directory.acquire_timeout);
     }
     let mut favorites = crate::bootstrap::config::favorites_pool_config(
         &format!("{url}{sep}application_name=qa-fav"),
@@ -53,8 +55,15 @@ fn rewire(
     )
     .expect("a config");
     favorites.max_size = fav_size;
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
-        .expect("the repositories");
+    // (PG2c-4: the account standing's pool of its own, named `qa-acct`, as the composition root builds it)
+    let account = crate::bootstrap::config::account_pool_config(
+        &format!("{url}{sep}application_name=qa-acct"),
+        10,
+    )
+    .expect("a config");
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .expect("the repositories");
     let mut state = (*built.app.state).clone();
     state.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites.clone()),

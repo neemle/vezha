@@ -324,9 +324,9 @@ impl ThreadRetry {
 impl RestoreRetry for ThreadRetry {
     fn start(&self, attempt: Box<dyn FnMut() -> bool + Send>) -> bool {
         let sleep = self.sleep;
-        let spawned = std::thread::Builder::new()
-            .name("vezha-rdp-restore".to_owned())
-            .spawn(move || retry_loop(sleep, attempt));
+        let spawned = crate::thread_heap::spawn_named("vezha-rdp-restore", move || {
+            retry_loop(sleep, attempt)
+        });
         if let Err(e) = &spawned {
             tracing::warn!("RDP bridge: could not start the restore retry: {e}");
         }
@@ -779,7 +779,7 @@ fn run_within(
     // Set when this call is over, whichever way it ends: the reader then lets the pipe go (F8d)
     let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _over_on_return = SetOnDrop(over.clone());
-    std::thread::spawn(move || read_pipe(pipe, &pieces, &over));
+    crate::thread_heap::spawn(move || read_pipe(pipe, &pieces, &over));
     let deadline = std::time::Instant::now() + limit;
     loop {
         match child.try_wait() {

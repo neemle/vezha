@@ -153,6 +153,14 @@ impl ClusterAccess for Script {
         self.record("licence_of_server_owner");
         self.owned.lock().unwrap().clone()
     }
+
+    async fn account_standing(
+        &self,
+        _user: Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+        self.record("account_standing");
+        Ok(None)
+    }
 }
 
 #[tonic::async_trait]
@@ -700,6 +708,12 @@ async fn a_connection_cut_under_a_gate_read_is_a_retryable_503_and_under_a_write
             _s: Uuid,
             _l: Uuid,
         ) -> Result<Option<bool>, RepoError> {
+            Err(RepoError::ConnectionLost)
+        }
+        async fn account_standing(
+            &self,
+            _u: Uuid,
+        ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
             Err(RepoError::ConnectionLost)
         }
     }

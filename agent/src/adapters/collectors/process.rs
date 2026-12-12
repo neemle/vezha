@@ -194,7 +194,7 @@ fn spawn_host_process_collector(
     groups_cache: Cache<ProcessGroupSample>,
     entries_cache: Cache<ProcessEntry>,
 ) {
-    std::thread::spawn(move || {
+    crate::thread_heap::spawn(move || {
         let mut sys = System::new_all();
         let users = sysinfo::Users::new_with_refreshed_list();
         let refresh_secs = HOST_REFRESH.as_secs_f64();

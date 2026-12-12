@@ -253,18 +253,19 @@ pub(crate) async fn create_geo_block_by_user(
     }
     validate_geo_code(&payload.level, &payload.code)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let user_exists = owner_standing::read_user(client, &user_id)
-        .await
-        .map_err(|err| db_error("failed to check geo block user", err))?;
+    // VEZHA-35 PG2c-3: the existence of the user is read through the access port (the directory pool, one checkout) BEFORE the
+    // connection of the in-tree pool is taken, so that none is held while the directory pool is asked
+    let user_exists =
+        account_standing_of(&state, &user_id, "failed to check geo block user").await?;
     if !user_exists.exists() {
         return Err(ApiError::bad_request(
             0x0008000D,
             "user for geo block was not found",
         ));
     }
+    let pool = &state.business_db;
+    let _pool_guard = pool.get().await?;
+    let client: &tokio_postgres::Client = &*_pool_guard;
 
     ensure_legacy_user_row(client, user_id).await?;
     let block = GeoBlock {
@@ -596,14 +597,9 @@ pub(crate) async fn change_user_role(
 
     // The user must exist before the identity provider is asked anything. The connection is
     // given back before the Keycloak calls (VEZHA-97).
+    // (PG2c-3: through the access port, on the directory pool: no in-tree connection is taken for the read)
     let pool = &state.business_db;
-    let found = {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        owner_standing::read_user(client, &user_id)
-            .await
-            .map_err(|e| db_error("failed to read user for role change", e))?
-    };
+    let found = account_standing_of(state, &user_id, "failed to read user for role change").await?;
     if !found.is_live() {
         return Err(ApiError::not_found(
             codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
@@ -616,25 +612,28 @@ pub(crate) async fn change_user_role(
     keycloak_set_platform_admin_role(&state.ports, &admin_token, &user_id.to_string(), make_admin)
         .await?;
 
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    // The statement itself leaves another admin's row alone (the check above and the
-    // write are two steps; a promotion between them must not be undone here).
-    let row = client
-        .query_opt(
-            "UPDATE app_users SET is_admin = $2 \
-             WHERE id = $1 AND deleted_at IS NULL \
-               AND (is_admin = FALSE OR id = $3) \
-             RETURNING id, email, password, name, is_admin, \
-                       created_at, license_level, \
-                       license_expires_at, platform_paused, \
-                       ip_mismatch_policy, blocked_at, deleted_at",
-            &[&user_id, &make_admin, &admin_id],
-        )
-        .await
-        .map_err(|e| db_error("failed to update user role", e))?;
+    // (VEZHA-35 PG2c-3: the connection is held for the one statement, in a block of its own: the peer-admin guard below asks the
+    // directory pool and must not be asked with an in-tree connection in hand)
+    let row = {
+        let _pool_guard = pool.get().await?;
+        let client: &tokio_postgres::Client = &*_pool_guard;
+        // The statement itself leaves another admin's row alone (the check above and the
+        // write are two steps; a promotion between them must not be undone here).
+        client
+            .query_opt(
+                "UPDATE app_users SET is_admin = $2 \
+                 WHERE id = $1 AND deleted_at IS NULL \
+                   AND (is_admin = FALSE OR id = $3) \
+                 RETURNING id, email, password, name, is_admin, \
+                           created_at, license_level, \
+                           license_expires_at, platform_paused, \
+                           ip_mismatch_policy, blocked_at, deleted_at",
+                &[&user_id, &make_admin, &admin_id],
+            )
+            .await
+            .map_err(|e| db_error("failed to update user role", e))?
+    };
     let Some(row) = row else {
-        drop(_pool_guard);
         refuse_if_target_is_platform_admin(state, user_id).await?;
         return Err(ApiError::not_found(
             codes::ERR_ROLE_CHANGE_USER_NOT_FOUND,
@@ -661,13 +660,35 @@ pub(crate) async fn target_is_platform_admin(
     state: &AppState,
     target: Uuid,
 ) -> Result<bool, ApiError> {
-    let pool = &state.business_db;
-    let conn = pool.get().await?;
-    let client: &tokio_postgres::Client = &conn;
-    let standing = owner_standing::read_user(client, &target)
-        .await
-        .map_err(|e| db_error("failed to read user role", e))?;
+    let standing = account_standing_of(state, &target, "failed to read user role").await?;
     Ok(standing.is_live() && standing.is_admin)
+}
+
+/// The standing of the account `user` as the access port reads it (VEZHA-35 PG2c-3: the read `owner_standing::read_user` made on a
+/// connection of the in-tree pool, now on the directory pool, one checkout), for the platform admin's routes that ask it about a TARGET
+/// user: the existence check of a geo block, the role change, and the peer-admin guard of block, unblock and delete. No account is
+/// `Missing` (the caller's rule says what that means: the 400 / 404 of the route). A read that FAILS is the failure of the request
+/// ([`repo_read_api_error`]: the pool's 503 `0x00090001` with its `Retry-After` for a refused checkout, a lock, a unit to retry and a
+/// connection cut under the read; the fixed 500 `0x00FF0002` with the route's own `message` for any other), never "not an admin" and
+/// never "no such user": the peer-admin guard fails CLOSED.
+pub(crate) async fn account_standing_of(
+    state: &AppState,
+    user: &Uuid,
+    message: &'static str,
+) -> Result<vezha_domain::access::OwnerStanding, ApiError> {
+    use vezha_domain::access::{OwnerStanding, OwnerState};
+    state
+        .ports
+        .cluster_access
+        .account_standing(*user)
+        .await
+        .map_err(|err| repo_read_api_error(message, err))
+        .map(|found| {
+            found.unwrap_or(OwnerStanding {
+                state: OwnerState::Missing,
+                is_admin: false,
+            })
+        })
 }
 
 /// `403 0x00080042` when `target` is a platform admin (see
@@ -733,16 +754,12 @@ pub(crate) async fn lock_customer_action(customer_id: Uuid) -> CustomerActionGua
 /// platform admin). A plain read: the write comes after the identity provider answered. The
 /// connection is given back at once, before any Keycloak call (VEZHA-97).
 pub(crate) async fn customer_is_actionable(
-    pool: &PgPool,
+    state: &AppState,
     customer_id: Uuid,
     customers_only: bool,
     what: &'static str,
 ) -> Result<bool, ApiError> {
-    let conn = pool.get().await?;
-    let client: &tokio_postgres::Client = &conn;
-    let standing = owner_standing::read_user(client, &customer_id)
-        .await
-        .map_err(|e| db_error(what, e))?;
+    let standing = account_standing_of(state, &customer_id, what).await?;
     Ok(standing.is_live() && !(customers_only && standing.is_admin))
 }
 
@@ -881,7 +898,7 @@ pub(crate) async fn customer_action(
     if guards_admins {
         refuse_if_target_is_platform_admin(state, customer_id).await?;
     }
-    if !customer_is_actionable(pool, customer_id, guards_admins, texts.read_failed).await? {
+    if !customer_is_actionable(state, customer_id, guards_admins, texts.read_failed).await? {
         // absent, or (block, delete) promoted since the check above
         if guards_admins {
             refuse_if_target_is_platform_admin(state, customer_id).await?;

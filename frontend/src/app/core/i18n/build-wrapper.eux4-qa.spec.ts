@@ -7,8 +7,9 @@
  * so a wrapper that deletes something it must not shows up as a missing canary, never as damage outside the
  * throw-away directory.
  *
- * `it.fails(...)` cases are OPEN QA findings (the case passes while the wrapper still misbehaves; when the finding is
- * fixed the case turns into a plain `it`, a 701.1 change). See `## VEZHA-208 E-UX4 QA` in rust-backend/TESTING.md.
+ * The three cases that were `it.fails(...)` (open QA findings) are plain `it` since VEZHA-208 E-UX5 (701.1; see
+ * `## VEZHA-208 E-UX5` and `## VEZHA-208 E-UX4 QA` in rust-backend/TESTING.md). Output directories that the allow
+ * rule accepts live under `dist/` (E-UX5); everything else is refused, which the cases below assert.
  *
  * The spec tsconfig has no Node types: the Node modules are reached by a dynamic import with a minimal local type.
  */
@@ -58,7 +59,9 @@ fs.writeFileSync(path.join(process.cwd(), 'ng-args.json'), JSON.stringify(args))
 const define = args[args.indexOf('--define') + 1] || '';
 const version = (/I18N_VERSION='([^']*)'/.exec(define) || [])[1] || 'none';
 const last = (name) => { let v; args.forEach((a, i) => { if (a === name) v = args[i + 1]; else if (a.startsWith(name + '=')) v = a.slice(name.length + 1); }); return v; };
-const configs = (last('--configuration') || last('-c') || 'production').split(',');
+// E-UX5: the effective configuration is the LAST of --configuration / -c (the wrapper's own --configuration production comes first)
+let given; args.forEach((a, i) => { if (a === '--configuration' || a === '-c') given = args[i + 1]; else if (a.startsWith('--configuration=')) given = a.slice(16); else if (a.startsWith('-c=')) given = a.slice(3); });
+const configs = (given || 'production').split(',');
 let base = last('--output-path'); let browser = 'browser';
 if (base === undefined) {
   base = 'dist/vezha';
@@ -204,11 +207,17 @@ describe('the wrapper never deletes what it must not (VEZHA-208 E-UX4 QA, QF-1)'
     expect(outsideIntact(t)).toBe(true);
   });
 
-  it('accepts a directory whose name merely starts with two dots (it is not the parent)', () => {
+  it('accepts a directory whose name merely starts with two dots (it is not the parent), where the allow rule lets it', () => {
     const t = tree();
-    const r = run(t, 'carries', ['--output-path', '..cache/out']);
+    const r = run(t, 'carries', ['--output-path', 'dist/..cache/out']);
     expect(r.rc).toBe(0);
-    expect(fs.existsSync(join(t.root, '..cache', 'out', 'browser', 'main-ABCDEFGH.js'))).toBe(true);
+    expect(fs.existsSync(join(t.root, 'dist', '..cache', 'out', 'browser', 'main-ABCDEFGH.js'))).toBe(true);
+    // E-UX5: the same name outside dist/ is refused by the allow rule, as inside the project (not as "the parent")
+    const u = tree();
+    const bad = run(u, 'carries', ['--output-path', '..cache/out']);
+    expect(bad.rc).toBe(1);
+    expect(bad.out).toMatch(/allow rule/);
+    expect(ngRan(u)).toBe(false);
   });
 
   it('validates BEFORE it deletes: a refused path loses nothing, even when it exists and holds files', () => {
@@ -304,7 +313,7 @@ describe('the wrapper never deletes what it must not (VEZHA-208 E-UX4 QA, QF-1)'
 
   it('--output-path of the command line beats an angular.json that would have been refused', () => {
     const t = tree(angularWith('../..'));
-    const r = run(t, 'carries', ['--output-path', 'out/x']);
+    const r = run(t, 'carries', ['--output-path', 'dist/x']);
     expect(r.rc).toBe(0);
     expect(outsideIntact(t)).toBe(true);
   });
@@ -339,7 +348,7 @@ describe('the wrapper never exits 0 with a bundle it did not check (VEZHA-208 E-
 
   it('ng writing somewhere else than where the wrapper looked is refused, and the old output is gone', () => {
     const t = tree();
-    const r = run(t, 'elsewhere', ['--output-path', 'out/x']);
+    const r = run(t, 'elsewhere', ['--output-path', 'dist/x']);
     expect(r.rc).toBe(1);
     expect(r.out).toMatch(/wrote no bundle/);
   });
@@ -361,9 +370,11 @@ describe('the wrapper never exits 0 with a bundle it did not check (VEZHA-208 E-
   });
 });
 
-describe('open QA findings of VEZHA-208 E-UX4 (these cases pass while the finding stands)', () => {
+// VEZHA-208 E-UX5 (701.1): the three `it.fails` of the QA, flipped to plain `it` by the fix (the allow rule, the
+// comma list, the `build:` line for every refusal). The case ids are those of the QA spec, not of the QA findings table.
+describe('the findings of the VEZHA-208 E-UX4 QA, fixed by E-UX5 (formerly it.fails)', () => {
   // QA-1: the refuse list is a list of NAMES. A directory the wrapper does not know is emptied recursively.
-  it.fails('QA-1: refuses directories that hold the project\'s own files although they are not on the list (.angular, e2e, docs)', () => {
+  it('QA-1: refuses directories that hold the project\'s own files although they are not on the list (.angular, e2e, docs)', () => {
     for (const p of ['.angular', '.angular/cache', 'e2e', 'docs']) {
       const t = tree();
       const r = run(t, 'carries', ['--output-path', p]);
@@ -373,16 +384,16 @@ describe('open QA findings of VEZHA-208 E-UX4 (these cases pass while the findin
   });
 
   // QA-2: ng merges a comma list of configurations in order; the wrapper looks the whole string up as ONE name.
-  it.fails('QA-2: reads the output directory of a comma-separated configuration list like ng does', () => {
-    const t = tree(angularWith('dist/vezha', { alt: { outputPath: 'out/alt' } }));
+  it('QA-2: reads the output directory of a comma-separated configuration list like ng does', () => {
+    const t = tree(angularWith('dist/vezha', { alt: { outputPath: 'dist/alt' } }));
     const r = run(t, 'carries', ['-c', 'alt,production']);
     expect(r.out).not.toMatch(/wrote no bundle/);
     expect(r.rc).toBe(0);
-    expect(fs.existsSync(join(t.root, 'out', 'alt', 'browser', 'main-ABCDEFGH.js'))).toBe(true);
+    expect(fs.existsSync(join(t.root, 'dist', 'alt', 'browser', 'main-ABCDEFGH.js'))).toBe(true);
   });
 
   // QA-3: a path the file system rejects ends in an uncaught exception with a stack trace instead of a "build:" line.
-  it.fails('QA-3: every refusal is a "build:" message, never a stack trace (name too long)', () => {
+  it('QA-3: every refusal is a "build:" message, never a stack trace (name too long)', () => {
     const t = tree();
     const r = run(t, 'carries', ['--output-path', 'a'.repeat(5000)]);
     expect(r.rc).toBe(1);

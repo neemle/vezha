@@ -66,6 +66,10 @@ pub(super) fn rewire_production_with_acquire(
     .expect("the directory pool's configuration");
     if let Some(acquire) = acquire {
         directory.acquire_timeout = acquire;
+        // VEZHA-35 PG2c-4 (F-8 of the PG2c-3 QA): a caller's deadline is `min(acquire_timeout, connect_timeout)` (`GateLimits::limit_for`),
+        // so an acquire bound raised ALONE is no longer than the connect bound (10 s): a "30 s" bound was 10 s and the stall test's margin
+        // over its 8 s of polling was 2 s, not 22. A test that raises the acquire bound for its measurement raises the connect bound with it.
+        directory.connect_timeout = directory.connect_timeout.max(acquire);
     }
     let favorites = crate::bootstrap::config::favorites_pool_config_with(
         &format!("{url}{separator}application_name=pg2c1b-fav"),
@@ -73,8 +77,15 @@ pub(super) fn rewire_production_with_acquire(
         statement,
     )
     .expect("the favourites pool's configuration");
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites)
-        .expect("the repositories");
+    let account = crate::bootstrap::config::account_pool_config_with(
+        &format!("{url}{separator}application_name=pg2c1b-acct"),
+        business_pool_size,
+        statement,
+    )
+    .expect("the account pool's configuration");
+    let repositories =
+        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+            .expect("the repositories");
     let mut state = (*built.app.state).clone();
     state.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites.clone()),
