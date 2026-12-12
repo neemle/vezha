@@ -1,5 +1,6 @@
 // VEZHA-37: alert rules, groups and incidents (slice H5).
 
+use crate::alert_eval::group_name::{GROUP_NAME_MAX_CHARS, group_name_too_long};
 use crate::*;
 use vezha_domain::alert_rule::{
     ALERT_COOLDOWN_MAX_SECONDS, ALERT_COOLDOWN_MIN_SECONDS, AlertLevel, AlertRuleCreateFields,
@@ -173,6 +174,16 @@ pub(crate) fn validate_alert_rule_create(payload: &CreateAlertRuleRequest) -> Re
 /// does not repeat the id.
 pub(crate) fn alert_rule_group_refusal() -> ApiError {
     ApiError::bad_request(0x00050023, "groupId must be a group of this cluster")
+}
+
+/// The refusal of a group `name` of more than [`GROUP_NAME_MAX_CHARS`] characters on create and on rename (AUDIT-3): the name is part of the
+/// subject and the body of every notice of the group. The text does not repeat the name. A name stored before this bound stays as it is and
+/// is cut for display in the notice (`alert_eval::group_name::display_group_name`).
+pub(crate) fn alert_group_name_refusal() -> ApiError {
+    ApiError::bad_request(
+        codes::ERR_GROUP_NAME_TOO_LONG,
+        format!("name must be at most {GROUP_NAME_MAX_CHARS} characters"),
+    )
 }
 
 /// The refusal of a `targetUserId` that is not a member of the rule's cluster (VEZHA-108); the
@@ -1544,6 +1555,10 @@ pub(crate) async fn create_alert_rule_group(
             "cluster access denied",
         ));
     }
+    // AUDIT-3: after the gate (an outsider learns nothing from the answer), before anything is written
+    if group_name_too_long(&payload.name) {
+        return Err(alert_group_name_refusal());
+    }
 
     let pool = &state.business_db;
     let mut _pool_guard = pool.get().await?;
@@ -1621,10 +1636,12 @@ pub(crate) async fn update_alert_rule_group(
         let pool = &state.business_db;
         let read_guard = pool.get().await?;
         let read_client = &*read_guard;
+        // `name_unchanged`: the request carries the very name the group has (a client that sends the whole form back)
         read_client
             .query_opt(
-                "SELECT g.user_id, g.cluster_id FROM alert_rule_groups g WHERE g.id = $1",
-                &[&group_id],
+                "SELECT g.user_id, g.cluster_id, COALESCE(g.name = $2, FALSE) AS name_unchanged \
+                 FROM alert_rule_groups g WHERE g.id = $1",
+                &[&group_id, &payload.name],
             )
             .await
             .map_err(|e| db_error("failed to load group", e))?
@@ -1648,6 +1665,13 @@ pub(crate) async fn update_alert_rule_group(
         || ApiError::forbidden(codes::ERR_GROUP_UPDATE_DENIED, "group update denied"),
     )
     .await?;
+    // AUDIT-3: a rename past the bound is refused. A group whose stored name is already longer stays usable: it can be updated without a
+    // `name`, with its own name sent back unchanged (what the form of the UI does), or renamed to a short one.
+    if payload.name.as_deref().is_some_and(group_name_too_long)
+        && !meta.get::<_, bool>("name_unchanged")
+    {
+        return Err(alert_group_name_refusal());
+    }
 
     // `name` and `cooldownSeconds` are NOT NULL, so a `null` there keeps (as absent does);
     // `channelsJson` is nullable: absent keeps, `null` or a blank text clears (VEZHA-119).
