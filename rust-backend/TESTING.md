@@ -64797,3 +64797,226 @@ A real RDP server (xrdp harness), native TLS, the hosted `windows-latest` runner
 * Windows: the 665 MB test executable was removed by explicit name; the throw-away `native\sandbox` folder was empty after the runs. `C:` free 347 GB. The service `VezhaAgent` (pid 5312) was running before and after; `%APPDATA%\Vezha` hashes identical; nothing installed or changed; no CPU burner was ever started on the host (the busy loops ran inside my container and were stopped by exact pid).
 * Scratchpad `C:\Users\pavel\AppData\Local\Temp\qaes2\` (small: `plants.pl`, `plants.spec`, `loop.sh`, `section.md`, trial-merge outputs, hash files). The worktree `.claude/worktrees/qaestall2` and the branch `run8-estall2-qa` stay; the dev's and other branches were not touched; nothing was pushed, no GitHub action, no history rewritten, `.claude/` not committed.
 * Deviations (nothing worked around): the CRR-3 hook refused three of my commands (a recursive delete of a path that did not exist, a wildcard in a `md5sum`, an `rm -r` of a scratch file I did not need); each was dropped, not rephrased around the rule. A runaway probe of mine (mouse moves merge for ever, so "push until refused" never ends) was stopped by exact pid inside my own container and fixed. The first plant series failed to compile because my driver still used the old container's cargo home; redone.
+
+## VEZHA-26 E-VIEW-5
+
+Slice E-VIEW-5 of VEZHA-26, the COMBINED vnc slice: the merge of the E-VIEW chain (`run8-fe-eview4-qa` `f83c7049`: E-VIEW-2 QA, E-VIEW-3, E-VIEW-3 QA, E-VIEW-4, E-VIEW-4 QA) and the E-STALL chain (`run8-estall2-qa` `adbc741a`: E-STALL, E-STALL QA, E-STALL-2, E-STALL-2 QA) onto local main `refactor/backend-hexagonal` `bda8f7c8`, plus the fixes the two QA reviews asked the integrator for. Branch `run8-vnc-merge`, worktree `.claude/worktrees/ev5`. Local only: nothing pushed, no GitHub action triggered, no history rewritten (two ordinary merges, no amend), commits by Pavlo Ratushnyi without attribution lines, staged by explicit path, `.claude/` not committed, `stack/` never read (the Linux gates ran on a copy of the committed tree with two empty stubs for the two files the backend tests `include_str!`).
+
+Host, as the earlier slices: Windows 11 Pro 10.0.26300, NOT elevated, no install, no service/registry/firewall change, `vezha-agent install` never run, no RDP login of any kind (no test dials 3389; the bridge futures of the native measurements are a JPEG encode, not a connection). The Docker VM had been reset: the worker `eview5-w` was built from the official `rust:1.100.0-bookworm` (rustup `clippy rustfmt` and the `x86_64-pc-windows-gnu` target, `gcc-mingw-w64` with the POSIX thread model, `gawk`; crates `--locked`; no volume).
+
+### 1. Step 0: the merge
+
+Two ordinary merges into a branch cut from `bda8f7c8`; each is one commit (`49ff8c1f`, `ef2692ff`); the semantic fixes are a third (`1ad48c48`), so the merge commits stay a record of the textual resolution.
+
+| File | What conflicted | Resolution |
+|---|---|---|
+| `ci/baselines/test-floor.txt`, `ci/public-export/repo-files/test-floor.txt` | `agent` (main 2286, the E-VIEW chain 2227, the E-STALL chain 2379) | the first merge kept main's 2286; the second took the E-STALL value (git merged it) and the floor was RE-MEASURED on the merged tree (section 2) and set in the last commit |
+| `ci/public-export/scrub-checklist.txt` | the `T01` lines of `vnc/mod.rs` (three hunks) | the HEAD side kept for the merge, regenerated from the tree at the end (section 9) |
+| `agent/src/vnc/mod.rs` | four hunks: the struct (E-VIEW-4's `capture_threads`, E-STALL-2's `input_limits`), the constructor, the head of `start_rdp` (E-VIEW-3's `raw` parameter against E-STALL-2's `channel_with`), and the block of helper functions each side appended (`EndOfBridge` + `bridge_thread_main`; `watch_input_stall` + `end_for_input`) | both fields, both initialisers, `start_rdp(&self, session_id, login, raw)` building `input_queue::channel_with(self.input_limits)`, both blocks with a closing brace between them (a plain "take both" leaves an unclosed delimiter, as the E-VIEW-4 QA warned) |
+| `rust-backend/TESTING.md` | each side appended its sections | both kept, no heading lost (checked: every `## ` of both sides is present) |
+| `ci/baselines/fmt-agent.txt` | none (git merged the two lowered baselines) | the merged tree measures 1054 in 22 |
+
+**Semantic conflicts** (the merged tree compiled only after these; each is in commit `1ad48c48`):
+
+1. `InputTx::is_closed()` (added): E-VIEW-4's F-QA-6 filter (`.filter(|tx| !tx.is_closed())` in `handle_input` and in the re-check of `start_rdp`) needs "the bridge's end of the route is gone". It is `receiver_gone`, the meaning tokio's `UnboundedSender::is_closed` had. A queue that was only ENDED (refusal, stall) is not closed: its session is being torn down by `end_for_input`, and a push says `Refusal::Closed`.
+2. The `raw` replay of `start_rdp` (E-VIEW-3, F-QA-2: a login that finds a bridge started by a racing login is routed to it) was `running.send(raw.to_vec())`, an infallible send. The queue's push can refuse for good (backlog, too large), and a refusal must end the session. The push-and-refusal handling of `handle_input` is now ONE function, `VncManager::deliver_to_bridge`, used by both: the replayed login gets the same refusal handling as every other message (the ending is spawned, because `start_rdp` holds the registry write lock at that point and `end_for_input` takes it).
+3. `EndOfBridge.bridge` (E-VIEW-3) is `input_queue::WeakInputTx` (was `mpsc::WeakUnboundedSender<Vec<u8>>`); `clear_rdp_input` and `bridge_ended` had been merged by git onto `WeakInputTx` already, which is what showed the mismatch.
+4. The two rigs that build the route by hand (`bridge_guard_tests::stage`, `bridge_guard_qa_tests`, three places) use `input_queue::channel()`. The brief expected eight test files; only these two build the route (the other `unbounded_channel` users in the estall tests carry the bridge's `Cmd` channel, a different queue that stays unbounded).
+
+The E-VIEW-4 QA listed four compile errors for this merge (`is_closed`, `start_rdp` needing both `raw` and the queue, `EndOfBridge`/`bridge_ended` and two test files typed on the old channel); the fixes above are the answer to those. Step 0 measures what the QA's trial (main + E-STALL-2 + the E-VIEW-4 QA tip: 2 381 passed / 64 ignored) could not include: the E-STALL-2 QA's 31 tests and 6 ignored (2 381 + 31 = 2 412, 64 + 6 = 70: the numbers of section 2 agree to the unit).
+
+### 2. Step 0 floors (the merged tree before any fix, commit `1ad48c48`: the merges plus the four semantic fixes; measured, never summed)
+
+| Gate | Result |
+|---|---|
+| agent, Linux, `scripts/ci/agent-tests.sh` (8 binaries) | **2412 passed / 0 failed / 70 ignored** in 253 s (floor on main 2286, E-VIEW-4 QA tip 2227, E-STALL-2 QA tip 2379) |
+| native `agent-windows-rdp`, debug exe (windows-gnu, `+crt-static`), exact filters, `--test-threads=4` | `vnc::rdp::` **169** passed (7 ignored) + `vnc::rdp_host::` **166** = **335**; `vnc::input_queue::` 39 (3 ignored) |
+| `cargo test -p mock-agent` | 49 passed (measured on the final tree: nothing in `rust-backend/` was touched after the merges) |
+| frontend `npm run test:ci` (Vitest, `node:24`, `npm ci`) | 174 files / **3445 passed** / 4 expected fail / 1 skipped / 0 failed; the `vnc` directory 13 files / **427 passed** |
+
+The E-VIEW-4 QA measured 170 files / 3 551 passed / 7 expected fail for the whole suite on its own tip. The two totals are of different trees: that tip is cut from `e3ec5918`, main has 171 spec files, the QA tip 170, the merged tree 174. I did not run main alone, so I cannot say which change of main accounts for the 106 tests (and the 3 expected fails) of difference; it is not from this slice (the merged tree gains only the three E-VIEW spec files). The `vnc` directory agrees to the spec (13 files, 427).
+
+### 3. E4-1: the thread-end hook replaces the capture thread pool
+
+**Decision.** The E-VIEW-4 QA measured four alternatives to `capture::CaptureThreads` on the real GDI capture (native, release, 300 loops): `spawn_blocking` with threads that end 9 789 KiB per loop; a drop guard calling `mi_thread_done()` at the end of the closure 2 KiB; `Builder::on_thread_stop(mi_thread_done)` 0 KiB; a fresh `std::thread` with the guard 0 KiB. The pool held about 10.6 MiB per ever-concurrent session for ever (six bursts of 50 plateaued at 530 MiB), had no cap and no shrink. E-VIEW-5 takes the preferred one, `on_thread_stop`, which also covers every other blocking task of the agent (`dirwatch`, `forensics`, the scheduler, the MCP server), and a guard for the one thread the agent starts itself.
+
+**What changed** (new module `agent/src/thread_heap.rs`, tests `thread_heap_tests.rs`):
+
+* `thread_heap::release_thread_heap()`: `mi_thread_done()` on Windows (mimalloc is the global allocator there), nothing elsewhere. `ThreadHeap`: a guard that calls a hook when dropped.
+* `thread_heap::multi_thread_builder()` is the one place the agent's runtime is built: `main` (it was `#[tokio::main]`, now `fn main` that builds it and runs `main_async`; same multi-thread runtime, every driver on) and the Windows service's runtime (`service/windows.rs`, the runtime the capture loops run on in service mode). `on_thread_stop` runs the hook at the end of every worker and every blocking thread.
+* `capture_loop` is `tokio::task::spawn_blocking` again (the E-VIEW-4 pool, `CaptureThreads`, `capture_threads()` and the `capture_threads` field of `VncManager` are removed).
+* The RDP bridge is a plain `std::thread` named `vezha-rdp` again (the E-VIEW-4 `spawn` change is reverted), started by `spawn_bridge_thread(end, heap_done, run)`: the first local of the thread is a `ThreadHeap` guard (so it drops last, after the bridge's runtime and after `EndOfBridge` handed the end to the agent's runtime), and the bridge's own current-thread runtime is built with the same hook for its blocking threads. The hook is a field of `VncManager` (`heap_done`, production `release_thread_heap`) so a test can see the call.
+* Not changed: the four small runtimes that `streamweb.rs`, `webstats.rs` and `declarative/net.rs` build on threads of their own (they encode nothing); listed in the leftovers.
+
+**Why `on_thread_stop` and not only the guard:** a blocking thread lives 10 s after its task (tokio's keep-alive) and ends by itself; the hook runs then. Measured by the QA at 0 KiB per loop against 2 KiB for a guard at the end of the closure (tokio allocates after the guard and re-creates a small heap).
+
+**Native measurement (this host, Windows 11 Pro 10.0.26300, not elevated; windows-gnu `+crt-static` test executables cross-built in my container, debug and release; the real GDI capture of the owner's console desktop, frames counted and dropped in memory, only counts printed; each run in a throw-away working directory with `TEMP`, `APPDATA`, `LOCALAPPDATA`, `ProgramData`, `ProgramFiles` pointed into it, a timeout, exact test names).** BEFORE = the merged tree `1ad48c48` (the E-VIEW-4 pool: `capture_pool` + the bridge on it); AFTER = the final tree (the hook; the executables were built from `0daa065d`, the bridge-thread rows from `56fba5d5`, and the commits after those change only baselines, the golden list, the scrub checklist and an ignored probe). Both measure `capture::capture_loop` through a runtime whose own blocking threads end at once (`thread_keep_alive` zero, so every loop gets a fresh thread: the worst case of tokio's 10 s idle bound), the real GDI grab, the first frame, stop.
+
+| exe | loops | BEFORE (pool): private commit, handles | AFTER (hook): private commit, handles | slope before / after |
+|---|---|---|---|---|
+| release | 300 | 13 MiB at loop 25 -> 12 MiB, 182 flat | 13 -> 13 MiB, 184 flat | 0 / 0 KiB per loop |
+| release | 1000 | 13 -> 13 MiB, 176 flat | 12 -> 13 MiB, 178 -> 179 | 0 / 0 |
+| debug | 300 | 13 -> 14 MiB, 176 flat | 13 -> 14 MiB, 184 -> 185 | 0 / 1 |
+| debug | 1000 | 14 -> 14 MiB, 176 flat | 13 -> 14 MiB, 178 -> 179 | 0 / 0 |
+
+The two are the same flat curve (the pool avoids the fresh thread, the hook gives the heap of each fresh thread back), and the process ends with 2 to 9 handles more under the hook (178-185 against 176-182; flat after loop 25 in every run; I did not look for where they are). GDI objects 0 throughout.
+
+**The controls (the planted mutation "the hook is missing", on the real host):** the same loops on a runtime built WITHOUT the hook (the shape before E-VIEW-4): 300 loops, release, **174 MiB at loop 25 -> 1 944 MiB at loop 300, 6 590 KiB per loop** (the E-VIEW-4 QA measured about 10 700 KiB per loop for the fresh thread on its host); the RDP bridge's thread with a hook that does nothing: **182 -> 2 044 MiB, 6 935 KiB per loop**.
+
+**The bridge thread** (`spawn_bridge_thread` with a real JPEG encode as the bridge future; no RDP login, no connection; the agent's runtime of the harness is a RUNNING one, because the end of every bridge is handed to it): release 300 loops **6 MiB -> 6 MiB, 0 KiB per loop**, handles 170 -> 172; release 1 000 loops 6 MiB flat, 0 KiB per loop; debug 300 loops 7 MiB flat, 0 KiB; debug 1 000 loops 7 MiB flat, 0 KiB. The baseline of the harness (the same thread, runtime, guard and handover with nothing encoded): 6 MiB flat, 0 KiB per loop. The first version of this harness gave 76 KiB per loop (release, 1 000 loops: 6 -> 79 MiB): that was the harness, not the thread: its stand-in for the agent's runtime was never run, so the 1 000 end-of-bridge tasks piled up in it; with a running runtime the same measurement is 0 KiB (the first harness's logs are kept in the scratchpad, the change is the commit `56fba5d5`).
+
+**Bursts** (release; `characterise_bursts_of_concurrent_real_capture_loops` of the E-VIEW-4 QA against `bursts_of_concurrent_real_capture_loops_do_not_plateau`; 50 real loops held at once, released together, six times in a row):
+
+| | BEFORE: the kept-thread pool (`1ad48c48`) | AFTER: the hook (final tree) |
+|---|---|---|
+| private commit at the peak of each burst of 50 | 1 732 MiB | 1 734-1 735 MiB (the same peak: 50 loops hold their frames at once) |
+| private commit AFTER each of the six bursts | **330 MiB every time** (50 kept threads x 6.6 MiB), working set 47 MiB | **7 MiB every time** (5 MiB at the start), working set 12-26 MiB |
+| handles after each burst | **365** (50 kept threads, 2 handles each, for ever) | **168** (start 161) |
+| 30 s idle afterwards | 330 MiB, unchanged | not needed: nothing is held |
+
+The pool's steady state with 50 sessions that ever ran at once was 330 MiB and 200 more handles for the life of the process (the E-VIEW-4 QA's mixed burst series reached 530 MiB); the hook's is the 7 MiB it started at. The QA's note "six bursts of 50 must not plateau at 530 MiB" holds: they do not plateau at all.
+
+### 4. E4-2: the replaced or removed session is cancelled INSIDE the registry lock
+
+**Cause** (the E-VIEW-4 QA's, confirmed by reading): `start_registered` decides under the registry lock whether the capture token of its session is alive. `register_session` swapped the entries under the write lock but tore the OLD one down (cancelled its token) after the guard of the statement was dropped; `stop_session`, the idle reaper and `end_for_input` took the entry out under the lock and cancelled after it. In that window the old token is alive and the lock is free: a start of the OLD session passes its check and runs a capture loop next to the new session's. The E-VIEW-4 fix (skip a start whose token is already cancelled) covered the order "login first"; this is the other order.
+
+**Fix.** `take_session(map, id)` removes the entry AND cancels its token in one step, used by `stop_session`, `reap_idle` and `end_for_input` (every removal that is followed by a teardown); `register_session` keeps the write guard across `teardown(old)`. `teardown` still cancels (idempotent) and drops the entry (the wake-lock). `stop_all` already cancelled inside its lock.
+
+**Deterministic test** (`vnc/cancel_under_lock_tests.rs`, five tests): a probe waker is registered on the session's token and on its capture token; tokio-util calls a registered waker synchronously inside `cancel()`, on the cancelling thread, so the probe can ask, at that instant, whether the registry is locked (`try_read` fails while a writer holds it). One test per way a session leaves the registry (replace, stop, reap, input-queue end) and one that proves the probe tells a cancel inside the lock from one after it. No clock, no thread race. On the E-VIEW-4 code (plants R1 + R2 together) the four fail; each of the five removal paths has its own killing plant (section 8).
+
+**Before / after on the same load** (`replacing_the_session_between_logins_never_overlaps_two_capture_loops`, the test binary alone by exact name, a Linux container with 8 CPUs, 4 bounded busy loops (`while :; do :; done` in the same container, stopped by their exact pids by the script, verified gone: `ps` shows none), 2 500 runs each, the binaries built from the same tree with and without the fix):
+
+| load | BEFORE (the E-VIEW-4 code: `take_session` without the cancel and the replace cancelled after the lock, the two plants R1+R2 of section 8) | AFTER (this slice) |
+|---|---|---|
+| the test binary alone, 2 500 runs, 4 busy loops, 8 CPUs | 0 failures | 0 failures |
+| the same, 10 busy loops, 8 CPUs | 0 failures | 0 failures |
+| the dense in-process stress (`probe_the_overlaps_of_a_dense_replace_stop_login_stress`, ignored, 10 000 rounds of start / stop+start against a login storm, 6 busy loops), 45 runs = 450 000 rounds | **4 overlapping loops, in 3 of the 45 runs** | **0** |
+
+The test itself did not fail in 10 000 runs on either side at this load, so the E-VIEW-4 QA's 2 in 2 500 is not reproduced here. The dense stress crosses the window often enough to see it on the old code (4 overlaps in 450 000 rounds, about one per 110 000) and shows none on the fixed code in the same 450 000. Four events against none is thin as statistics and is NOT claimed as proof: the evidence of the fix is the deterministic test (the old code fails 4 of its 5 tests, the fix passes them all, and each removal path has its own killing plant); the load series are the record that the symptom was looked for.
+
+The E-VIEW-4 QA saw 2 in 2 500 at 12 CPUs and 1 in 2 500 at 6 CPUs, a residual rate of about 0.06 %; at that rate 2 500 runs give an expected 1.5 failures and a 22 % chance of seeing none, so a 0 / 2 500 on the old code is not evidence of anything. The deterministic test above is the evidence; the series is recorded as measured.
+
+### 5. The E-STALL-2 QA findings
+
+* **F1 (low-medium): a failed read or an undecodable PDU in the reactivation ended the session in silence.** The `DeactivateAll` arm of `run_session` broke out of the session on `Some(Err(_)) | None` without a word. It now tells the viewer with `build_connection_closed()` (the same message the other failed paths use) on `Some(Err(e))`, once, and only when the session was not cancelled (`if !cancel.is_cancelled()`, the pattern of the failed write above it); `None` (the cancel won) stays silent. The step reads and decodes in one call, so a bad PDU and a failed read cannot be told apart there: both say "connection closed" (the QA suggested the protocol-error text for a bad PDU; the connection-closed text is what the viewer already knows how to show, and the log line says which it was). The two QA repros (`qa_finding_a_read_that_fails_in_the_reactivation_tells_the_viewer` over a real RST, `qa_finding_a_protocol_error_in_the_reactivation_tells_the_viewer`) are plain tests now and assert exactly one error; `qa_the_cancel_of_an_input_ending_gets_the_real_loop_out_of_the_reactivation` (a cancelled session stays silent) still passes. The `is_cancelled()` check in the new arm cannot be reached in a single-threaded interleaving (the cancel wins `until_cancelled` first), so plant F1c ("told also when cancelled") is killed only by the text pin and by the cancel test (section 8) and the check itself is defence in depth, as the one on the write path.
+* **F2 (low): the watchdog decided in two locks.** `WeakInputTx::end_if_stalled(now)` decides and ends under ONE lock (and `watch` and the ending now share one definition of "stalled", `is_stalled`). The watchdog calls only it; when it says no (the bridge recovered between the look and the ending, or another cause ended the queue first) the loop looks again at the next tick (`Healthy` keeps watching, `Gone` ends the task). `end()` stays as the unconditional ending for the unit tests of the ending-once rule and is `cfg(test)`.
+* **F4 (low): `is_mouse_move` parsed the whole JSON under the lock.** The message is classified BEFORE the lock is taken, and only when coalescing is on and the message is within the cap (a message over the cap is refused under the lock, never parsed); only the depth, which needs the lock, decides under it whether the answer is used (`mouse_move = deep && looks_like_a_move`: exactly the old semantics, pinned by the existing oracle tests, 6 of which die if the answer is used regardless of depth). A cheap prefilter skips anything that does not start with `{` (an audio chunk, a JSON array): `is_mouse_move` returns false for it without a parse. Measured below.
+* **F5 (low): the microphone packet size announced by the server could end a healthy session.** The viewer sends `1 + packet_size` bytes per microphone message (tag + PCM) and accepts a `packet_size` up to 65 536; a server that announces 64 KiB or more makes the first message 65 537 bytes, over the queue's single-message limit, and the session ends with `input_too_large`. The announcement to the viewer is capped (`viewer_mic_chunk`, `MIC_CHUNK_MAX` = 65 532 = `(MESSAGE_LIMIT - 1)` rounded down to whole stereo samples); `MicState` already re-chunks whatever the viewer sends into the packets the SERVER asked for, so the server still gets packets of exactly its own size (the cap is in the announcement only, plant F5d: capping the server's size too is killed). Tested with servers that announce 65 535, 65 536, 65 537, 100 000, 1 MiB and 4 MiB through the real `MicIn::open`, the production queue limits, the real `InputState::handle` and `MicState`: every viewer message is accepted, the sink gets packets of 64 KiB and of 1 MiB exactly, a size that fits (64, 3200, 4096, the cap) is announced unchanged, one more than the cap is capped. The failure itself is pinned as a test (an uncapped 64 KiB chunk is refused `TooLarge`).
+
+**Measured (F4), debug test binary, Linux container, the QA probes**, 3 runs each, before (the three F4 hunks planted back) and after, same binary otherwise:
+
+| shape (a push into a queue that is 266 deep) | BEFORE (parse under the lock, no prefilter) | AFTER (classified before the lock, `{` prefilter) |
+|---|---|---|
+| small mouse move (34 B) | 2 750 / 6 522 / 6 692 ns | 4 518 / 3 451 / 4 272 ns |
+| key event (42 B) | 2 957 / 6 848 / 8 785 ns | 4 639 / 3 984 / 4 923 ns |
+| audio chunk (961 B) | 474 / 1 218 / 1 075 ns | 719 / 480 / 735 ns |
+| 64 KiB JSON mouse move | 341 399 / 729 742 / 640 187 ns | 439 726 / 465 456 / 494 448 ns |
+| 100-deep JSON array (200 B) | 27 421 / 64 753 / 55 614 ns | 651 / 418 / 605 ns |
+| **the bridge's wait for the queue lock** while a producer pushes 64 KiB moves into the deep queue (20 000 takes): median | 339 / 373 / 336 ns | 191 / 227 / 350 ns |
+| p99 | 21 935 454 / 3 173 / 2 718 ns | 395 / 651 / 868 ns |
+| p99.9 | **158 558 710 / 73 505 756 / 71 351 627 ns** | **3 159 / 5 282 / 7 321 ns** |
+| max | **454 281 094 / 219 425 237 / 470 467 094 ns** | **24 732 / 136 429 / 77 393 ns** |
+
+(Debug build, a Linux container with 8 CPUs, a busy machine: the first column of each triple is noisy, read the orders of magnitude.) The cost of one push is the same (the parse still happens, now outside the lock: a 64 KiB JSON move costs 0.3-0.7 ms before and 0.4-0.5 ms after); what changed is who waits for it: the bridge's `try_recv` waited tens to hundreds of MILLISECONDS at the tail while a producer pushed big moves (the parse held the lock; std's mutex is not fair), and waits tens of microseconds now. Small pushes are unchanged within the noise; a non-object message (audio, a JSON array) is no longer parsed at all.
+
+### 6. Viewer
+
+`vnc.component.ts` `closeLogin()`: the Back timer no longer tests `this.loginOpen()` (dead since F-QA-9: `openLogin()` clears the timer, and nothing else opens the form; the E-VIEW-4 QA's M8 survived for that reason). The comment says why a timer that fires has the form closed. No spec changed or added: the F-QA-8/F-QA-9 specs of `vnc.eview3.spec.ts`, `vnc.eview3.qa.spec.ts` and `vnc.eview4.qa.spec.ts` stay green on the changed file: the `vnc` directory 13 files / 427 passed before and after, the whole suite 174 files / 3445 passed / 4 expected fail / 1 skipped before and after, `tsc` app and spec rc 0, production build initial total 830.99 kB (as before), `npm audit --omit=dev --audit-level=high` rc 0. The plant of the QA (M8, "the timer ignores `loginOpen()`") is the inverse of this change and still survives by construction: the guard is gone, not weakened.
+
+### 7. Test changes (rulebook 701.1): every deleted, adapted or un-ignored test, with its reason
+
+Nothing outside this list was weakened; every test of the E-VIEW-3, E-VIEW-4, E-STALL, E-STALL-2 chains (dev and QA) that does not belong to the removed pool passes unchanged on the merged tree.
+
+**Deleted, because the thing they test no longer exists (the pool `CaptureThreads` and its threads):**
+
+| Test | Where | Reason |
+|---|---|---|
+| `loops_one_after_another_run_on_one_thread`, `overlapping_loops_get_a_thread_each_and_both_are_kept`, `a_panicking_loop_comes_back_as_an_error_and_its_thread_stays`, `the_threads_of_a_dropped_pool_end`, `capture_loop_repeated_starts_one_thread` (Linux) | `capture.rs` `capture_thread_tests` (E-VIEW-4 dev) | all five assert properties of the pool (one thread reused, a thread per overlapping loop, a panic keeps the thread, a dropped pool ends its threads, `capture_loop` goes through the pool); there is no pool |
+| `a_burst_of_fifty_concurrent_loops_keeps_fifty_threads_and_later_bursts_start_none`, `a_loop_that_blocks_for_a_long_time_holds_one_thread_and_the_pool_goes_on`, `a_panic_whose_receiver_is_gone_keeps_the_thread`, `a_loop_that_starts_and_awaits_another_loop_on_its_own_pool_does_not_deadlock`, `back_to_back_loops_under_noise_never_start_a_second_thread`, `loops_submitted_from_many_threads_each_run_once`, `the_process_exits_while_a_pool_thread_is_blocked_for_ever` (7 passing) and the ignored `a_payload_whose_drop_panics_does_not_lose_the_thread` | `capture_pool_qa_tests.rs` (E-VIEW-4 QA), file deleted | the pool's growth bound, a hung loop, a panic, a nested pool, the race of `publish` and the idle count, the process exit with a pool thread; the ignored one was the red repro of E4-5, a defect OF the pool |
+| `a_pooled_thread_is_back_on_its_desktop_after_every_kind_of_loop_end`, `the_process_exits_while_a_real_capture_loop_runs_on_a_pool_thread` (native) | `capture_pool_win_qa_tests.rs` (renamed `heap_hook_win_qa_tests.rs`) | a REUSED thread's desktop is moot when no thread is reused (the follower's own tests, `the_real_capture_loop_that_stops_normally_releases_everything` and the unwinding one, still cover the desktop and the handles of every loop end); the process exit with a kept thread is the pool's question (a blocking task of the runtime is the question now, and `main` already bounds it) |
+
+**Adapted:**
+
+| Test | Change | Reason |
+|---|---|---|
+| `bridges_one_after_another_run_on_one_kept_thread` (`bridge_guard_qa_tests`) -> `the_thread_of_every_bridge_gives_its_heap_back_when_it_ends` | 12 logins through the real `start_rdp`: from "one kept thread" to "each bridge has a thread of its own and each calls the manager's heap hook as its last act" | the property the E-VIEW-4 test protected is "the bridge's thread does not leak its heap"; the mechanism is now the hook |
+| `characterise_memory_over_many_capture_loops_through_the_kept_thread` -> `..._through_the_hooked_runtime` (`bridge_guard_win_qa_tests`, ignored, native) | runs on `thread_heap::multi_thread_builder()` instead of the pool; the same `< 1000 KiB per loop` assertion | the same measurement of the same fix |
+| `characterise_bursts_of_concurrent_real_capture_loops` -> `bursts_of_concurrent_real_capture_loops_do_not_plateau` (ignored, native) | the same bursts on the hooked runtime; asserts the commit after a burst stays under the start + 200 MiB (the pool plateaued at 530) | the growth bound of the new mechanism |
+| `alt0` .. `alt4` (ignored, native) | kept as the controls (alt0 and alt4 leak, alt2 is now production); the file was renamed | they are the evidence for the decision |
+| `every_wait_of_the_reactivation_goes_through_the_cancel` (`rdp_r4a3_tests`, a text pin) | three awaits -> four, the two "told when not cancelled" statuses counted, the last arm pin follows the new arms (`Some(Err(e))`, `None`) | the pin reads the text of the `DeactivateAll` arm that F1 changed; it failed first for exactly that reason (the same kind of update E-STALL-2 made for its own F1) |
+| `qa_finding_end_does_not_recheck_the_stall` (`input_queue_qa_tests`) | un-ignored; the call that was `weak.end()` is `weak.end_if_stalled(Instant::now())`; two assertions added (a refused ending leaves the queue `Healthy`; a stall that IS there is ended once) | the repro was written against the two-lock ending; the finding is about the ending the watchdog performs, which is now the one-lock call; `end()` stays (cfg(test)) as the unconditional ending the ending-once tests use, unchanged |
+| `qa_finding_a_read_that_fails_in_the_reactivation_tells_the_viewer`, `qa_finding_a_protocol_error_in_the_reactivation_tells_the_viewer` | un-ignored, no other change (doc comments say "fixed") | F1 |
+
+No assertion of any other test was edited. `bridge_guard_tests`/`bridge_guard_qa_tests`: the route rigs are built with `input_queue::channel()` (a type change, semantic fix 4 of section 1).
+
+### 8. Planted mutations (rulebook 701.1; no wall-clock thresholds anywhere)
+
+One mutation per build on a copy of the tree in the container, the filters named below, each restored from a byte copy and compared (`cmp`) before the next. A plant that does not compile proves nothing, so every row below compiled and ran (the first runner printed "COMPILE-ERROR" for every plant that FAILED a test, because its detector matched cargo's `error: test failed`; the logs were re-read with a detector for real compile errors, none of the 25 plants had one; two plants had a text that rustfmt had moved and were re-run with the current text).
+
+| # | Plant | Killed by |
+|---|---|---|
+| H1 | `multi_thread_builder_with` without `on_thread_stop` | `thread_heap::tests::the_multi_thread_runtime_calls_the_hook_as_a_blocking_thread_stops` |
+| H2 | `current_thread_builder_with` without the hook | `the_current_thread_runtime_calls_the_hook_as_a_blocking_thread_stops`, `bridge_guard_tests::a_bridge_thread_that_ends_normally_gives_its_heap_back` |
+| H3 | `spawn_bridge_thread` without the `ThreadHeap` guard | `bridge_guard_tests::a_bridge_thread_that_ends_normally_gives_its_heap_back`, `..._that_panics_gives_its_heap_back`, `bridge_guard_qa_tests::the_thread_of_every_bridge_gives_its_heap_back_when_it_ends` |
+| H4 | `ThreadHeap::drop` does nothing | the two guard tests of `thread_heap` and the same three bridge tests (5) |
+| H5 | `start_rdp` passes the production hook, not the manager's | `the_bridge_thread_is_started_with_the_managers_hook` (pin), `the_thread_of_every_bridge_gives_its_heap_back_when_it_ends` |
+| H6 | `main` builds a plain runtime again (`#[tokio::main]`'s shape) | `main_builds_its_runtime_through_the_hooked_builder` |
+| H7 | the service's runtime without the hook | `the_service_runtime_is_built_through_the_hooked_builder` |
+| H8 | `capture_loop` on a thread of its own | `the_capture_loop_runs_on_a_blocking_thread_of_the_agents_runtime` |
+| R1 | `take_session` does not cancel (the E-VIEW-4 code) | `stopping_...`, `reaping_...`, `ending_a_session_for_its_input_queue_cancels_it_inside_the_registry_lock` (3) |
+| R2 | `register_session` tears the old session down after releasing the lock | `replacing_a_session_cancels_the_old_one_inside_the_registry_lock` |
+| R3 / R4 / R5 | `stop_session` / the reaper / `end_for_input` use a plain `remove` | `stopping_...` / `reaping_...` / `ending_a_session_for_its_input_queue_...` (one each) |
+| R1+R2 | both together (the whole E-VIEW-4 behaviour, the "before" binary of the race series) | 4 of the 5 tests of `cancel_under_lock_tests` (the fifth is the probe's own control) |
+| F1a | the reactivation failure is silent again | the two QA repros, `every_wait_of_the_reactivation_goes_through_the_cancel` |
+| F1b | told twice | the same three |
+| F1c | told also when cancelled | `qa_the_cancel_of_an_input_ending_gets_the_real_loop_out_of_the_reactivation`, the pin |
+| F2a | `end_if_stalled` without the stall check | `qa_finding_end_does_not_recheck_the_stall` |
+| F2b | the watchdog calls the unconditional `end()` | `the_watchdog_ends_a_queue_only_through_the_one_lock_decision` |
+| F4a | the classification moved under the lock | `a_message_is_classified_before_the_queue_lock_is_taken` |
+| F4b | the classification used at any depth | 6 of the existing coalescing tests (`a_message_that_only_looks_like_a_move_is_not_merged`, `mouse_moves_are_not_merged_while_the_queue_is_shallow`, the QA oracle x2, `qa_a_drag_keeps_its_order_when_the_queue_is_deep`, `a_deep_queue_keeps_only_the_last_of_consecutive_mouse_moves`) |
+| F4c | a message over the cap is classified before it is refused | `a_message_is_classified_before_the_queue_lock_is_taken` (the size check pin; behaviourally equivalent, it only costs a parse) |
+| F5a | the announced chunk is not capped | `a_server_that_announces_a_big_mic_packet_does_not_end_the_session`, `the_server_still_gets_packets_of_the_size_it_asked_for`, `a_size_that_fits_is_announced_unchanged` |
+| F5b | the cap ignores the tag byte | `the_cap_is_the_largest_whole_sample_chunk_that_fits_with_its_tag` and the two above |
+| F5c | the cap is not whole samples | the cap test and `a_server_that_announces_...` |
+| F5d | the SERVER's packet size is capped too | `the_server_still_gets_packets_of_the_size_it_asked_for` |
+
+25 plants (+ R1 and R2 together, the "before" binary of the race series): **all killed**; none survived; F4c is a pin-only kill (the parse of an oversize message is unobservable except through its cost). Native plants (Windows): the controls of section 3 ARE the planted mutation "the hook is missing" measured on the real host: the unhooked runtime and the no-op hook leak about 10 MiB per loop, the hooked ones 0 KiB; the plant "no hook on the bridge thread" is H3/H4 on Linux and the `bridge_threads_without_a_hook_leak` control natively.
+
+### 9. Gates (measured on the final tree, never summed; the worker `eview5-w`, a copy of the committed tree without `stack/`, `--locked`)
+
+| Gate | Result |
+|---|---|
+| agent, Linux, `scripts/ci/agent-tests.sh` (8 binaries) | **2428 passed / 0 failed / 68 ignored** in 348 s; floor 2379 -> **2428**, both copies of `test-floor.txt` (step 0 measured 2412 / 70 ignored; the difference is section 7 and the new tests: +9 `thread_heap`, +3 bridge-thread, +5 `cancel_under_lock`, +8 `rdp::eview5`, +3 un-ignored repros, -12 pool tests; the ignored count: -3 un-ignored, -1 pool repro, +1 probe, +1 probe of the stress) |
+| native `agent-windows-rdp` (debug exe, non-elevated, throw-away dirs, `--test-threads=4`) | `vnc::rdp::` **179** passed (6 ignored) + `vnc::rdp_host::` **166** = **345** (floor 335 -> 345, both copies; the Linux counts of the same filters are 180 and 192 because of Unix-only tests, as before); `vnc::input_queue::` 40 (2 ignored; the CI job does not run it, F10); `thread_heap::` + `cancel_under_lock` + `bridge_guard*` + `bridge_resume*` + `start_registered` 53 passed; `bridge_resume_win_qa_tests` 3 passed (3 ignored); `bridge_guard_win_qa_tests` 10 passed, 1 FAILED (the pre-existing one of section 10, identical on the step-0 exe) |
+| `cargo test -p mock-agent` | **49 passed** |
+| frontend (`node:24`, `npm ci`) | `npm run test:ci` **174 files / 3445 passed** / 4 expected fail / 1 skipped / 0 failed; `vnc` directory **13 files / 427 passed**; `tsc` app and spec rc 0; production build initial total **830.99 kB**; `npm audit --omit=dev --audit-level=high` rc 0 |
+| clippy agent | **22 in 16**, baseline 22 in 16, no slack |
+| clippy backend | **105 in 31**, baseline 105 in 31, no slack |
+| fmt agent | **1054 in 22** = the merged tree's baseline (the two chains' lowered baselines merged cleanly to 1054; E-VIEW-4 had lowered it 1109 -> 1082, E-STALL-2 was 1091): nothing new, no slack. Every new file and every touched file that is not in the baseline is rustfmt-clean; `capture.rs` and `vnc/mod.rs` are in the baseline with their old counts and are unchanged in it (the E-VIEW-4 rewrite of `capture_loop` was lost with the pool, and the version restored here is written the way rustfmt writes it) |
+| fmt backend | OK |
+| arch gate | **1024 in 186**, baseline 1024 in 186, no slack |
+| `check-agent-ports.sh` | OK (13 port files, 143 adapter files) |
+| `check-ci-guards.sh` | OK (its conformance sub-check is skipped in a copy without a merge base, as in the earlier QAs) |
+| `export-standalone.sh --check-only` | OK on a throw-away git repo of the committed tree (`git archive` into `/gen`, `git init`; `stack/` copied by the archive, never read): 579 files; the golden list needed +5 -2 agent files (`thread_heap.rs`, `thread_heap_tests.rs`, `vnc/cancel_under_lock_tests.rs`, `vnc/heap_hook_win_qa_tests.rs`, `vnc/rdp_eview5_tests.rs`; `vnc/capture_pool_qa_tests.rs`, `vnc/capture_pool_win_qa_tests.rs` removed) and was regenerated with `--update-manifest` |
+| `gen-scrub-checklist.sh` | regenerated (1078 lines); a second run with `--check` reproduces it exactly |
+| stability | `vnc::` + `thread_heap::` (the 400+ tests of the area), 13 runs of 575 tests each (10 in the default parallel order, 3 with `--test-threads=1`): 575 passed, 0 failed in every one |
+
+Deviation from the brief, recorded: the arch and clippy baselines needed no change; the only baseline files this slice changes are `test-floor.txt` (two copies, as the rule says), the golden list and the scrub checklist.
+
+### 10. Not verified
+
+* **MSVC.** The production build is `x86_64-pc-windows-msvc` (`ci.yml`); every native number here is windows-gnu `+crt-static`, the build the leak was measured on. Whether the MSVC build leaks at all (mimalloc may hook thread exit there itself) is unmeasured, no toolchain here. The hook is harmless either way (`mi_thread_done` is documented as safe to call on a thread that is ending, also twice), and the E-VIEW-4 owner item stands: confirm which Windows target the shipped agent uses.
+* **A real RDP login, service mode (session 0), a locked console.** Not allowed and not attempted. The bridge thread is measured with a JPEG encode as the bridge future, not a connection; the real bridge's allocations beyond the encode (ironrdp's own buffers) are inferred from the same allocator behaviour. Nothing here proves a real login does not hold more.
+* **The race in E4-2 at the E-VIEW-4 QA's rate.** The test binary alone under 4 busy loops, 2 500 runs: 0 before, 0 after; under 10 busy loops: 0 before, 0 after (the QA's rate of about 0.06 % makes 0 in 2 500 likely, 22 %). The dense in-process stress saw the overlap once on the old code and never on the fixed code (4 overlaps in 450 000 rounds on the old code, none in 450 000 on the fixed one). The proof of the fix is the deterministic probe test and its plants, not the rate.
+* **Hosted runner.** The Windows CI job (`ci/windows-test-sets.txt` of the held R1 slice is not in this tree; the job on this base filters `vnc::rdp::` and `vnc::rdp_host::`) does not run `vnc::input_queue::` (E-STALL-2 QA F10, unchanged) nor `thread_heap::` nor `vnc::cancel_under_lock_tests`; the `agent-windows-rdp` floor counts only the two filters it runs (345).
+* **A pre-existing native failure, not from this slice.** `vnc::bridge_guard_win_qa_tests::characterise_two_followers_on_one_thread_dropped_oldest_first` (an E-VIEW-3 QA test of `DesktopFollower`) fails on this host with `h1 <= h0 + 1` (handles 163 -> 165) every time, alone, on the merged tree's step-0 executable (the pool build) AND on the final one; the other 10 tests of the module pass. The E-VIEW-4 QA reported the module green on its host. The assertion is a process-wide handle count with a tolerance of one; I did not change it (not mine, and nothing in this slice touches `DesktopFollower`), and I did not look for which handle is the second. Listed for the next native QA.
+* **Release-mode native runs of the functional sets** (only the memory curves ran on the release exe; the `vnc::rdp::` / `rdp_host` / `input_queue` floors are from the debug exe, as the QAs ran them); **Playwright**; the **backend `plain` and `db` tiers** (no backend file is changed after the merges; the gates that compile the backend ran: clippy, fmt, arch, mock-agent); the **hosted macOS and MSVC jobs**.
+* **The Linux plants are unit-test plants**; the native plants are the two controls of section 3 (the hook missing, measured), not a rebuilt exe per plant.
+* **The four small runtimes** (in three files) that `streamweb.rs`, `webstats.rs` and `declarative/net.rs` build on threads of their own are not hooked (they encode nothing); a thread of theirs that grows a big buffer would leak the way a capture thread did. Not measured.
+
+### 11. Cleanup and leftovers
+
+* **Docker.** My two containers, `eview5-w` (the Rust worker) and `eview5-fe` (`node:24`, the frontend), were stopped and removed by name, each in a call of its own, no `-f`; `docker ps -a` shows none of mine. No image was built (the images used, `rust:1.100.0-bookworm` and `node:24`, are not mine and stay), no volume and no network of mine (the worker's target directories and the copies of the tree lived in the container and went with it; the two anonymous volumes on the host belong to `qapg2c6-pg` and `qaeinc4-pg`). The busy loops of the race series ran inside the worker, were stopped by their exact pids by the script (a runaway 100 000-round stress was stopped by exact pid too), and `ps` showed none before the container was removed; none ever ran on the host.
+* **Host.** The six Windows test executables (two for the merged tree before the fixes, four for the final tree: 677 MB and 71 MB each) were deleted by explicit name; `C:` free 330 GB at the end (341 GB at the start of the slice). The owner's agent service (`VezhaAgent`, pid 5312, exe hash `E4F307A9A50E`) was running before and after, the six files of `%APPDATA%\Vezha` have identical SHA-256 (`75BDEDC608BA`, `F01FEE41A474`, `687D659B3954`, `22D821B6B340`, `1CB3893129B3`, `110D3761E05D`) and sizes, `fDenyTSConnections` 0 and `TermService` Running both times; not elevated; nothing installed, no service, registry or firewall change by me; `vezha-agent install` never run; no RDP login of any kind, port 3389 never dialled.
+* **Left behind** (the hook blocks recursive and wildcard deletes; nothing was worked around): in the session scratchpad `...\scratchpad\native\run-*` (the throw-away working directories of the native runs, a few KB each), `...\scratchpad\win\*.log` (the native logs: the curves, the controls, the first harness's 76 KiB run, the flake reproductions), the plant, sync and gate scripts (`plants.txt`, `plants-run.sh`, `race.sh`, `stress.sh`, `native*.ps1`, `snap*.txt`) and the parts of this text; `/tmp/e5` of the Git Bash. In git: the worktree `.claude/worktrees/ev5` and the branch `run8-vnc-merge` (this slice); the dev and QA worktrees and branches of both chains were not touched.
+* **Not a leftover but for the next slice:** the four small runtimes of `streamweb.rs`, `webstats.rs`, `declarative/net.rs` (section 10); the pre-existing native failure of section 10; the Windows CI job does not run `vnc::input_queue::`, `thread_heap::` or `vnc::cancel_under_lock_tests` (F10; `ci/windows-test-sets.txt` belongs to the held R1 slice).
