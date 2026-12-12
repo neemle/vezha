@@ -297,6 +297,8 @@ agent/src/terminal/pty_echo_tests.rs
 agent/src/terminal/pty_session.rs
 agent/src/terminal/qa8_real_hostconfigs.json
 agent/src/terminal/qa8_tests.rs
+agent/src/thread_heap.rs
+agent/src/thread_heap_tests.rs
 agent/src/tls/mod.rs
 agent/src/upgrade.rs
 agent/src/upgrade/signing.rs
@@ -320,9 +322,9 @@ agent/src/vnc/bridge_guard_win_qa_tests.rs
 agent/src/vnc/bridge_resume_qa_tests.rs
 agent/src/vnc/bridge_resume_tests.rs
 agent/src/vnc/bridge_resume_win_qa_tests.rs
+agent/src/vnc/cancel_under_lock_tests.rs
 agent/src/vnc/capture.rs
-agent/src/vnc/capture_pool_qa_tests.rs
-agent/src/vnc/capture_pool_win_qa_tests.rs
+agent/src/vnc/heap_hook_win_qa_tests.rs
 agent/src/vnc/heartbeat.rs
 agent/src/vnc/heartbeat_r4a2_tests.rs
 agent/src/vnc/heartbeat_r4a2qa_tests.rs
@@ -346,6 +348,7 @@ agent/src/vnc/rdp_estall2_qa_tests.rs
 agent/src/vnc/rdp_estall2_tests.rs
 agent/src/vnc/rdp_estall_qa_tests.rs
 agent/src/vnc/rdp_estall_tests.rs
+agent/src/vnc/rdp_eview5_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_marker_tests.rs
