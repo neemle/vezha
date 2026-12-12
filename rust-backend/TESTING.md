@@ -68622,3 +68622,119 @@ Hosted CI, macOS, Podman and Docker engines other than 29.10.1, Windows containe
 ### 12. Leftovers and cleanup
 
 Containers (by name, no `-f`): `qaec8-w` (the worker, `rust:1.100.0-bookworm`, with `docker.sock` bind-mounted; its cargo home, targets `/tgt`, `/tgt2`, `/tgtw`, `/t1` to `/t4`, the tree copies `/work`, `/q`, `/base`, `/aud2`, `/fin`, `/fin2`, `/gold`, `/m1` to `/m4`, the proxy, probes and logs live inside it and go with it); the scenario containers (`qaec8-g*`, `o2*` to `o5*`, `h1A`, `h2A`, `w1` to `w3`, `pp1`, `pp2`, `hg1` to `hg4`, `sk1-a` to `sk13-a`, `ls*`, `tk`, `s1`) each stopped and removed; the tag `qaec8/nginx:qa` untagged; no image built, no volume, no network, no anonymous volume. Slips and hook blocks, reported: (1) the hook blocked an `rm -f` of my own output file in the container, an `rm -r` of a directory that did not exist yet and two commands whose command word it could not classify (a long chain with a shell variable in it; an awk program with `$(i+1)` inside a long command): each redone without the deletion or through a file written with the file tool, none worked around; (2) `docker cp` with a Git Bash path failed twice (path conversion; `MSYS_NO_PATHCONV=1` and relative paths after that), nothing outside the container was touched; (3) my proxy keeps a key of its control file until it is overwritten, so the first "recovery" phase of the hung-container run did not clear the hang: the run ended in the hung state and the recovery was not observed (the cursors being frozen was what it measured). Nothing was pushed, no branch was deleted, no history was rewritten.
+
+## VEZHA-208 E-CONT-9
+
+Slice E-CONT-9 (the fixes for the findings of the QA of E-CONT-8), branch `run8-agent-econt9` cut from `run8-agent-econt8-qa` (`86c0258e`: the dev's E-CONT-8 `2becc698` plus the QA's tests; base = local main `74610c2a`, so a fast-forward over main), worktree `C:\Users\pavel\work\vezha\.claude\worktrees\econt9`. Local commits only (author Pavlo Ratushnyi, no attribution, staged by explicit path, nothing pushed or triggered, nothing of `.claude/` committed, `stack/` never read or listed: it is excluded from every copy that went into the container). Product code touched: `agent/src/metrics/streamweb.rs` (and the doc of `streamweb_cursor.rs`), `agent/src/process/docker.rs`; the rest is tests, the two golden lists and the floor.
+
+### 1. Findings and fixes
+
+| # | Sev | Fix | Where |
+|---|---|---|---|
+| **F-QA8-1** | MEDIUM | **The poll order is fair.** `visit_order(marks, cycle)`: the containers whose log read did **not** time out in the last cycle that tried them go **first**, the ones that did go **last**; inside each group the containers are in the order of their keys (the same in every cycle, whatever the order of the map), turned by the cycle number (the group starts at the key at `cycle % size`). "Timed out" is the call timeout (`AnswerError::TimedOut`, found by `docker::is_call_timeout`) or a read that the deadline of the poll dropped in flight (the mark is set when a read starts and cleared when it comes back with an answer or with an error that is not a timeout; a container that was not started keeps the mark it had). The marks are a `HashSet` of keys beside the entries (`StreamWebState::timed_out_last`, pruned by the reconcile), the turn is `StreamWebState::cycle`. Result: two hung containers cost the cycle their 45 s ONCE (the first cycle they hang in, when nothing is known of them); from the next cycle the healthy ones are read first, and each hung one is still tried at the end of the cycle (the first at its 30 s timeout, the second until the deadline cuts it: both, every cycle, alternating); with more hung ones than a cycle can try (three: the third is not started) the turn goes round, so every hung container is tried within as many cycles as there are hung containers. The order rule is in the module doc (`# Fair bounds`) and on `visit_order`. | `streamweb.rs` `poll_and_snapshot`, `visit_order`, `CycleRead::{tried,timed_out}`; `docker.rs` `is_call_timeout` |
+| **F-QA8-2** | LOW | **A new container's cursor starts at the ENGINE's clock less one window**: the `Date` of the list the reconcile read, carried forward by the time since (`EngineClock::reading(None)`, the same carried clock as for the log answers), the agent's clock only when the list had no usable `Date`. A re-created container (a new id under the key) starts at the engine's now, not the agent's (the same defect in the other branch; the QA's table did not reach it). | `streamweb.rs` `reconcile`, `engine_now` |
+| **F-QA8-4** | INFO | **Stale entries are dropped** after `MAX_FAILED_LISTS` = 5 failed lists in a row **and** `STALE_ENTRY_MAX_AGE` = 10 min since the last good one (a failed list is an error or the reconcile's deadline). Counted (`log_stale_entries_dropped()`, one per entry), warned about once per drop; the marks of the poll order go with them; the entries start again, one window behind the engine's clock, when the list answers. Why both: five failures are five minutes at the 60 s cadence (an engine restart fails one or two lists), ten minutes without a good list is a removed container or a host whose Docker is gone for good; a run of quick failures (a poll called in a loop) is no age, one long wait with a single failed list is no count. | `streamweb.rs` `note_list_failed`, `note_list_answered` |
+| **F-QA8-5** | INFO | **The HTTP date reader.** The RFC 850 two-digit year follows RFC 9110: a year that appears more than 50 years ahead of the agent's clock (compared by month, day and time too) is the century before (`parse_http_date_at(text, now)`): `77` is 1977, before the reader's range 2000..2999, so no clock; `76` is 2076 up to the same second of 2076. Every number is plain digits of the right length (day 1-2, hour, minute and second 2, year 4, RFC 850 year 2: no `+5`, no `+2026`, no `-5`); a date that does not exist is refused (`31 Feb`, `31 Apr`, `29 Feb` of 2027 or 2100; the leap rule is the real one); hour 24 and minute 60 are refused (second 60, the leap second, still reads as the next minute). | `docker.rs` `parse_http_date`, `parse_http_date_at`, `days_in_month`, `days_from_civil`, `civil_from_secs` |
+| **F-QA8-6** | INFO | **Renamed** `log_lines_oversize()` to `log_oversize_steps()` (it counts steps: a TTY long line is two), with the static, the WARN field (`oversize_steps_total`) and every use and doc updated (`git grep log_lines_oversize` finds only the doc line that says what it was called, and the older sections of this file, as history). | `streamweb.rs`, the three test files that read it |
+| F-QA8-3 | LOW (pin) | **Kept as it is, documented only.** The oversize step puts the cursor one nanosecond past its stamp, and the cursor is also the filter of what is seen, so a line stamped EXACTLY one nanosecond after the oversize line is dropped with it (the loss window is two instants; the QA pinned it with three tests, which pass unchanged). Not reachable on Linux (5 000 lines of a tight shell loop on Docker 29.10.1 were at least 1 197 ns apart); a coarse host clock could. The note is also on `note_oversize`. | none |
+
+### 2. Tests: the QA's repros flipped, changed pins, new tests (701.1)
+
+The two QA repros are the acceptance tests, flipped by removing `#[ignore]` and the "fails today" wording of their doc comments, nothing else of either test changed: `qaec8_repro_healthy_containers_behind_two_hung_ones_are_never_read` (F-QA8-1) and `qaec8_repro_an_engine_far_behind_loses_the_first_lines_of_a_new_container` (F-QA8-2). Both pass; the second is red under plant B1 below, the first is by construction (the map order of its two hung containers is random) a weaker test than my own `econt9_healthy_containers_behind_two_hung_ones_are_read_in_every_cycle`, which is red under A2.
+
+**Existing tests that changed, all recorded here (701.1):**
+
+* `qaec8_the_calendar_edges_read_the_same_in_every_form` (QA): the RFC 850 form of 2099 (`31-Dec-99`) is read at the instant of the date (`parse_http_date_at(text, want)`): in 2026 the wall clock reads `99` as 1999 (no clock), which is the fix. IMF and asctime read unchanged.
+* `qaec8_pin_what_the_date_reader_accepts_beyond_the_rfc` (QA): this was a PIN of the lenient reading (31 Feb is 3 March, `+5` is 2005, `77` is 2077); its assertions are turned round (all four are `None` now), the test keeps its name, its doc is rewritten.
+* `a_two_digit_year_is_20yy_and_a_year_out_of_range_is_no_clock` (dev E-CONT-8): the `31-Dec-99` = 2099 case is read at a clock of 2090 (`parse_http_date_at`) and a `None` at 2026 is added; the `00` and the out-of-range cases are as they were.
+* the three test files that read the counter: `log_lines_oversize()` to `log_oversize_steps()` (a mechanical rename, no assertion changed).
+* every other test of E-CONT-3..8 (date forms, cursor, deadline, entries, fake engine, the QA's pins and probes): **unchanged and green** (the agent runs below: 0 failed).
+
+**New tests (+18 passing, +1 ignored; with the two flipped repros the floor moves 2878 -> 2898):**
+
+* `streamweb_econt9_sock_tests.rs` (11 + the probe): `econt9_the_order_puts_the_timed_out_last_and_turns_by_the_cycle` and `econt9_every_container_has_its_turn_at_the_front_of_its_group` (pure, a wrapped cycle counter included); `econt9_healthy_containers_behind_two_hung_ones_are_read_in_every_cycle` (6 containers, the first two in key order hung, 9 cycles on a paused clock: cycle 1 publishes nothing and takes the deadline, every later cycle publishes the four healthy ones, reads the two hung ones LAST and ends at the deadline); `econt9_the_hung_containers_are_tried_in_turn` (three hung: any three cycles in a row try all three, every hung one stays marked, the healthy ones are read every cycle); `econt9_a_container_that_answers_again_goes_back_to_the_front` (the mark is lost on an answer, kept for a container that was not started, pruned with the key); `econt9_a_new_container_starts_at_the_clock_of_the_engine_whatever_its_skew` (13 skews -3600 ... +3600: the start is the engine's `Date` less 60 s and 5 of 5 lines are counted); `econt9_without_a_date_the_cursor_starts_at_the_clock_of_the_agent` (no `Date`, a garbled one: the agent's clock, 5 of 5); `econt9_a_recreated_container_starts_at_the_clock_of_the_engine` (5 skews: the three lines after the start are counted, the history of the old container is not); `econt9_stale_entries_are_dropped_after_the_failed_lists_and_the_age` (one failed list a minute: the entries and cursors are untouched through failure 9, dropped at failure 10 = the age, five minutes after the count bound was passed; counted; the engine back: new entries one window behind); `econt9_neither_bound_alone_drops_the_entries` (20 quick failures; one failure an hour after a good list; quick failures an hour after the FIRST good list; four failures five minutes apart; the fifth drops); `econt9_a_good_list_resets_the_failures`; and the ignored `econt9_real_probe` (the real collector against a real engine: `ECONT9_SOCK`, `ECONT9_NAME`; prints who published per cycle).
+* `docker_econt9_tests.rs` (7): the RFC 9110 pivot to the second, day and month, and with a moving clock; the wall-clock reader; every impossible date in IMF, asctime and RFC 850 (31 Feb, Apr, Jun, Sep, Nov; 30 Feb; 29 Feb 2027 and 2100; day 0 and 32; and 29 Feb 2028, 2400, 2000 read); some forty numbers with a sign, the wrong length or no digits and the months `13`, `00`, `12`, in every form; the time of day (hour 24 and 25, minute 60, second 61 refused, 23:59:60 read); `is_call_timeout` (only the call timeout).
+
+### 3. Plants (701.1): 23 one-line mutants of the product code on a copy of the tree in the worker, each run against `econt9`, the flipped QA tests, the date tests and the `econt8` tests
+
+| Plant | Mutant | Result (killing tests) |
+|---|---|---|
+| A1 | no rotation (`rotate_left` removed) | red 3: the two pure order tests, `econt9_the_hung_containers_are_tried_in_turn` |
+| A2 | rotation without the timed-out-last rule (one group) | red 4: both pure tests, `..._are_read_in_every_cycle`, `..._tried_in_turn` |
+| A3 | the timed-out ones FIRST | red 4: the same four |
+| A4 | the cycle counter never advances | red 1: `..._tried_in_turn` |
+| D1 | a read dropped in flight is not marked | red 2: `..._are_read_in_every_cycle`, `..._tried_in_turn` |
+| D2 | the call timeout is not marked | red 2: `..._goes_back_to_the_front`, `..._are_read_in_every_cycle` |
+| D3 | a container that was not tried loses its mark | **survived the first round**; killed after `..._tried_in_turn` got the assertion that every hung container is marked after every cycle (red 1) |
+| D4 | the marks of containers that left the list are kept | red 1: `..._goes_back_to_the_front` |
+| B1 | the cursor of a NEW container starts at the agent's clock | red 2: the QA's `qaec8_repro_an_engine_far_behind...`, `econt9_a_new_container_starts_at_the_clock_of_the_engine_whatever_its_skew` |
+| B2 | the cursor of a RE-CREATED container starts at the agent's clock | red 1: `econt9_a_recreated_container_starts_at_the_clock_of_the_engine` |
+| C1 | the entries are never dropped | red 2: the stale test, `..._neither_bound_alone...` |
+| C2 | no age bound | red 2: the same two |
+| C3 | no count bound | red 2: `..._a_good_list_resets_the_failures`, `..._neither_bound_alone...` |
+| C4 | a good list does not reset the failures | red 2: the same two |
+| C5 | the age is counted from the FIRST good list only | **survived the first round**; killed after `..._neither_bound_alone...` got the quick failures an hour after the first good list (red 1) |
+| F1 | the pivot at 60 years | red 2: the new pivot test, the QA's pin |
+| F2 | every two-digit year is 20yy | red 3: the pivot test, the QA's pin, the dev's `a_two_digit_year_is_20yy...` |
+| F3 | the pivot compares the years only | red 1: the pivot test (the month, day and second edges) |
+| F4 | an impossible date is accepted (day 1..=31) | red 3: `a_date_that_does_not_exist...`, the QA's pin, `the_pivot_moves_with_the_clock` |
+| F5 | every fourth year is a leap year | red 1: `a_date_that_does_not_exist...` (2100) |
+| F6 | a sign in a number is accepted | red 2: the QA's pin, `a_number_with_a_sign_or_the_wrong_length...` |
+| F7 | hour 24 is accepted | red 2: `what_is_not_an_http_date_in_any_form...`, `the_time_of_day_has_no_hour_24...` |
+| F8 | the length of a number is not checked | red 1: `a_number_with_a_sign_or_the_wrong_length...` |
+
+Every mutation the task named is killed by a named test: no rotation (A1), rotation without the timed-out-last rule (A2), the cursor from the agent's clock (B1, B2), the entry never dropped (C1), no age bound (C2), the RFC 850 pivot wrong (F1, F2, F3), an impossible date accepted (F4, F5). The two survivors of the first round (D3, C5) were real gaps of my tests, closed by added assertions and re-planted (red). No equivalent mutant left that I know of.
+
+### 4. Real engine (Docker Desktop 29.10.1; my own containers `econt9-*`: `alpine:3` tagged `econt9/nginx:test` so that the collector reads it as nginx, 64 MiB each, numbered access lines with a status by `n % 4`)
+
+The probe is the REAL `StreamWebState` (`reconcile` + `poll_and_snapshot`, `econt9_real_probe`, a debug build) in the worker. Between it and the engine sits my own proxy `econt9-proxy.py` (in the worker, in front of `/var/run/docker.sock`, never the host's daemon): it hangs the log reads of the container ids in a control file (accepts, never answers) and, for the skew, puts the engine's clock N seconds ahead (the `Date` of every answer, the stamps in the log bodies and the `since` of the requests, all rewritten; each upstream answer is read whole and re-sent with a `Content-Length`).
+
+**F-QA8-1: four containers, a line a second each, the log reads of the first two in key order (`econt9-h1`, `econt9-h2`) hung from the start; seven cycles with the real 45 s deadline and the real 30 s call timeout:**
+
+| cycle | poll | published | marked (read last the next time) | `cycles_cut` / `timeouts` |
+|---|---|---|---|---|
+| 1 | 45 001 ms | **nothing** (h1 hangs 30 s, h2 is cut at 45 s, h3 and h4 are never started: the one-time cost) | h1, h2 | 1 / 1 |
+| 2 | 45 001 ms | h4 (60 lines), h3 (61): the lines of cycles 1 and 2, nothing lost | h1, h2 | 2 / 2 |
+| 3 | 45 001 ms | h3 46, h4 46 | h1, h2 | 3 / 3 |
+| 4 | 45 001 ms | h4 46, h3 47 | h1, h2 | 4 / 4 |
+| 5 | 45 001 ms | h3 46, h4 46 | h1, h2 | 5 / 5 |
+| 6 | 45 001 ms | h4 46, h3 46 | h1, h2 | 6 / 6 |
+| 7 | 45 001 ms | h3 46, h4 46 | h1, h2 | 7 / 7 |
+
+**The healthy ones publish in every cycle after the first** (a cycle is 46 s and a writer writes a line a second: 46 lines a cycle, no gap and no repeat; the sums are 292 and 290 of the 354 and 353 lines written, the rest being the lines older than the first window and the ones after the last read). **The hung ones are still tried: the proxy saw 7 hung log reads of h1 and 7 of h2** (in each cycle one at its own timeout, the other cut by the deadline, alternating; `timeouts` +1 a cycle). Three or more hung containers (the turn) are on the fake only.
+
+**F-QA8-2, the skew table: a NEW container every row (created two seconds after the collector starts polling, every 3 s), 400 lines at about 20 a second, counted of 400:**
+
+| skew of the engine (s) | -3600 | -300 | -60 | -10 | 0 | +10 | +60 | +300 | +3600 |
+|---|---|---|---|---|---|---|---|---|---|
+| **E-CONT-9** | **400** | **400** | **400** | **400** | **400** | **400** | **400** | **400** | **400** |
+| E-CONT-8 QA tip `86c0258e` (its own probe, the same proxy) | 400, 341, 400 | **340** | **351** | 400 | 400 | 400 | not run | not run | not run |
+
+The rows that matter were repeated: on E-CONT-9, -3600 twice more and -300 and -60 once more (400 each, 400 of 400 in all 14 runs, the first one with skew 0 that tried the harness included); on the old tip, -3600 twice more (341 and 400: whether the old code loses lines at -3600 depends on whether the container had written anything before its first read, a race of a second or two; the QA's own 541 of 600 is the same effect). At -300 and -60 the old code lost 60 and 49 lines, the first seconds of the new container, as F-QA8-2 says; E-CONT-9 lost none in any run. The old tip's rows +60 ... +3600 were not run (the QA's table has them at 600 of 600).
+
+### 5. Gates (measured on the committed tree, never summed)
+
+| What | Result |
+|---|---|
+| agent tests (`agent-tests.sh`, `VEZHA_CI_AGENT_TIMEOUT=3600`) on a `git archive` of the committed tree in a throwaway git repository, `stack/` excluded | on `65174ca3` (all the code): **2898 passed, 0 failed, 104 ignored**, 8 binaries, 421 s; again on the tip `3c274a2f` (code, floors, golden list and checklist; this section came after): **2898 passed, 0 failed, 104 ignored**, 8 binaries, 355 s, **the floor of 2898 met exactly**. Floor **2878 -> 2898** in `ci/baselines/test-floor.txt` and `ci/public-export/repo-files/test-floor.txt`; `agent-windows-rdp 350` unchanged (not re-measured: no Windows run) |
+| `clippy-gate.sh agent` | **22 in 16** = baseline, no slack |
+| `fmt-gate.sh agent` | **1032 in 22** = baseline (the first run found 1035: one line of mine that rustfmt wraps; fixed; the two new test files are rustfmt-clean, edition 2021) |
+| `arch-gate.sh`, `check-agent-ports.sh` | **1023 in 186** = baseline; ports OK (13 port files, 151 adapter files) |
+| `check-ci-guards.sh`, `test-agent-tests.sh`, `test-baseline-guard.sh` | OK (140 cases, 84 planted failures red, 0 unexpected) |
+| golden export list, scrub checklist | regenerated by the repo scripts in a throwaway git repository of the committed tree (`export-standalone.sh --update-manifest`, `gen-scrub-checklist.sh`): **618 -> 620** files (two new test files), **1187 -> 1200** entry lines (the shifted lines of `streamweb.rs` and the new `T01` tracker references); on the tip `3c274a2f` `export-standalone.sh --check-only` OK (620 files) and `gen-scrub-checklist.sh --check` reproduces the file exactly |
+| Windows `cargo check --tests --target x86_64-pc-windows-gnu --locked` | 0 errors, **59 warnings** (= the E-CONT-8 tip), none in `streamweb*.rs` or `docker.rs` (compiled, not run) |
+| `test-audit-artefacts.sh`, frontend, backend | not run (not touched) |
+
+One failure that I could not reproduce: in my FIRST run of `process::docker` (the date change in, my new tests not yet registered) `docker_econt4_body_tests::a_poisoned_set_still_warns` failed once (its `log.text().contains(...)` after a deliberate panic); it passed in the next seven runs of the module and in both full agent runs. It is a test I did not touch and the code it exercises (`note_refused_inspect`) is not changed here: I record it, I do not explain it.
+
+### 6. Not verified
+
+* Hosted CI (nothing pushed), macOS, Podman and Docker engines other than 29.10.1, Windows containers, the Windows tests (compiled only).
+* **F-QA8-4 on a real engine**: a list that fails for ten minutes (the Docker VM is shared); the drop is tested on the fake engine with a paused clock only. The branch of a list cut by the reconcile's own deadline counts as a failed list by reading (it goes through the same `note_list_failed` as the error arm), not by a test of its own.
+* A real hung log driver (the hangs of section 4 are my proxy's: the engine itself never hung), three or more hung containers on a real engine (fake only), an engine whose clock is really off (the skew rows are the proxy rewriting `Date`, the stamps and `since`).
+* The release build (every number is a debug build), a real nginx or traefik image (the containers are `alpine` tagged as nginx), a Windows host clock.
+* `test-audit-artefacts.sh` (not re-run: the QA of E-CONT-8 found its check C clean and its 10 `N` lines identical on `74610c2a`); the old tip's skew rows +60 ... +3600; the exact per-class counts of the hang run (the totals and the per-cycle counts were checked, the classes were not).
+
+### 7. Leftovers and cleanup
+
+Containers (by name, no `-f`): `econt9-w` (the worker, `rust:1.100.0-bookworm` with `rustfmt`, `clippy`, the `x86_64-pc-windows-gnu` target, `mingw-w64`, `gawk`, `python3` and the `docker.sock` bind-mounted; the cargo home, the targets `/tgt`, `/tgt-old`, `/tgtc`, `/tgtw`, the tree copies `/work`, `/old`, `/clean`, `/clean2`, the proxy and the logs live inside it and go with it) and the scenario containers `econt9-h1` to `econt9-h4`, `econt9-sk*` and `econt9-so*`, each stopped and removed by name; the tag `econt9/nginx:test` untagged (`docker rmi`: the layers are `alpine:3`'s, which stays); no image built, no volume, no network, no anonymous volume. Hook blocks, none worked around: a `git checkout -- <file>` that I typed to undo my own appended lines (redone with the edit tool), an `rm -rf` of a directory that did not exist yet (dropped), and two commands with a shell variable in the command word (redone with literal commands and script files). Nothing was pushed, no branch was deleted, no history was rewritten.
