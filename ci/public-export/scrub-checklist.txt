@@ -788,6 +788,8 @@ T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:296
 T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:400
 T01 agent/src/vnc/cancel_under_lock_tests.rs:1
 T01 agent/src/vnc/capture.rs:567
+T01 agent/src/vnc/eview5_qa_tests.rs:1
+T01 agent/src/vnc/eview5_qa_win_tests.rs:1
 T01 agent/src/vnc/heap_hook_win_qa_tests.rs:1
 T01 agent/src/vnc/heartbeat.rs:1
 T01 agent/src/vnc/heartbeat.rs:14
@@ -852,6 +854,8 @@ T01 agent/src/vnc/mod.rs:1034
 T01 agent/src/vnc/mod.rs:1038
 T01 agent/src/vnc/mod.rs:1042
 T01 agent/src/vnc/mod.rs:1046
+T01 agent/src/vnc/mod.rs:1050
+T01 agent/src/vnc/mod.rs:1054
 T01 agent/src/vnc/platform.rs:1
 T01 agent/src/vnc/platform.rs:7
 T01 agent/src/vnc/platform.rs:16
@@ -891,6 +895,7 @@ T01 agent/src/vnc/rdp.rs:2820
 T01 agent/src/vnc/rdp.rs:2825
 T01 agent/src/vnc/rdp.rs:2830
 T01 agent/src/vnc/rdp.rs:2835
+T01 agent/src/vnc/rdp.rs:2840
 T01 agent/src/vnc/rdp_estall2_qa_tests.rs:1
 T01 agent/src/vnc/rdp_estall2_tests.rs:1
 T01 agent/src/vnc/rdp_estall2_tests.rs:970
@@ -900,6 +905,7 @@ T01 agent/src/vnc/rdp_estall_tests.rs:30
 T01 agent/src/vnc/rdp_estall_tests.rs:262
 T01 agent/src/vnc/rdp_estall_tests.rs:696
 T01 agent/src/vnc/rdp_estall_tests.rs:701
+T01 agent/src/vnc/rdp_eview5_qa_tests.rs:1
 T01 agent/src/vnc/rdp_eview5_tests.rs:1
 T01 agent/src/vnc/rdp_host.rs:13
 T01 agent/src/vnc/rdp_host.rs:22

@@ -324,6 +324,8 @@ agent/src/vnc/bridge_resume_tests.rs
 agent/src/vnc/bridge_resume_win_qa_tests.rs
 agent/src/vnc/cancel_under_lock_tests.rs
 agent/src/vnc/capture.rs
+agent/src/vnc/eview5_qa_tests.rs
+agent/src/vnc/eview5_qa_win_tests.rs
 agent/src/vnc/heap_hook_win_qa_tests.rs
 agent/src/vnc/heartbeat.rs
 agent/src/vnc/heartbeat_r4a2_tests.rs
@@ -348,6 +350,7 @@ agent/src/vnc/rdp_estall2_qa_tests.rs
 agent/src/vnc/rdp_estall2_tests.rs
 agent/src/vnc/rdp_estall_qa_tests.rs
 agent/src/vnc/rdp_estall_tests.rs
+agent/src/vnc/rdp_eview5_qa_tests.rs
 agent/src/vnc/rdp_eview5_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
