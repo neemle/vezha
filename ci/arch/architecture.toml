@@ -351,6 +351,11 @@ layer = "backend"
 note = "the start-up orchestration of the process (VEZHA-33 T-START): the schema script, the legacy sync and the load under one lock; the composition root's own, it reaches into main.rs"
 
 [[module]]
+glob = "rust-backend/crates/vezha-backend/src/pg_bounds_warning.rs"
+layer = "backend"
+note = "the start-up WARN for the connection bounds an operator's connection string disables: setting names and causes only, one line per pool kind per interval (VEZHA-35 PG2c-8); the composition root's own"
+
+[[module]]
 glob = "rust-backend/crates/vezha-backend/build.rs"
 layer = "backend"
 note = "build script (protoc)"
@@ -448,6 +453,11 @@ note = "PgConfig: the backend's connection string and pool settings as a value; 
 glob = "rust-backend/crates/vezha-adapter-postgres/src/activity.rs"
 layer = "adapters"
 note = "what a pool's connections were asked to do, counted per pool by a diesel instrumentation (statements, top-level transactions begun, committed, rolled back); the application's own answer to what a request costs (VEZHA-35 PG2c-8)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/bounds.rs"
+layer = "adapters"
+note = "which bounds the pool would set an operator's connection string disables: names and causes, never a value (VEZHA-35 PG2c-8)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/conn_url.rs"

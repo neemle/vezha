@@ -166,7 +166,7 @@ impl PgPool {
         let url = config
             .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
-        let activity = config.activity.clone().unwrap_or_else(PoolActivity::new);
+        let activity = config.activity.clone().unwrap_or_default();
         let mut manager_config = ManagerConfig::<Conn>::default();
         manager_config.recycling_method = RecyclingMethod::Verified;
         // every connection of the pool counts what it is asked to do on the pool's own counters (VEZHA-35 PG2c-8): the default setup, plus
