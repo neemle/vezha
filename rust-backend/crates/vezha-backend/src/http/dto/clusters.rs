@@ -55,6 +55,12 @@ pub(crate) struct OtpResponse {
     /// voided code itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) previous_expires_at: Option<String>,
+    /// VEZHA-208 E-UX3 (finding Q2), reconnect code only: the server the code is for (the one of the
+    /// route). It is what makes a reconnect code a reconnect code on the wire: a client that has the
+    /// answer alone can tell the two kinds apart, and a reconnect command needs this id. Absent on a
+    /// join code (a join code belongs to the cluster, not to a server). Additive.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) server_id: Option<String>,
 }
 
 #[derive(Serialize)]

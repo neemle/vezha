@@ -762,6 +762,7 @@ pub(crate) async fn generate_join_otp(
         expires_at: to_rfc3339(expires_at),
         replaced_previous: Some(voided.is_some()),
         previous_expires_at: voided.map(to_rfc3339),
+        server_id: None,
     }))
 }
 
@@ -859,6 +860,9 @@ pub(crate) async fn generate_reconnect_otp(
         expires_at: to_rfc3339(expires_at),
         replaced_previous: None,
         previous_expires_at: None,
+        // VEZHA-208 E-UX3 (Q2): the card of the page is chosen by this field; without it a reconnect code
+        // was drawn as a join code with a command the enrolment refused
+        server_id: Some(server_id.to_string()),
     }))
 }
 

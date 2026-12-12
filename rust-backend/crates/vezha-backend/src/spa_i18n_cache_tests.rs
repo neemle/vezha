@@ -185,3 +185,100 @@ fn the_validator_comparison_follows_if_none_match() {
     assert!(!if_none_match_matches(&with("\"zzz\""), &tag));
     assert!(!if_none_match_matches(&HeaderMap::new(), &tag));
 }
+
+// ---- VEZHA-208 E-UX3: the mutants the E-UX2 QA left alive (M3, M4) ----
+
+/// A 304 is a response like any other of the web root: the three headers every static answer carries
+/// (clickjacking, sniffing, referrer) must be on it too, exactly as on the 200 of the same file (QA M3:
+/// a 304 without `apply_security_headers` passed every test).
+#[tokio::test]
+async fn a_304_carries_the_same_security_headers_as_the_200_of_the_same_file() {
+    let web = Web::new().await;
+    let full = web.get("/assets/i18n/en.json", None).await;
+    let tag = full.header("etag").expect("an ETag").to_string();
+    let not_modified = web.get("/assets/i18n/en.json", Some(&tag)).await;
+    assert_eq!(not_modified.status, StatusCode::NOT_MODIFIED);
+    for name in [
+        "x-frame-options",
+        "x-content-type-options",
+        "referrer-policy",
+    ] {
+        assert!(full.header(name).is_some(), "the 200 has {name}");
+        assert_eq!(
+            not_modified.header(name),
+            full.header(name),
+            "the 304 must carry {name} like the 200"
+        );
+    }
+    // a JSON answer has no HTML policy, on either
+    assert!(full.header("content-security-policy").is_none());
+    assert!(not_modified.header("content-security-policy").is_none());
+}
+
+/// A client may send `If-None-Match` as several header lines (RFC 9110 section 5.3 lets a list be split over
+/// lines): every line counts, not only the first (QA M4: reading one line passed every test, because the
+/// unit test builds ONE header).
+#[tokio::test]
+async fn if_none_match_sent_over_several_header_lines_is_read_in_full() {
+    let web = Web::new().await;
+    let tag = web
+        .get("/assets/i18n/en.json", None)
+        .await
+        .header("etag")
+        .expect("an ETag")
+        .to_string();
+    let get_lines = |lines: Vec<String>| {
+        let web = &web;
+        async move {
+            let mut request = Request::builder().method("GET").uri("/assets/i18n/en.json");
+            for line in lines {
+                request = request.header(header::IF_NONE_MATCH, line);
+            }
+            web.app.send(request.body(Body::empty()).unwrap()).await
+        }
+    };
+    // the matching tag only in the second line, only in the third, and in the first
+    for lines in [
+        vec!["\"other\"".to_string(), tag.clone()],
+        vec!["\"a\"".to_string(), "\"b\"".to_string(), format!("W/{tag}")],
+        vec![tag.clone(), "\"other\"".to_string()],
+    ] {
+        let r = get_lines(lines.clone()).await;
+        assert_eq!(r.status, StatusCode::NOT_MODIFIED, "{lines:?}");
+    }
+    // no line matches: a full answer
+    let r = get_lines(vec!["\"a\"".to_string(), "\"b\"".to_string()]).await;
+    assert_eq!(r.status, StatusCode::OK);
+
+    // and the comparison itself, on a header map that holds two lines
+    use axum::http::{HeaderMap, HeaderValue};
+    let mut map = HeaderMap::new();
+    map.append(header::IF_NONE_MATCH, HeaderValue::from_static("\"zzz\""));
+    map.append(header::IF_NONE_MATCH, HeaderValue::from_str(&tag).unwrap());
+    assert!(if_none_match_matches(&map, &tag));
+}
+
+/// VEZHA-208 E-UX3 (Q1): the SPA now asks for `assets/i18n/<lang>.json?v=<version>`. The version is only a
+/// cache key of the browser: the server must answer that url exactly as it answers the plain one (same
+/// bytes, same validator, same 304), whatever the value, so an old SPA's plain url keeps working too.
+#[tokio::test]
+async fn a_versioned_translation_url_is_the_same_file_with_the_same_validator() {
+    let web = Web::new().await;
+    let plain = web.get("/assets/i18n/en.json", None).await;
+    let tag = plain.header("etag").expect("an ETag").to_string();
+    for query in ["?v=0123456789ab", "?v=dev", "?v="] {
+        let versioned = web.get(&format!("/assets/i18n/en.json{query}"), None).await;
+        assert_eq!(versioned.status, StatusCode::OK, "{query}");
+        assert_eq!(versioned.body, plain.body, "{query}");
+        assert_eq!(versioned.header("etag"), Some(tag.as_str()), "{query}");
+        assert_eq!(
+            versioned.header("cache-control"),
+            Some("no-cache"),
+            "{query}"
+        );
+        let again = web
+            .get(&format!("/assets/i18n/en.json{query}"), Some(&tag))
+            .await;
+        assert_eq!(again.status, StatusCode::NOT_MODIFIED, "{query}");
+    }
+}
