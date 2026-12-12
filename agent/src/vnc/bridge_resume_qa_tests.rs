@@ -582,3 +582,68 @@ async fn a_bridge_that_panics_gives_the_desktop_stream_back_and_frees_the_route(
     .await;
     assert_eq!(capture.running(), 1);
 }
+
+// ----- E-VIEW-5 (E4-2): the replace/stop race, as a dense stress (a probe: it prints, by hand) ---------
+
+/// The window that E-VIEW-5 closed (a replaced or stopped session cancelled AFTER the registry lock was
+/// released) hit `replacing_the_session_between_logins_never_overlaps_two_capture_loops` about 2 times in
+/// 2 500 runs under load. This runs the same shape back to back in ONE process so that the window is
+/// crossed far more often: `EV5_STRESS` rounds (default 2 000) of start / stop+start against a login
+/// storm on four worker threads, counting every start that found an earlier loop still alive. On the
+/// E-VIEW-4 code the count is above zero under load; with the fix it is zero (by
+/// `cancel_under_lock_tests`, deterministically; this is the measurement of the symptom).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "probe: prints the overlaps of a dense replace/stop/login stress; EV5_STRESS rounds (default 2000)"]
+async fn probe_the_overlaps_of_a_dense_replace_stop_login_stress() {
+    let rounds: usize = std::env::var("EV5_STRESS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2_000);
+    let strict = Arc::new(StrictCapture {
+        tokens: Mutex::new(Vec::new()),
+        overlaps: AtomicUsize::new(0),
+    });
+    let base = platform().0;
+    let bridge = ScriptedBridge::new(BridgeScript::NeverConnects);
+    let platform = VncPlatform::new(strict.clone(), base.host.clone())
+        .with_bridge(bridge.clone())
+        .with_rdp_bridge(true);
+    let (tx, _rx) = mpsc::channel(1 << 16);
+    let mgr = Arc::new(VncManager::for_test_with(
+        tx,
+        IdlePolicy::default(),
+        platform,
+    ));
+    mgr.start_session("s", 50, 10).await;
+    let logins = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            for _ in 0..rounds * 5 {
+                mgr.handle_input("s", LOGIN).await;
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    let restarts = {
+        let mgr = mgr.clone();
+        tokio::spawn(async move {
+            for i in 0..rounds {
+                if i % 2 == 0 {
+                    mgr.start_session("s", 50, 10).await;
+                } else {
+                    mgr.stop_session("s").await;
+                    mgr.start_session("s", 50, 10).await;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+    };
+    logins.await.unwrap();
+    restarts.await.unwrap();
+    until("every bridge ended", || bridge.ended() == bridge.runs()).await;
+    println!(
+        "EV5-STRESS rounds {rounds}: starts {}, overlaps {}",
+        strict.tokens.lock().unwrap().len(),
+        strict.overlaps.load(Ordering::SeqCst)
+    );
+}
