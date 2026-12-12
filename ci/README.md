@@ -203,7 +203,11 @@ then the only red step.
   `agent/tests/clippy_disallowed_canary.rs` has one `#[expect(clippy::disallowed_methods)]` per listed path: a
   path deleted from the list makes an unfulfilled expectation, a new warning the clippy gate rejects. A text scan
   in `thread_heap_tests.rs` backs it up for code of another `cfg`. Do not add `#[allow(clippy::disallowed_methods)]`
-  outside `thread_heap.rs` (a test pins the list of allowances).
+  outside `thread_heap.rs` (a test pins the list of allowances), and no `allow(clippy::all)` / `allow(clippy::style)`
+  anywhere: a group allow hides `disallowed_methods` too (`no_clippy_group_is_allowed_anywhere_in_the_agent`).
+  `check-ci-guards.sh` item 16 holds the Windows step (exactly one `bash scripts/ci/check-agent-thread-lint.sh` in
+  job `test-agent-windows`, no `continue-on-error`, no step-level `if`, no `|| true`) and item 15 the self-test of
+  the script (`scripts/ci/test-check-agent-thread-lint.sh`, a fake `cargo`, in `lint-rust`).
 - `rust-backend/crates/vezha-backend/src/swagger.json` is CRLF in git. Its pin does NOT need that: `snapshot.rs` hashes the
   LF-normalised body, so an LF file gives the same digest. Left untouched; normalising it to LF (and
   adding it to `.gitattributes`) would stop a Windows `git add --renormalize` from restaging about 3,400

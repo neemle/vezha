@@ -472,3 +472,7 @@ mod qa;
 // VEZHA-26 E-VIEW-7: where the thread guard may be allowed, and the attacks on the new scanner.
 #[path = "thread_heap_eview7_tests.rs"]
 mod eview7;
+
+// VEZHA-26 E-VIEW-7 QA: the group allows that blind clippy, and the red repros of what neither guard sees.
+#[path = "thread_heap_qa7_tests.rs"]
+mod qa7;

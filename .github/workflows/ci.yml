@@ -280,6 +280,12 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-conformance-changes.sh
 
+      # VEZHA-26 E-VIEW-7 QA: the self-test of the agent's thread guard script (a fake cargo, no compile; item 15 of check-ci-guards.sh holds
+      # the step, item 16 holds the step that runs the script itself in the Windows job).
+      - name: Agent thread guard self-test (fake cargo)
+        timeout-minutes: 3
+        run: bash scripts/ci/test-check-agent-thread-lint.sh
+
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
       # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
       # The same step runs the independent QA cases (test-audit-gate-qa.sh) and the self-test of the waiver scope

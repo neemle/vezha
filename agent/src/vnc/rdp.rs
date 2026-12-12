@@ -2995,3 +2995,8 @@ mod eview6_qa_tests;
 #[cfg(test)]
 #[path = "rdp_eview7_tests.rs"]
 mod eview7_tests;
+
+// VEZHA-26 E-VIEW-7 QA: attacks on the uplink bound (order and counts across a stall, the reopen walk, the stages together).
+#[cfg(test)]
+#[path = "rdp_eview7_qa_tests.rs"]
+mod eview7_qa_tests;
