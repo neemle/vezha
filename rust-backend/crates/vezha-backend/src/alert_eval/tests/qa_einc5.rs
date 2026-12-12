@@ -471,3 +471,60 @@ async fn qa5_a_dimension_longer_than_the_judge_accepts_is_found_by_nothing_and_n
         assert_eq!(lookup(&w, &short, 500).await, None);
     }
 }
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa5_pin_a_pile_of_group_incidents_that_list_a_rule_hides_its_default_condition_and_not_its_hash_ones()
+ {
+    // PIN (the review's F-QA5-1): the likeliest pile in front of a `default` condition is not "other dimensions of the
+    // rule" but the open duplicates of an AND-GROUP that lists the rule in `rule_ids`: they hold the rule's id, they
+    // are older, and the filter exempts `default`, so 520 of them fill the cut of 500 and the rule's own incident is
+    // not found (a new, announced one opens). The same pile does NOT hide a hash-dimension condition of the rule (its
+    // quoted dimension is not in a group's metadata). The judge never accepts a group row for a rule key, so a negative
+    // filter on the raw text of a group id would be sound (measured in the review); if it is made, this test changes.
+    let w = world().await;
+    let rule = rule_n(800);
+    let group = "77777777-7777-4777-8777-000000000001";
+    w.biz
+        .execute(
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
+                                    metadata_json)
+             SELECT gen_random_uuid(), $1, $2, 'group pile', 'MetricAlert', 'Warning', false,
+                    NOW() - make_interval(secs => 10000.0 + g),
+                    jsonb_build_object('group_id', $3::text, 'rule_ids', jsonb_build_array($4::text))::text
+             FROM generate_series(1, $5::INT) g",
+            &[
+                &w.id("cluster_id"),
+                &w.id("server_id"),
+                &group,
+                &rule,
+                &HIDING_PILE,
+            ],
+        )
+        .await
+        .unwrap();
+    let own_default = row_with(
+        &w,
+        &json!({"rule_id": rule, "threshold": 80}).to_string(),
+        300,
+    )
+    .await;
+    let own_hash = serde_row(&w, &rule, &json!("feedfacecafebeef"), 300).await;
+    assert_eq!(
+        lookup(&w, &format!("rule:{rule}:default"), 500).await,
+        None,
+        "the default condition is hidden behind 520 group incidents"
+    );
+    assert_eq!(
+        lookup(&w, &format!("rule:{rule}:default"), 600).await,
+        Some(own_default),
+        "found when the whole pile fits"
+    );
+    for cap in [500_i64, 7] {
+        assert_eq!(
+            lookup(&w, &format!("rule:{rule}:feedfacecafebeef"), cap).await,
+            Some(own_hash),
+            "a hash condition of the same rule is not hidden by the group pile (bound {cap})"
+        );
+    }
+}
