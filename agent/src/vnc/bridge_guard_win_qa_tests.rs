@@ -366,6 +366,16 @@ fn characterise_two_followers_on_one_thread_dropped_oldest_first() {
     .unwrap();
     std::thread::spawn(|| {
         let born = my_desktop();
+        // E-VIEW-6 (701.1, QA finding E5-4): the first use of user32 by a FRESH thread gains handles
+        // INSIDE that thread (4 on the QA host) and they stay until the thread ends: they are the
+        // thread's own, not the followers'. The handles are counted around the followers only, with
+        // the thread's first use of user32 (one follower that comes and goes) taken before `h0`;
+        // the old absolute count `h1 <= h0 + 1` failed on every host that has them.
+        {
+            let mut warm = DesktopFollower::new();
+            assert!(warm.follow(), "an interactive desktop is needed");
+        }
+        assert_eq!(my_desktop(), born, "the warm-up follower leaves the thread where it was");
         let h0 = handles();
         let mut a = DesktopFollower::new();
         assert!(a.follow());
@@ -379,7 +389,11 @@ fn characterise_two_followers_on_one_thread_dropped_oldest_first() {
             my_desktop() == born
         );
         assert_eq!(my_desktop(), born, "the youngest first is the stack order: it must be clean");
-        assert!(h1 <= h0 + 1);
+        assert!(
+            h1 <= h0 + 1,
+            "the two followers left {} handles behind (before {h0}, after {h1})",
+            h1 as i64 - h0 as i64
+        );
     })
     .join()
     .unwrap();

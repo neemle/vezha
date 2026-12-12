@@ -174,3 +174,348 @@ fn the_bridge_thread_is_started_with_the_managers_hook() {
         "the manager does not start with the production hook"
     );
 }
+
+// ----- E-VIEW-6 (E5-1): every thread and runtime of the agent goes through this module -------------
+
+/// A value that logs its drop, to see the order of "what the thread owned is gone" and "the heap
+/// went back".
+struct Noisy(&'static Mutex<Vec<&'static str>>);
+
+impl Drop for Noisy {
+    fn drop(&mut self) {
+        self.0.lock().unwrap().push("captured value dropped");
+    }
+}
+
+/// `spawn`: the PRODUCTION hook runs once, on the new thread, and not before the thread ends.
+#[test]
+fn spawn_gives_the_heap_back_once_on_its_own_thread() {
+    seen_in_tests::start();
+    let thread = spawn(|| {
+        let me = id();
+        assert_eq!(
+            seen_in_tests::calls_on(me),
+            0,
+            "called before the thread ended"
+        );
+        me
+    });
+    let me = thread.join().unwrap();
+    assert_eq!(seen_in_tests::calls_on(me), 1);
+    assert_ne!(me, id());
+}
+
+/// `spawn_named`: the name is the one asked for, and the production hook runs once on the thread.
+#[test]
+fn spawn_named_names_the_thread_and_gives_the_heap_back() {
+    seen_in_tests::start();
+    let (me, name) = spawn_named("vezha-test-thread", || {
+        (id(), std::thread::current().name().map(str::to_string))
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    assert_eq!(name.as_deref(), Some("vezha-test-thread"));
+    assert_eq!(seen_in_tests::calls_on(me), 1);
+}
+
+/// `spawn_scoped` (`std::thread::scope`): each scoped thread gives its heap back before the scope
+/// returns.
+#[test]
+fn spawn_scoped_gives_the_heap_back_before_the_scope_ends() {
+    seen_in_tests::start();
+    let mut ids = Vec::new();
+    std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..3).map(|_| spawn_scoped(scope, id)).collect();
+        for h in handles {
+            ids.push(h.join().unwrap());
+        }
+    });
+    assert_eq!(ids.len(), 3);
+    for me in ids {
+        assert_eq!(seen_in_tests::calls_on(me), 1, "{me:?}");
+    }
+}
+
+/// The hook comes after everything the closure owned: a captured value is dropped by the call of the
+/// closure, and only then does the heap go back (the first local of the thread drops last).
+#[test]
+fn the_heap_goes_back_after_what_the_closure_owned_is_dropped() {
+    static ORDER: Mutex<Vec<&'static str>> = Mutex::new(Vec::new());
+    fn record() {
+        ORDER.lock().unwrap().push("heap back");
+    }
+    let noisy = Noisy(&ORDER);
+    spawn_guarded(record, move || {
+        let _noisy = noisy;
+        ORDER.lock().unwrap().push("closure body");
+    })
+    .join()
+    .unwrap();
+    assert_eq!(
+        *ORDER.lock().unwrap(),
+        vec!["closure body", "captured value dropped", "heap back"]
+    );
+}
+
+/// An unwinding thread of the agent gives its heap back too, through each helper.
+#[test]
+fn a_helper_thread_that_panics_gives_the_heap_back() {
+    static CALLED: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+    fn record() {
+        CALLED.lock().unwrap().push(id());
+    }
+    let r = spawn_guarded(record, || {
+        panic!("a thread that panics (expected in this test)")
+    })
+    .join();
+    assert!(r.is_err());
+    let r = spawn_named_guarded("vezha-test-panic", record, || {
+        panic!("a named thread that panics (expected in this test)")
+    })
+    .unwrap()
+    .join();
+    assert!(r.is_err());
+    let scoped = std::thread::scope(|scope| {
+        spawn_scoped_guarded(scope, record, || {
+            panic!("a scoped thread that panics (expected in this test)")
+        })
+        .join()
+    });
+    assert!(scoped.is_err());
+    assert_eq!(CALLED.lock().unwrap().len(), 3);
+}
+
+/// `runtime_builder`: a current-thread runtime of the agent whose blocking thread gives its heap back
+/// through the PRODUCTION hook when the runtime is dropped, with the drivers of `#[tokio::main]` on.
+#[test]
+fn runtime_builder_hooks_the_blocking_threads_of_a_current_thread_runtime() {
+    seen_in_tests::start();
+    let rt = runtime_builder().build().unwrap();
+    let blocking = rt.block_on(async {
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        tokio::task::spawn_blocking(id).await.unwrap()
+    });
+    drop(rt);
+    assert_eq!(
+        seen_in_tests::calls_on(blocking),
+        1,
+        "the blocking thread of `runtime_builder()` stopped without the production hook"
+    );
+}
+
+/// `multi_thread_builder`: the same through the production hook.
+#[test]
+fn multi_thread_builder_hooks_the_blocking_threads_with_the_production_hook() {
+    seen_in_tests::start();
+    let mut builder = multi_thread_builder();
+    builder.worker_threads(2);
+    let rt = builder.build().unwrap();
+    let blocking = rt.block_on(async { tokio::task::spawn_blocking(id).await.unwrap() });
+    drop(rt);
+    assert_eq!(seen_in_tests::calls_on(blocking), 1);
+}
+
+// ----- the source of the agent: nothing starts a thread or a runtime on its own --------------------
+
+/// The constructs that start a thread or a runtime without the hook. A line that holds one, outside
+/// `thread_heap.rs`, tests and test kits, is a thread whose heap windows-gnu never gets back.
+const UNHOOKED: &[&str] = &[
+    "thread::spawn",
+    "thread::Builder",
+    "scope.spawn(",
+    "s.spawn(",
+    ".spawn_scoped(",
+    "Builder::new_current_thread",
+    "Builder::new_multi_thread",
+    "Runtime::new(",
+    "tokio::main",
+];
+
+/// The lines of `text` that are production code: no comment lines, and no `#[cfg(test)] mod ... {}`
+/// block (found by its indentation: the block ends at the first line that is the closing brace at
+/// the indentation of the `mod`). Returns the 1-based line number with the line.
+fn production_lines(text: &str) -> Vec<(usize, &str)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        if line.trim_start().starts_with("#[cfg(test)]") {
+            // the item it applies to: the next line that is not another attribute
+            let mut j = i + 1;
+            while j < lines.len() && lines[j].trim_start().starts_with("#[") {
+                j += 1;
+            }
+            let item = lines.get(j).copied().unwrap_or("");
+            let t = item.trim_start();
+            let is_mod = t.starts_with("mod ")
+                || t.starts_with("pub mod ")
+                || t.starts_with("pub(crate) mod ")
+                || t.starts_with("pub(super) mod ");
+            if is_mod && t.trim_end().ends_with('{') {
+                let indent = item.len() - t.len();
+                let mut k = j + 1;
+                while k < lines.len() {
+                    let l = lines[k];
+                    if l.trim_end() == "}" && l.len() - l.trim_start().len() == indent {
+                        break;
+                    }
+                    k += 1;
+                }
+                i = k + 1;
+                continue;
+            }
+        }
+        if !line.trim_start().starts_with("//") {
+            out.push((i + 1, line));
+        }
+        i += 1;
+    }
+    out
+}
+
+/// The sites in `text` that start a thread or a runtime without going through `thread_heap`.
+fn unhooked_sites(text: &str) -> Vec<(usize, String)> {
+    production_lines(text)
+        .into_iter()
+        .filter(|(_, l)| UNHOOKED.iter().any(|p| l.contains(p)))
+        .map(|(n, l)| (n, l.trim().to_string()))
+        .collect()
+}
+
+/// Test code and test kits (files and directories), and the module this is about.
+fn is_test_or_kit(rel: &str) -> bool {
+    rel == "thread_heap.rs"
+        || rel.split('/').any(|part| {
+            part.ends_with("_tests.rs")
+                || part.ends_with("_tests")
+                || part == "tests.rs"
+                || part.starts_with("testkit")
+                || part == "doubles.rs"
+        })
+}
+
+/// E-VIEW-6, E5-1: the whole agent. No thread and no runtime is started anywhere but in
+/// `thread_heap`, so a new one that forgets the hook fails here. (E-VIEW-5's QA version of this test
+/// listed three files with four known unhooked builders; the list is empty now.)
+#[test]
+fn no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap() {
+    fn walk(dir: &std::path::Path, out: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).expect("read_dir") {
+            let path = entry.expect("entry").path();
+            if path.is_dir() {
+                walk(&path, out);
+            } else if path.extension().is_some_and(|e| e == "rs") {
+                out.push(path);
+            }
+        }
+    }
+    // `VEZHA_AGENT_SRC`: where the source is at RUN time, for a test executable that was cross-built
+    // (the compile-time path is the builder's, and does not exist on the machine that runs it)
+    let src = std::env::var_os("VEZHA_AGENT_SRC")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"));
+    let mut files = Vec::new();
+    walk(&src, &mut files);
+    let mut scanned = 0;
+    let mut found = Vec::new();
+    for file in files {
+        let rel = file
+            .strip_prefix(&src)
+            .expect("under src")
+            .to_string_lossy()
+            .replace(std::path::MAIN_SEPARATOR, "/");
+        if is_test_or_kit(&rel) {
+            continue;
+        }
+        scanned += 1;
+        let text = std::fs::read_to_string(&file).expect("read");
+        for (n, line) in unhooked_sites(&text) {
+            found.push(format!("{rel}:{n}: {line}"));
+        }
+    }
+    assert!(
+        scanned > 100,
+        "the scan saw only {scanned} files: the walk is broken"
+    );
+    assert!(
+        found.is_empty(),
+        "a thread or a runtime that does not give its allocator heap back on windows-gnu (start it \
+         through `thread_heap::spawn`, `spawn_named`, `spawn_scoped` or `runtime_builder`):\n{}",
+        found.join("\n")
+    );
+}
+
+/// The scanner itself: it flags every construct it is meant to, and passes the hooked helpers, the
+/// comments and the `#[cfg(test)]` modules (so the test above cannot go blind or cry wolf).
+#[test]
+fn the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones() {
+    for bad in [
+        "std::thread::spawn(move || {});",
+        "let h = thread::spawn(|| 1);",
+        "std::thread::Builder::new().name(\"x\".into()).spawn(f);",
+        "scope.spawn(move || {});",
+        "s.spawn(|| ());",
+        "b.spawn_scoped(scope, f);",
+        "let rt = tokio::runtime::Builder::new_current_thread().build();",
+        "let rt = Builder::new_multi_thread().enable_all().build();",
+        "let rt = tokio::runtime::Runtime::new().unwrap();",
+        "#[tokio::main]",
+        "#[tokio::main(flavor = \"current_thread\")]",
+    ] {
+        assert_eq!(unhooked_sites(bad).len(), 1, "not flagged: {bad}");
+    }
+    for good in [
+        "crate::thread_heap::spawn(move || {});",
+        "thread_heap::spawn_named(\"x\", f)?;",
+        "thread_heap::spawn_scoped(scope, f);",
+        "let rt = crate::thread_heap::runtime_builder().build();",
+        "let rt = thread_heap::multi_thread_builder().build();",
+        "    // std::thread::spawn in a comment",
+        "/// `std::thread::spawn` in a doc comment",
+        "std::thread::sleep(d);",
+        "std::thread::scope(|scope| {",
+        "tokio::task::spawn_blocking(f);",
+    ] {
+        assert!(unhooked_sites(good).is_empty(), "flagged: {good}");
+    }
+    let with_test_mod = [
+        "fn a() { thread_heap::spawn(f); }",
+        "",
+        "#[cfg(test)]",
+        "mod tests {",
+        "    fn t() {",
+        "        std::thread::spawn(|| {});",
+        "    }",
+        "}",
+        "",
+        "fn b() { std::thread::spawn(|| {}); }",
+    ]
+    .join("\n");
+    let sites = unhooked_sites(&with_test_mod);
+    assert_eq!(sites.len(), 1, "{sites:?}");
+    assert_eq!(
+        sites[0].0, 10,
+        "the site after the test module is the one flagged"
+    );
+    // an attribute between `#[cfg(test)]` and `mod` does not change where the module ends
+    let with_attr = [
+        "#[cfg(test)]",
+        "#[allow(dead_code)]",
+        "mod tests {",
+        "    fn t() { std::thread::spawn(|| {}); }",
+        "}",
+        "fn z() { std::thread::spawn(|| {}); }",
+    ]
+    .join("\n");
+    assert_eq!(unhooked_sites(&with_attr).len(), 1);
+    // `#[cfg(test)]` on a function hides nothing after it
+    let on_fn = [
+        "#[cfg(test)]",
+        "fn only_in_tests() {}",
+        "fn z() { std::thread::spawn(|| {}); }",
+    ]
+    .join("\n");
+    assert_eq!(unhooked_sites(&on_fn).len(), 1);
+}

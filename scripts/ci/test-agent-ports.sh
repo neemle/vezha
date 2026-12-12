@@ -493,6 +493,9 @@ reset; plant adapters/declarative/emit.rs 'use super::super::commands::docker;';
 reset; plant adapters/declarative/sources/scrape.rs 'use super::super::super::commands::docker;'; check "rule 3f: super::super::super out of the engine from a source" red "super::super::super (rule 3f)"
 reset; plant adapters/declarative/emit.rs 'use crate::ports::collector::Samples; use crate::wire::MetricPoint; use crate::ports::registry::CollectorRegistry;'; check "rule 3f harmless: ports and wire" green
 reset; plant adapters/declarative/emit.rs 'use super::naming::MAX_KEY_BYTES; use crate::adapters::declarative::naming::MAX_LABELS;'; check "rule 3f harmless: the engine's own paths" green
+reset; plant adapters/declarative/net.rs 'let h = crate::thread_heap::spawn_named("x", || ()); use crate::thread_heap;'; check "rule 3f harmless: crate::thread_heap (E-VIEW-6: the threads of the engine give their heap back)" green
+reset; plant adapters/declarative/net.rs 'use crate::thread_heap_extra::spawn;'; check "rule 3f: a module that only starts with thread_heap is not crate::thread_heap" red "rule 3f"
+reset; plant adapters/declarative/net.rs 'use crate::thread_heap::spawn; use crate::process::docker;'; check "rule 3f: crate::thread_heap does not let a subsystem through beside it" red "rule 3f"
 reset; plant adapters/declarative/sources/scrape.rs 'use super::super::emit::Emitter;'; check "rule 3f harmless: super::super inside the engine from a source" green
 reset; plant adapters/declarative/emit.rs '// use crate::process::docker;'; check "rule 3f harmless: a path in a comment" green
 reset; plant adapters/declarative/emit.rs 'const N: &str = "crate::process::docker";'; check "rule 3f harmless: a path in a string" green

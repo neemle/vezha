@@ -26,7 +26,9 @@
 #      (S1b, 3e) `impl Collector for` is written in adapters/collectors (and, S2, adapters/declarative) only and `impl PlatformProbe for` in adapters/platform only (the
 #      doubles in ports/doubles.rs and the test files, tests.rs and *_tests.rs, are the exceptions); ports/ has no other implementation.
 #      (S2) adapters/declarative (the declarative collector engine) is a collector adapter: it holds no process-wide state either (3b), and (3f)
-#      its production files name, of the rest of the agent, only `crate::ports`, `crate::wire` and itself (`crate::adapters::declarative`), and
+#      its production files name, of the rest of the agent, only `crate::ports`, `crate::wire`, itself (`crate::adapters::declarative`) and, since
+#      VEZHA-26 E-VIEW-6, `crate::thread_heap` (the leaf module that starts every thread and runtime of the agent so that its allocator heap goes
+#      back when it ends: std + tokio, no subsystem; a thread the engine started by itself leaked its heap on windows-gnu), and
 #      never climb out of it with `super::super` (a file of declarative/) or `super::super::super` (a file of declarative/sources/); (3g) no file
 #      outside it names `declarative` but adapters/mod.rs (the module list) and grpc/stream.rs (the one composition call, rule 4), so no command
 #      handler, no other adapter and no message of the backend can start a collector or give it a target: a target comes from the operator's
@@ -279,7 +281,8 @@ while IFS= read -r f; do
           while IFS= read -r dp; do
             case "$dp" in
               crate::ports | crate::ports::* | crate::wire | crate::wire::* | crate::adapters::declarative | crate::adapters::declarative::*) ;;
-              *) report "$rel names $dp (rule 3f: the declarative engine imports of the agent only crate::ports and crate::wire)" ;;
+              crate::thread_heap | crate::thread_heap::*) ;; # E-VIEW-6: the one allocator-plumbing leaf (see the header)
+              *) report "$rel names $dp (rule 3f: the declarative engine imports of the agent only crate::ports, crate::wire and crate::thread_heap)" ;;
             esac
           done < <(grep -oE 'crate::[A-Za-z_][A-Za-z_0-9]*(::[A-Za-z_][A-Za-z_0-9]*)*' <<<"$text" | sort -u || true)
           if [[ ${f#"$src/adapters/declarative/"} == */* ]]; then

@@ -184,8 +184,10 @@ fn rule_the_engine_imports_of_the_rest_of_the_agent_only_the_ports_and_the_contr
                 .chars()
                 .take_while(|c| c.is_alphanumeric() || *c == '_')
                 .collect();
+            // `thread_heap` (VEZHA-26 E-VIEW-6): the leaf that starts every thread and runtime of the
+            // agent so that its allocator heap goes back when it ends (std and tokio, no subsystem)
             assert!(
-                matches!(name.as_str(), "ports" | "wire" | "adapters"),
+                matches!(name.as_str(), "ports" | "wire" | "adapters" | "thread_heap"),
                 "{} names crate::{name}",
                 path.display()
             );

@@ -160,9 +160,9 @@ fn a_thousand_microphone_messages_of_the_announced_size_are_never_refused() {
 /// and never takes one makes the agent hold every byte the viewer sends (192 KB/s of stereo 48 kHz
 /// for as long as the session lives). A real Windows RDP server announces a few KiB; the peer is the
 /// host's own Remote Desktop service. Red repro: the buffer must stay under a bound that does not
-/// depend on the server (here 16 chunks of the announced size).
+/// depend on the server (here 16 chunks of the announced size). FIXED in E-VIEW-6 (E5-3): the
+/// backlog is sized by the server's packet capped to `MIC_BACKLOG_PACKET_CAP`; no longer ignored.
 #[test]
-#[ignore = "red repro of QA finding E5-3: MicState holds up to 16 x the SERVER's packet size"]
 fn a_huge_server_packet_does_not_let_the_agent_buffer_without_a_bound() {
     let (announced, state, _sent) = open_mic(u32::MAX as usize);
     assert!(announced <= MIC_CHUNK_MAX, "announced {announced}");
@@ -177,8 +177,12 @@ fn a_huge_server_packet_does_not_let_the_agent_buffer_without_a_bound() {
     );
 }
 
-/// The characterisation of the same behaviour as it is today, so that the finding is a number: 200
-/// chunks of 65 532 bytes (13 MB, 68 s of stereo audio) are all held.
+/// The characterisation of the same behaviour, so that the finding stays a number. Before E-VIEW-6
+/// 200 chunks of 65 532 bytes (13 MB, 68 s of stereo audio) were all held. Now the backlog is
+/// `MIC_BACKLOG_MAX` (1 MiB) at most: a cycle of 17 chunks (16 fill it, the 17th does not fit and
+/// the backlog is dropped with it) is one counted drop, so 200 chunks are 11 drops of 17 chunks
+/// each, with 13 chunks held at the end, and nothing is ever delivered (the server never gets a
+/// packet that it asked 4 GiB of).
 #[test]
 fn characterise_what_a_huge_server_packet_makes_the_agent_hold() {
     let (announced, state, sent) = open_mic(u32::MAX as usize);
@@ -186,6 +190,15 @@ fn characterise_what_a_huge_server_packet_makes_the_agent_hold() {
     for _ in 0..200 {
         state.lock().unwrap().push(&vec![0u8; announced]);
     }
-    assert_eq!(state.lock().unwrap().pending.len(), 200 * announced);
+    let st = state.lock().unwrap();
+    assert_eq!(st.pending.len(), 13 * announced);
+    assert!(st.pending.len() <= MIC_BACKLOG_MAX);
+    assert_eq!(
+        st.drops,
+        MicDrops {
+            events: 11,
+            bytes: 11 * 17 * announced as u64
+        }
+    );
     assert!(sent.lock().unwrap().is_empty());
 }

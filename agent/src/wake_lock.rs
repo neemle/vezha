@@ -60,33 +60,31 @@ mod imp {
             // flags. Per-thread state per Win32 docs, so we keep a
             // single thread alive for the lifetime of the agent and
             // funnel all hold/release transitions through it.
-            std::thread::Builder::new()
-                .name("vezha-wake-lock".to_string())
-                .spawn(move || {
-                    // The execution state is per-thread and the last
-                    // call wins, so recompute the full flag set from
-                    // both inputs on every transition.
-                    let mut baseline = false;
-                    let mut display = false;
-                    while let Ok(cmd) = rx.recv() {
-                        match cmd {
-                            Cmd::Hold => display = true,
-                            Cmd::Release => display = false,
-                            Cmd::Baseline(on) => baseline = on,
-                        }
-                        let mut flags = ES_CONTINUOUS;
-                        if baseline || display {
-                            flags |= ES_SYSTEM_REQUIRED;
-                        }
-                        if display {
-                            flags |= ES_DISPLAY_REQUIRED;
-                        }
-                        unsafe {
-                            SetThreadExecutionState(flags);
-                        }
+            crate::thread_heap::spawn_named("vezha-wake-lock", move || {
+                // The execution state is per-thread and the last
+                // call wins, so recompute the full flag set from
+                // both inputs on every transition.
+                let mut baseline = false;
+                let mut display = false;
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        Cmd::Hold => display = true,
+                        Cmd::Release => display = false,
+                        Cmd::Baseline(on) => baseline = on,
                     }
-                })
-                .ok();
+                    let mut flags = ES_CONTINUOUS;
+                    if baseline || display {
+                        flags |= ES_SYSTEM_REQUIRED;
+                    }
+                    if display {
+                        flags |= ES_DISPLAY_REQUIRED;
+                    }
+                    unsafe {
+                        SetThreadExecutionState(flags);
+                    }
+                }
+            })
+            .ok();
             WakeLockState { counter: AtomicUsize::new(0), tx }
         })
     }
