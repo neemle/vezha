@@ -237,7 +237,8 @@ async fn a_group_stored_with_a_huge_name_notifies_with_the_name_cut() {
             "{} characters",
             body.chars().count()
         );
-        assert!(!body.contains(&name[..400]), "the stored name is not in it");
+        let long_prefix: String = name.chars().take(300).collect();
+        assert!(!body.contains(&long_prefix), "the stored name is not in it");
     }
     // the stored name itself is untouched (display only)
     let stored: String = w
