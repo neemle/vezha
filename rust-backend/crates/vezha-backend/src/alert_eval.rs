@@ -21,7 +21,9 @@
 //! makes a second open incident of one key impossible whatever the replicas do; the check and the
 //! write of one key are also serialised by an advisory lock named after it (`lock_cooldown`).
 //! An agent that has not been seen for its cluster's offline threshold has its own incident
-//! (`offline_pass`, below).
+//! (`offline_pass`, below), judged at the DATABASE's clock (`offline_tick`, E-INC-3). An open incident that the release
+//! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`OPEN_INCIDENT_SQL`,
+//! `Touch::adopt`): keyed, given a last notice of now, and not announced again.
 //!
 //! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection
 //! for ONE step and gives it back before the next, and never holds one across a NATS publish or
@@ -55,17 +57,18 @@ use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
 use vezha_domain::alerting::{
     CooldownKey, EvaluatorRule, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
-    effective_cooldown_secs, is_past_resolve_window, is_worse_breach,
+    effective_cooldown_secs,
 };
 // the message judgement, the verdicts and the readers of an incident's metadata (VEZHA-34 D3a2)
 use vezha_domain::alerting_incident::{
-    METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS, OFFLINE_START_DELAY_SECS,
-    describe_db_failure, group_alert_key, is_agent_offline, is_renotify_due, offline_event_message,
-    raises_severity, rule_alert_key, touch_event,
+    METRIC_ALERT_TYPE, MIN_OFFLINE_SECS, MetricClose, OFFLINE_REPEAT_SECS,
+    OFFLINE_START_DELAY_SECS, describe_db_failure, group_close_reason, is_renotify_due,
+    offline_event_message, raises_severity, repeat_label, rule_alert_key, touch_event,
 };
 use vezha_domain::alerting_judge::{
     GroupIncidentRef, MetricPoint, TelemetryAccepted, Verdicts, judge_message,
 };
+use vezha_domain::alerting_offline::{OfflineWatch, offline_close_reason};
 // (no test-only import here: the source scans of the tests read this file up to the first cfg-test attribute as "the
 // production part", so the names only the tests use are imported in `alert_eval/tests.rs`)
 
@@ -95,49 +98,34 @@ macro_rules! sql_failure {
     }};
 }
 
-/// What an incident is about when the evaluator asks to open it, or to notify about it again.
-struct Condition<'a> {
-    cluster_id: Uuid,
-    server_id: Uuid,
-    /// `alert_key` of the condition, the incident type and the advisory lock that serialises the key.
-    key: &'a str,
-    kind: &'static str,
-    /// Visible to every member of the cluster, not only to the people the rule's recipient selection names (an
-    /// offline agent has no rule).
-    is_global: bool,
-    lock_name: &'a str,
-    title: &'a str,
-    severity: Severity,
-    metadata: &'a str,
-    /// The event a NEW incident opens with (its type and message) and the facts a repeat or a raise tells.
-    opened: (&'static str, &'a str),
-    detail: &'a str,
-    cooldown_secs: i32,
-}
-
-/// What `open_or_renotify` did.
-enum Opened {
-    /// A new incident was stored.
-    New(Uuid),
-    /// The open incident notifies again: its id and its repeat count now.
-    Repeat(Uuid, i32),
-    /// Nothing to announce (inside the window, acknowledged, or the severity was raised quietly).
-    Held,
-}
-
-/// What the open incident of a key, if there is one, needs from this breach.
-enum Existing {
-    Missing,
-    Quiet,
-    Needs { id: Uuid, notice: bool, raise: bool },
-}
-
 /// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
-/// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock).
-const OPEN_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
+/// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock). When the key
+/// has no open incident, the oldest open `MetricAlert` of the same condition that the release before the keys stored
+/// WITHOUT one (`legacy`: the rule, or the group, and the dimension of its metadata; `legacy_alert_key` reads the same)
+/// is answered instead, to be ADOPTED (E-INC-3, QF-1). The legacy arm is filtered once by `NOT EXISTS` (and by the
+/// kind of the key), so the hot path (a keyed incident is open) never looks at it; a row is parsed only when its
+/// metadata text holds the rule's (or the group's) id and is valid JSON (a table of 250 000 old keyless incidents on
+/// one server answered in 27 s without the text filter, `qa110`).
+const OPEN_INCIDENT_SQL: &str = "WITH keyed AS (SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
+     false AS legacy, \
      EXTRACT(EPOCH FROM (NOW() - COALESCE(last_notified_at, started_at, created_at)))::DOUBLE PRECISION \
      AS since_notice FROM incidents \
-     WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL";
+     WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL LIMIT 1) \
+     SELECT * FROM keyed UNION ALL \
+     (SELECT i.id, i.severity, i.acknowledged_at IS NOT NULL, true, 0::DOUBLE PRECISION \
+      FROM incidents i CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
+           THEN i.metadata_json::JSONB END AS meta) m \
+      WHERE NOT EXISTS (SELECT 1 FROM keyed) AND split_part($3, ':', 1) IN ('rule', 'group') \
+        AND i.cluster_id = $1 AND i.server_id = $2 AND i.ended_at IS NULL AND i.alert_key IS NULL \
+        AND i.type = 'MetricAlert' AND i.metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
+        AND CASE split_part($3, ':', 1) \
+          WHEN 'group' THEN lower(m.meta ->> 'group_id') = split_part($3, ':', 2) \
+          WHEN 'rule' THEN lower(m.meta ->> 'rule_id') = split_part($3, ':', 2) \
+               AND COALESCE(m.meta ->> 'group_id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' \
+               AND CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string' THEN m.meta ->> 'dim_hash' \
+                        ELSE 'default' END = split_part($3, ':', 3) AND char_length(split_part($3, ':', 3)) <= 64 \
+          ELSE false END \
+      ORDER BY COALESCE(i.started_at, i.created_at), i.id LIMIT 1)";
 
 /// A NEW incident: it has just notified (`last_notified_at`). `ON CONFLICT DO NOTHING` is the unique index of the key
 /// saying that another evaluator opened it first: no row, no event, no notice.
@@ -145,13 +133,26 @@ const INSERT_INCIDENT_SQL: &str = "INSERT INTO incidents \
      (id, cluster_id, server_id, title, type, severity, is_global, started_at, metadata_json, alert_key, \
       last_notified_at) VALUES ($1, $2, $3, $4, $5, $6, $9, NOW(), $7, $8, NOW()) ON CONFLICT DO NOTHING";
 
-/// A re-notification (`$5`) and/or a raise of the severity (`$4`, with `$2` the severity and `$3` the title) of an
-/// incident that is still open.
+/// A notice of an incident that is still open, again: the cooldown passed, or (`$4`) its severity is raised (`$2` the
+/// severity, `$3` the title). A raise clears the acknowledgement and is a notice at once, as the policy engine's
+/// escalation is; either way the notice counts as a repeat. A raise also makes the metadata's `threshold` the one of
+/// the NEW severity (`$6`, a rule incident's; the closing words compare it with the rule's threshold of the stored
+/// severity, QF-5). `$5` is the key an ADOPTED legacy incident gets (QF-1): its `last_notified_at` is NOW (it is not
+/// told again as new) and, unless it is also a raise, it is not a repeat. Returns the counter and the STORED severity.
 const TOUCH_INCIDENT_SQL: &str = "UPDATE incidents SET \
      severity = CASE WHEN $4 THEN $2 ELSE severity END, title = CASE WHEN $4 THEN $3 ELSE title END, \
-     last_notified_at = CASE WHEN $5 THEN NOW() ELSE last_notified_at END, \
-     repeat_count = repeat_count + CASE WHEN $5 THEN 1 ELSE 0 END \
-     WHERE id = $1 AND ended_at IS NULL RETURNING repeat_count";
+     acknowledged_at = CASE WHEN $4 THEN NULL ELSE acknowledged_at END, \
+     acknowledged_by = CASE WHEN $4 THEN NULL ELSE acknowledged_by END, \
+     metadata_json = CASE WHEN $4 AND $6::INT IS NOT NULL AND jsonb_typeof(CASE WHEN \
+         pg_input_is_valid(metadata_json, 'jsonb') THEN metadata_json::JSONB END) = 'object' \
+         THEN (metadata_json::JSONB || jsonb_build_object('threshold', $6::INT))::TEXT ELSE metadata_json END, \
+     alert_key = COALESCE(alert_key, $5::TEXT), last_notified_at = NOW(), \
+     repeat_count = repeat_count + CASE WHEN $5::TEXT IS NOT NULL AND NOT $4 THEN 0 ELSE 1 END \
+     WHERE id = $1 AND ended_at IS NULL RETURNING repeat_count, severity";
+
+/// The event an adopted incident gets: it was keyed, not announced.
+const ADOPTED_EVENT: &str = "Adopted: this incident was open before the one-open-incident-per-alert release; it was \
+     keyed at the first evaluation of its condition and was not announced again (VEZHA-208 E-INC-3)";
 
 /// What the open incident of the condition needs now. A failed read keeps the incident quiet: a missed repeat is
 /// repaired by the next message, a second incident never is.
@@ -162,17 +163,13 @@ async fn existing(db: &impl GenericClient, c: &Condition<'_>) -> Existing {
     {
         Ok(None) => Existing::Missing,
         Ok(Some(row)) => {
-            let notice =
-                is_renotify_due(row.get("since_notice"), c.cooldown_secs, row.get("acked"));
+            let id: Uuid = row.get("id");
+            let due = is_renotify_due(row.get("since_notice"), c.cooldown_secs, row.get("acked"));
             let raise = raises_severity(&row.get::<_, String>("severity"), c.severity);
-            if notice || raise {
-                Existing::Needs {
-                    id: row.get("id"),
-                    notice,
-                    raise,
-                }
-            } else {
-                Existing::Quiet
+            match (row.get::<_, bool>("legacy"), due || raise) {
+                (true, _) => Existing::Adopt { id, raise },
+                (false, true) => Existing::Needs { id, raise },
+                (false, false) => Existing::Quiet,
             }
         }
         Err(e) => {
@@ -229,35 +226,57 @@ async fn insert_incident(tx: &impl GenericClient, c: &Condition<'_>) -> Option<U
     }
 }
 
-/// A re-notification and/or a raise of the severity of the open incident `id`, with the event that says so.
+/// A notice of the open incident `id` again, and a raise of its severity when `how.raise`, with the event that says so;
+/// or its ADOPTION (`how.adopt`: a legacy incident gets its key and a last notice of now, an `Adopted` event, and no
+/// notice at all unless this breach also raises its severity).
 async fn touch_incident(
     tx: &impl GenericClient,
     c: &Condition<'_>,
     id: Uuid,
-    (notice, raise): (bool, bool),
+    how: Touch,
 ) -> Option<Opened> {
-    let severity = c.severity.to_string();
+    let args = (id, c.severity.to_string(), how.adopt.then_some(c.key));
     let touched = tx
         .query_opt(
             TOUCH_INCIDENT_SQL,
-            &[&id, &severity, &c.title, &raise, &notice],
+            &[
+                &args.0,
+                &args.1,
+                &c.title,
+                &how.raise,
+                &args.2,
+                &c.threshold,
+            ],
         )
         .await;
-    let repeat: i32 = match touched {
-        Ok(Some(row)) => row.get("repeat_count"),
+    let (repeat, severity): (i32, String) = match touched {
+        Ok(Some(row)) => (row.get("repeat_count"), row.get("severity")),
         Ok(None) => return None,
         Err(e) => {
             error!(failure = %sql_failure!(e), %id, "[0x00050002] failed to update the incident");
             return None;
         }
     };
-    let (kind, message) = touch_event(notice, c.detail, repeat, &severity);
-    let announce = if notice {
-        Opened::Repeat(id, repeat)
-    } else {
-        Opened::Held
-    };
-    add_event(tx, id, kind, &message).await.then_some(announce)
+    touch_events(tx, c, how, Renotice::of(id, repeat, severity, how)).await
+}
+
+/// The events of a touch, after its update: `Adopted` for an adoption, and the event of the notice (`touch_event`)
+/// unless the touch only adopted (nothing is announced then).
+async fn touch_events(
+    tx: &impl GenericClient,
+    c: &Condition<'_>,
+    how: Touch,
+    notice: Renotice,
+) -> Option<Opened> {
+    if how.adopt && !add_event(tx, notice.id, "Adopted", ADOPTED_EVENT).await {
+        return None;
+    }
+    if how.adopt && !how.raise {
+        return Some(Opened::Held);
+    }
+    let (kind, message) = touch_event(how.raise, c.detail, notice.repeat, &notice.severity);
+    let stored = add_event(tx, notice.id, kind, &message).await;
+    stored.then_some(Opened::Repeat(notice))
 }
 
 /// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to
@@ -266,7 +285,8 @@ async fn decide(tx: &impl GenericClient, c: &Condition<'_>) -> Option<Opened> {
     match existing(tx, c).await {
         Existing::Quiet => None,
         Existing::Missing => insert_incident(tx, c).await.map(Opened::New),
-        Existing::Needs { id, notice, raise } => touch_incident(tx, c, id, (notice, raise)).await,
+        Existing::Needs { id, raise } => touch_incident(tx, c, id, Touch::repeat(raise)).await,
+        Existing::Adopt { id, raise } => touch_incident(tx, c, id, Touch::adopt(raise)).await,
     }
 }
 
@@ -352,11 +372,20 @@ async fn close_in(tx: &impl GenericClient, incident_id: Uuid, message: &str) -> 
 /// The servers that need the offline pass's attention at `$1`: no open offline incident and offline, or an open one and
 /// back online (or paused), or an open one still offline whose last notice is `$3` seconds old. The prefilter of the
 /// rule `is_agent_offline` decides (the cluster's own threshold, at least `$2`; `last_seen_at` is the column the
-/// online count of the cluster reads, VEZHA-75), which re-judges every row, so the database never decides alone.
-const OFFLINE_SCAN_SQL: &str = "SELECT s.id AS server_id, s.cluster_id, c.owner_id, \
+/// online count of the cluster reads, VEZHA-75), which re-judges every row, so the database never decides alone. Each
+/// row also carries what the guards of `OfflineWatch` judge by (E-INC-2): the servers of its cluster that can be judged
+/// (seen once, not paused) and the newest `last_seen_at` of the whole installation, in the same statement.
+const OFFLINE_SCAN_SQL: &str = "WITH facts AS (SELECT cluster_id, \
+       COUNT(*) FILTER (WHERE NOT platform_paused) AS total, \
+       FLOOR(EXTRACT(EPOCH FROM MAX(last_seen_at)))::BIGINT AS newest \
+       FROM servers WHERE last_seen_at IS NOT NULL GROUP BY cluster_id) \
+     SELECT s.id AS server_id, s.cluster_id, c.owner_id, \
      c.offline_threshold_seconds AS threshold, s.platform_paused AS paused, \
-     FLOOR(EXTRACT(EPOCH FROM s.last_seen_at))::BIGINT AS seen_secs, i.id AS incident_id \
-     FROM servers s JOIN clusters c ON c.id = s.cluster_id \
+     FLOOR(EXTRACT(EPOCH FROM s.last_seen_at))::BIGINT AS seen_secs, i.id AS incident_id, \
+     FLOOR(EXTRACT(EPOCH FROM COALESCE(i.started_at, i.created_at)))::BIGINT AS opened_secs, \
+     f.total AS cluster_total, (SELECT MAX(newest) FROM facts) AS newest_all, \
+     (SELECT COALESCE(SUM(total), 0) FROM facts)::BIGINT AS all_total \
+     FROM servers s JOIN clusters c ON c.id = s.cluster_id JOIN facts f ON f.cluster_id = s.cluster_id \
      LEFT JOIN incidents i ON i.cluster_id = s.cluster_id AND i.server_id = s.id \
        AND i.type = 'Connectivity' AND i.alert_key = 'agent-offline' AND i.ended_at IS NULL \
      WHERE s.last_seen_at IS NOT NULL AND CASE \
@@ -367,60 +396,58 @@ const OFFLINE_SCAN_SQL: &str = "SELECT s.id AS server_id, s.cluster_id, c.owner_
          OR (i.acknowledged_at IS NULL AND COALESCE(i.last_notified_at, i.started_at, i.created_at) \
              <= $1::timestamptz - make_interval(secs => $3::int)) END";
 
-/// One pass of the offline condition at `now` (the clock is an argument): opens ONE incident for every server whose
-/// agent has been silent for its cluster's threshold, notifies again about one that stays offline (hourly), and closes
-/// the incident of a server that is back. The evaluator runs it every [`OFFLINE_PASS_INTERVAL`]. The condition is
-/// judged on `servers.last_seen_at`, the column the agent hello and the presence refresh of a live stream write and
-/// the online count of the cluster reads: there is no second clock.
-async fn offline_pass(db: &DbPool, nats: &crate::nats_calls::SharedBus, now: Timestamp) {
-    let Some(rows) = scan_offline(db, now).await else {
-        return;
-    };
-    let now_secs = datetime::unix_secs(now);
-    for OfflineRow {
-        server,
-        incident,
-        paused,
-    } in &rows
+/// The scan of a pass at `now`; `None` (logged) when it failed.
+async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<OfflineScan> {
+    let conn = step_conn(db, "the offline scan").await?;
+    let args = (now, MIN_OFFLINE_SECS, OFFLINE_REPEAT_SECS);
+    match conn
+        .query(OFFLINE_SCAN_SQL, &[&args.0, &args.1, &args.2])
+        .await
     {
-        let seen = Some(server.seen_secs);
-        let offline = is_agent_offline(seen, now_secs, server.threshold_secs, *paused);
-        match (incident, offline) {
-            (Some(incident_id), false) => agent_is_back(db, nats, server, *incident_id).await,
-            (_, true) => agent_is_offline(db, nats, server, now_secs).await,
-            (None, false) => {}
+        Ok(rows) => Some(OfflineScan::of(
+            rows.iter().map(|r| offline_row!(r)).collect(),
+        )),
+        Err(e) => {
+            warn!(failure = %sql_failure!(e), "alert_eval: the offline scan failed");
+            None
         }
     }
 }
 
-/// The rows [`OFFLINE_SCAN_SQL`] answers at `now`; `None` (logged) when the scan failed.
-async fn scan_offline(db: &DbPool, now: Timestamp) -> Option<Vec<OfflineRow>> {
-    let conn = step_conn(db, "the offline scan").await?;
-    let rows = conn
-        .query(
-            OFFLINE_SCAN_SQL,
-            &[&now, &MIN_OFFLINE_SECS, &OFFLINE_REPEAT_SECS],
-        )
-        .await;
-    match rows {
-        Ok(rows) => Some(
-            rows.iter()
-                .map(|row| OfflineRow {
-                    server: OfflineServer {
-                        server_id: row.get("server_id"),
-                        cluster_id: row.get("cluster_id"),
-                        owner_id: row.get("owner_id"),
-                        threshold_secs: row.get("threshold"),
-                        seen_secs: row.get("seen_secs"),
-                    },
-                    incident: row.get("incident_id"),
-                    paused: row.get("paused"),
-                })
-                .collect(),
-        ),
-        Err(e) => {
-            warn!(failure = %sql_failure!(e), "alert_eval: the offline scan failed");
-            None
+/// One pass of the offline condition at `now` (the clock is an argument): opens ONE incident for every server whose
+/// agent has been silent for its cluster's threshold AND that [`OfflineWatch`] lets through (two sightings, no pass
+/// before some presence is fresh, no mass flip: F-3 of the E-INC QA review), notifies again about one that stays
+/// offline (hourly), and closes the incident of a server that is back, paused or no longer silent for the threshold
+/// (with the words of the reason). The evaluator runs it every [`OFFLINE_PASS_INTERVAL`]. The condition is judged on
+/// `servers.last_seen_at`, the column the agent hello and the presence refresh of a live stream write and the online
+/// count of the cluster reads: there is no second clock.
+async fn offline_pass(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    now: Timestamp,
+    watch: &mut OfflineWatch,
+) {
+    let Some(scan) = scan_offline(db, now).await else {
+        watch.scan_failed();
+        return;
+    };
+    if scan.rows.is_empty() {
+        return watch.nothing_stale();
+    }
+    let now_secs = datetime::unix_secs(now);
+    let stale = scan.stale(now_secs);
+    let plan = watch.plan_for(now_secs, scan.newest_seen, scan.census(), &stale);
+    log_offline_plan(&plan);
+    for row in &scan.rows {
+        match (row.incident, row.is_offline(now_secs)) {
+            (Some(incident_id), false) => agent_is_back(db, nats, row, incident_id).await,
+            (Some(_), true) if !plan.warming_up => {
+                agent_is_offline(db, nats, &row.server, now_secs).await;
+            }
+            (None, true) if plan.open.contains(&row.server.server_id) => {
+                agent_is_offline(db, nats, &row.server, now_secs).await;
+            }
+            _ => {}
         }
     }
 }
@@ -441,7 +468,13 @@ async fn agent_is_offline(
             publish_incident_started(nats, &server.started(id, now_secs)).await;
             (id, "Alert: agent offline".to_string())
         }
-        Opened::Repeat(id, repeat) => (id, format!("Alert: agent offline (repeat {repeat})")),
+        Opened::Repeat(n) => (
+            n.id,
+            format!(
+                "Alert: agent offline ({})",
+                repeat_label(n.repeat, n.raised)
+            ),
+        ),
     };
     info!(%incident_id, server = %server.server_id, "agent offline incident");
     let name = server_display_name(db, server.server_id).await;
@@ -450,20 +483,24 @@ async fn agent_is_offline(
     send_notification_requests(db, nats, &server.recipient(), &subject, &body).await;
 }
 
-/// An agent that is back (or paused): its open incident closes, and the owner is told.
+/// The open incident of an agent that is no longer offline closes, and the owner is told WHY it closes: the agent spoke
+/// again, the platform paused the server, or the cluster's threshold is now longer than the silence (F-7).
 async fn agent_is_back(
     db: &DbPool,
     nats: &crate::nats_calls::SharedBus,
-    server: &OfflineServer,
+    row: &OfflineRow,
     incident_id: Uuid,
 ) {
-    if !close_incident(db, incident_id, "The agent is back online").await {
+    let server = &row.server;
+    let opened = row.opened_secs.unwrap_or(0);
+    let reason = offline_close_reason(row.paused, server.seen_secs, opened);
+    if !close_incident(db, incident_id, reason.event_message()).await {
         return;
     }
-    info!(%incident_id, server = %server.server_id, "agent offline incident resolved");
+    info!(%incident_id, server = %server.server_id, ?reason, "agent offline incident resolved");
     publish_resolved(nats, server.cluster_id, server.server_id, incident_id).await;
     let name = server_display_name(db, server.server_id).await;
-    let text = format!("Server {name}: the agent is back online");
+    let text = format!("Server {name}: {}", reason.notice_text());
     let body = notice_body(&text, server.cluster_id, incident_id);
     let subject = "Resolved: agent offline";
     send_notification_requests(db, nats, &server.recipient(), subject, &body).await;
@@ -496,15 +533,59 @@ const OFFLINE_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_sec
 /// aborts the task, as the other watchers' do).
 fn spawn_offline_watch(db: DbPool, nats: crate::nats_calls::SharedBus) -> AbortOnDrop {
     AbortOnDrop(tokio::spawn(async move {
-        let first =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(OFFLINE_START_DELAY_SECS);
+        let booted = tokio::time::Instant::now();
+        let first = booted + std::time::Duration::from_secs(OFFLINE_START_DELAY_SECS);
         let mut pass = tokio::time::interval_at(first, OFFLINE_PASS_INTERVAL);
         pass.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut watch = None;
         loop {
             pass.tick().await;
-            offline_pass(&db, &nats, datetime::now()).await;
+            offline_tick(&db, &nats, &mut watch, booted.elapsed().as_secs() as i64).await;
         }
     }))
+}
+
+/// The database's clock, `NOW()`: the ONE clock the offline pass reads (E-INC-3, QF-6). `servers.last_seen_at` is
+/// stamped by it (the hello and the presence refresh), so the silence of an agent, the sightings, the holds and the
+/// warm-up gate all compare readings of ONE clock, whatever the clock of this process says.
+async fn database_clock(db: &DbPool) -> Option<Timestamp> {
+    let conn = step_conn(db, "the database clock").await?;
+    match conn.query_one("SELECT NOW()", &[]).await {
+        Ok(row) => Some(row.get(0)),
+        Err(e) => {
+            warn!(failure = %sql_failure!(e), "alert_eval: could not read the database clock");
+            None
+        }
+    }
+}
+
+/// One tick of the offline loop: the pass at the DATABASE's clock. `age_secs` is how long ago the evaluator started (a
+/// duration of this process's monotonic clock, which a wrong wall clock cannot change): the first tick gives the watch
+/// its start on the database's clock, `now` minus that age. A clock that cannot be read is a failed scan (what was
+/// seen is forgotten).
+async fn offline_tick(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    watch: &mut Option<OfflineWatch>,
+    age_secs: i64,
+) {
+    let Some(now) = database_clock(db).await else {
+        watch.iter_mut().for_each(OfflineWatch::scan_failed);
+        return;
+    };
+    offline_tick_at(db, nats, watch, (now, age_secs)).await;
+}
+
+/// [`offline_tick`] at a reading of the database's clock that the caller made (`at`: the reading and the age of the
+/// evaluator at it): the watch of the first tick starts `age` before it, on the same clock.
+async fn offline_tick_at(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    watch: &mut Option<OfflineWatch>,
+    (now, age_secs): (Timestamp, i64),
+) {
+    let started = || OfflineWatch::started_ago(datetime::unix_secs(now), age_secs);
+    offline_pass(db, nats, now, watch.get_or_insert_with(started)).await;
 }
 
 /// How long `lock_cooldown` waits for a holder: tries 20 ms apart, five seconds at most (a holder
@@ -1058,20 +1139,6 @@ async fn evaluate(
     Ok(())
 }
 
-/// The `vezha.incident.started` event of an incident, rule or group alike (VEZHA-111: one
-/// publisher, so a group incident cannot drift from a rule incident). For a group incident
-/// `metric_key`, `avg_value` and `threshold` are those of its worst breaching rule.
-struct IncidentStarted<'a> {
-    incident_id: Uuid,
-    cluster_id: Uuid,
-    server_id: Uuid,
-    user_id: Uuid,
-    metric_key: &'a str,
-    severity: &'a str,
-    avg_value: f64,
-    threshold: i32,
-}
-
 /// Publish the event to NATS for notification dispatch (a failed publish is not retried, as
 /// before).
 async fn publish_incident_started(
@@ -1143,14 +1210,7 @@ async fn fire_incident(
         "Metric {} {severity_str} threshold breached: {detail}",
         rule.metric_key
     );
-    let metadata = serde_json::to_string(&IncidentMetadata {
-        rule_id: rule.id.to_string(),
-        metric_key: rule.metric_key.clone(),
-        avg_value,
-        threshold,
-        dim_hash: dim_hash.to_string(),
-    })
-    .unwrap_or_default();
+    let metadata = IncidentMetadata::text(rule, severity, avg_value, dim_hash);
     let key = rule_alert_key(rule.id, dim_hash);
     let lock_name = cooldown_lock_name(
         cluster_id,
@@ -1171,29 +1231,24 @@ async fn fire_incident(
         title: &title,
         severity,
         metadata: &metadata,
+        threshold: Some(threshold),
         opened: ("AlertTriggered", &opened),
         detail: &detail,
         cooldown_secs: rule.cooldown_seconds,
     };
     let incident_id = match open_or_renotify(db, &condition).await {
         Opened::Held => return,
-        Opened::Repeat(incident_id, repeat) => {
+        Opened::Repeat(notice) => {
+            // the STORED severity (the highest the incident has had), not the one this breach observes
+            let (stored, label) = (&notice.severity, repeat_label(notice.repeat, notice.raised));
             let server_display = server_display_name(db, server_id).await;
             let text = format!(
-                "Server {server_display}: {} still breaching, {detail} (repeat {repeat})",
+                "Server {server_display}: {} still breaching, {detail} ({label})",
                 rule.metric_key
             );
-            send_notification_requests(
-                db,
-                nats,
-                &NotifyTo::rule(rule),
-                &format!(
-                    "Alert: {} {severity_str} threshold (repeat {repeat})",
-                    rule.metric_key
-                ),
-                &notice_body(&text, cluster_id, incident_id),
-            )
-            .await;
+            let subject = format!("Alert: {} {stored} threshold ({label})", rule.metric_key);
+            let body = notice_body(&text, cluster_id, notice.id);
+            send_notification_requests(db, nats, &NotifyTo::rule(rule), &subject, &body).await;
             return;
         }
         Opened::New(incident_id) => incident_id,
@@ -1382,15 +1437,6 @@ async fn load_rule_group(pool: &PgPool, group_id: Uuid) -> Option<AlertRuleGroup
     })
 }
 
-/// The threshold a rule's breach of `severity` was measured against (the one the incident records).
-fn threshold_of(rule: &EvaluatorRule, severity: Severity) -> i32 {
-    if severity == Severity::Crit {
-        rule.crit_threshold
-    } else {
-        rule.warn_threshold
-    }
-}
-
 /// Copy the samples of the metrics of a group incident to the business database, one metric after
 /// the other, through the same function as a rule incident (`copy_metric_snapshots`, VEZHA-111:
 /// the metrics route reads them; before, a group incident had none and the route answered `[]`).
@@ -1418,7 +1464,8 @@ async fn copy_group_snapshots(
 /// Fire the incident of an AND-group whose rules all breach (`breaching`: their triggers on this
 /// message). It is written like a rule incident (`fire_incident`): the same insert, event,
 /// `vezha.incident.started`, server name and metric snapshots; the severity, and the metric,
-/// average and threshold of the event, are those of the worst breach (`is_worse_breach`).
+/// average and threshold of the event, are those of the worst breach (`is_worse_breach`). The facts of the incident
+/// are made by `GroupBreach`, the two announcements are `group_repeat_notice` and `announce_group_incident`.
 async fn fire_group_incident(
     db: &PgPool,
     metrics_db: &PgPool,
@@ -1428,145 +1475,102 @@ async fn fire_group_incident(
     server_id: Uuid,
     cluster_id: Uuid,
 ) {
-    let Some(worst) = breaching.iter().copied().reduce(|held, candidate| {
-        if is_worse_breach(candidate, held) {
-            candidate
-        } else {
-            held
-        }
-    }) else {
-        return;
-    };
-    let severity = worst.severity;
     // One open incident per (server, group) (VEZHA-110, VEZHA-208 E-INC); the window of a repeat is the group's
     // cooldown, at least 60 s (`effective_cooldown_secs`).
-    let severity_str = severity.to_string();
-    let title = format!("Alert group '{}' triggered", group.name);
-    let mut rule_ids: Vec<String> = breaching.iter().map(|t| t.rule.id.to_string()).collect();
-    rule_ids.sort();
-    let mut metric_keys: Vec<String> = breaching
-        .iter()
-        .map(|t| t.rule.metric_key.clone())
-        .collect();
-    metric_keys.sort();
-    metric_keys.dedup();
-    let metadata = serde_json::to_string(&GroupIncidentMetadata {
-        group_id: group.id.to_string(),
-        rule_ids,
-        metric_keys: metric_keys.clone(),
-    })
-    .unwrap_or_default();
-
+    let at = (cluster_id, server_id);
+    let Some(breach) = GroupBreach::of(group, breaching, at) else {
+        return;
+    };
     // As a rule incident (`fire_incident`): no event, notice or `incident.started` goes out for an incident that was
     // not stored (VEZHA-111; the group path used to go on).
-    let key = group_alert_key(group.id);
-    let lock_name = cooldown_lock_name(
-        cluster_id,
-        server_id,
-        &CooldownKey::Group { group_id: group.id },
-    );
-    let detail = format!(
-        "{} avg={:.2}, threshold={}",
-        worst.rule.metric_key,
-        worst.avg_value,
-        threshold_of(&worst.rule, severity)
-    );
-    let condition = Condition {
-        cluster_id,
-        server_id,
-        key: &key,
-        kind: METRIC_ALERT_TYPE,
-        is_global: false,
-        lock_name: &lock_name,
-        title: &title,
-        severity,
-        metadata: &metadata,
-        opened: ("GroupAlertTriggered", &title),
-        detail: &detail,
-        cooldown_secs: group.cooldown_seconds,
-    };
-    let incident_id = match open_or_renotify(db, &condition).await {
+    let incident_id = match open_or_renotify(db, &breach.condition(group, at)).await {
         Opened::Held => return,
-        Opened::Repeat(incident_id, repeat) => {
-            let server_display = server_display_name(db, server_id).await;
-            let text = format!(
-                "Server {server_display}: all conditions in '{}' still met ({severity_str}), repeat {repeat}",
-                group.name
-            );
-            send_notification_requests(
-                db,
-                nats,
-                &NotifyTo::group(group, cluster_id),
-                &format!("Alert Group: {} (repeat {repeat})", group.name),
-                &notice_body(&text, cluster_id, incident_id),
-            )
-            .await;
-            return;
-        }
+        Opened::Repeat(notice) => return group_repeat_notice(db, nats, group, &notice, at).await,
         Opened::New(incident_id) => incident_id,
     };
-
-    info!(%incident_id, group = %group.name, "group incident created");
-
-    publish_incident_started(
-        nats,
-        &IncidentStarted {
-            incident_id,
-            cluster_id,
-            server_id,
-            user_id: group.user_id,
-            metric_key: &worst.rule.metric_key,
-            severity: &severity_str,
-            avg_value: worst.avg_value,
-            threshold: threshold_of(&worst.rule, severity),
-        },
-    )
-    .await;
-
-    let server_display = server_display_name(db, server_id).await;
-
-    let text = format!(
-        "Server {}: all conditions in '{}' met ({})",
-        server_display, group.name, severity_str
-    );
-    send_notification_requests(
-        db,
-        nats,
-        &NotifyTo::group(group, cluster_id),
-        &format!("Alert Group: {}", group.name),
-        &notice_body(&text, cluster_id, incident_id),
-    )
-    .await;
-
+    announce_group_incident(db, nats, group, &breach, (at, incident_id)).await;
+    let keys = &breach.metric_keys;
     copy_group_snapshots(
         db,
         metrics_db,
         incident_id,
         server_id,
-        &metric_keys,
+        keys,
         group.cooldown_seconds,
     )
     .await;
 }
 
-/// Is the AND-condition of a group incident (VEZHA-111) known to be false on this message, so it
-/// may close? The condition is its `rule_ids` that still belong to its group:
+/// The notice of a group incident that notifies again (the cooldown passed, or its severity was raised): the STORED
+/// severity, not the one this breach observes.
+async fn group_repeat_notice(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    group: &AlertRuleGroup,
+    notice: &Renotice,
+    (cluster_id, server_id): (Uuid, Uuid),
+) {
+    let (stored, label) = (&notice.severity, repeat_label(notice.repeat, notice.raised));
+    let server_display = server_display_name(db, server_id).await;
+    let text = format!(
+        "Server {server_display}: all conditions in '{}' still met ({stored}), {label}",
+        group.name
+    );
+    let subject = format!("Alert Group: {} ({label})", group.name);
+    let body = notice_body(&text, cluster_id, notice.id);
+    let to = NotifyTo::group(group, cluster_id);
+    send_notification_requests(db, nats, &to, &subject, &body).await;
+}
+
+/// The announcement of a NEW group incident: `vezha.incident.started`, then the notice.
+async fn announce_group_incident(
+    db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    group: &AlertRuleGroup,
+    breach: &GroupBreach<'_>,
+    ((cluster_id, server_id), incident_id): ((Uuid, Uuid), Uuid),
+) {
+    info!(%incident_id, group = %group.name, "group incident created");
+    let severity = breach.worst.severity.to_string();
+    let started = breach.started(group, (cluster_id, server_id), incident_id, &severity);
+    publish_incident_started(nats, &started).await;
+    let server_display = server_display_name(db, server_id).await;
+    let text = format!(
+        "Server {server_display}: all conditions in '{}' met ({severity})",
+        group.name
+    );
+    let body = notice_body(&text, cluster_id, incident_id);
+    let to = NotifyTo::group(group, cluster_id);
+    send_notification_requests(
+        db,
+        nats,
+        &to,
+        &format!("Alert Group: {}", group.name),
+        &body,
+    )
+    .await;
+}
+
+/// What the AND-condition of a group incident (VEZHA-111) is on this message, so whether it may close. The condition
+/// is its `rule_ids` that still belong to its group:
 ///
 /// * none left (the rules were deleted or taken out of the group, or the group itself was
 ///   deleted, which detaches its rules): there is no condition to be indeterminate about, and
-///   the incident closes once past its window, as an incident whose rule was deleted does;
-/// * otherwise: when one of them is positively clear on this message (`Verdicts::group_is_clear`).
-///   All of them breaching (the group still triggers) or no verdict (indeterminate) keeps it open.
+///   the incident closes once past its window, as an incident whose rule was deleted does
+///   ([`GroupState::RulesGone`]);
+/// * otherwise: when one of them is positively clear on this message (`Verdicts::group_is_clear`)
+///   it is [`GroupState::Cleared`]. All of them breaching (the group still triggers) or no verdict
+///   (indeterminate) keeps it open ([`GroupState::StillMet`]).
 ///
 /// A failed query keeps it open.
-async fn group_condition_is_clear(
-    pool: &PgPool,
+async fn group_condition_state(
+    pool: &DbPool,
     group: &GroupIncidentRef,
     verdicts: &Verdicts,
-) -> bool {
+) -> GroupState {
     // no connection: nothing is established, so it stays open (as a failed query does)
     let Some(db) = step_conn(pool, "the rules of a group incident").await else {
-        return false;
+        return GroupState::StillMet;
     };
     let members = db
         .query(
@@ -1575,14 +1579,59 @@ async fn group_condition_is_clear(
         )
         .await;
     match members {
-        Ok(rows) if rows.is_empty() => true,
+        Ok(rows) if rows.is_empty() => GroupState::RulesGone,
         Ok(rows) => {
             let rules: Vec<Uuid> = rows.iter().map(|r| r.get("id")).collect();
-            verdicts.group_is_clear(&rules)
+            if verdicts.group_is_clear(&rules) {
+                GroupState::Cleared
+            } else {
+                GroupState::StillMet
+            }
         }
         Err(e) => {
             warn!(%e, "failed to read the rules of a group incident for auto-resolve");
-            false
+            GroupState::StillMet
+        }
+    }
+}
+
+/// The open metric incidents of one server. The metadata text is cast to JSONB only when it is valid JSON (VEZHA-111
+/// TL, as `incident_visibility` does). `metadata_json` is TEXT and an incident made through the API can carry any
+/// text; a bare cast failed the whole query, so ONE such row stopped the auto-resolve of every incident of the server.
+/// An unreadable row joins nothing: it is an orphan (`ORPHAN_GRACE_SECS`).
+const ACTIVE_INCIDENTS_SQL: &str = "SELECT i.id, i.metadata_json, i.started_at, i.severity, \
+            ar.cooldown_seconds AS rule_cooldown_seconds, \
+            ag.cooldown_seconds AS group_cooldown_seconds, \
+            EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
+            ar.id AS rule_id, m.meta ->> 'threshold' AS breached_threshold, \
+            ar.warn_enabled, ar.warn_threshold, ar.crit_enabled, ar.crit_threshold \
+     FROM incidents i \
+     CROSS JOIN LATERAL ( \
+         SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
+                     THEN i.metadata_json::JSONB END AS meta) m \
+     LEFT JOIN alert_rules ar \
+       ON ar.id::TEXT = (m.meta ->> 'rule_id') \
+     LEFT JOIN alert_rule_groups ag \
+       ON ag.id::TEXT = (m.meta ->> 'group_id') \
+      AND ag.cluster_id = i.cluster_id \
+     WHERE i.cluster_id = $1 AND i.server_id = $2 \
+     AND i.ended_at IS NULL \
+     AND i.type = 'MetricAlert'";
+
+async fn active_incidents(
+    db: &DbPool,
+    cluster_id: Uuid,
+    server_id: Uuid,
+) -> Option<Vec<ActiveIncident>> {
+    let conn = step_conn(db, "the auto-resolve").await?;
+    match conn
+        .query(ACTIVE_INCIDENTS_SQL, &[&cluster_id, &server_id])
+        .await
+    {
+        Ok(rows) => Some(rows.iter().map(|r| active_incident!(r)).collect()),
+        Err(e) => {
+            warn!(%e, "failed to query active incidents for auto-resolve");
+            None
         }
     }
 }
@@ -1598,167 +1647,117 @@ async fn resolve_stale_incidents(
     telemetry: &TelemetryAccepted,
     verdicts: &Verdicts,
 ) {
-    let cluster_id = match telemetry.cluster_id {
-        Some(id) => id,
-        None => return,
-    };
-
-    // The metadata text is cast to JSONB only when it is valid JSON (VEZHA-111 TL, as
-    // `incident_visibility` does). `metadata_json` is TEXT and an incident made through the API
-    // can carry any text; a bare cast failed the whole query, so ONE such row stopped the
-    // auto-resolve of every incident of the server. An unreadable row joins nothing: it is an
-    // orphan (`ORPHAN_GRACE_SECS`).
-    let Some(conn) = step_conn(db, "the auto-resolve").await else {
+    let Some(cluster_id) = telemetry.cluster_id else {
         return;
     };
-    let active = conn
-        .query(
-            "SELECT i.id, i.metadata_json, i.started_at, \
-                    ar.cooldown_seconds AS rule_cooldown_seconds, \
-                    ag.cooldown_seconds AS group_cooldown_seconds, \
-                    EXTRACT(EPOCH FROM (NOW() - i.started_at))::DOUBLE PRECISION AS age_secs, \
-                    ar.id AS rule_id \
-             FROM incidents i \
-             CROSS JOIN LATERAL ( \
-                 SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
-                             THEN i.metadata_json::JSONB END AS meta) m \
-             LEFT JOIN alert_rules ar \
-               ON ar.id::TEXT = (m.meta ->> 'rule_id') \
-             LEFT JOIN alert_rule_groups ag \
-               ON ag.id::TEXT = (m.meta ->> 'group_id') \
-              AND ag.cluster_id = i.cluster_id \
-             WHERE i.cluster_id = $1 AND i.server_id = $2 \
-             AND i.ended_at IS NULL \
-             AND i.type = 'MetricAlert'",
-            &[&cluster_id, &telemetry.server_id],
-        )
-        .await;
-    drop(conn);
-
-    let active = match active {
-        Ok(rows) => rows,
-        Err(e) => {
-            warn!(%e, "failed to query active incidents for auto-resolve");
-            return;
-        }
+    let server_id = telemetry.server_id;
+    let Some(active) = active_incidents(db, cluster_id, server_id).await else {
+        return;
     };
-
-    for row in &active {
-        let incident_id: Uuid = row.get("id");
-        let rule_id: Option<Uuid> = row.try_get("rule_id").ok().flatten();
-
-        // A group incident written by VEZHA-111 or later (rule ids in its metadata); an older one,
-        // a rule incident and anything without readable metadata is `None` and keeps its road.
-        let metadata_json: Option<String> = row.try_get("metadata_json").ok().flatten();
-        let group = GroupIncidentRef::parse(metadata_json.as_deref());
-
-        // Not before the window of the incident's rule or group (`resolve_window_secs`: the same
-        // effective cooldown as firing; the orphan grace when there is neither, or when the group
-        // row is gone), VEZHA-113, VEZHA-111.
-        let rule_cooldown: Option<i32> = row.try_get("rule_cooldown_seconds").ok().flatten();
-        let group_cooldown: Option<i32> = group
-            .as_ref()
-            .and_then(|_| row.try_get("group_cooldown_seconds").ok().flatten());
-        let age_secs: f64 = row.try_get("age_secs").unwrap_or(0.0);
-        if !is_past_resolve_window(age_secs, rule_cooldown.or(group_cooldown)) {
+    for incident in &active {
+        // Not before the window of the incident (VEZHA-113, VEZHA-111), and only for a reason this message gives
+        if !incident.past_window() {
             continue;
         }
-
-        // Only a series this message found clear is resolved (VEZHA-133); a breaching or an
-        // indeterminate one stays open. A group incident: only when its AND-condition is false.
-        let resolvable = match &group {
-            Some(group) => group_condition_is_clear(db, group, verdicts).await,
-            None => verdicts.may_resolve(rule_id, metadata_json.as_deref()),
+        let Some(reason) = resolution(db, incident, verdicts).await else {
+            continue;
         };
-        if !resolvable {
-            continue;
-        }
-
-        // The closing and its event are one transaction: an incident is never closed without the
-        // event that says so, and one that could not be closed stays open for the next message.
-        if !close_incident(db, incident_id, "Metric returned to normal range").await {
-            continue;
-        }
-
-        info!(%incident_id, "incident auto-resolved");
-
-        // A group incident: the same post-incident samples, of each metric of its rules
-        if let Some(group) = &group {
-            copy_group_snapshots(
-                db,
-                metrics_db,
-                incident_id,
-                telemetry.server_id,
-                &group.metric_keys,
-                group_cooldown.unwrap_or(ORPHAN_GRACE_SECS),
-            )
-            .await;
-        }
-
-        // Copy post-incident metric snapshots (COOLDOWN/2 after resolution)
-        if let Some(rule_id) = rule_id {
-            let rule_snapshot = match step_conn(db, "the rule of a closed incident").await {
-                Some(conn) => {
-                    conn.query_opt(
-                        "SELECT metric_key, cooldown_seconds FROM alert_rules WHERE id = $1",
-                        &[&rule_id],
-                    )
-                    .await
-                }
-                None => Ok(None),
-            };
-            if let Ok(Some(rr)) = rule_snapshot {
-                let mk: String = rr.get("metric_key");
-                let cd: i32 = rr.try_get("cooldown_seconds").unwrap_or(300);
-                copy_metric_snapshots(db, metrics_db, incident_id, telemetry.server_id, &mk, cd)
-                    .await;
-            }
-        }
-
-        publish_resolved(nats, cluster_id, telemetry.server_id, incident_id).await;
-
-        if let Some(rule_id) = rule_id {
-            let rule_notice = match step_conn(db, "the rule of a closed incident").await {
-                Some(conn) => {
-                    conn.query_opt(
-                        "SELECT user_id, metric_key, channels_json, target_user_id \
-                         FROM alert_rules WHERE id = $1",
-                        &[&rule_id],
-                    )
-                    .await
-                }
-                None => Ok(None),
-            };
-            if let Ok(Some(rule_row)) = rule_notice {
-                let user_id: Uuid = rule_row.get("user_id");
-                let metric_key: String = rule_row.get("metric_key");
-                // The resolved notice goes where the alert went (VEZHA-132).
-                let channels_json: Option<String> =
-                    rule_row.try_get("channels_json").ok().flatten();
-                let target_user_id: Option<Uuid> =
-                    rule_row.try_get("target_user_id").ok().flatten();
-                let server_display = server_display_name(db, telemetry.server_id).await;
-
-                let text =
-                    format!("Server {server_display}: {metric_key} returned to normal range");
-                send_notification_requests(
-                    db,
-                    nats,
-                    &NotifyTo {
-                        source: rule_id,
-                        cluster: cluster_id,
-                        what: "rule",
-                        creator: user_id,
-                        target: target_user_id,
-                        channels_json: channels_json.as_deref(),
-                    },
-                    &format!("Resolved: {}", metric_key),
-                    &notice_body(&text, cluster_id, incident_id),
-                )
-                .await;
-            }
+        // The closing and its event are one transaction: an incident is never closed without the event that says so,
+        // and one that could not be closed stays open for the next message.
+        if close_incident(db, incident.id, &reason.event_message()).await {
+            info!(incident_id = %incident.id, "incident auto-resolved");
+            let closed = (incident, &reason);
+            after_resolve(db, metrics_db, nats, (cluster_id, server_id), closed).await;
         }
     }
+}
+
+/// Why the incident closes on this message, or `None` when it stays open: only a series this message found clear is
+/// resolved (VEZHA-133), a breaching or an indeterminate one stays open; a group incident closes only when its
+/// AND-condition is false. The reason is in words that are true (F-7, QF-5): the series is clear, but when the rule was
+/// edited, switched off or deleted the metric has not necessarily moved.
+async fn resolution(
+    db: &DbPool,
+    incident: &ActiveIncident,
+    verdicts: &Verdicts,
+) -> Option<MetricClose> {
+    if let Some(group) = &incident.group {
+        return match group_condition_state(db, group, verdicts).await {
+            GroupState::StillMet => None,
+            state => Some(group_close_reason(state == GroupState::Cleared)),
+        };
+    }
+    let clear = verdicts.may_resolve(incident.rule_id, incident.metadata_json.as_deref());
+    let breached = incident.breached.as_deref();
+    clear.then(|| closing_reason(&incident.severity, breached, incident.limits))
+}
+
+/// What follows the closing of an incident, every step on a connection of its own: the post-incident samples,
+/// `vezha.incident.resolved`, and the resolved notice of a rule incident.
+async fn after_resolve(
+    db: &DbPool,
+    metrics_db: &DbPool,
+    nats: &crate::nats_calls::SharedBus,
+    (cluster_id, server_id): (Uuid, Uuid),
+    (incident, reason): (&ActiveIncident, &MetricClose),
+) {
+    let rule = match incident.rule_id {
+        Some(rule_id) => closed_rule(db, rule_id).await,
+        None => None,
+    };
+    copy_resolved_snapshots(db, metrics_db, incident, (rule.as_ref(), server_id)).await;
+    publish_resolved(nats, cluster_id, server_id, incident.id).await;
+    if let Some(rule) = &rule {
+        let server_display = server_display_name(db, server_id).await;
+        let text = format!(
+            "Server {server_display}: {} {}",
+            rule.metric_key,
+            reason.notice_text()
+        );
+        let body = notice_body(&text, cluster_id, incident.id);
+        let subject = format!("Resolved: {}", rule.metric_key);
+        send_notification_requests(db, nats, &rule.notify_to(cluster_id), &subject, &body).await;
+    }
+}
+
+/// The post-incident samples: a group incident's, of each metric of its rules (the group's window), and a rule
+/// incident's, of its metric (COOLDOWN/2 after resolution).
+async fn copy_resolved_snapshots(
+    db: &DbPool,
+    metrics_db: &DbPool,
+    incident: &ActiveIncident,
+    (rule, server_id): (Option<&ClosedRule>, Uuid),
+) {
+    if let Some(group) = &incident.group {
+        let cooldown = incident.group_cooldown.unwrap_or(ORPHAN_GRACE_SECS);
+        let keys = &group.metric_keys;
+        copy_group_snapshots(db, metrics_db, incident.id, server_id, keys, cooldown).await;
+    }
+    if let Some(rule) = rule {
+        let (id, key) = (incident.id, &rule.metric_key);
+        copy_metric_snapshots(db, metrics_db, id, server_id, key, rule.cooldown_secs).await;
+    }
+}
+
+/// The rule of a closed incident, read once (`None`: it is gone, or the read failed).
+async fn closed_rule(db: &DbPool, rule_id: Uuid) -> Option<ClosedRule> {
+    let conn = step_conn(db, "the rule of a closed incident").await?;
+    let row = conn
+        .query_opt(
+            "SELECT user_id, metric_key, cooldown_seconds, channels_json, target_user_id \
+             FROM alert_rules WHERE id = $1",
+            &[&rule_id],
+        )
+        .await
+        .ok()??;
+    Some(ClosedRule {
+        id: rule_id,
+        user_id: row.get("user_id"),
+        metric_key: row.get("metric_key"),
+        cooldown_secs: row.try_get("cooldown_seconds").unwrap_or(300),
+        channels_json: row.try_get("channels_json").ok().flatten(),
+        target_user_id: row.try_get("target_user_id").ok().flatten(),
+    })
 }
 
 /// The channels of the recipient (`$1`) and the rows of the listed ids (`$2`). `config_json`, the

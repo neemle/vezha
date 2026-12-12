@@ -179,7 +179,10 @@ fn no_window_is_computed_outside_the_one_function() {
         !resolve.contains("make_interval"),
         "a window decided in SQL"
     );
-    assert!(resolve.contains("is_past_resolve_window("));
+    // E-INC-3 (QF-7): the call of `is_past_resolve_window` moved to `ActiveIncident::past_window` (stored.rs), which
+    // the resolve asks per incident
+    assert!(resolve.contains("incident.past_window()"));
+    assert!(include_str!("../stored.rs").contains("is_past_resolve_window("));
 }
 
 #[test]

@@ -1090,13 +1090,15 @@ async fn qa_a_group_incident_whose_rules_cannot_be_read_stays_open() {
     };
     let verdicts = Verdicts::default();
     let held = biz.get().await.expect("the only place");
+    // (E-INC-3, QF-7, 701.1: `group_condition_is_clear` returned a bool; `group_condition_state` says WHY it is clear,
+    // and the same two answers are `StillMet` and not `StillMet`)
     assert!(
-        !group_condition_is_clear(&biz, &group, &verdicts).await,
+        group_condition_state(&biz, &group, &verdicts).await == GroupState::StillMet,
         "no connection: nothing is established, the incident stays open"
     );
     drop(held);
     assert!(
-        group_condition_is_clear(&biz, &group, &verdicts).await,
+        group_condition_state(&biz, &group, &verdicts).await == GroupState::RulesGone,
         "no rule of the group is left: the condition is empty and the incident may close"
     );
 }

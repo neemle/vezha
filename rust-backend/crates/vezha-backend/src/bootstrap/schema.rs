@@ -523,28 +523,53 @@ CREATE TABLE IF NOT EXISTS incident_events (
 -- carry a key, and only this release writes a key, so the release before it keeps running on the table (its incidents
 -- have no key and are not constrained).
 -- The DO block runs only while the index does not exist (an interrupted CONCURRENTLY build leaves an INVALID one:
--- dropped and built again), so in steady state a start-up touches no row: it (1) reads the key of the OPEN incidents
--- stored before the keys (`legacy_alert_key` in vezha-domain is the same reading in Rust, a test compares them),
--- (2) closes every duplicate open incident of one key but the OLDEST, writing a `Superseded` event on each (no row is
--- deleted; the survivor counts the closed ones as its repeats), (3) builds the unique partial index. A failure never
--- stops the start-up (a WARNING; the lock-and-check of the evaluator still holds one open incident per key). On a large
--- table run the owner-run script BEFORE this release: sql/incident-one-open-up-concurrently.sql does the same three
--- steps without a table lock (CREATE UNIQUE INDEX CONCURRENTLY); a test compares its statements with these.
+-- dropped and built again), so in steady state a start-up touches no row. ABOVE 2000 OPEN incidents it does nothing
+-- but WARN and name the owner-run script (E-INC-3, QF-3: the E-INC-2 QA lab measured every read and write of
+-- `incidents` blocked for 12.8 s at 2000 open incidents on a table of 500000 rows and 37.6 s at 9999; the cost has a
+-- fixed part that grows with the table, so the open count alone does not bound it, and from about 400000 open
+-- incidents the statement bound cancels it at every start, E-INC QA F-2): the service starts without the index (the
+-- evaluator still keeps one open incident per key by its advisory lock and its check under it, and it ADOPTS the
+-- keyless open incidents of the release before: E-INC-3, QF-1) and `report_missing_trial_index` of the start-up logs
+-- that, once per start. Run the owner-run script BEFORE the release on every installation that has more open incidents
+-- than that.
+-- Otherwise it (1) reads the key of the OPEN incidents stored before the keys (`legacy_alert_key` in vezha-domain is
+-- the same reading in Rust, a test compares them; a `dim_hash` longer than 64 characters is not keyed: it could not be
+-- indexed, F-8), (2) closes every duplicate open incident of one key but the OLDEST, writing a `Superseded` event on
+-- each (no row is deleted; the closed one ends where it started, so it adds no duration, F-10); the survivor ADDS the
+-- repeats of the closed ones to its own (QF-4: each closed duplicate counts for its own `repeat_count`, at least one,
+-- the notice that opened it) and CARRIES the highest severity of the group (with the title and the metadata, so the
+-- threshold the closing words compare, of the newest incident that held it, and a `SeverityRaised` event) and the
+-- latest acknowledgement given to an incident of that severity
+-- (F-9: an acknowledgement of a Warning does not acknowledge a Critical, as the policy engine's escalation clears it),
+-- (3) gives every open keyed incident that never notified a last notice of NOW, so that a migrated incident is not
+-- told again at the first breach after the upgrade (F-6), (4) builds the unique partial index. A failure never stops
+-- the start-up (a WARNING; the lock-and-check of the evaluator still holds one open incident per key). On a large
+-- table run the owner-run script BEFORE this release: sql/incident-one-open-up-concurrently.sql does the same steps
+-- without a table lock (CREATE UNIQUE INDEX CONCURRENTLY); a test compares its statements with these.
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEFAULT 0;
 DO $einc$
+DECLARE
+    open_now BIGINT;
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
         WHERE c.relname = 'idx_incidents_one_open_per_alert'
           AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid
     ) THEN
+        SELECT count(*) INTO open_now FROM incidents WHERE ended_at IS NULL;
+        IF open_now > 2000 THEN
+            RAISE WARNING 'E-INC one-open index NOT built at start-up: % open incidents (limit 2000); run sql/incident-one-open-up-concurrently.sql', open_now;
+            RETURN;
+        END IF;
         DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
         UPDATE incidents i SET alert_key = CASE
             WHEN m.meta ->> 'group_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
                 THEN 'group:' || lower(m.meta ->> 'group_id')
             WHEN m.meta ->> 'rule_id' ~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$'
+                 AND (jsonb_typeof(m.meta -> 'dim_hash') IS DISTINCT FROM 'string'
+                      OR char_length(m.meta ->> 'dim_hash') <= 64)
                 THEN 'rule:' || lower(m.meta ->> 'rule_id') || ':'
                      || CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string'
                              THEN m.meta ->> 'dim_hash' ELSE 'default' END
@@ -555,14 +580,19 @@ BEGIN
               WHERE ended_at IS NULL AND alert_key IS NULL AND type = 'MetricAlert') m
         WHERE i.id = m.id AND m.meta IS NOT NULL;
         WITH ranked AS (
-            SELECT id, COALESCE(started_at, created_at) AS t,
-                   row_number() OVER w AS rn, first_value(id) OVER w AS survivor
+            SELECT id, severity, title, acknowledged_at, acknowledged_by, COALESCE(started_at, created_at) AS t,
+                   repeat_count, metadata_json, row_number() OVER w AS rn, first_value(id) OVER w AS survivor
             FROM incidents
             WHERE ended_at IS NULL AND alert_key IS NOT NULL AND server_id IS NOT NULL
             WINDOW w AS (PARTITION BY cluster_id, server_id, alert_key
                          ORDER BY COALESCE(started_at, created_at), id)
+        ), dups AS (
+            SELECT survivor, COALESCE(sum(GREATEST(repeat_count, 1)) FILTER (WHERE rn > 1), 0) AS repeats,
+                   bool_or(severity = 'Critical') AS crit,
+                   COALESCE(bool_or(severity = 'Critical') FILTER (WHERE rn = 1), false) AS was_crit
+            FROM ranked GROUP BY survivor HAVING count(*) > 1
         ), closed AS (
-            UPDATE incidents i SET ended_at = NOW() FROM ranked r WHERE i.id = r.id AND r.rn > 1
+            UPDATE incidents i SET ended_at = r.t FROM ranked r WHERE i.id = r.id AND r.rn > 1
             RETURNING i.id
         ), noted AS (
             INSERT INTO incident_events (id, incident_id, event_type, message)
@@ -570,11 +600,29 @@ BEGIN
                    'Closed as a duplicate of the open incident ' || r.survivor
                    || ' (one open incident per alert, VEZHA-208 E-INC)'
             FROM ranked r WHERE r.rn > 1
+        ), raised AS (
+            INSERT INTO incident_events (id, incident_id, event_type, message)
+            SELECT gen_random_uuid(), d.survivor, 'SeverityRaised',
+                   'Severity raised to Critical: a duplicate open incident, closed as Superseded, was Critical'
+            FROM dups d WHERE d.crit AND NOT d.was_crit
         )
-        UPDATE incidents s SET repeat_count = g.repeats, last_notified_at = g.last_t
-        FROM (SELECT survivor, count(*) - 1 AS repeats, max(t) AS last_t
-              FROM ranked GROUP BY survivor HAVING count(*) > 1) g
-        WHERE s.id = g.survivor;
+        UPDATE incidents s SET repeat_count = LEAST(s.repeat_count + d.repeats, 2147483647),
+            severity = CASE WHEN d.crit THEN 'Critical' ELSE s.severity END,
+            title = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.title, s.title) ELSE s.title END,
+            metadata_json = CASE WHEN d.crit AND NOT d.was_crit THEN COALESCE(c.metadata_json, s.metadata_json)
+                                 ELSE s.metadata_json END,
+            acknowledged_at = a.acknowledged_at, acknowledged_by = a.acknowledged_by
+        FROM dups d
+        LEFT JOIN LATERAL (SELECT r.title, r.metadata_json FROM ranked r
+                           WHERE r.survivor = d.survivor AND r.severity = 'Critical'
+                           ORDER BY r.t DESC, r.id LIMIT 1) c ON true
+        LEFT JOIN LATERAL (SELECT r.acknowledged_at, r.acknowledged_by FROM ranked r
+                           WHERE r.survivor = d.survivor AND r.acknowledged_at IS NOT NULL
+                             AND (r.severity = 'Critical') = d.crit
+                           ORDER BY r.acknowledged_at DESC, r.id LIMIT 1) a ON true
+        WHERE s.id = d.survivor;
+        UPDATE incidents SET last_notified_at = NOW()
+        WHERE ended_at IS NULL AND alert_key IS NOT NULL AND last_notified_at IS NULL;
         CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert
             ON incidents (cluster_id, server_id, alert_key)
             WHERE ended_at IS NULL AND alert_key IS NOT NULL;

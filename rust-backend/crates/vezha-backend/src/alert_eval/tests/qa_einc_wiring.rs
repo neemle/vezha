@@ -41,10 +41,39 @@ fn qa_the_evaluator_starts_the_offline_watch_with_the_documented_grace_and_caden
         watch.contains("interval_at(first, OFFLINE_PASS_INTERVAL)"),
         "the first tick is the delayed one, not the immediate tick of `interval`"
     );
+    // E-INC-3 (QF-6, flipped from the E-INC-2 form that read `datetime::now()` here): the loop never reads the
+    // process's wall clock. Every pass is made by `offline_tick` at the DATABASE's clock (`database_clock`), given only
+    // the age of the evaluator (a monotonic duration), and the one watch of the loop is the one every tick is given
     assert!(
-        watch.contains("datetime::now()"),
-        "the pass takes the process clock as its `now`"
+        !watch.contains("datetime::now()") && !watch.contains("unix_now"),
+        "the loop reads no process wall clock"
     );
+    assert!(
+        watch.contains("booted.elapsed()"),
+        "the evaluator's age is a monotonic duration"
+    );
+    assert!(
+        watch.contains("offline_tick(&db, &nats, &mut watch,"),
+        "every tick is given the one watch of the loop"
+    );
+    let tick = function_text(source, "async fn offline_tick(");
+    assert!(
+        tick.contains("database_clock(db)") && tick.contains("offline_tick_at("),
+        "the pass is made at the database's clock"
+    );
+    let at = function_text(source, "async fn offline_tick_at(");
+    assert!(
+        at.contains("OfflineWatch::started_ago(datetime::unix_secs(now), age_secs)"),
+        "the start of the watch is the database's reading minus the age of the evaluator"
+    );
+    for text in [tick, at] {
+        assert!(
+            !text.contains("datetime::now()") && !text.contains("unix_now"),
+            "the tick reads no process wall clock"
+        );
+    }
+    let clock = function_text(source, "async fn database_clock(");
+    assert!(clock.contains("SELECT NOW()"));
     assert!(source.contains(
         "const OFFLINE_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);"
     ));

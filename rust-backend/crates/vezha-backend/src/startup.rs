@@ -304,6 +304,36 @@ mod tests {
         assert_eq!(phase_bound(base, Duration::from_secs(10)), base);
     }
 
+    /// VEZHA-208 E-INC-2 (F-2): the threshold of the schema block and the warning that names the owner-run script.
+    #[test]
+    fn the_refusal_threshold_of_the_schema_and_the_warning_that_names_the_script_agree() {
+        use crate::bootstrap::utility::{
+            ONE_OPEN_INLINE_MAX_OPEN, ONE_OPEN_OWNER_SCRIPT, one_open_index_warning,
+        };
+        assert_eq!(ONE_OPEN_INLINE_MAX_OPEN, 2_000);
+        assert!(
+            BUSINESS_SCHEMA_SQL.contains(&format!("IF open_now > {ONE_OPEN_INLINE_MAX_OPEN} THEN")),
+            "the SQL refuses above the number the Rust side prints"
+        );
+        assert_eq!(
+            ONE_OPEN_OWNER_SCRIPT,
+            "sql/incident-one-open-up-concurrently.sql"
+        );
+        assert!(BUSINESS_SCHEMA_SQL.contains(&format!("run {ONE_OPEN_OWNER_SCRIPT}")));
+        let text = one_open_index_warning(2_001);
+        for needed in [
+            ONE_OPEN_OWNER_SCRIPT,
+            "(2001 open incidents",
+            "up to 2000",
+            "advisory lock",
+            "WITHOUT it",
+            "adopts the open incidents",
+        ] {
+            assert!(text.contains(needed), "`{needed}` is not in: {text}");
+        }
+        assert!(!text.contains('\n'), "one log line");
+    }
+
     #[test]
     fn the_lock_failure_says_what_happens_next_and_keeps_the_words_the_tests_look_for() {
         assert!(LOCK_FAILED.contains("start-up lock"));

@@ -5,6 +5,10 @@
 --   2. every incident the migration closed as a duplicate (it carries a `Superseded` event, which only the migration
 --      writes) is OPEN again, and those events are removed: the table is as the previous release left it, duplicates
 --      included (the previous release opens them itself, a rollback must not hide them);
+--      (E-INC-2: the SURVIVOR of a group keeps what it carried from the duplicates, their highest severity, the title
+--      of the newest incident that held it and the latest acknowledgement given to an incident of that severity: that
+--      is the newer truth about the alert, and the duplicates it took them from are open again with their own values,
+--      none of which the migration changed; the `SeverityRaised` event the collapse wrote is history and stays);
 --   3. every OPEN offline-agent incident (`Connectivity`, key `agent-offline`; only this release writes them, and the
 --      previous release would never close them) is closed with an `AutoResolved` event that says why;
 --   4. the three columns go. The `repeat_count` and `last_notified_at` of an incident and the `AlertRepeated` and

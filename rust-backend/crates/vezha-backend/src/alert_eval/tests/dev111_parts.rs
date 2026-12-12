@@ -111,19 +111,38 @@ fn the_group_path_reuses_the_code_of_the_rule_path() {
             .unwrap_or(rest.len());
         &rest[..end]
     };
-    for signature in ["async fn fire_incident(", "async fn fire_group_incident("] {
-        for shared in [
-            "publish_incident_started(",
-            "server_display_name(",
-            "send_notification_requests(",
-            "open_or_renotify(",
-        ] {
-            assert!(
-                body(signature).contains(shared),
-                "{signature} does not go through {shared}"
-            );
-        }
+    // E-INC-3 (QF-7): `fire_group_incident` was cut into three functions (the facts are `GroupBreach`'s, the two
+    // announcements are `group_repeat_notice` and `announce_group_incident`): the path of a group is the text of the
+    // three together; the rule path is still the one function
+    let group_path = || {
+        [
+            "async fn fire_group_incident(",
+            "async fn group_repeat_notice(",
+            "async fn announce_group_incident(",
+        ]
+        .iter()
+        .map(|signature| body(signature))
+        .collect::<String>()
+    };
+    for shared in [
+        "publish_incident_started(",
+        "server_display_name(",
+        "send_notification_requests(",
+        "open_or_renotify(",
+    ] {
+        assert!(
+            body("async fn fire_incident(").contains(shared),
+            "fire_incident does not go through {shared}"
+        );
+        assert!(
+            group_path().contains(shared),
+            "the group path does not go through {shared}"
+        );
     }
+    assert!(
+        body("async fn fire_group_incident(").contains("open_or_renotify("),
+        "the group firing still goes through open_or_renotify"
+    );
     for signature in ["async fn fire_incident(", "async fn fire_group_incident("] {
         assert!(
             body(signature).contains("copy_metric_snapshots(")
@@ -153,8 +172,12 @@ fn the_group_path_reuses_the_code_of_the_rule_path() {
     assert!(body("async fn server_display_name(").contains("COALESCE(NULLIF(alias, '')"));
     // the window of a group incident is asked of the one resolve function, with the group's
     // cooldown standing in for the rule's
+    // E-INC-3 (QF-7): the window moved with the row's facts to `ActiveIncident::past_window` (alert_eval/stored.rs);
+    // `resolve_stale_incidents` asks it, once per incident, before anything else
     let resolve = body("async fn resolve_stale_incidents(");
-    assert!(resolve.contains("is_past_resolve_window(age_secs, rule_cooldown.or(group_cooldown))"));
+    assert!(resolve.contains("incident.past_window()"));
+    let stored = include_str!("../stored.rs");
+    assert!(stored.contains("is_past_resolve_window(age_secs, rule_cooldown.or(group_cooldown))"));
 }
 
 #[tokio::test]

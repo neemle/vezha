@@ -120,6 +120,41 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
     Ok(())
 }
 
+/// The number of OPEN incidents above which the start-up schema block does not build the one-open unique index itself
+/// (VEZHA-208 E-INC-2, F-2; 2000 since E-INC-3, QF-3: the E-INC-2 QA lab measured every read and write of `incidents`
+/// blocked for 12.8 s at 2000 open incidents on 500000 rows and 37.6 s at 9999, and the cost has a part that grows with
+/// the table). The SQL of the block (`bootstrap/schema.rs`) spells the same number; a test pins the two together.
+pub(crate) const ONE_OPEN_INLINE_MAX_OPEN: i64 = 2_000;
+
+/// The owner-run script that builds the index without a table lock, named exactly as the warning prints it.
+pub(crate) const ONE_OPEN_OWNER_SCRIPT: &str = "sql/incident-one-open-up-concurrently.sql";
+
+/// The text of the start-up warning of an absent one-open index with `open` open incidents: names the script, says why
+/// it was not run here and what the service does without the index.
+pub(crate) fn one_open_index_warning(open: i64) -> String {
+    format!(
+        "VEZHA-208 E-INC: idx_incidents_one_open_per_alert is ABSENT after the start-up schema script ({open} open \
+         incidents; the start-up builds it itself only up to {ONE_OPEN_INLINE_MAX_OPEN}, above that it would hold the \
+         incidents table for more than ten seconds). The service runs WITHOUT it: the alert evaluator still keeps one \
+         open incident per rule, server and dimension by its advisory lock and the check under it, only a lost lock \
+         (a stalled connection) can let a duplicate in, and it adopts the open incidents of the release before the \
+         keys at their first evaluation (keyed, not announced again). Build the index without a lock: run \
+         {ONE_OPEN_OWNER_SCRIPT} (rust-backend/crates/vezha-adapter-postgres/{ONE_OPEN_OWNER_SCRIPT}) with psql \
+         outside a transaction, then restart; the next start finds the index and does nothing"
+    )
+}
+
+/// What `report_missing_trial_index` reads, in one statement: whether the trial index exists, whether the one-open
+/// incident index is absent (or INVALID), and, only then, how many incidents are open.
+const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FROM pg_index x \
+         JOIN pg_class c ON c.oid = x.indexrelid WHERE c.relname = 'idx_incidents_one_open_per_alert' \
+         AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid) AS present) \
+     SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_licenses_one_trial_per_customer'), \
+         NOT one_open.present, \
+         CASE WHEN one_open.present THEN 0 \
+              ELSE (SELECT count(*) FROM incidents WHERE ended_at IS NULL) END \
+     FROM one_open";
+
 /// VEZHA-164 (BERSERK fix batch 1): the start-up schema block that builds
 /// `idx_licenses_one_trial_per_customer` downgrades its own failure to a WARNING (it must not
 /// stop a start-up), and a warning raised inside the SQL script is only a database notice nobody
@@ -127,29 +162,37 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
 /// logs an ERROR (never fails the start-up: the join statement's NOT EXISTS still mints at most
 /// one trial per customer; only the backstop against two racing joins is missing). Returns
 /// `true` when the index is absent. A failing check is logged and counts as "not absent".
+///
+/// VEZHA-208 E-INC-2 (F-2) rides the same read, for the same reason (the warning the schema block raises when it
+/// refuses to build the one-open incident index above 2 000 open incidents is a database notice nobody reads): when
+/// `idx_incidents_one_open_per_alert` is absent or INVALID the check logs ONE warning per start that names the
+/// owner-run script (`one_open_index_warning`); the return value is still the trial index's.
 pub(crate) async fn report_missing_trial_index(client: &tokio_postgres::Client) -> bool {
-    match client
-        .query_one(
-            "SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = \
-             'idx_licenses_one_trial_per_customer')",
-            &[],
-        )
-        .await
-    {
-        Ok(row) if !row.get::<_, bool>(0) => {
-            error!(
-                "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
-                 either another start-up was creating it, or a customer holds more than one trial licence \
-                 (SELECT customer_id FROM licenses WHERE is_trial GROUP BY customer_id HAVING count(*) > 1). \
-                 The join statement still mints at most one trial per customer through its NOT EXISTS, but two \
-                 racing joins are no longer stopped by the index; review the rows and restart"
-            );
-            true
+    match client.query_one(START_UP_INDEXES_SQL, &[]).await {
+        Ok(row) => {
+            if row.get::<_, bool>(1) {
+                warn!("{}", one_open_index_warning(row.get::<_, i64>(2)));
+            }
+            let trial_index_is_there = row.get::<_, bool>(0);
+            if !trial_index_is_there {
+                log_trial_index_missing();
+            }
+            !trial_index_is_there
         }
-        Ok(_) => false,
         Err(err) => {
-            warn!(%err, "could not check that idx_licenses_one_trial_per_customer exists");
+            warn!(%err, "could not check that the start-up indexes exist");
             false
         }
     }
+}
+
+/// The ERROR line of an absent trial index (VEZHA-164): why it may be absent, what still holds, what to do.
+fn log_trial_index_missing() {
+    error!(
+        "VEZHA-164: idx_licenses_one_trial_per_customer is ABSENT after the start-up schema script: \
+         either another start-up was creating it, or a customer holds more than one trial licence \
+         (SELECT customer_id FROM licenses WHERE is_trial GROUP BY customer_id HAVING count(*) > 1). \
+         The join statement still mints at most one trial per customer through its NOT EXISTS, but two \
+         racing joins are no longer stopped by the index; review the rows and restart"
+    );
 }

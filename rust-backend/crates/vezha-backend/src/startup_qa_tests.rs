@@ -920,3 +920,74 @@ async fn the_loser_of_the_ca_race_takes_the_authority_of_the_winner() {
         cert
     );
 }
+
+/// VEZHA-208 E-INC-2 (F-2): the start-up logs ONE warning per start, naming the owner-run script, when the one-open
+/// index is absent after the schema script (the warning raised inside the SQL is a database notice nobody reads), and
+/// none when the index is there. With more than 2 000 OPEN incidents the schema script refuses to build the index
+/// itself, so the service starts without it and says so.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_start_up_says_once_that_the_one_open_index_is_absent_and_names_the_script_that_builds_it()
+ {
+    let world = qa_world().await;
+    apply_business_schema_at_start(world.db.url())
+        .await
+        .unwrap();
+    // with the index in place the check says nothing
+    let (log, guard) = crate::auth_db_outage_tests::capture_warnings();
+    assert!(!report_missing_trial_index(&world.admin).await);
+    assert!(
+        !log.text().contains("idx_incidents_one_open_per_alert"),
+        "{}",
+        log.text()
+    );
+    drop(guard);
+    // 10 001 open incidents and no index: a start refuses to build it and warns, once, with the script's name
+    world
+        .admin
+        .batch_execute(
+            "DROP INDEX idx_incidents_one_open_per_alert; \
+             INSERT INTO app_users (id, email, password, name) \
+                 VALUES ('00000000-0000-0000-0000-0000000000a1', 'a@einc.test', 'x', 'a'); \
+             INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) \
+                 VALUES ('00000000-0000-0000-0000-0000000000c1', '00000000-0000-0000-0000-0000000000a1', 'c', 120); \
+             INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+                                    metadata_json) \
+             SELECT gen_random_uuid(), '00000000-0000-0000-0000-0000000000c1', gen_random_uuid(), 't', 'MetricAlert', \
+                    'Warning', false, NOW(), '{\"rule_id\":\"11111111-1111-4111-8111-111111111111\"}' \
+             FROM generate_series(1, 10001)",
+        )
+        .await
+        .unwrap();
+    let (log, _guard) = crate::auth_db_outage_tests::capture_warnings();
+    apply_business_schema_at_start(world.db.url())
+        .await
+        .unwrap();
+    let text = log.text();
+    assert_eq!(
+        text.matches("idx_incidents_one_open_per_alert is ABSENT")
+            .count(),
+        1,
+        "one line per start: {text}"
+    );
+    assert!(
+        text.contains("sql/incident-one-open-up-concurrently.sql"),
+        "{text}"
+    );
+    assert!(text.contains("(10001 open incidents"), "{text}");
+    assert_eq!(
+        world
+            .scalar(
+                "SELECT count(*)::text FROM pg_indexes WHERE indexname = 'idx_incidents_one_open_per_alert'"
+            )
+            .await,
+        "0",
+        "the refusal built nothing"
+    );
+    assert_eq!(
+        world
+            .scalar("SELECT count(*)::text FROM incidents WHERE ended_at IS NULL")
+            .await,
+        "10001"
+    );
+}

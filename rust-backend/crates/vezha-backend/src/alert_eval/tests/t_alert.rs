@@ -679,13 +679,27 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
         let opened = body
             .find("open_or_renotify(")
             .unwrap_or_else(|| panic!("{signature}"));
+        // (E-INC-3, QF-7: the announcements of a group moved to `announce_group_incident`, which publishes first)
         let publish = body
             .find("publish_incident_started(")
+            .or_else(|| body.find("announce_group_incident("))
             .unwrap_or_else(|| panic!("{signature}"));
         assert!(opened < publish, "{signature}");
         assert!(
             !body.contains("step_conn(") && !body.contains(".begin()"),
             "{signature} holds no connection of its own"
+        );
+    }
+    for helper in [
+        "async fn group_repeat_notice(",
+        "async fn announce_group_incident(",
+        "async fn after_resolve(",
+        "async fn resolution(",
+    ] {
+        let body = function_text(source, helper);
+        assert!(
+            !body.contains("step_conn(") && !body.contains(".begin()"),
+            "{helper} holds no connection of its own"
         );
     }
     let open = function_text(source, "async fn open_or_renotify(");
@@ -703,10 +717,18 @@ fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
     assert!(dropped < publish);
     // the closing (VEZHA-208 E-INC: `close_incident` owns the transaction and returns before the sample copies and the
     // publish; the offline pass closes through the same function)
+    // (E-INC-3, QF-7: everything that follows the closing is `after_resolve`, which the resolve calls only after the
+    // closing returned, and which publishes after the sample copies of its own)
     let resolve = function_text(source, "async fn resolve_stale_incidents(");
     let closed = resolve.find("close_incident(").expect("close_incident");
-    let publish = resolve.find("publish_resolved(").expect("publish");
-    assert!(closed < publish);
+    let after = resolve.find("after_resolve(").expect("after_resolve");
+    assert!(closed < after);
+    let follow = function_text(source, "async fn after_resolve(");
+    let copied = follow
+        .find("copy_resolved_snapshots(")
+        .expect("the samples");
+    let publish = follow.find("publish_resolved(").expect("publish");
+    assert!(copied < publish);
     let close = function_text(source, "async fn close_incident(");
     let commit = close.find("tx.commit()").expect("commit");
     assert!(!close[commit..].contains("publish_"));

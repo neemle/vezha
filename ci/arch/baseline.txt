@@ -3,7 +3,7 @@
 # Refresh: scripts/ci/arch-gate.sh --refresh (see ci/README.md). Regenerated after a rebase, never hand-merged.
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
-27 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
+26 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
 8 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 4 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
 21 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs

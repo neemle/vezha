@@ -60,13 +60,14 @@ async fn qa_a_late_repeat_cannot_touch_an_incident_that_was_closed_in_the_meanti
         title: "cpu.total Critical threshold breached",
         severity: Severity::Crit,
         metadata: "{}",
+        threshold: None,
         opened: ("AlertTriggered", "opened"),
         detail: "d",
         cooldown_secs: 300,
     };
     let mut conn = w.biz_pool.get().await.unwrap();
     let tx = conn.begin().await.unwrap();
-    let touched = touch_incident(&*tx, &condition, id, (true, true)).await;
+    let touched = touch_incident(&*tx, &condition, id, Touch::repeat(true)).await;
     let _ = tx.rollback().await;
     assert!(touched.is_none(), "a closed incident is not touched");
     let (severity, repeats): (String, i32) = {
@@ -116,11 +117,11 @@ async fn qa_an_open_offline_incident_closes_when_the_platform_pauses_the_server(
     w.channels().await;
     let now = datetime::now();
     silent_for(&w, now, 300, 120, false).await;
-    offline_pass(&w.biz_pool, &w.bus, now).await;
+    w.offline_confirmed(now).await;
     assert_eq!(open_count(&w).await, 1);
     // still silent, now paused by the platform: the condition is gone
     silent_for(&w, now, 300, 120, true).await;
-    offline_pass(&w.biz_pool, &w.bus, datetime::plus_seconds(now, 15)).await;
+    w.offline_once(datetime::plus_seconds(now, 15)).await;
     assert_eq!(open_count(&w).await, 0);
     assert_eq!(
         subjects(&w)
@@ -145,7 +146,7 @@ async fn qa_an_offline_incident_closes_when_the_agent_returns_under_a_stored_thr
     w.channels().await;
     let now = datetime::now();
     silent_for(&w, now, 300, 5, false).await;
-    offline_pass(&w.biz_pool, &w.bus, now).await;
+    w.offline_confirmed(now).await;
     assert_eq!(
         open_count(&w).await,
         1,
@@ -153,7 +154,7 @@ async fn qa_an_offline_incident_closes_when_the_agent_returns_under_a_stored_thr
     );
     let later = datetime::plus_seconds(now, 45);
     silent_for(&w, later, 25, 5, false).await;
-    offline_pass(&w.biz_pool, &w.bus, later).await;
+    w.offline_once(later).await;
     assert_eq!(
         open_count(&w).await,
         0,
