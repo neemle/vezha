@@ -14,6 +14,7 @@ mod qa8_tests;
 mod sampling;
 mod service;
 mod terminal;
+mod thread_heap;
 mod tls;
 mod upgrade;
 #[cfg(test)]
@@ -147,8 +148,16 @@ enum Commands {
     Uninstall,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// What `#[tokio::main]` did (a multi-thread runtime with every driver on, `main_async` run on it),
+/// with one addition: the runtime gives a stopping thread's allocator heap back (see
+/// `thread_heap`; VEZHA-26 E-VIEW-5).
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    thread_heap::multi_thread_builder()
+        .build()?
+        .block_on(main_async())
+}
+
+async fn main_async() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let default_level = if cli.verbose { "vezha_agent=debug" } else { "vezha_agent=info" };

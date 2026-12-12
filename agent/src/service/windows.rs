@@ -251,8 +251,9 @@ fn run_service() -> Result<(), Box<dyn std::error::Error>> {
     std::thread::Builder::new()
         .name("vezha-agent".to_string())
         .spawn(move || {
-            let result = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
+            // the agent's runtime: its stopping threads give their allocator heap back
+            // (VEZHA-26 E-VIEW-5; this is the runtime the capture loops run on)
+            let result = crate::thread_heap::multi_thread_builder()
                 .build()
                 .map_err(|e| e.to_string())
                 .and_then(|rt| {

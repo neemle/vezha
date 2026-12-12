@@ -658,13 +658,15 @@ fn qa_upgrade_and_clone_balance_the_sender_count() {
 
 // ----- finding repro: the stall decision is not re-checked when it is acted on ------------------------
 
-/// FINDING (E-STALL-2 QA, low): the watchdog asks `watch` (lock released), then calls `end()`
-/// (a second lock). `end()` does not look at the clock again, so a bridge that takes a message
-/// between the two calls is ended all the same. The window is a preemption of the watchdog task, and
-/// the harm is one healthy session ended with `input_stalled`; the fix is to decide under one lock
-/// (`end_if_stalled(now)`). This reproduces it at the API level, the way the watchdog calls it.
+/// FINDING F2 (E-STALL-2 QA, low), FIXED in E-VIEW-5: the watchdog asked `watch` (lock released), then
+/// called `end()` (a second lock). `end()` did not look at the clock again, so a bridge that took a
+/// message between the two calls was ended all the same. The window is a preemption of the watchdog
+/// task, and the harm was one healthy session ended with `input_stalled`; the decision is now made
+/// under one lock, `end_if_stalled(now)`, which the watchdog calls. This is the QA's repro at the API
+/// level, the way the watchdog calls it; the call that was `end()` is `end_if_stalled` (701.1: the
+/// finding was about the ending the watchdog performs, which is now that call; `end()` stays as the
+/// unconditional ending the ending-once tests use).
 #[tokio::test(start_paused = true)]
-#[ignore = "finding repro (low): end() ends a queue that recovered between watch() and end(); fails until the decision is made under one lock"]
 async fn qa_finding_end_does_not_recheck_the_stall() {
     let (tx, mut rx) = channel();
     let weak = tx.downgrade();
@@ -678,9 +680,23 @@ async fn qa_finding_end_does_not_recheck_the_stall() {
     assert_eq!(weak.watch(Instant::now()), Watch::Healthy);
     // the watchdog acts on its stale decision
     assert!(
-        !weak.end(),
+        !weak.end_if_stalled(Instant::now()),
         "a queue whose bridge just took a message was ended for a stall it no longer has"
     );
+    assert_eq!(
+        weak.watch(Instant::now()),
+        Watch::Healthy,
+        "the refused ending left the queue alone"
+    );
+    // and a stall that IS there is still ended, once
+    tokio::time::advance(STALL_LIMIT).await;
+    assert_eq!(weak.watch(Instant::now()), Watch::Stalled);
+    assert!(weak.end_if_stalled(Instant::now()));
+    assert!(
+        !weak.end_if_stalled(Instant::now()),
+        "the cause is reported once"
+    );
+    assert_eq!(tx.push(b"c"), Err(Refusal::Closed));
 }
 
 // ----- probes (ignored: they print) -----------------------------------------------------------------

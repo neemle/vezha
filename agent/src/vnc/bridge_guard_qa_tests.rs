@@ -349,7 +349,7 @@ fn the_end_of_a_bridge_is_handled_while_a_blocking_task_of_its_runtime_still_run
     });
 }
 
-// ----- E-VIEW-4 (F-QA-13): the bridge's thread is a kept one --------------------------------------
+// ----- E-VIEW-5 (E4-1, F-QA-13): the thread of a bridge gives its allocator heap back -----------
 
 /// A bridge that notes the thread it runs on.
 struct ThreadBridge {
@@ -369,30 +369,44 @@ impl Bridge for ThreadBridge {
 
 /// The bridge encodes JPEG frames on its thread, and a thread that ends leaves its allocator heap
 /// behind on the windows-gnu build (QA F-QA-13, measured: about 10.5 MiB per fresh thread that
-/// encodes). Bridges one after another therefore run on ONE kept thread, not on a thread each
-/// (a test pool, so that no other test of the process can take the thread in between). Each login
-/// waits for the thread to be idle again: the end of a bridge is handled (the route is freed) from
-/// inside the thread, before it is idle.
+/// encodes). E-VIEW-4 kept the threads in a pool; E-VIEW-5 (E4-1) gives each bridge thread its own
+/// life and hands the heap back as the thread ends (`thread_heap`). Through the real `start_rdp`:
+/// every bridge runs on a thread of its own, and every one of those threads calls the manager's
+/// heap hook as its last act (the hook is a recorder here: the production one is a no-op off
+/// Windows).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn bridges_one_after_another_run_on_one_kept_thread() {
+async fn the_thread_of_every_bridge_gives_its_heap_back_when_it_ends() {
+    static GAVE_BACK: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+        std::sync::Mutex::new(Vec::new());
+    fn record() {
+        GAVE_BACK.lock().unwrap().push(std::thread::current().id());
+    }
     let bridge = Arc::new(ThreadBridge {
         threads: std::sync::Mutex::new(Vec::new()),
     });
     let (mut mgr, _capture, _rx) = manager_with(bridge.clone()).await;
-    let pool: &'static capture::CaptureThreads =
-        Box::leak(Box::new(capture::CaptureThreads::new()));
-    mgr.capture_threads = pool;
+    mgr.heap_done = record;
     for round in 1..=12 {
         mgr.handle_input("s", LOGIN).await;
-        until("the bridge ran and its thread is idle again", || {
-            bridge.threads.lock().unwrap().len() == round && pool.idle() == 1
+        until("the bridge ran", || {
+            bridge.threads.lock().unwrap().len() == round
         })
         .await;
         until_route_freed(&mgr, "s").await;
     }
     let ids = bridge.threads.lock().unwrap().clone();
-    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
-    assert_eq!(pool.spawned(), 1, "a bridge started a thread of its own");
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(
+        distinct.len(),
+        12,
+        "each bridge has a thread of its own: {ids:?}"
+    );
+    // the hook is the thread's last act, after the end of the bridge was handed over: wait for it
+    until("every bridge thread gave its heap back", || {
+        let gave = GAVE_BACK.lock().unwrap();
+        ids.iter().all(|id| gave.contains(id))
+    })
+    .await;
     mgr.stop_session("s").await;
 }
 

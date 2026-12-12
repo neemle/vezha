@@ -150,7 +150,9 @@ impl Shared {
     }
 }
 
-/// A queue with the production bounds.
+/// A queue with the production bounds (the manager builds its queues with [`channel_with`] from its
+/// own limits; the tests use this).
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn channel() -> (InputTx, InputRx) {
     channel_with(Limits::production())
 }
@@ -172,8 +174,19 @@ pub(crate) fn channel_with(limits: Limits) -> (InputTx, InputRx) {
     (InputTx(shared.clone()), InputRx(shared))
 }
 
+/// Whether the queue holds input the bridge has not taken for `stall` at `now` (the one definition
+/// of a stall: [`WeakInputTx::watch`] reports it, [`WeakInputTx::end_if_stalled`] acts on it).
+fn is_stalled(st: &State, stall: Duration, now: Instant) -> bool {
+    st.waiting_since
+        .is_some_and(|since| now.saturating_duration_since(since) >= stall)
+}
+
 /// Whether `data` is a viewer mouse move (`{"type":"mousemove",...}`).
 fn is_mouse_move(data: &[u8]) -> bool {
+    // a JSON object starts with `{` (after any whitespace): an audio chunk or other binary is not parsed
+    if data.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+        return false;
+    }
     serde_json::from_slice::<serde_json::Value>(data)
         .ok()
         .is_some_and(|v| v.get("type").and_then(|t| t.as_str()) == Some("mousemove"))
@@ -196,6 +209,12 @@ impl InputTx {
 
     fn enqueue(&self, data: Cow<'_, [u8]>) -> Result<Accepted, Refusal> {
         let limits = self.0.limits;
+        // Classified BEFORE the lock is taken (VEZHA-26 E-VIEW-5, E-STALL-2 QA F4): the parse is
+        // JSON of up to the message limit, and the bridge takes messages out under the same lock.
+        // Only what could be coalesced is looked at (a message over the cap is refused below, not
+        // parsed), and only the queue's depth decides under the lock whether the answer is used.
+        let looks_like_a_move =
+            limits.coalesce_from.is_some() && data.len() <= limits.message && is_mouse_move(&data);
         let mut st = self.0.lock();
         if st.receiver_gone || st.ended {
             return Err(Refusal::Closed);
@@ -207,7 +226,7 @@ impl InputTx {
         let deep = limits
             .coalesce_from
             .is_some_and(|from| st.items.len() >= from);
-        let mouse_move = deep && is_mouse_move(&data);
+        let mouse_move = deep && looks_like_a_move;
         if mouse_move && st.items.back().is_some_and(|last| last.mouse_move) {
             let last_len = st.items.back().map_or(0, |last| last.data.len());
             if st.bytes - last_len + data.len() > limits.bytes {
@@ -322,16 +341,34 @@ impl WeakInputTx {
         if st.receiver_gone || st.ended || st.senders == 0 {
             return Watch::Gone;
         }
-        match st.waiting_since {
-            Some(since) if now.saturating_duration_since(since) >= shared.limits.stall => {
-                Watch::Stalled
-            }
-            _ => Watch::Healthy,
+        if is_stalled(&st, shared.limits.stall, now) {
+            Watch::Stalled
+        } else {
+            Watch::Healthy
         }
     }
 
-    /// Mark the queue ended on a stall. True for the first caller only (the cause that ended the
-    /// queue is reported once, wherever it was found).
+    /// End the queue if it is stalled at `now`, DECIDED AND DONE UNDER ONE LOCK (VEZHA-26 E-VIEW-5,
+    /// E-STALL-2 QA F2): the watchdog's [`WeakInputTx::watch`] and the end that follows are two lock
+    /// takes, and a bridge that took a message in between (its wait restarted, the queue is healthy)
+    /// must not be ended on the stale answer. True for the first caller only, and only while the
+    /// stall is there (the cause that ended the queue is reported once, wherever it was found).
+    pub(crate) fn end_if_stalled(&self, now: Instant) -> bool {
+        let Some(shared) = self.0.upgrade() else {
+            return false;
+        };
+        let mut st = shared.lock();
+        if st.receiver_gone || st.ended || !is_stalled(&st, shared.limits.stall, now) {
+            return false;
+        }
+        st.ended = true;
+        true
+    }
+
+    /// Mark the queue ended whatever its clock says. True for the first caller only. The watchdog
+    /// does NOT use this (it decides with [`WeakInputTx::end_if_stalled`]); it is the plain "this
+    /// queue ends now" the unit tests of the ending-once rule use.
+    #[cfg(test)]
     pub(crate) fn end(&self) -> bool {
         let Some(shared) = self.0.upgrade() else {
             return false;

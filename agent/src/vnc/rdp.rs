@@ -317,6 +317,21 @@ fn build_protocol_error(e: &dyn std::fmt::Display) -> Vec<u8> {
     build_error(&format!("RDP protocol error: {e}"))
 }
 
+/// The largest PCM chunk the viewer is asked to send in ONE message (VEZHA-26 E-VIEW-5, E-STALL-2
+/// QA F5). The viewer sends `1 + packet_size` bytes per message (the audio tag, then the PCM) and
+/// the input queue refuses a message over [`input_queue::MESSAGE_LIMIT`], which ends the session
+/// (`input_too_large`). The packet size is announced by the RDP SERVER (rdpeai), and the viewer
+/// accepts up to 65 536: such a session would end on its first microphone chunk. The chunk is
+/// capped here, to a whole number of stereo samples (a multiple of 4 bytes) that fits the limit with
+/// its tag; [`MicState`] already re-chunks whatever the viewer sends into the packets the server
+/// asked for, so the server still gets its own packet size.
+pub(super) const MIC_CHUNK_MAX: usize = (input_queue::MESSAGE_LIMIT - 1) / 4 * 4;
+
+/// The chunk size the viewer is told in `mic_open`: the server's, capped to [`MIC_CHUNK_MAX`].
+fn viewer_mic_chunk(server_packet_size: usize) -> usize {
+    server_packet_size.min(MIC_CHUNK_MAX)
+}
+
 fn build_mic_open(rate: u32, channels: u16, packet_size: usize) -> Vec<u8> {
     Out::status_bytes(serde_json::json!({
         "type": "mic_open",
@@ -441,7 +456,9 @@ impl RdpeaiCaptureHandler for MicIn {
         self.out.try_send(build_mic_open(
             capture_format.n_samples_per_sec,
             capture_format.n_channels,
-            packet_size,
+            // the viewer's chunk, not the server's packet (F5); `st.packet_size` above is the
+            // server's and what the sink gets
+            viewer_mic_chunk(packet_size),
         ));
         0
     }
@@ -1229,7 +1246,18 @@ async fn run_session<S>(
                         .await
                         {
                             Some(Ok(w)) => w,
-                            Some(Err(_)) | None => break 'session,
+                            // F1 (E-STALL-2 QA, E-VIEW-5): a read that FAILED by itself or a PDU
+                            // that does not decode ends the session, and the viewer is told, as for
+                            // a failed read or write of the main loop; a cancelled session ends in
+                            // silence (the `None`)
+                            Some(Err(e)) => {
+                                tracing::info!("RDP bridge {} reactivation ended: {}", sid, e);
+                                if !cancel.is_cancelled() {
+                                    out.status(build_connection_closed()).await;
+                                }
+                                break 'session;
+                            }
+                            None => break 'session,
                         };
                         progress.stamp();
                         // F1: as above, only a write that failed by itself is told to the viewer
@@ -2803,3 +2831,8 @@ mod r4a4qa_tests;
 #[cfg(test)]
 #[path = "rdp_estall_tests.rs"]
 mod estall_tests;
+
+// VEZHA-26 E-VIEW-5: the microphone chunk the viewer is told (E-STALL-2 QA F5), the early classification of a queued message (F4), the watchdog's one-lock decision (F2).
+#[cfg(test)]
+#[path = "rdp_eview5_tests.rs"]
+mod eview5_tests;

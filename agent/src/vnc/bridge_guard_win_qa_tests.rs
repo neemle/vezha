@@ -491,7 +491,7 @@ fn memory_kib() -> (usize, usize) {
 /// Only the slope of the PRIVATE COMMIT is asserted, loosely (a leak of the frame buffers would be
 /// 25 MB per loop).
 #[test]
-#[ignore = "CAUSE of QA F-QA-13, still red by design: a capture loop on a FRESH std thread grows the private commit by about 10.5 MiB per loop (windows-gnu + mimalloc: the thread's heap is never freed). The agent no longer starts a fresh thread per loop (E-VIEW-4: `capture::CaptureThreads`); the fix is measured by ..._through_the_kept_thread; long, by hand"]
+#[ignore = "CAUSE of QA F-QA-13, still red by design: a capture loop on a FRESH std thread grows the private commit by about 10.5 MiB per loop (windows-gnu + mimalloc: the thread's heap is never freed). The agent hands the heap back as its threads end (E-VIEW-5: `thread_heap`); the fix is measured by ..._through_the_hooked_runtime and `heap_hook_win_qa_tests`; long, by hand"]
 fn characterise_memory_over_many_capture_loops() {
     let n = std::env::var("QAEV3_MEM_LOOPS")
         .ok()
@@ -865,18 +865,18 @@ fn diagnose_a_vector_grown_by_doubling() {
     });
 }
 
-/// E-VIEW-4: the FIX of F-QA-13, measured. `capture::capture_loop` (the real GDI grab, the first
+/// E-VIEW-4 / E-VIEW-5: the FIX of F-QA-13, measured. `capture::capture_loop` (the real GDI grab, the first
 /// frame, the sink says stop: the receiver of the channel is gone) run `QAEV3_MEM_LOOPS` times on a
 /// runtime whose own blocking threads end at once (`thread_keep_alive` zero), so that the old
-/// `spawn_blocking` path would have had a fresh thread per loop. Through the kept capture threads the
-/// private commit is flat and so is the number of threads.
+/// `spawn_blocking` path would have had a fresh thread per loop. On the runtime the agent builds
+/// (`thread_heap::multi_thread_builder`: each stopping thread gives its heap back) the private commit is flat.
 #[test]
 #[ignore = "native measurement of the F-QA-13 fix, long, by hand"]
-fn characterise_memory_over_many_capture_loops_through_the_kept_thread() {
-    let rt = tokio::runtime::Builder::new_multi_thread()
+fn characterise_memory_over_many_capture_loops_through_the_hooked_runtime() {
+    let mut builder = crate::thread_heap::multi_thread_builder();
+    let rt = builder
         .worker_threads(2)
         .thread_keep_alive(std::time::Duration::ZERO)
-        .enable_all()
         .build()
         .unwrap();
     let before = handles();

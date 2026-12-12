@@ -308,3 +308,88 @@ async fn a_login_that_loses_the_race_for_the_write_lock_goes_to_the_running_brid
     assert!(route_is_set(&mgr, "s").await);
     mgr.stop_session("s").await;
 }
+
+// ----- E-VIEW-5 (E4-1): the thread of a bridge gives its allocator heap back as it ends -----------
+
+/// The thread of a bridge that ends normally: its own id and the blocking thread of its runtime
+/// both call the heap hook, and the end of the bridge is handled as before. The hook of the test is
+/// a recorder (off Windows the production hook does nothing).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bridge_thread_that_ends_normally_gives_its_heap_back() {
+    static GAVE_BACK: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    fn record() {
+        GAVE_BACK.lock().unwrap().push(std::thread::current().id());
+    }
+    let (st, end) = stage().await;
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let witness = seen.clone();
+    spawn_bridge_thread(end, record, move || async move {
+        let on_blocking = tokio::task::spawn_blocking(|| std::thread::current().id())
+            .await
+            .unwrap();
+        *witness.lock().unwrap() = vec![std::thread::current().id(), on_blocking];
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    let ids = seen.lock().unwrap().clone();
+    assert_eq!(ids.len(), 2, "the bridge ran");
+    let gave = GAVE_BACK.lock().unwrap().clone();
+    assert!(
+        gave.contains(&ids[0]),
+        "the bridge thread kept its heap: {gave:?}"
+    );
+    assert!(
+        gave.contains(&ids[1]),
+        "a blocking thread of the bridge's runtime kept its heap: {gave:?}"
+    );
+    assert_ended_once(&st).await;
+}
+
+/// A bridge that panics: the guard runs in the unwind.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_bridge_thread_that_panics_gives_its_heap_back() {
+    static GAVE_BACK: Mutex<Vec<std::thread::ThreadId>> = Mutex::new(Vec::new());
+    fn record() {
+        GAVE_BACK.lock().unwrap().push(std::thread::current().id());
+    }
+    let (st, end) = stage().await;
+    let seen = Arc::new(Mutex::new(None));
+    let witness = seen.clone();
+    let joined = spawn_bridge_thread(end, record, move || async move {
+        *witness.lock().unwrap() = Some(std::thread::current().id());
+        panic!("the bridge panics (a test)")
+    })
+    .unwrap()
+    .join();
+    assert!(joined.is_err(), "the thread really panicked");
+    let id = seen.lock().unwrap().expect("the bridge ran");
+    assert!(
+        GAVE_BACK.lock().unwrap().contains(&id),
+        "a bridge thread that unwound kept its heap"
+    );
+    assert_ended_once(&st).await;
+}
+
+/// The thread is a plain thread of its own, named for what it is (the diagnostics of a Windows
+/// process list show it), and it is not the caller's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_bridge_thread_is_a_named_thread_of_its_own() {
+    fn nothing() {}
+    let (_st, end) = stage().await;
+    let name = Arc::new(Mutex::new(None));
+    let witness = name.clone();
+    let caller = std::thread::current().id();
+    spawn_bridge_thread(end, nothing, move || async move {
+        *witness.lock().unwrap() = Some((
+            std::thread::current().name().map(str::to_owned),
+            std::thread::current().id(),
+        ));
+    })
+    .unwrap()
+    .join()
+    .unwrap();
+    let (name, id) = name.lock().unwrap().clone().expect("the bridge ran");
+    assert_eq!(name.as_deref(), Some("vezha-rdp"));
+    assert_ne!(id, caller);
+}

@@ -36,6 +36,8 @@ use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncData, VncAction};
+#[cfg(any(windows, test))]
+use crate::thread_heap;
 
 use heartbeat::VNC_HEARTBEAT_INTERVAL;
 pub(crate) use platform::VncPlatform;
@@ -147,15 +149,16 @@ pub struct VncManager {
     platform: VncPlatform,
     /// How often every session sends its empty heartbeat frame (heartbeat.rs); `None` = none.
     heartbeat_every: Option<Duration>,
-    /// The threads an RDP bridge runs on: those of the capture loops, kept and reused (see
-    /// `capture::CaptureThreads`). A test can give its manager a pool of its own.
-    #[cfg(any(windows, test))]
-    capture_threads: &'static capture::CaptureThreads,
     /// The bounds of the input queue of every RDP bridge this manager starts (VEZHA-26
     /// E-STALL-2): the production ones; a test that needs every message delivered as sent builds
     /// the manager with [`input_queue::Limits::exact`].
     #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     input_limits: input_queue::Limits,
+    /// What the thread of every RDP bridge this manager starts calls as it ends, to give its allocator
+    /// heap back (VEZHA-26 E-VIEW-5, `thread_heap`): production passes `release_thread_heap`; a test
+    /// that needs to see the call replaces it.
+    #[cfg(any(windows, test))]
+    heap_done: fn(),
 }
 
 impl VncManager {
@@ -179,9 +182,9 @@ impl VncManager {
             shutdown: CancellationToken::new(),
             platform,
             heartbeat_every: Some(VNC_HEARTBEAT_INTERVAL),
-            #[cfg(any(windows, test))]
-            capture_threads: capture::capture_threads(),
             input_limits: input_queue::Limits::production(),
+            #[cfg(any(windows, test))]
+            heap_done: thread_heap::release_thread_heap,
         };
         mgr.spawn_idle_reaper(policy);
         mgr
@@ -303,7 +306,8 @@ impl VncManager {
     ) -> (CancellationToken, CancellationToken) {
         let cancel = CancellationToken::new();
         let capture_cancel = cancel.child_token();
-        let replaced = self.sessions.write().await.insert(
+        let mut sessions = self.sessions.write().await;
+        let replaced = sessions.insert(
             session_id.to_string(),
             VncSessionEntry {
                 cancel: cancel.clone(),
@@ -323,6 +327,11 @@ impl VncManager {
         // which nothing else holds, so dropping the entry alone would orphan them
         // for good (VEZHA-222 QA). No `Stopped` for it: the id lives on in the
         // new session and the backend would take that for the new one ending.
+        //
+        // The token is cancelled BEFORE the registry lock is released (VEZHA-26 E-VIEW-5, E4-2):
+        // `start_registered` decides under that lock whether its capture token is still alive, and a
+        // session that is out of the registry (replaced here) with a token that is not cancelled
+        // yet is a window in which a start of the OLD session starts a loop next to the new one's.
         if let Some(old) = replaced {
             tracing::warn!(
                 "VNC session {} started again: replacing the running one",
@@ -330,6 +339,7 @@ impl VncManager {
             );
             teardown(old);
         }
+        drop(sessions);
         (cancel, capture_cancel)
     }
 
@@ -420,28 +430,25 @@ impl VncManager {
             tx: tx.clone(),
         };
         // ironrdp's futures are not `Send`, so the bridge cannot go through
-        // `tokio::spawn`. Give each bridge a thread with a current-thread
+        // `tokio::spawn`. Give each bridge its own thread with a current-thread
         // runtime; tokio's channels and locks work across runtimes, so it
-        // talks to the gRPC stream normally. The thread is one of the kept
-        // capture threads, not a fresh one per bridge (E-VIEW-4, QA F-QA-13): the bridge
-        // encodes JPEG frames too, and a thread that ends leaves its allocator heap behind on
-        // the windows-gnu build (see `capture::CaptureThreads`).
-        let spawned = self.capture_threads.spawn(move || {
-            bridge_thread_main(end, build_bridge_runtime, move || async move {
-                bridge_run
-                    .run(platform::BridgeJob {
-                        sid,
-                        tx,
-                        login,
-                        quality,
-                        fps,
-                        cancel,
-                        input_rx: rdp_rx,
-                        host,
-                        progress,
-                    })
-                    .await;
-            })
+        // talks to the gRPC stream normally. The thread gives its allocator heap back when it
+        // ends (E-VIEW-5, E4-1: the bridge encodes JPEG frames too, and the windows-gnu build
+        // never does it by itself; see `thread_heap`).
+        let spawned = spawn_bridge_thread(end, self.heap_done, move || async move {
+            bridge_run
+                .run(platform::BridgeJob {
+                    sid,
+                    tx,
+                    login,
+                    quality,
+                    fps,
+                    cancel,
+                    input_rx: rdp_rx,
+                    host,
+                    progress,
+                })
+                .await;
         });
         if let Err(e) = spawned {
             // the closure was dropped with its guard: the end of the bridge is being handled
@@ -575,7 +582,7 @@ impl VncManager {
     /// call that removes the entry tears it down and notifies; a repeated stop,
     /// or a stop that lost the race with the reaper, does nothing.
     pub async fn stop_session(&self, session_id: &str) {
-        let removed = self.sessions.write().await.remove(session_id);
+        let removed = take_session(&mut *self.sessions.write().await, session_id);
         if let Some(entry) = removed {
             end_session(&self.tx, session_id, entry, "stopped").await;
         }
@@ -714,12 +721,17 @@ impl Drop for EndOfBridge {
     }
 }
 
-/// The runtime of a bridge thread: one thread, its own.
+/// The runtime of a bridge thread: one thread, its own. Its blocking threads give their allocator
+/// heap back as they stop (`thread_heap`).
 #[cfg(any(windows, test))]
 fn build_bridge_runtime() -> std::io::Result<tokio::runtime::Runtime> {
-    tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
+    build_bridge_runtime_with(thread_heap::release_thread_heap)
+}
+
+/// [`build_bridge_runtime`] with the heap hook of the caller's (a test passes a recorder).
+#[cfg(any(windows, test))]
+fn build_bridge_runtime_with(heap_done: fn()) -> std::io::Result<tokio::runtime::Runtime> {
+    thread_heap::current_thread_builder_with(heap_done).build()
 }
 
 /// The body of a bridge thread: build the runtime, run the bridge on it to its end. The end of the
@@ -748,6 +760,27 @@ fn bridge_thread_main<F: std::future::Future<Output = ()>>(
     rt.block_on(run());
 }
 
+/// Start the thread of one bridge: a plain thread of its own (named `vezha-rdp`) that runs
+/// [`bridge_thread_main`] on [`build_bridge_runtime_with`] and gives its allocator heap back through
+/// `heap_done` when it ends, whatever way it ends (VEZHA-26 E-VIEW-5, E4-1; the windows-gnu build
+/// never does it by itself and a bridge's JPEG encode grows the heap by about 10 MiB). The
+/// [`thread_heap::ThreadHeap`] guard is the FIRST local of the thread, so it drops last: after the
+/// runtime, and after the end of the bridge was handed to the agent's runtime. When the thread
+/// cannot be started the closure is dropped unrun, with `end` in it.
+#[cfg(any(windows, test))]
+fn spawn_bridge_thread<F: std::future::Future<Output = ()>>(
+    end: EndOfBridge,
+    heap_done: fn(),
+    run: impl FnOnce() -> F + Send + 'static,
+) -> std::io::Result<std::thread::JoinHandle<()>> {
+    std::thread::Builder::new()
+        .name("vezha-rdp".to_string())
+        .spawn(move || {
+            let _heap = thread_heap::ThreadHeap::with(heap_done);
+            bridge_thread_main(end, move || build_bridge_runtime_with(heap_done), run)
+        })
+}
+
 /// The watchdog of one bridge's input queue (VEZHA-26 E-STALL-2): looks at the queue's clock every
 /// [`input_queue::WATCH_EVERY`] and, when the queue holds input that the bridge has not taken for
 /// the stall limit, ends the session ([`end_for_input`]). It ends by itself with the bridge's token
@@ -771,11 +804,15 @@ async fn watch_input_stall(
             input_queue::Watch::Gone => return,
             input_queue::Watch::Healthy => {}
             input_queue::Watch::Stalled => {
-                // the first cause to end the queue reports it (a refusal may have won)
-                if bridge.end() {
+                // The stall is decided AGAIN, and the queue ended, under one lock of the queue
+                // (E-VIEW-5, QA F2): the bridge may have taken a message since `watch` looked. The
+                // first cause to end the queue reports it (a refusal may have won).
+                if bridge.end_if_stalled(Instant::now()) {
                     end_for_input(&sessions, &tx, session_id, bridge, rdp::InputEnd::Stalled).await;
+                    return;
                 }
-                return;
+                // recovered in between, or ended by another cause: the next look says which
+                // (Healthy: keep watching; Gone: this task is over)
             }
         }
     }
@@ -805,7 +842,8 @@ async fn end_for_input(
             .and_then(|entry| entry.rdp_input.as_ref())
             .is_some_and(|current| bridge.points_to(current));
         if ours {
-            map.remove(&session_id)
+            // removed and cancelled under the lock (E-VIEW-5, E4-2: see `take_session`)
+            take_session(&mut map, &session_id)
         } else {
             None
         }
@@ -829,6 +867,24 @@ async fn end_for_input(
         })
         .await;
     notify_stopped(tx, &session_id).await;
+}
+
+/// Take a session out of the registry AND cancel its token, in one step: the caller holds the
+/// registry's write lock for both (VEZHA-26 E-VIEW-5, E4-2). Everything that decides under the
+/// registry lock whether a session's capture token is alive (`start_registered`) must never see a
+/// session that has left the registry with a token that is not cancelled yet: cancelling after the
+/// lock was released (what `teardown` of a removed entry did) left that window, and a start of the
+/// removed session started a capture loop in it (2 runs in 2 500 of
+/// `replacing_the_session_between_logins_never_overlaps_two_capture_loops` under load). The rest
+/// of the teardown (the wake-lock released with the entry) follows in [`teardown`], which cancels
+/// again (idempotent).
+fn take_session(
+    sessions: &mut HashMap<String, VncSessionEntry>,
+    session_id: &str,
+) -> Option<VncSessionEntry> {
+    let entry = sessions.remove(session_id)?;
+    entry.cancel.cancel();
+    Some(entry)
 }
 
 /// The synchronous half of ending a session: stop the capture loop and the RDP
@@ -867,8 +923,9 @@ async fn reap_idle(
             .filter(|(_, e)| now.saturating_duration_since(e.last_activity) > evict_after)
             .map(|(id, _)| id.clone())
             .collect();
+        // removed and cancelled under the lock (E-VIEW-5, E4-2: see `take_session`)
         idle.into_iter()
-            .filter_map(|id| map.remove(&id).map(|e| (id, e)))
+            .filter_map(|id| take_session(&mut map, &id).map(|e| (id, e)))
             .collect()
     };
     // Tear every reaped session down FIRST, then notify: a notification waits on
@@ -976,14 +1033,14 @@ mod bridge_guard_win_qa_tests;
 #[cfg(all(test, windows))]
 mod bridge_resume_win_qa_tests;
 
-// VEZHA-26 E-VIEW-4 QA: the kept capture threads: growth bound, a loop that never returns, a lost payload, noise, the end of the process.
-#[cfg(test)]
-mod capture_pool_qa_tests;
-
-// VEZHA-26 E-VIEW-4 QA: the kept capture threads against the real GDI capture, and the alternatives to the pool; native Windows only.
+// VEZHA-26 E-VIEW-5 (E4-1): the native measurements of the heap hook: the real GDI capture on the hooked runtime and on a bridge thread, the bursts, the controls; native Windows only.
 #[cfg(all(test, windows))]
-mod capture_pool_win_qa_tests;
+mod heap_hook_win_qa_tests;
 
 // VEZHA-26 E-VIEW-4 QA: the flaky-race fix (`start_registered`): check under the lock, no deadlock, every start path.
 #[cfg(test)]
 mod start_registered_qa_tests;
+
+// VEZHA-26 E-VIEW-5 (E4-2): a session that leaves the registry is cancelled inside the registry lock (replace, stop, reap, input-queue end).
+#[cfg(test)]
+mod cancel_under_lock_tests;

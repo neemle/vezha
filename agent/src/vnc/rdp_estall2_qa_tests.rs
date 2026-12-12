@@ -11,8 +11,8 @@
 //!   does not outlive the bridge;
 //! * F1 where the dev's text pins stopped: the write of a REACTIVATION step that fails in the
 //!   kernel (EPIPE after a real shutdown of the socket) tells the viewer; a parked one that is
-//!   cancelled stays silent; a read that fails in the reactivation does not (finding, `#[ignore]`d
-//!   repro);
+//!   cancelled stays silent; a read that fails in the reactivation tells the viewer too (finding F1,
+//!   fixed in E-VIEW-5, the repros are plain tests now);
 //! * healthy mixed bursts of 10 000 messages on a bridge that reads.
 //!
 //! The 30 seconds are virtual (paused clock) in every committed test; the probe that waits the real
@@ -1012,14 +1012,15 @@ async fn qa_the_cancel_of_an_input_ending_gets_the_real_loop_out_of_the_reactiva
     let _ = got; // the socket was closed: the read returned
 }
 
-/// FINDING (E-STALL-2 QA, low-medium, same class as F1, present since `ba20452`): a READ that fails
-/// in the reactivation (the server reset the connection while the session waited for the Demand
-/// Active) ends the session in silence, while the same failure in the main loop says
-/// `Remote Desktop connection closed`. Fix: say `build_connection_closed()` on `Some(Err(_))` of the
-/// reactivation step when the session was not cancelled (and `build_protocol_error` for a PDU that
-/// does not decode).
+/// FINDING F1 (E-STALL-2 QA, low-medium, same class as the dev's F1, present since `ba20452`), FIXED
+/// in E-VIEW-5: a READ that fails in the reactivation (the server reset the connection while the
+/// session waited for the Demand Active) ended the session in silence, while the same failure in the
+/// main loop says `Remote Desktop connection closed`. The `DeactivateAll` arm now says
+/// `build_connection_closed()` on a failed step when the session was not cancelled (the same message
+/// for a PDU that does not decode: the step does not tell the two apart; the QA suggested the
+/// protocol-error text for it, and the viewer text for "the connection ended" is the one all the
+/// other failed paths of the loop use).
 #[tokio::test]
-#[ignore = "finding repro: a read that fails in the reactivation ends in silence; fails until the DeactivateAll arm tells the viewer"]
 #[allow(deprecated)]
 async fn qa_finding_a_read_that_fails_in_the_reactivation_tells_the_viewer() {
     let (client, mut peer) = pair().await;
@@ -1037,9 +1038,9 @@ async fn qa_finding_a_read_that_fails_in_the_reactivation_tells_the_viewer() {
 }
 
 /// The same for a PDU that does not decode in the reactivation (the main loop says `RDP protocol
-/// error`).
+/// error`; the reactivation step cannot tell a bad PDU from a failed read, so the viewer hears the
+/// connection-closed text, once).
 #[tokio::test]
-#[ignore = "finding repro: a protocol error in the reactivation ends in silence; fails until the DeactivateAll arm tells the viewer"]
 #[allow(deprecated)]
 async fn qa_finding_a_protocol_error_in_the_reactivation_tells_the_viewer() {
     let (client, mut peer) = pair().await;
