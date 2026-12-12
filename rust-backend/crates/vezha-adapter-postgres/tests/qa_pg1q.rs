@@ -1077,23 +1077,20 @@ async fn qa_a_database_without_the_unique_index_still_answers_the_sequential_dup
     );
 }
 
-/// The refusal reads the KEY as written: a percent-encoded key (`ssl%6Dode`) is not seen by it. The DRIVER decodes it and, with
-/// no TLS connector, fails the connect: the link is never run in clear on that spelling. Measured here, so that the day the
-/// driver (or the connector) changes, this is the test that goes red.
+/// FLIPPED in PG2c-7 (rulebook 701.1; it was `qa_a_percent_encoded_sslmode_is_failed_by_the_driver_and_never_run_in_clear`): the refusal
+/// read the KEY as written, so a percent-encoded key (`ssl%6Dode`) was not seen by it, and only the DRIVER, which decodes it, failed the
+/// connect for want of a TLS connector. The refusal now reads the query as the driver does (`conn_url`), so the configuration itself is
+/// refused, loudly and before any connection, naming the key; and the property this test stands for (the link is never run in clear on
+/// that spelling) holds a step earlier. The pool is not built at all, so no connect is tried against the server.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_a_percent_encoded_sslmode_is_failed_by_the_driver_and_never_run_in_clear() {
+async fn qa_a_percent_encoded_sslmode_is_refused_at_the_configuration_and_never_run_in_clear() {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let encoded = format!("{}?ssl%6Dode=require", db.url());
-    let pool = vezha_adapter_postgres::PgPool::build(&common::config(&encoded, 1)).unwrap();
-    let got = pool.get().await;
-    eprintln!(
-        "qa percent-encoded sslmode=require: {:?}",
-        got.as_ref().err()
-    );
-    assert!(
-        got.is_err(),
-        "the percent-encoded `sslmode=require` connected: the link ran in clear although it asked for TLS"
-    );
+    let refusal = vezha_adapter_postgres::PgConfig::new(&encoded, 1)
+        .expect_err("the percent-encoded `sslmode=require` was accepted: the link could run in clear");
+    eprintln!("qa percent-encoded sslmode=require: {refusal}");
+    assert!(refusal.is_tls_refusal());
+    assert!(refusal.to_string().contains("sslmode"));
 }
