@@ -9,7 +9,7 @@
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use vezha_domain::access::OwnerState;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::datetime::{self, Day};
 use vezha_domain::licence_resolver::Assignment;
 use vezha_domain::policy::LicenceFacts;
@@ -31,6 +31,13 @@ pub trait AccessFixture: ClusterFixture {
     /// Gives the account of `user` exactly the marks of `state` (`Active`: none; `Deleted`: deleted; `Blocked`: blocked;
     /// `PlatformPaused`: paused) and no other. `Missing` cannot be set (a user is created with its account).
     async fn set_standing(&self, user: Uuid, state: OwnerState);
+
+    /// Sets the three marks of the account of `user` one by one (`deleted_at`, `blocked_at`, `platform_paused`), so that the precedence
+    /// of the classification (deleted before blocked before paused) can be asked of accounts that carry more than one (PG2c-3).
+    async fn set_marks(&self, user: Uuid, deleted: bool, blocked: bool, paused: bool);
+
+    /// Sets the STORED platform-admin flag of the account of `user` (`app_users.is_admin`), whatever its marks (PG2c-3).
+    async fn set_stored_admin(&self, user: Uuid, admin: bool);
 
     /// Creates (`true`) or drops (`false`) the legacy grants table. A fresh environment has none (the baseline schema does not create
     /// it); a table that is dropped and created again is empty.
@@ -150,7 +157,144 @@ pub async fn port_contract_cluster_access(port: &dyn ClusterAccess, fx: &dyn Acc
     pauses(port, fx).await;
     licences(port, fx).await;
     licence_owners(port, fx).await;
+    accounts(port, fx).await;
     crowd(port, fx).await;
+}
+
+async fn account_of(port: &dyn ClusterAccess, user: Uuid) -> Option<OwnerStanding> {
+    port.account_standing(user)
+        .await
+        .unwrap_or_else(|e| panic!("cluster access: account_standing failed: {e}"))
+}
+
+/// The standing of an account (PG2c-3): the marks classified by the domain's one rule, the STORED platform-admin flag of the same row,
+/// a change seen by the next call, nothing for an id that names no account, and a crowd of reads that each get their own account's answer.
+async fn accounts(port: &dyn ClusterAccess, fx: &dyn AccessFixture) {
+    let (alice, bob) = (fx.user().await, fx.user().await);
+    let live = OwnerStanding {
+        state: OwnerState::Active,
+        is_admin: false,
+    };
+    assert_eq!(
+        account_of(port, alice).await,
+        Some(live),
+        "cluster access: a new account is live and not a platform admin"
+    );
+    for state in [
+        OwnerState::Deleted,
+        OwnerState::Blocked,
+        OwnerState::PlatformPaused,
+        OwnerState::Active,
+    ] {
+        fx.set_standing(alice, state).await;
+        assert_eq!(
+            account_of(port, alice).await,
+            Some(OwnerStanding {
+                state,
+                is_admin: false
+            }),
+            "cluster access: the account is {state:?} and the next call says so"
+        );
+        assert_eq!(
+            account_of(port, bob).await,
+            Some(live),
+            "cluster access: the standing is the account's own: another account is not touched"
+        );
+    }
+    // the precedence of the classification: deleted before blocked before paused, whatever the combination of marks
+    for (deleted, blocked, paused, state) in [
+        (true, true, true, OwnerState::Deleted),
+        (true, true, false, OwnerState::Deleted),
+        (true, false, true, OwnerState::Deleted),
+        (false, true, true, OwnerState::Blocked),
+        (false, true, false, OwnerState::Blocked),
+        (false, false, true, OwnerState::PlatformPaused),
+        (false, false, false, OwnerState::Active),
+    ] {
+        fx.set_marks(alice, deleted, blocked, paused).await;
+        assert_eq!(
+            account_of(port, alice).await.map(|a| a.state),
+            Some(state),
+            "cluster access: deleted {deleted}, blocked {blocked}, paused {paused} reads as {state:?}"
+        );
+    }
+    fx.set_standing(alice, OwnerState::Active).await;
+    // the stored platform-admin flag travels with the standing, in every state, and is the account's own
+    for state in [
+        OwnerState::Active,
+        OwnerState::Blocked,
+        OwnerState::PlatformPaused,
+        OwnerState::Deleted,
+    ] {
+        fx.set_standing(alice, state).await;
+        fx.set_stored_admin(alice, true).await;
+        assert_eq!(
+            account_of(port, alice).await,
+            Some(OwnerStanding {
+                state,
+                is_admin: true
+            }),
+            "cluster access: a {state:?} platform admin is read as an admin (the caller decides what the flag is worth)"
+        );
+        assert_eq!(
+            account_of(port, bob).await,
+            Some(live),
+            "cluster access: the flag is the account's own"
+        );
+        fx.set_stored_admin(alice, false).await;
+        assert_eq!(
+            account_of(port, alice).await,
+            Some(OwnerStanding {
+                state,
+                is_admin: false
+            }),
+            "cluster access: and withdrawn again: nothing is remembered"
+        );
+    }
+    // an id that names no account is no account (`Missing` is the caller's word for it), whatever else the id names
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
+    for not_an_account in [
+        fx.id().await,
+        Uuid::nil(),
+        cluster,
+        fx.server(cluster).await,
+    ] {
+        assert_eq!(
+            account_of(port, not_an_account).await,
+            None,
+            "cluster access: an id that is no account has no standing"
+        );
+    }
+    // a crowd: every read gets the answer of the account it asked about
+    fx.set_standing(bob, OwnerState::Blocked).await;
+    fx.set_stored_admin(bob, true).await;
+    fx.set_standing(alice, OwnerState::Active).await;
+    let ghost = fx.id().await;
+    let asks: Vec<Uuid> = (0..30).map(|i| [alice, bob, ghost][i % 3]).collect();
+    let answers = join_all(
+        asks.iter()
+            .map(|&user| port.account_standing(user))
+            .collect::<Vec<_>>(),
+    )
+    .await;
+    for (i, (user, answer)) in asks.iter().zip(answers).enumerate() {
+        let want = if *user == alice {
+            Some(live)
+        } else if *user == bob {
+            Some(OwnerStanding {
+                state: OwnerState::Blocked,
+                is_admin: true,
+            })
+        } else {
+            None
+        };
+        assert_eq!(
+            answer.unwrap(),
+            want,
+            "cluster access: the answer to call {i} in a crowd is its own account's"
+        );
+    }
 }
 
 async fn paused_of(port: &dyn ClusterAccess, server: Uuid) -> Option<bool> {

@@ -79,8 +79,9 @@ fn the_repository_pool_is_built_from_the_business_string_and_refuses_what_it_can
         );
     }
     // the size: the in-tree pool's, at most REPOSITORY_POOL_MAX_SIZE
-    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8, "PG2c-1b: eight (it was four)");
-    for (business, expected) in [(10, 8), (8, 8), (4, 4), (3, 3), (1, 1), (0, 1), (70, 8)] {
+    // (PG2c-1b: eight, it was four; VEZHA-35 PG2c-4: six, the account standing has two of the eight)
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 6, "PG2c-4: six (it was eight)");
+    for (business, expected) in [(10, 6), (8, 6), (4, 4), (3, 3), (1, 1), (0, 1), (70, 6)] {
         let config = repository_pool_config("postgres://u@h/d", business).unwrap();
         assert_eq!(config.max_size, expected, "business pool of {business}");
     }

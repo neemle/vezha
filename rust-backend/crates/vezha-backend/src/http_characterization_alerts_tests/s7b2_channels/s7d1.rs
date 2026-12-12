@@ -331,9 +331,20 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
         log_rows(&built, cluster, *id, 3, "delivered", "alert").await;
     }
     // a request costs the same number of transactions however many channels the cluster has (the probe itself is one per reading)
+    //
+    // THE ESTIMATOR, re-based in PG2c-6 (rulebook 701.1, approved by the orchestrator; the property and the production code are unchanged):
+    // `pg_stat_database` is fed by each backend at most once a second, and a backend that is idle flushes later still, so an UNPACED sample
+    // counts transactions of the requests before it (the old estimator, the minimum of three samples with no pause, read 6 where the steady
+    // cost is 17 on the merged tree and on main alike, for 2 channels and for 50: PG2c-5 QA, section 4) and the test failed on whichever tree
+    // it ran. Every sample now waits `PACE` (longer than the one-second flush interval) before and after the request, two samples are
+    // thrown away (they carry the flush lag of the setup, 48 channels written just before) and the MEDIAN of five is the cost. This is still
+    // a delta on a database-wide counter (the test database is this test's own); it is an estimator of the shape of the cost, not an exact
+    // count, and a read per channel adds 48 or more to the median, far outside any lag.
+    const PACE: Duration = Duration::from_millis(1300);
     let measure = || async {
-        let mut least = i64::MAX;
-        for _ in 0..3 {
+        let mut samples = Vec::new();
+        for round in 0..7 {
+            tokio::time::sleep(PACE).await;
             let before = transactions(&built).await;
             expect(
                 &call(&built, Some(Who::Manager), "GET", COLLECTION, None).await,
@@ -341,9 +352,14 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
                 None,
                 "list",
             );
-            least = least.min(transactions(&built).await - before);
+            tokio::time::sleep(PACE).await;
+            let cost = transactions(&built).await - before;
+            if round >= 2 {
+                samples.push(cost);
+            }
         }
-        least
+        samples.sort_unstable();
+        samples[samples.len() / 2]
     };
     let with_two = measure().await;
     for n in 2..50 {
@@ -362,8 +378,22 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
         log_rows(&built, cluster, *id, 2, "delivered", "alert").await;
     }
     let with_fifty = measure().await;
-    assert_eq!(
-        with_fifty, with_two,
+    // "equal" within the estimator's own jitter: even a paced sample can count the probe's own commit one reading early or late (the first
+    // run of this re-base read 18 for 2 channels and 17 for 50 with the SAME steady cost), so the two are compared with `JITTER` of
+    // transactions; a read per channel adds 48 or more (the plant `n_plus_one` of the PG2c-6 record, a read of the list per channel, measured
+    // 213 and 231 transactions for 50 channels against 25 for 2 with the first form of this estimator).
+    //
+    // PG2c-7 (F-7 of the PG2c-6 QA, rulebook 701.1: the tolerance was 4, an assertion that let a regression through is TIGHTENED, the
+    // property is unchanged): a read of the delivery log costs TWO transactions, so a jitter of 4 admitted two extra reads (17 -> 21,
+    // green 2 of 2 in the QA's plant `plus2`). The estimator's noise measured under load is 0 (the QA's 26 runs read 17 and 17 each time,
+    // the dev's one 17/18 is the largest ever seen), so one transaction of tolerance is all it needs and an extra read (+2) is red.
+    const JITTER: i64 = 1;
+    // (printed so that a run under load shows the estimator's noise: PG2c-7 measured 17 and 17 each time)
+    eprintln!(
+        "s7d1 estimator | a list of 2 channels: {with_two} transactions, a list of 50: {with_fifty}"
+    );
+    assert!(
+        (with_fifty - with_two).abs() <= JITTER,
         "a list of 50 channels ran {with_fifty} transactions, a list of 2 ran {with_two}: the cost grows with the channels (a read per channel)"
     );
     let list = call(&built, Some(Who::Manager), "GET", COLLECTION, None)

@@ -56,22 +56,22 @@ fn no_repository_builds_a_pool_of_its_own() {
 }
 
 /// The one place that builds the repositories' pools is `repositories.rs`, and it builds them per constructor of each of its two
-/// holders: `PgRepositories` builds TWO (PG2c-1, the bulkhead: the directory pool and the favourites pool) and, since VEZHA-208 S7b-1,
+/// holders: `PgRepositories` builds THREE (PG2c-1, the bulkhead: the directory pool and the favourites pool; PG2c-4: the account pool) and, since VEZHA-208 S7b-1,
 /// `PgNotificationRepositories` builds ONE (the channel repository and the delivery log, a pool of their own: the bulkhead rule of
-/// PG2b QA F-1, the accounting in TESTING.md). A fourth pool, a third holder, or a constructor that builds a second pool, is a change
+/// PG2b QA F-1, the accounting in TESTING.md). A fifth pool, a third holder, or a constructor that builds a second pool, is a change
 /// of the design that this test asks the author to make on purpose.
 #[test]
-fn the_repositories_pools_are_built_in_one_file_three_in_all() {
+fn the_repositories_pools_are_built_in_one_file_four_in_all() {
     let source = production_source("repositories.rs");
     assert_eq!(
         source.matches("PgPool::connect(").count(),
-        3,
-        "connect: the directory pool, the favourites pool and the notification pool"
+        4,
+        "connect: the directory pool, the favourites pool, the account pool and the notification pool"
     );
     assert_eq!(
         source.matches("PgPool::build(").count(),
-        3,
-        "lazy: the directory pool, the favourites pool and the notification pool"
+        4,
+        "lazy: the directory pool, the favourites pool, the account pool and the notification pool"
     );
     for file in ["lib.rs", "call.rs", "schema.rs", "tx.rs"] {
         let other = production_source(file);
@@ -125,8 +125,8 @@ fn the_favourites_have_a_pool_of_their_own_and_the_reads_of_the_routes_are_not_o
             "the cluster directory on the directory pool",
         ),
         (
-            "access:PgClusterAccess::new(directory_pool.clone())",
-            "the access port on the directory pool",
+            "access:PgClusterAccess::new(directory_pool.clone()).with_account_pool(account_pool.clone())",
+            "the access port on the directory pool, its account standing on the account pool",
         ),
     ] {
         assert!(
@@ -136,13 +136,14 @@ fn the_favourites_have_a_pool_of_their_own_and_the_reads_of_the_routes_are_not_o
     }
     // the constructors name the two pools apart: the first configuration is the directory's
     assert!(
-        squeezed.contains("pubfnnew(directory_pool:PgPool,favorites_pool:PgPool)"),
+        squeezed
+            .contains("pubfnnew(directory_pool:PgPool,favorites_pool:PgPool,account_pool:PgPool)"),
         "PgRepositories::new takes the directory pool and then the favourites pool"
     );
     assert!(
-        squeezed.contains("PgPool::build(directory)?,PgPool::build(favorites)?")
+        squeezed.contains("PgPool::build(directory)?,PgPool::build(favorites)?,PgPool::build(account)?")
             && squeezed
-                .contains("PgPool::connect(directory).await?,PgPool::connect(favorites).await?"),
+                .contains("PgPool::connect(directory).await?,PgPool::connect(favorites).await?,PgPool::connect(account).await?"),
         "lazy and connect build the directory pool from `directory` and the favourites pool from `favorites`"
     );
 }
@@ -170,7 +171,8 @@ fn a_port_method_takes_one_connection_and_the_helpers_on_a_connection_never_ask_
             if signature.contains("&self") {
                 port_methods += 1;
                 assert_eq!(
-                    chunk.matches("checkout(&self.pool)").count(),
+                    chunk.matches("checkout(&self.pool)").count()
+                        + chunk.matches("checkout(&self.account_pool)").count(),
                     1,
                     "src/{file}: the port method `{name}` takes its connection ONCE"
                 );
@@ -200,12 +202,12 @@ fn a_port_method_takes_one_connection_and_the_helpers_on_a_connection_never_ask_
             }
         }
     }
-    // the seven of the access port (PG2c-2 added the pause, the licence facts and the licence of the server's owner), the two of the
-    // directory (PG2c-2 added the server's owner) and the four of the favourites (create, delete, list and the one that reads the
-    // row): a method that is added is a method whose shape is checked, so the count is pinned too
+    // the eight of the access port (PG2c-2 added the pause, the licence facts and the licence of the server's owner; PG2c-3 the account's
+    // standing), the two of the directory (PG2c-2 added the server's owner) and the four of the favourites (create, delete, list and the
+    // one that reads the row): a method that is added is a method whose shape is checked, so the count is pinned too
     assert!(
-        port_methods >= 13,
-        "{port_methods} port methods scanned (the repositories have at least 13)"
+        port_methods >= 14,
+        "{port_methods} port methods scanned (the repositories have at least 14)"
     );
-    assert!(helpers >= 12, "{helpers} helpers scanned");
+    assert!(helpers >= 13, "{helpers} helpers scanned");
 }

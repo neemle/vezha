@@ -325,6 +325,8 @@ mod pg2b_small_fixes_tests;
 mod pg2c2_connection_order_tests;
 #[cfg(test)]
 mod pg2c2_read_failure_tests;
+#[cfg(test)]
+mod pg2c3_standing_tests;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -354,6 +356,20 @@ pub(crate) use pg_pool::{
     CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres, connect_postgres_within,
 };
 #[cfg(test)]
+mod pg2c4_bounds_tests;
+#[cfg(test)]
+mod pg2c4_channel_read_tests;
+#[cfg(test)]
+mod pg2c4_pool_verify_tests;
+#[cfg(test)]
+mod pg2c5_netfault_tests;
+#[cfg(test)]
+mod pg2c5_tests;
+#[cfg(test)]
+mod pg2c6_tests;
+#[cfg(test)]
+mod pg2c7_tests;
+#[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
 mod pg_pool_tests;
@@ -377,6 +393,14 @@ mod proto;
 mod qa_d4_differential_tests;
 #[cfg(test)]
 mod qa_d5_entity_sync_tests;
+#[cfg(test)]
+mod qa_pg2c4qa_tests;
+#[cfg(test)]
+mod qa_pg2c5_tests;
+#[cfg(test)]
+mod qa_pg2c6_netfault_tests;
+#[cfg(test)]
+mod qa_pg2c6_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]

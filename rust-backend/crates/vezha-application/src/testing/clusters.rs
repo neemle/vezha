@@ -10,7 +10,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use async_trait::async_trait;
 use uuid::Uuid;
-use vezha_domain::access::OwnerState;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::datetime::{self, Day};
 use vezha_domain::licence_resolver::Assignment;
 use vezha_domain::policy::LicenceFacts;
@@ -31,6 +31,10 @@ struct State {
     issued: usize,
     /// user -> the standing of the account (a user with no entry is a live account: the double has no `app_users`)
     standings: HashMap<Uuid, OwnerState>,
+    /// the users that HAVE an account (PG2c-3: `account_standing` of any other id is `None`); the fixture's `user()` makes one
+    accounts: HashSet<Uuid>,
+    /// the accounts whose stored platform-admin flag is set (PG2c-3)
+    admins: HashSet<Uuid>,
     /// server -> the cluster it belongs to (a server goes with its cluster)
     servers: HashMap<Uuid, Uuid>,
     /// (cluster, user) -> the role text of the member row
@@ -231,6 +235,22 @@ impl InMemoryClusters {
         self.lock().standings.insert(user, state);
     }
 
+    /// Gives `user` an account (`account_standing` then answers it, live and not an admin until the test says otherwise). The users of
+    /// the contract's fixture are made with their account; a test that names a user of its own adds it here.
+    pub fn add_account(&self, user: Uuid) {
+        self.lock().accounts.insert(user);
+    }
+
+    /// Sets the stored platform-admin flag of the account of `user` (PG2c-3).
+    pub fn set_stored_admin(&self, user: Uuid, admin: bool) {
+        let mut state = self.lock();
+        if admin {
+            state.admins.insert(user);
+        } else {
+            state.admins.remove(&user);
+        }
+    }
+
     /// Creates (`true`) or drops (`false`) the legacy grants table: a table that is dropped and created again is EMPTY.
     pub fn set_grants_table(&self, present: bool) {
         let mut state = self.lock();
@@ -411,6 +431,21 @@ impl ClusterAccess for InMemoryClusters {
             .get(&licence)
             .map(|(customer, _)| customer == maker))
     }
+
+    async fn account_standing(&self, user: Uuid) -> Result<Option<OwnerStanding>, RepoError> {
+        let state = self.lock();
+        if let Some(error) = &state.failing {
+            return Err(error.clone());
+        }
+        Ok(state.accounts.contains(&user).then(|| OwnerStanding {
+            state: state
+                .standings
+                .get(&user)
+                .copied()
+                .unwrap_or(OwnerState::Active),
+            is_admin: state.admins.contains(&user),
+        }))
+    }
 }
 
 #[async_trait]
@@ -424,6 +459,17 @@ impl super::contract_cluster_access::AccessFixture for InMemoryClusters {
     }
 
     async fn set_standing(&self, user: Uuid, state: OwnerState) {
+        InMemoryClusters::set_standing(self, user, state);
+    }
+
+    async fn set_stored_admin(&self, user: Uuid, admin: bool) {
+        InMemoryClusters::set_stored_admin(self, user, admin);
+    }
+
+    async fn set_marks(&self, user: Uuid, deleted: bool, blocked: bool, paused: bool) {
+        // the double keeps the CLASSIFIED state: the domain's own rule classifies the marks, as the adapter's statement does
+        let mark = |on: bool| datetime::from_unix(0, 0).filter(|_| on);
+        let state = OwnerState::classify(true, mark(deleted), mark(blocked), paused);
         InMemoryClusters::set_standing(self, user, state);
     }
 
@@ -483,7 +529,9 @@ impl ClusterFixture for InMemoryClusters {
     }
 
     async fn user(&self) -> Uuid {
-        self.next_id(1)
+        let user = self.next_id(1);
+        self.add_account(user);
+        user
     }
 
     async fn cluster(&self, owner: Uuid) -> Uuid {
