@@ -46,5 +46,5 @@ vezha-application = { path = "../vezha-application", features = ["test-support"]
 # TEST ONLY: the fault-injecting endpoint (tests/common/fault.rs, a copy of the backend's harness: the backend's lives in
 # the binary crate and cannot be reused from here) needs tokio's sockets and io; the integration tests round-trip the
 # three column mappings. All of them are in the tree already.
-tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread"] }
+tokio = { workspace = true, features = ["net", "io-util", "time", "sync", "macros", "rt-multi-thread", "test-util"] }
 uuid = { workspace = true, features = ["v4"] }
