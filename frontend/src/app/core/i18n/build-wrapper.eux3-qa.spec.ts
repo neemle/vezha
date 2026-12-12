@@ -146,8 +146,9 @@ describe('the build wrapper scripts/build.mjs fails closed (VEZHA-208 E-UX3, Q1)
   it('refuses an unversioned bundle written to another --output-path, with a good old dist still standing', () => {
     const root = tree();
     expect(run(root, 'carries').rc).toBe(0); // the old, good dist
-    const { rc } = run(root, 'plain', ['--output-path', join(root, 'elsewhere')]);
-    expect(fs.readdirSync(join(root, 'elsewhere', 'browser')).length).toBeGreaterThan(0);
+    // VEZHA-208 E-UX5: the allow rule keeps every output directory under dist/, so "elsewhere" is dist/elsewhere
+    const { rc } = run(root, 'plain', ['--output-path', join(root, 'dist', 'elsewhere')]);
+    expect(fs.readdirSync(join(root, 'dist', 'elsewhere', 'browser')).length).toBeGreaterThan(0);
     expect(rc).not.toBe(0);
   });
 
