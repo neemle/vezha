@@ -53,7 +53,7 @@ async fn qaec8_real_collector_probe() {
     while began.elapsed() < Duration::from_secs(secs) {
         cycle += 1;
         let t0 = std::time::Instant::now();
-        if (cycle - 1) % reconcile_every == 0 {
+        if (cycle - 1).is_multiple_of(reconcile_every) {
             state.reconcile().await;
         }
         let t1 = std::time::Instant::now();
