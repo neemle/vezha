@@ -46,12 +46,10 @@ fn the_block() -> String {
 }
 
 /// The statements of a script: the comment lines gone, split at `;`, each on one line with its whitespace collapsed.
+/// The owner-run script's retry passes are skipped and its `\gset` line ends its statement (`common::psql_script_code`):
+/// these are the statements it runs when no open key is held twice.
 fn statements(script: &str) -> Vec<String> {
-    let code: Vec<&str> = script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect();
-    code.join("\n")
+    common::psql_script_code(script)
         .split(';')
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
@@ -62,17 +60,30 @@ fn statements(script: &str) -> Vec<String> {
 fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_word() {
     let block = the_block().split_whitespace().collect::<Vec<_>>().join(" ");
     let all = statements(UP_SCRIPT);
-    // E-INC-6 (701.1, N-2): an eighth statement ends the script, the check that the index is valid; it is the owner-run
-    // form's own (the start-up block builds the index inside its transaction, a failure there rolls everything back)
-    assert_eq!(all.len(), 8, "{all:#?}");
+    // E-INC-6 (701.1, N-2): a statement ends the script, the check that the index is valid; it is the owner-run
+    // form's own (the start-up block builds the index inside its transaction, a failure there rolls everything back).
+    // E-INC-7 (F-QA6-2): one more, after the keying: the check that no open key is held twice, which decides whether
+    // the passes of the collapse and the keying are repeated (the statements of the passes are the same ones again)
+    assert_eq!(all.len(), 9, "{all:#?}");
     assert!(
-        all[7].starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c")
-            && all[7].contains("x.indisvalid")
-            && all[7].contains("INVALID"),
+        all[8].starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c")
+            && all[8].contains("x.indisvalid")
+            && all[8].contains("INVALID"),
         "the last statement of the script checks the index: {}",
-        all[7]
+        all[8]
     );
-    let script = all[..7].to_vec();
+    assert!(
+        all[5].starts_with("SELECT EXISTS (SELECT 1 FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL")
+            && all[5].contains("GROUP BY cluster_id, server_id, alert_key HAVING count(*) > 1)")
+            && all[5].ends_with("AS the_keys_collide"),
+        "the statement after the keying asks whether a key is held twice, grouped as the index is: {}",
+        all[5]
+    );
+    // the check of the keys and the check of the index are the script's own; the other seven are the block's
+    let script: Vec<String> = [0, 1, 2, 3, 4, 6, 7]
+        .iter()
+        .map(|&i| all[i].clone())
+        .collect();
     for statement in &script {
         // the one word the owner-run form adds
         let in_block = statement.replace(" CONCURRENTLY", "");
@@ -95,6 +106,72 @@ fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_wor
         "CREATE UNIQUE INDEX IF NOT EXISTS idx_incidents_one_open_per_alert ON incidents (cluster_id, server_id, alert_key) \
          WHERE ended_at IS NULL AND alert_key IS NOT NULL"
     );
+}
+
+#[test]
+fn the_owner_run_script_repeats_the_collapse_and_the_keying_in_three_identical_passes_and_never_builds_over_a_collision()
+ {
+    // E-INC-7 (F-QA6-2): the retry is unrolled (psql has no loop): the collapse and the keying appear three times, the
+    // same text each time (the script's own `\if` lines are the only difference); the build and the notice are in the
+    // branch that runs only when no key is held twice, and the failure that names the order of operations in the other
+    let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let all = statements(UP_SCRIPT);
+    let (collapse, keying) = (&all[3], &all[4]);
+    assert!(
+        collapse.starts_with("WITH parsed AS")
+            && keying.starts_with("UPDATE incidents i SET alert_key")
+    );
+    let text = squeeze(
+        &UP_SCRIPT
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("--"))
+            .collect::<Vec<_>>()
+            .join("\n"),
+    );
+    assert_eq!(
+        text.matches(collapse.as_str()).count(),
+        3,
+        "the collapse, three passes"
+    );
+    assert_eq!(
+        text.matches(keying.as_str()).count(),
+        3,
+        "the keying, three passes"
+    );
+    assert_eq!(
+        text.matches(r"AS the_keys_collide \gset").count(),
+        3,
+        "a check after each pass"
+    );
+    assert_eq!(
+        text.matches(r"\if :the_keys_collide").count(),
+        3,
+        "two retry passes and the final branch"
+    );
+    assert_eq!(text.matches(r"\else").count(), 1);
+    assert_eq!(text.matches(r"\endif").count(), 3);
+    // the build, the notice and the check of the index are after the `\else`: never sent while a key is held twice
+    let (failure, after_else) = text.split_once(r"\else").expect("the final branch");
+    assert!(
+        !failure.contains("CREATE UNIQUE INDEX") && !failure.contains("last_notified_at = NOW()")
+    );
+    assert!(
+        after_else.contains("CREATE UNIQUE INDEX CONCURRENTLY")
+            && after_else.contains("last_notified_at = NOW()")
+    );
+    // the failure names the order of operations, says nothing was dropped and is a cast error (psql rc 3)
+    let failure = failure.rsplit(r"\if :the_keys_collide").next().unwrap();
+    for word in [
+        "was NOT built",
+        "after 3 passes",
+        "ORDER OF OPERATIONS: stop the evaluator of the previous release first, run this script again, then start the new release",
+        "')::int",
+    ] {
+        assert!(
+            failure.contains(word),
+            "the failure names `{word}`: {failure}"
+        );
+    }
 }
 
 #[test]
@@ -1431,5 +1508,499 @@ async fn a_keyless_straggler_alone_is_keyed_and_a_keyed_incident_with_no_duplica
         ]
         .join("\n")
     );
+    drop_database(&name, &admin_url).await;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------
+// VEZHA-208 E-INC-7 (F-QA6-2, F-QA6-5): the previous release keeps writing keyless duplicates while the owner-run script
+// runs, and the check of the index looks for it where the table is
+// ---------------------------------------------------------------------------------------------------------------------
+
+const E7_RULE: &str = "e7000000-0000-4000-8000-0000000000a1";
+const E7_KEY: &str = "rule:e7000000-0000-4000-8000-0000000000a1:default";
+
+/// A database with the schema of this release, the one-open index removed (the state before the script), and two OPEN
+/// KEYLESS duplicates of one condition (`a0` older than `a1`): the first collapse closes `a1`.
+async fn e7_database() -> (AsyncPgConnection, String, String, String) {
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, baseline_schema_sql()).await;
+    exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+    let mut sql = format!(
+        "INSERT INTO app_users (id, email, password, name) VALUES ('{OWNER}', 'a@e7.test', 'x', 'a'); \
+         INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds) VALUES ('{CLUSTER}', '{OWNER}', 'c', 120);"
+    );
+    for (n, hours) in [(1, 3), (2, 2)] {
+        sql.push_str(&format!(
+            " INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json) VALUES ('{}', '{CLUSTER}', '{}', 'a{}', 'MetricAlert', 'Warning', false, \
+             NOW() - interval '{hours} hours', '{}');",
+            id(n),
+            server(1),
+            n - 1,
+            rule_meta(E7_RULE, Some("default"))
+        ));
+    }
+    exec(&mut conn, &sql).await;
+    (conn, url, name, admin_url)
+}
+
+/// The previous release as a writer that is always one step behind the script: every time a statement CLOSES an open
+/// incident (the collapse does), `budget` times in all, a fresh KEYLESS open duplicate of the same condition is
+/// inserted. The statement that closed the row does not see it (it is written after that statement's snapshot), the
+/// next one does: exactly the incident the previous release opens after the snapshot of the collapse, but
+/// deterministic, with no timing. (A trigger of the test's own database; nothing else in it is touched.)
+async fn e7_install_writer(conn: &mut AsyncPgConnection, budget: i32) {
+    exec(
+        conn,
+        &format!(
+            "CREATE TABLE e7_budget (n INT NOT NULL); INSERT INTO e7_budget VALUES ({budget}); \
+             CREATE FUNCTION e7_straggler() RETURNS trigger LANGUAGE plpgsql AS $f$ \
+             BEGIN \
+               IF (SELECT n FROM e7_budget) > 0 THEN \
+                 UPDATE e7_budget SET n = n - 1; \
+                 INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+                                        metadata_json) \
+                 VALUES (gen_random_uuid(), NEW.cluster_id, NEW.server_id, 'straggler', 'MetricAlert', 'Warning', \
+                         false, NOW(), NEW.metadata_json); \
+               END IF; \
+               RETURN NULL; \
+             END $f$; \
+             CREATE TRIGGER e7_straggler AFTER UPDATE ON incidents FOR EACH ROW \
+             WHEN (OLD.ended_at IS NULL AND NEW.ended_at IS NOT NULL) EXECUTE FUNCTION e7_straggler();"
+        ),
+    )
+    .await;
+}
+
+/// What `psql -v ON_ERROR_STOP=1 -f` does with the owner-run script, for the few meta-commands the script uses (`\if`,
+/// `\else`, `\endif`, `\gset` of `the_keys_collide`, `\echo`): the statements run one at a time, the first error ends
+/// the run. Returns the `\echo` lines, or the error text. It is the way the passes are exercised where no `psql` is
+/// installed; the test that needs the real client runs the same scenarios through it.
+async fn e7_run_like_psql(
+    conn: &mut AsyncPgConnection,
+    script: &str,
+) -> Result<Vec<String>, String> {
+    let mut echoes = Vec::new();
+    // per open `\if`: (the branch is taken, the enclosing code is taken, the condition the `\if` read)
+    let mut open: Vec<(bool, bool, bool)> = Vec::new();
+    let mut collide = false;
+    let mut buffer = String::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        let active = open.last().is_none_or(|&(taken, _, _)| taken);
+        if let Some(condition) = trimmed.strip_prefix("\\if ") {
+            assert_eq!(condition.trim(), ":the_keys_collide");
+            open.push((active && collide, active, collide));
+        } else if trimmed == "\\else" {
+            let (_, enclosing, condition) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing && !condition, enclosing, condition));
+        } else if trimmed == "\\endif" {
+            open.pop().expect("an `\\endif` with no `\\if`");
+        } else if !active {
+            continue;
+        } else if let Some(message) = trimmed.strip_prefix("\\echo ") {
+            echoes.push(message.to_string());
+        } else if trimmed == "\\gset" {
+            let query = std::mem::take(&mut buffer);
+            let answer = text(
+                conn,
+                &format!("SELECT the_keys_collide::text AS text FROM ({query}) q"),
+            )
+            .await;
+            collide = answer == "true";
+        } else if trimmed.starts_with('\\') {
+            panic!("a meta-command this emulation does not know: {trimmed}");
+        } else {
+            buffer.push_str(line);
+            buffer.push('\n');
+            if trimmed.ends_with(';') {
+                let sql = std::mem::take(&mut buffer);
+                conn.batch_execute(&sql).await.map_err(|e| e.to_string())?;
+            }
+        }
+    }
+    assert!(open.is_empty() && buffer.trim().is_empty());
+    Ok(echoes)
+}
+
+/// The real client, when there is one: `psql -X -q -v ON_ERROR_STOP=1 -f -` with the script on its standard input and
+/// the URL as the database; (exit code, standard output, standard error). `PGOPTIONS` is set when given. `None` when no
+/// `psql` is installed (`VEZHA_TEST_PSQL` names another one): the scenario then says so and ends.
+fn e7_psql(url: &str, script: &str, pgoptions: Option<&str>) -> Option<(i32, String, String)> {
+    e7_psql_with(url, script, pgoptions, true)
+}
+
+/// As `e7_psql`; `stop_on_error` false is a run WITHOUT `-v ON_ERROR_STOP=1` (psql goes on after an error: the owner's
+/// mistake the script is written to survive: nothing is built behind a failure).
+fn e7_psql_with(
+    url: &str,
+    script: &str,
+    pgoptions: Option<&str>,
+    stop_on_error: bool,
+) -> Option<(i32, String, String)> {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+    let program = std::env::var("VEZHA_TEST_PSQL").unwrap_or_else(|_| "psql".to_string());
+    let mut command = Command::new(&program);
+    command.args(["-X", "-q"]);
+    if stop_on_error {
+        command.args(["-v", "ON_ERROR_STOP=1"]);
+    }
+    command
+        .args(["-f", "-", url])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(options) = pgoptions {
+        command.env("PGOPTIONS", options);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            eprintln!(
+                "E-INC-7: no `{program}` in the PATH: the real-client scenario is SKIPPED (VEZHA_TEST_PSQL names one)"
+            );
+            return None;
+        }
+        Err(e) => panic!("`{program}`: {e}"),
+    };
+    let mut stdin = child.stdin.take().expect("a piped stdin");
+    let body = script.to_string();
+    let writer = std::thread::spawn(move || stdin.write_all(body.as_bytes()));
+    let output = child.wait_with_output().expect("psql ends");
+    writer.join().unwrap().expect("the script reaches psql");
+    Some((
+        output.status.code().unwrap_or(-1),
+        String::from_utf8_lossy(&output.stdout).into_owned(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    ))
+}
+
+const E7_INDEX: &str = "SELECT count(*)::text AS text FROM pg_class WHERE relname = 'idx_incidents_one_open_per_alert'";
+const E7_VALID: &str = "SELECT count(*)::text AS text FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid \
+                        WHERE c.relname = 'idx_incidents_one_open_per_alert' AND x.indisvalid";
+
+/// The end state of the key under test: open rows of the key, the survivor's repeats, the closed rows and their
+/// `Superseded` events.
+async fn e7_state(conn: &mut AsyncPgConnection) -> String {
+    text(
+        conn,
+        &format!(
+            "SELECT (SELECT count(*) FROM incidents WHERE ended_at IS NULL AND alert_key = '{E7_KEY}')::text \
+             || ' open, survivor ' || (SELECT title || ' rep=' || repeat_count FROM incidents \
+                                       WHERE ended_at IS NULL AND alert_key = '{E7_KEY}') \
+             || ', closed ' || (SELECT count(*) FROM incidents WHERE ended_at IS NOT NULL)::text \
+             || ', events ' || (SELECT count(*) FROM incident_events WHERE event_type = 'Superseded')::text AS text"
+        ),
+    )
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_a_duplicate_the_previous_release_opens_after_each_collapse_is_folded_by_the_next_pass()
+ {
+    // F-QA6-2. The previous release writes a keyless duplicate after the snapshot of the collapse, once (budget 1) or
+    // after each of the first two passes (2): the keying keys it as a second open row of the key, the script SEES it
+    // (the check after the keying), prints one line per repeated pass, collapses and keys again, and builds only when
+    // no key is held twice: the run ends 0, the index is valid, one incident is open for the key and every straggler is
+    // closed as a duplicate of it, the survivor counting each (repeats 1 + budget: a1 and each straggler count one).
+    let _ = NEEDS_DATABASE;
+    for budget in [0, 1, 2] {
+        let (mut conn, _url, name, admin_url) = e7_database().await;
+        e7_install_writer(&mut conn, budget).await;
+        let echoes = e7_run_like_psql(&mut conn, UP_SCRIPT)
+            .await
+            .unwrap_or_else(|e| panic!("budget {budget}: the script ends with an error: {e}"));
+        assert_eq!(
+            echoes.len(),
+            budget as usize,
+            "one line per repeated pass: {echoes:?}"
+        );
+        assert_eq!(
+            text(&mut conn, E7_VALID).await,
+            "1",
+            "budget {budget}: valid index"
+        );
+        assert_eq!(
+            e7_state(&mut conn).await,
+            format!(
+                "1 open, survivor a0 rep={}, closed {}, events {}",
+                1 + budget,
+                1 + budget,
+                1 + budget
+            ),
+            "budget {budget}"
+        );
+        drop_database(&name, &admin_url).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_a_previous_release_that_wins_every_pass_ends_the_script_with_the_order_of_operations_and_no_index()
+ {
+    // F-QA6-2. A writer that is one step behind on EVERY pass (budget 3 and more): after the third pass a key is still
+    // held twice. The script must not send the build (no INVALID index is left behind, which was the first run of the
+    // QA's 9 of 9), must end with an error that names the order of operations, and a re-run with the previous release
+    // stopped (the budget spent) ends clean on the same database.
+    let _ = NEEDS_DATABASE;
+    for budget in [3, 4] {
+        let (mut conn, _url, name, admin_url) = e7_database().await;
+        e7_install_writer(&mut conn, budget).await;
+        let failure = e7_run_like_psql(&mut conn, UP_SCRIPT)
+            .await
+            .expect_err("a key is still held twice after three passes: the script fails");
+        assert!(
+            failure.contains(
+                "ORDER OF OPERATIONS: stop the evaluator of the previous release first, run this script again, then start the new release"
+            ) && failure.contains("was NOT built"),
+            "budget {budget}: the message names the order of operations: {failure}"
+        );
+        assert_eq!(
+            text(&mut conn, E7_INDEX).await,
+            "0",
+            "budget {budget}: nothing was built, so no INVALID index is left behind"
+        );
+        // the previous release is stopped now (what is left of its budget is spent); the script again
+        exec(&mut conn, "UPDATE e7_budget SET n = 0").await;
+        let echoes = e7_run_like_psql(&mut conn, UP_SCRIPT)
+            .await
+            .unwrap_or_else(|e| panic!("budget {budget}: the re-run ends with an error: {e}"));
+        assert!(
+            echoes.len() <= 1,
+            "the re-run folds the last straggler in at most one repeated pass: {echoes:?}"
+        );
+        assert_eq!(
+            text(&mut conn, E7_VALID).await,
+            "1",
+            "budget {budget}: valid index after the re-run"
+        );
+        assert_eq!(
+            text(
+                &mut conn,
+                &format!("SELECT count(*)::text AS text FROM incidents WHERE ended_at IS NULL AND alert_key = '{E7_KEY}'")
+            )
+            .await,
+            "1",
+            "budget {budget}: one open incident of the key"
+        );
+        drop_database(&name, &admin_url).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_the_same_scenarios_in_the_real_psql_exit_0_and_3_and_say_so() {
+    // The scenarios above through the real client with `-v ON_ERROR_STOP=1`: the exit codes the owner sees (0 and 3),
+    // the `\echo` lines on the standard output, the message on the standard error, and no INVALID index after rc 3.
+    let _ = NEEDS_DATABASE;
+    for (budget, expected_code) in [(0, 0), (1, 0), (2, 0), (3, 3)] {
+        let (mut conn, url, name, admin_url) = e7_database().await;
+        e7_install_writer(&mut conn, budget).await;
+        let Some((code, stdout, stderr)) = e7_psql(&url, UP_SCRIPT, None) else {
+            drop_database(&name, &admin_url).await;
+            return;
+        };
+        assert_eq!(code, expected_code, "budget {budget}: {stdout} {stderr}");
+        assert_eq!(
+            stdout.matches("E-INC-7 pass").count(),
+            budget.min(2) as usize,
+            "budget {budget}: one line per repeated pass: {stdout}"
+        );
+        if expected_code == 0 {
+            assert_eq!(text(&mut conn, E7_VALID).await, "1", "budget {budget}");
+            assert!(
+                !stderr.contains("ERROR"),
+                "budget {budget}: no error on the standard error (notices of IF NOT EXISTS are not): {stderr}"
+            );
+        } else {
+            assert!(
+                stderr.contains(
+                    "ORDER OF OPERATIONS: stop the evaluator of the previous release first"
+                ),
+                "{stderr}"
+            );
+            assert_eq!(
+                text(&mut conn, E7_INDEX).await,
+                "0",
+                "no INVALID index after rc 3"
+            );
+        }
+        drop_database(&name, &admin_url).await;
+    }
+    // WITHOUT `-v ON_ERROR_STOP=1` psql goes on after the failure: the build must still not be sent behind it (the
+    // `\else` branch), so no index of any kind exists afterwards; the message is on the standard error all the same
+    let (mut conn, url, name, admin_url) = e7_database().await;
+    e7_install_writer(&mut conn, 3).await;
+    if let Some((code, _, stderr)) = e7_psql_with(&url, UP_SCRIPT, None, false) {
+        assert_eq!(code, 0, "psql without ON_ERROR_STOP ends 0: {stderr}");
+        assert!(stderr.contains("ORDER OF OPERATIONS"), "{stderr}");
+        assert_eq!(
+            text(&mut conn, E7_INDEX).await,
+            "0",
+            "no build behind a failure, with or without ON_ERROR_STOP"
+        );
+    }
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_an_invalid_index_that_was_there_before_the_run_is_not_dropped_by_the_script_and_ends_it_with_rc_3()
+ {
+    // The script drops nothing, not even an INVALID index it did not create: the N-2 check keeps rc 3 and the owner's
+    // remedy (the statement of the header, by name) is the owner's. The same index object (its oid) is there after.
+    let _ = NEEDS_DATABASE;
+    let (mut conn, url, name, admin_url) = e7_database().await;
+    exec(
+        &mut conn,
+        "CREATE UNIQUE INDEX CONCURRENTLY idx_incidents_one_open_per_alert ON incidents (cluster_id, server_id, alert_key) \
+         WHERE ended_at IS NULL AND alert_key IS NOT NULL",
+    )
+    .await;
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    let oid = "SELECT 'idx_incidents_one_open_per_alert'::regclass::oid::text AS text";
+    let before = text(&mut conn, oid).await;
+    let failure = e7_run_like_psql(&mut conn, UP_SCRIPT)
+        .await
+        .expect_err("an INVALID index ends the script with an error");
+    assert!(
+        failure.contains("INVALID") && failure.contains("the owner must drop it"),
+        "{failure}"
+    );
+    assert_eq!(
+        text(&mut conn, oid).await,
+        before,
+        "the index is the one that was there"
+    );
+    assert_eq!(text(&mut conn, E7_VALID).await, "0");
+    if let Some((code, _, stderr)) = e7_psql(&url, UP_SCRIPT, None) {
+        assert_eq!(code, 3, "{stderr}");
+        assert!(stderr.contains("INVALID"), "{stderr}");
+        assert_eq!(
+            text(&mut conn, oid).await,
+            before,
+            "and psql left it alone too"
+        );
+    }
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_the_index_check_finds_the_table_through_the_search_path_not_in_the_current_schema()
+{
+    // F-QA6-5. The tables are in `public`; the connection's search_path is `other, public` (`other` exists and is empty),
+    // so `current_schema()` is `other`. The check used to ask for the index in `current_schema()` and failed a VALID one
+    // with the INVALID message. It asks for the index on the table `incidents` as the other statements resolve it:
+    // rc 0 on a valid index, rc 3 on an INVALID one and rc 3 with its OWN message on a missing one.
+    let _ = NEEDS_DATABASE;
+    let (mut conn, url, name, admin_url) = e7_database().await;
+    exec(&mut conn, "CREATE SCHEMA other").await;
+    exec(&mut conn, "SET search_path = other, public").await;
+    assert_eq!(
+        text(&mut conn, "SELECT current_schema() AS text").await,
+        "other"
+    );
+    let all = statements(UP_SCRIPT);
+    let check = all.last().expect("the check ends the script");
+    e7_run_like_psql(&mut conn, UP_SCRIPT)
+        .await
+        .unwrap_or_else(|e| panic!("a valid index with `other, public` in the path: {e}"));
+    assert_eq!(text(&mut conn, E7_VALID).await, "1");
+    assert_eq!(
+        text(
+            &mut conn,
+            &check.replace(" AS the_one_open_index_is_valid", "::text AS text")
+        )
+        .await,
+        "1"
+    );
+    // INVALID: an error with the INVALID message
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    let invalid = conn
+        .batch_execute(check)
+        .await
+        .expect_err("INVALID")
+        .to_string();
+    assert!(
+        invalid.contains("is INVALID") && invalid.contains("the owner must drop it"),
+        "{invalid}"
+    );
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = true WHERE indexrelid = 'idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    if let Some((code, _, stderr)) = e7_psql(&url, UP_SCRIPT, Some("-c search_path=other,public")) {
+        assert_eq!(
+            code, 0,
+            "the real client, path other,public, valid index: {stderr}"
+        );
+    }
+    // missing: an error with its OWN message (not the INVALID one)
+    exec(&mut conn, "DROP INDEX idx_incidents_one_open_per_alert").await;
+    let missing = conn
+        .batch_execute(check)
+        .await
+        .expect_err("missing")
+        .to_string();
+    assert!(
+        missing.contains("does not exist on the table incidents")
+            && !missing.contains("is INVALID"),
+        "{missing}"
+    );
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_7_the_check_of_the_keys_counts_what_the_index_counts_and_nothing_else() {
+    // F-QA6-2, soundness of the retry: the check after the keying asks about EXACTLY the rows the unique index
+    // constrains. The same key on two SERVERS is two conditions, and open keyed rows with NO server are never equal to one
+    // another for a unique index (NULLs are distinct): neither is a collision, so the script runs ONE pass (no repeat
+    // line) and builds the index. (A check that groups by the key alone, or counts the rows with no server, sends every
+    // such installation round three passes and then into the failure.)
+    let _ = NEEDS_DATABASE;
+    let (mut conn, url, name, admin_url) = e7_database().await;
+    let mut sql = String::new();
+    for (n, srv) in [(11, Some(2)), (12, Some(3)), (13, None), (14, None)] {
+        let server = srv.map_or("NULL".to_string(), |s| format!("'{}'", server(s)));
+        sql.push_str(&format!(
+            " INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, \
+             metadata_json, alert_key) VALUES ('{}', '{CLUSTER}', {server}, 'k{n}', 'MetricAlert', 'Warning', false, \
+             NOW() - interval '1 hour', '{}', '{E7_KEY}');",
+            id(n),
+            rule_meta(E7_RULE, Some("default"))
+        ));
+    }
+    exec(&mut conn, &sql).await;
+    let echoes = e7_run_like_psql(&mut conn, UP_SCRIPT)
+        .await
+        .unwrap_or_else(|e| panic!("the script ends with an error: {e}"));
+    assert!(echoes.is_empty(), "no repeated pass: {echoes:?}");
+    assert_eq!(text(&mut conn, E7_VALID).await, "1");
+    // and the real client agrees, on a second copy
+    let (mut other, url2, name2, admin2) = e7_database().await;
+    exec(&mut other, &sql).await;
+    if let Some((code, stdout, stderr)) = e7_psql(&url2, UP_SCRIPT, None) {
+        assert_eq!(code, 0, "{stderr}");
+        assert!(!stdout.contains("E-INC-7 pass"), "{stdout}");
+    }
+    let _ = url;
+    drop_database(&name2, &admin2).await;
     drop_database(&name, &admin_url).await;
 }

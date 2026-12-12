@@ -116,7 +116,7 @@ const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severit
                 OR translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3) \
                 OR metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%') \
            AND (split_part($3, ':', 1) <> 'rule' \
-                OR metadata_json !~* '\"group_id\"\\s*:\\s*\"[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}\"') \
+                OR metadata_json !~ '\"group_id\"\\s*:\\s*\"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\"') \
          ORDER BY t, id LIMIT $4) \
      SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
          0::DOUBLE PRECISION AS since_notice \

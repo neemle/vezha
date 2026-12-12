@@ -282,29 +282,57 @@ async fn qa6_a_metric_key_that_spells_the_pair_cannot_hide_the_rules_own_inciden
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa6_pin_a_rule_row_with_a_group_id_key_in_another_case_is_not_a_candidate() {
-    // PIN (F-QA6-1): the match of the exclusion is case-insensitive over the WHOLE pattern, so the key `GROUP_ID` (a key
-    // JSON does not equate with `group_id`, the judge takes a row that has only that one) is read as a group's and
-    // such a rule row is left out of a rule key's candidates. Unreachable from the writers (`serde_json` writes the
-    // key in lower case); the fix is a pattern that is case-insensitive in the hex digits only (`[0-9a-fA-F]` and `!~`).
-    // If it is made, this test changes on purpose.
+async fn qa6_a_rule_row_with_a_group_id_key_in_another_case_is_a_candidate_as_the_judge_takes_it() {
+    // F-QA6-1, FLIPPED by E-INC-7 (it was `qa6_pin_a_rule_row_with_a_group_id_key_in_another_case_is_not_a_candidate`):
+    // the exclusion matches the key name case-SENSITIVELY, so the key `GROUP_ID` (a key JSON does not equate with
+    // `group_id`; the judge takes a row that has only that one) no longer hides a rule row from a rule key's candidates.
+    // Unreachable from the writers (`serde_json` writes the key in lower case), pinned the other way now.
     let w = world().await;
     let rule = rule_n(200);
     for (i, key) in ["GROUP_ID", "Group_Id", "group_ID"].iter().enumerate() {
         let r = rule_n(210 + i as u32);
-        let _own = row_with(
+        let own = row_with(
             &w,
             &format!(r#"{{"rule_id":"{r}","{key}":"{GROUP}","dim_hash":"default"}}"#),
             300,
         )
         .await;
-        assert_eq!(
-            lookup(&w, &format!("rule:{r}:default"), 500).await,
-            None,
-            "the judge would take the row with the key {key}, the exclusion hides it"
-        );
+        for cap in [500_i64, 7] {
+            assert_eq!(
+                lookup(&w, &format!("rule:{r}:default"), cap).await,
+                Some(own),
+                "the judge takes the row with the key {key}, so it is a candidate (bound {cap})"
+            );
+        }
+        // behind a pile of real group rows too (a pile of 520 rows with the key in lower case)
+        let pile_rule = rule_n(230 + i as u32);
+        group_pile(&w, &pile_rule, 520).await;
+        let behind = row_with(
+            &w,
+            &format!(r#"{{"rule_id":"{pile_rule}","{key}":"{GROUP}","dim_hash":"default"}}"#),
+            300,
+        )
+        .await;
+        for cap in [500_i64, 50, 7] {
+            assert_eq!(
+                lookup(&w, &format!("rule:{pile_rule}:default"), cap).await,
+                Some(behind),
+                "behind a pile, key {key}, bound {cap}"
+            );
+        }
     }
-    // the same row with the key in lower case is refused by the judge as well (a group's), and a plain one is found
+    // the same row with the key in LOWER case is refused by the judge (a group's), and a plain one is found
+    let lower = rule_n(220);
+    row_with(
+        &w,
+        &format!(r#"{{"rule_id":"{lower}","group_id":"{GROUP}","dim_hash":"default"}}"#),
+        300,
+    )
+    .await;
+    assert_eq!(
+        lookup(&w, &format!("rule:{lower}:default"), 500).await,
+        None
+    );
     let plain = row_with(
         &w,
         &json!({"rule_id": rule, "dim_hash": "default"}).to_string(),

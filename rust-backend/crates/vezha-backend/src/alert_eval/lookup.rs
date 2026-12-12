@@ -13,6 +13,11 @@
 //! unaffected. Residual, unreachable from the writers (a rule's metadata carries no `group_id`): a row that spells the
 //! quoted pair NESTED, or twice with the last one not a uuid, is not a candidate for a rule key although the judge
 //! would take it.
+//!
+//! E-INC-7 (F-QA6-1): the match of the exclusion is case-SENSITIVE over the key name (`!~`, the hex digits spelled in
+//! both cases): the judge reads the jsonb key `group_id` and a jsonb key is case-sensitive, so a rule row whose key is
+//! `GROUP_ID` (no writer produces one: `IncidentMetadata` writes five lower-case keys) is one the judge takes, and it
+//! stays a candidate. The same literal as before, no new one.
 use uuid::Uuid;
 
 /// Can an open incident of the release before the keys still be waiting to be adopted? The composition root answers

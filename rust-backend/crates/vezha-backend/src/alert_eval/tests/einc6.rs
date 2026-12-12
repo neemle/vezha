@@ -53,13 +53,47 @@ fn squeezed(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The statements of the owner-run script: the comment lines gone, split at `;` (no `;` inside a literal).
+/// The code of a script of the one-open migration as its statements run when no open key is held twice (E-INC-7,
+/// F-QA6-2; the same reading as `common::psql_script_code` of the adapter's tests): the `--` comment lines gone, every
+/// `\if :the_keys_collide` block (the retry passes) skipped and the `\else` of the last one taken, a line `\gset`
+/// turned into the `;` that ends the statement before it. Any other backslash line is refused.
+pub(super) fn psql_code(script: &str) -> String {
+    let mut code = String::new();
+    // one entry per open `\if`: (is this branch taken, is the enclosing code taken)
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        let active = open.last().is_none_or(|&(taken, _)| taken);
+        if let Some(condition) = trimmed.strip_prefix("\\if ") {
+            assert_eq!(condition.trim(), ":the_keys_collide", "an `\\if` not known");
+            open.push((false, active));
+        } else if trimmed == "\\else" {
+            let (_, enclosing) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing, enclosing));
+        } else if trimmed == "\\endif" {
+            open.pop().expect("an `\\endif` with no `\\if`");
+        } else if !active {
+            continue;
+        } else if trimmed == "\\gset" {
+            code.push_str(";\n");
+        } else if trimmed.starts_with('\\') {
+            panic!("a meta-command not known: {trimmed}");
+        } else {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    assert!(open.is_empty(), "an `\\if` that is never closed");
+    code
+}
+
+/// The statements of the owner-run script when no open key is held twice: the comment lines gone, the retry passes
+/// skipped, split at `;` (no `;` inside a literal).
 fn script_statements() -> Vec<String> {
-    let code: Vec<&str> = OWNER_SCRIPT
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect();
-    code.join("\n")
+    psql_code(OWNER_SCRIPT)
         .split(';')
         .map(squeezed)
         .filter(|s| !s.is_empty())
@@ -78,8 +112,11 @@ fn a_rule_keys_candidates_leave_out_the_rows_with_a_group_id_and_the_group_key_i
         .split_once("SELECT c.id")
         .expect("candidate set and judge");
     let uuid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
+    // E-INC-7 (F-QA6-1): case-SENSITIVE over the key name (`!~`: a jsonb key is, and the judge reads `group_id` only),
+    // the hex digits in both cases (the judge's `~*` takes either)
+    let both_cases = uuid.replace("a-f", "a-fA-F");
     let exclusion = format!(
-        "(split_part($3, ':', 1) <> 'rule' OR metadata_json !~* '\"group_id\"\\s*:\\s*\"{uuid}\"')"
+        "(split_part($3, ':', 1) <> 'rule' OR metadata_json !~ '\"group_id\"\\s*:\\s*\"{both_cases}\"')"
     );
     let candidates = squeezed(candidates);
     let mut checks = Checks::default();
@@ -151,7 +188,11 @@ fn the_collapse_reads_the_ranked_set_once_in_both_forms() {
     ] {
         let text = squeezed(text);
         let start = text.find("WITH parsed AS (").expect("the collapse");
-        let end = text.find("UPDATE incidents SET last_notified_at").unwrap();
+        // the FIRST collapse: up to the keying that follows it (the owner-run script repeats both, E-INC-7)
+        let end = text[start..]
+            .find("UPDATE incidents i SET alert_key = CASE")
+            .expect("the keying")
+            + start;
         let collapse = &text[start..end];
         let (_, update) = collapse
             .split_once("UPDATE incidents s SET")
@@ -194,20 +235,28 @@ fn the_owner_run_script_ends_with_a_check_that_the_index_is_valid_and_it_is_one_
     let build = &statements[statements.len() - 2];
     let mut checks = Checks::default();
     checks.that(
-        statements.len() == 8
+        statements.len() == 9
             && build.starts_with("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS"),
-        "the build is the seventh statement and the check follows it",
+        "the build is the eighth statement and the check follows it (E-INC-7: the check of the keys is the sixth)",
     );
     checks.that(
         last.starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid")
             && last.contains("c.relname = 'idx_incidents_one_open_per_alert'")
-            && last.contains("c.relnamespace = current_schema()::regnamespace AND x.indisvalid)"),
-        "the check asks the catalogue for a VALID index of that name in the current schema",
+            && last.contains("x.indrelid = 'incidents'::regclass")
+            && last.contains("AND x.indisvalid) THEN 1 WHEN EXISTS"),
+        "the check asks the catalogue for a VALID index on the table `incidents`, resolved as the script does",
     );
     checks.that(
-        last.contains("THEN 1 ELSE (SELECT '") && last.contains("')::int END"),
-        "an invalid index fails the statement (a cast error that carries the message; a subquery, so that the planner \
-         does not fold it into a failure of the valid case)",
+        !last.contains("current_schema") && !last.contains("relnamespace"),
+        "the check does not look in the current schema (F-QA6-5: the search path decides where the table is)",
+    );
+    checks.that(
+        last.contains("THEN (SELECT '")
+            && last.contains("ELSE (SELECT '")
+            && last.contains("')::int END")
+            && last.contains("does not exist on the table incidents"),
+        "an invalid or a missing index fails the statement, each with its own message (a cast error that carries it; \
+         a subquery, so that the planner does not fold it into a failure of the valid case)",
     );
     for word in [
         "INVALID",
@@ -756,4 +805,79 @@ async fn a_locked_incidents_table_costs_the_start_up_check_one_limit_and_both_us
             .map(|(_, absent, _)| absent),
         Some(true)
     );
+}
+
+// ---------------------------------------------------------------------------
+// E-INC-7 (F-QA6-1, F-QA6-2, F-QA6-3, F-QA6-5): plain tier
+// ---------------------------------------------------------------------------
+
+#[test]
+fn e_inc_7_the_exclusion_matches_the_key_name_case_sensitively_in_the_same_literal() {
+    // F-QA6-1: a jsonb key is case-sensitive and the judge reads `group_id` only, so `GROUP_ID` is not a group's key;
+    // the pattern is `!~` with the hex digits in both cases, and it is still ONE literal, no new one
+    let candidates = squeezed(
+        LEGACY_INCIDENT_SQL
+            .split_once("SELECT c.id")
+            .expect("candidate set and judge")
+            .0,
+    );
+    let mut checks = Checks::default();
+    checks.that(
+        candidates.contains("metadata_json !~ '\"group_id\"")
+            && !candidates.contains("!~* '\"group_id\""),
+        "the exclusion is case-sensitive over the key name",
+    );
+    checks.that(
+        candidates.contains("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\"')"),
+        "and spells the hex digits in both cases (the judge's `~*` takes either)",
+    );
+    checks.that(
+        production()
+            .matches("const LEGACY_INCIDENT_SQL: &str")
+            .count()
+            == 1
+            && LEGACY_INCIDENT_SQL.matches("group_id").count() == 3,
+        "the same literal, the group id named three times as before",
+    );
+    checks.that(
+        include_str!("../../alert_eval.rs").lines().count() <= 2_000,
+        "alert_eval.rs stays within the 2 000 lines of the architecture gate",
+    );
+    checks.all_hold();
+}
+
+#[test]
+fn e_inc_7_the_header_gives_the_order_of_operations_and_the_measured_waits() {
+    // F-QA6-2 (the header said the failure is at the keying and said nothing of the order) and F-QA6-3 (the lock
+    // figures were a quiet host's): the header names what the owner does and the QA's measured range
+    let header = squeezed(
+        &OWNER_SCRIPT
+            .lines()
+            .filter(|line| line.trim_start().starts_with("--"))
+            .map(|line| line.trim_start().trim_start_matches('-'))
+            .collect::<Vec<_>>()
+            .join(" "),
+    );
+    let mut checks = Checks::default();
+    for needle in [
+        "(1) STOP the evaluator of the PREVIOUS release",
+        "(2) run this script",
+        "(3) START the new release",
+        "at most THREE passes",
+        "could not create unique index",
+        "2.6 and 5.5 s at 1x, 6.7 and 7.8 s at 2x, 20.0 and 22.6 s at 4x",
+        "No batching is needed with the evaluator stopped",
+        "ADVISABLE from about 60000 open duplicates",
+        "never drops anything",
+    ] {
+        checks.that(
+            header.contains(needle),
+            &format!("the header says `{needle}`"),
+        );
+    }
+    checks.that(
+        !header.contains("can still stop step 3") && !header.contains("5.6 s at 114458"),
+        "the header no longer says the failure is at the keying, nor gives the quiet host's 5.6 s as the figure",
+    );
+    checks.all_hold();
 }

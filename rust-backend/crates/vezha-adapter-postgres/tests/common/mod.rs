@@ -45,6 +45,48 @@ pub fn database_url() -> String {
     url
 }
 
+/// The code of a script of the one-open migration as its statements run when no open key is held twice (VEZHA-208
+/// E-INC-7, F-QA6-2): the `--` comment lines gone, every `\if :the_keys_collide` block (the retry passes) skipped and
+/// the `\else` of the last one taken, a line `\gset` turned into the `;` that ends the statement before it. A script
+/// with no backslash line comes back as its code. Any other backslash line is refused: a new meta-command has to be
+/// understood here before a test splits the script at its `;`.
+pub fn psql_script_code(script: &str) -> String {
+    let mut code = String::new();
+    // one entry per open `\if`: (is this branch taken, is the enclosing code taken)
+    let mut open: Vec<(bool, bool)> = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        let active = open.last().is_none_or(|&(taken, _)| taken);
+        if let Some(condition) = trimmed.strip_prefix("\\if ") {
+            assert_eq!(
+                condition.trim(),
+                ":the_keys_collide",
+                "an `\\if` this helper does not know"
+            );
+            open.push((false, active));
+        } else if trimmed == "\\else" {
+            let (_, enclosing) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing, enclosing));
+        } else if trimmed == "\\endif" {
+            open.pop().expect("an `\\endif` with no `\\if`");
+        } else if !active {
+            continue;
+        } else if trimmed == "\\gset" {
+            code.push_str(";\n");
+        } else if trimmed.starts_with('\\') {
+            panic!("a meta-command this helper does not know: {trimmed}");
+        } else {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    assert!(open.is_empty(), "an `\\if` that is never closed");
+    code
+}
+
 /// A configuration against `url` with short, test-sized bounds.
 pub fn config(url: &str, max_size: usize) -> PgConfig {
     let mut c = PgConfig::new(url, max_size).expect("a usable connection string");

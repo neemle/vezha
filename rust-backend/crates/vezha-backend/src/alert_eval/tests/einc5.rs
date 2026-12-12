@@ -25,13 +25,10 @@ const G1: &str = "44444444-4444-4444-8444-444444444444";
 const OWNER_SCRIPT: &str =
     include_str!("../../../../vezha-adapter-postgres/sql/incident-one-open-up-concurrently.sql");
 
-/// The statements of a script: the comment lines gone, split at `;` (the script has no `;` inside a literal).
+/// The statements of a script: the comment lines gone, split at `;` (the script has no `;` inside a literal). The
+/// owner-run script's retry passes are skipped and its `\gset` line ends its statement (`einc6::psql_code`, E-INC-7).
 fn statements(script: &str) -> Vec<String> {
-    let code: Vec<&str> = script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect();
-    code.join("\n")
+    super::einc6::psql_code(script)
         .split(';')
         .map(str::trim)
         .filter(|s| !s.is_empty())

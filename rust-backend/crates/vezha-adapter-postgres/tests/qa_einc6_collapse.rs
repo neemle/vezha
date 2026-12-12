@@ -38,13 +38,10 @@ async fn exec(conn: &mut AsyncPgConnection, sql: &str) {
         .unwrap_or_else(|e| panic!("`{}`: {e}", &sql[..sql.len().min(100)]));
 }
 
-/// The statements of the owner-run script: the comment lines gone, split at `;`.
+/// The statements of the owner-run script when no open key is held twice (`common::psql_script_code`): the comment
+/// lines gone, the retry passes skipped, split at `;`.
 fn statements(script: &str) -> Vec<String> {
-    let code: Vec<&str> = script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect();
-    code.join("\n")
+    common::psql_script_code(script)
         .split(';')
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
@@ -222,6 +219,10 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     // unique index cannot be built: the build statement fails and leaves an INVALID index (this is where the first run ends,
     // not at the keying, as the header of the script says), the check that ends the script names it, and the owner's
     // `DROP INDEX CONCURRENTLY` followed by the script again folds the straggler and ends with a valid index.
+    // (E-INC-7, F-QA6-2: this test runs the statements ONE BY ONE and so goes round the script's own check of the keys
+    // and its retry passes; what the script itself does with such a straggler is in the `e_inc_7_*` tests of
+    // `incident_one_open_schema.rs`. What stays true here, and is what the INVALID-index check and the owner's remedy
+    // are for, is the failure of the bare build.)
     let _ = NEEDS_DATABASE;
     let admin_url = common::database_url();
     let name = format!("vezha_qa6_{}", Uuid::new_v4().simple());
@@ -236,8 +237,8 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     let all = statements(UP_SCRIPT);
     assert_eq!(
         all.len(),
-        8,
-        "three columns, collapse, keying, notice, build, check"
+        9,
+        "three columns, collapse, keying, the check of the keys, notice, build, check"
     );
     for statement in &all[..4] {
         exec(&mut conn, statement).await; // through the collapse
@@ -255,9 +256,9 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     )
     .await;
     exec(&mut conn, &all[4]).await; // the keying
-    exec(&mut conn, &all[5]).await; // the notice
+    exec(&mut conn, &all[6]).await; // the notice (the statement all[5], the check of the keys, is the script's retry; here the script's passes are bypassed)
     let build = conn
-        .batch_execute(&all[6])
+        .batch_execute(&all[7])
         .await
         .expect_err("two open incidents of one key: the unique index cannot be built")
         .to_string();
@@ -275,7 +276,7 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     );
     assert_eq!(text(&mut conn, valid).await, "0", "and it is INVALID");
     let check = conn
-        .batch_execute(&all[7])
+        .batch_execute(&all[8])
         .await
         .expect_err("the check at the end of the script fails")
         .to_string();

@@ -61,13 +61,10 @@ async fn drop_database(name: &str, admin_url: &str) {
     .await;
 }
 
-/// The statements of the owner-run script: the comment lines gone, split at `;`.
+/// The statements of the owner-run script when no open key is held twice (`common::psql_script_code`): the comment
+/// lines gone, the retry passes skipped, split at `;`.
 fn statements(script: &str) -> Vec<String> {
-    let code: Vec<&str> = script
-        .lines()
-        .filter(|line| !line.trim_start().starts_with("--"))
-        .collect();
-    code.join("\n")
+    common::psql_script_code(script)
         .split(';')
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .filter(|s| !s.is_empty())
@@ -450,8 +447,9 @@ async fn qa5_the_owner_run_script_restarted_after_any_statement_ends_where_an_un
     let members = table(60, 99);
     let expected = model(&members);
     let all = statements(UP_SCRIPT);
-    // (E-INC-6, 701.1: eight, the check of the index ends the script)
-    assert_eq!(all.len(), 8, "the eight statements of the script");
+    // (E-INC-6, 701.1: eight, the check of the index ends the script; E-INC-7: nine, the check that no key is held
+    // twice follows the keying)
+    assert_eq!(all.len(), 9, "the nine statements of the script");
     for stopped_after in 0..=all.len() {
         let (mut conn, name, admin_url) = database_with(&members, true).await;
         for statement in &all[..stopped_after] {
@@ -487,11 +485,11 @@ async fn qa5_the_owner_run_script_fails_on_an_invalid_index_and_leaves_it_as_it_
     let valid = "SELECT x.indisvalid::text AS text FROM pg_index x \
                  WHERE x.indexrelid = 'idx_incidents_one_open_per_alert'::regclass";
     let all = statements(UP_SCRIPT);
-    for statement in &all[..7] {
+    for statement in &all[..8] {
         exec(&mut conn, statement).await;
     }
     let failure = conn
-        .batch_execute(&all[7])
+        .batch_execute(&all[8])
         .await
         .expect_err("the check of the index fails on an invalid index")
         .to_string();
