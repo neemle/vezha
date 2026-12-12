@@ -430,6 +430,14 @@ pub(super) const MIC_BACKLOG_MAX: usize = MIC_BACKLOG_PACKET_CAP * MIC_BACKLOG_P
 /// The most microphone PAYLOAD the uplink queue may hold (VEZHA-26 E-VIEW-7, F4): 1 MiB, the same
 /// number of bytes as the backlog. Every packet handed to the uplink is exactly the server's packet
 /// size, so this is a limit of `MIC_UPLINK_MAX_BYTES / packet size` packets.
+///
+/// "1 MiB" holds for the queue as a WHOLE, not per packet size (VEZHA-26 E-VIEW-8, E7-QA-7): the packet
+/// size is constant for one Open of the server, but the client accepts a second Open (it stops the capture
+/// and starts another with a new size) while packets of the first still wait, and the E-VIEW-7 limit
+/// followed the CURRENT size only: a server that Opens 1316 times with ever smaller packets queued
+/// 4096 packets and 7.5 MiB. The limit now follows the LARGEST size announced since the queue was last
+/// empty (`MicState::queue_packet_size`), so the packets that wait are at most `limit` of at most that
+/// size: at most this many bytes (or one packet, when a packet is larger), however the Opens went.
 pub(super) const MIC_UPLINK_MAX_BYTES: usize = MIC_BACKLOG_MAX;
 
 /// The most packets the uplink queue may hold, whatever their size (VEZHA-26 E-VIEW-7, F4). The byte
@@ -473,6 +481,12 @@ struct MicState {
     /// Packets handed to the sink that the bridge loop has not taken yet: the uplink closure of
     /// `connect` adds one per message it queues, the loop takes one per message it encodes.
     queued: Arc<std::sync::atomic::AtomicUsize>,
+    /// The largest packet size announced since the uplink queue was last empty (VEZHA-26 E-VIEW-8,
+    /// E7-QA-7): the packets that wait in the queue were cut to the size of the Open that made them, and
+    /// a second Open changes `packet_size` while they still wait. The payload limit is computed from
+    /// the LARGER of the two, so that `queued` packets of at most this size are at most
+    /// [`MIC_UPLINK_MAX_BYTES`] whatever the server's Opens did in between. Set by `push`.
+    queue_packet_size: usize,
     drops: MicDrops,
 }
 
@@ -498,9 +512,24 @@ impl MicState {
         self.uplink_limit_by_bytes().min(MIC_UPLINK_MAX_ITEMS)
     }
 
-    /// The payload limit of the uplink queue in packets (at least one).
+    /// The payload limit of the uplink queue in packets (at least one). It is computed from the largest
+    /// packet size that a waiting packet can have (`queue_packet_size`: the sizes of every Open since the
+    /// queue was last empty), so `limit` packets of that size are at most [`MIC_UPLINK_MAX_BYTES`] of
+    /// payload for the queue as a whole, also across the second and third Open of a server that changes
+    /// the packet size (E-VIEW-8, E7-QA-7). With one Open (the usual case) it is `1 MiB / packet size`.
     fn uplink_limit_by_bytes(&self) -> usize {
-        (MIC_UPLINK_MAX_BYTES / self.packet_size.max(1)).max(1)
+        (MIC_UPLINK_MAX_BYTES / self.packet_size.max(self.queue_packet_size).max(1)).max(1)
+    }
+
+    /// Keep `queue_packet_size` right before a packet is checked against the limit: the queue is empty
+    /// (or counted so by the loop) now: only the current size can be waiting in it; otherwise the larger
+    /// of what waits and what is announced now.
+    fn track_queue_packet_size(&mut self) {
+        if self.queued.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            self.queue_packet_size = self.packet_size;
+        } else {
+            self.queue_packet_size = self.queue_packet_size.max(self.packet_size);
+        }
     }
 
     /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
@@ -523,6 +552,7 @@ impl MicState {
             return;
         }
         self.pending.extend_from_slice(pcm);
+        self.track_queue_packet_size();
         while self.pending.len() >= self.packet_size {
             let packet: Vec<u8> = self.pending.drain(..self.packet_size).collect();
             // the bridge loop has not caught up with the packets already handed over: this one is

@@ -11,8 +11,10 @@
 //! * the packet size is constant for ONE Open of the server, but the server may Open again (a second
 //!   Open stops the capture and starts a new one with another size; the real client does it, see
 //!   `a_second_open_changes_the_packet_size_and_keeps_the_queue_count`) and the queue count survives it,
-//!   so "1 MiB of payload" is true for a packet size that stays; across Opens the payload is bounded by
-//!   a harmonic sum, about 7.8 MiB (`the_payload_across_reopens_is_bounded_by_a_harmonic_sum`);
+//!   so "1 MiB of payload" was true for a packet size that stays; across Opens the payload was bounded by
+//!   a harmonic sum, about 7.8 MiB. FIXED in E-VIEW-8 (E7-QA-7): the limit follows the largest size since
+//!   the queue was empty, and the two tests that asserted the hole now assert the bound
+//!   (`the_payload_across_reopens_stays_within_one_mib`);
 //! * the stages together (the E-STALL input queue, the backlog, the uplink): `the_stages_bound_each_other`.
 
 use super::*;
@@ -208,8 +210,9 @@ fn a_three_second_burst_for_every_real_format_is_held_not_dropped() {
 
 /// What the real client does with a SECOND Open: stops the capture (the first sink goes dead: its epoch
 /// moved) and opens another with the new size. `MicState::queued` is not touched by that, so the count
-/// of messages that wait survives, and the limit is computed from the NEW size. The packet size is
-/// constant for one Open (a FormatChange does not change it), not for the session.
+/// of messages that wait survives, and (E-VIEW-8) so does the limit of the larger packets that wait: it is
+/// computed from the largest size since the queue was empty, not from the new size alone. The packet size
+/// is constant for one Open (a FormatChange does not change it), not for the session.
 #[test]
 fn a_second_open_changes_the_packet_size_and_keeps_the_queue_count() {
     struct Open {
@@ -310,39 +313,61 @@ fn a_second_open_changes_the_packet_size_and_keeps_the_queue_count() {
         "full (the Open replies are in the count too: base {base})"
     );
     assert!(mic.lock().unwrap().drops.events >= 10);
-    // the server opens AGAIN with 2-byte packets: the count survives, the limit follows the new size
+    // the server opens AGAIN with 2-byte packets: the count survives, and so does the limit of the larger
+    // packets that still wait (E-VIEW-8, E7-QA-7: it used to follow the new size, 4096 packets)
     open(&mut client, 1, 1);
-    {
+    let after_open = {
         let st = mic.lock().unwrap();
         assert_eq!(st.packet_size, 2);
-        assert_eq!(st.uplink_limit(), MIC_UPLINK_MAX_ITEMS);
+        assert_eq!(
+            st.uplink_limit(),
+            limit_a,
+            "the limit still counts the 3840-byte packets that wait"
+        );
         assert!(counted(&queued) >= limit_a, "the count survives a re-Open");
-    }
-    // so the payload that waits is the 273 old packets AND up to 4096 - 273 + (replies) new ones:
-    // more than 1 MiB of payload in total, by the 7.6 KiB of the small ones
+        counted(&queued)
+    };
+    // so the payload that waits stays the 273 old packets: the 2-byte ones are dropped (and counted)
+    let dropped_before = mic.lock().unwrap().drops.events;
     for _ in 0..10_000 {
         mic.lock().unwrap().push(&[0u8; 2]);
     }
-    assert_eq!(counted(&queued), MIC_UPLINK_MAX_ITEMS);
+    assert_eq!(
+        counted(&queued),
+        after_open,
+        "nothing more is queued behind the old packets"
+    );
+    assert_eq!(
+        mic.lock().unwrap().drops.events,
+        dropped_before + 10_000,
+        "every 2-byte packet is dropped and counted"
+    );
     let mut packets = 0usize;
     while let Ok(Cmd::Dvc(_msgs)) = cmd_rx.try_recv() {
         packets += 1;
         mic.lock().unwrap().uplink_taken();
     }
     assert_eq!(
-        packets, MIC_UPLINK_MAX_ITEMS,
+        packets, after_open,
         "every message that waited is delivered"
     );
     assert_eq!(counted(&queued), 0);
+    // the loop has caught up: the small packets get their own room (4096 of them) again
+    for _ in 0..10_000 {
+        mic.lock().unwrap().push(&[0u8; 2]);
+    }
+    assert_eq!(counted(&queued), MIC_UPLINK_MAX_ITEMS);
 }
 
-/// A hostile server that Opens again and again with ever smaller packets, each time filling the room the
-/// new size gives. The limit follows the CURRENT size, so the payload that waits is
-/// `sum over the opens of (limit(s_k) - limit(s_k-1)) * s_k`: a harmonic sum, `1 MiB * (H(4096) - H(4))`
-/// plus the 2-byte tail, about 7.8 MiB, never more than 8 MiB (the item limit stops the walk at 4096
-/// packets). The documented "1 MiB of payload" is per packet size, not per session.
+/// A hostile server that Opens again and again with ever smaller packets, each time trying to fill the room
+/// the new size gives while the loop takes nothing. E-VIEW-7 followed the CURRENT size only, so the payload
+/// that waited was `sum over the opens of (limit(s_k) - limit(s_k-1)) * s_k`, a harmonic sum of about
+/// 7.8 MiB in 4096 packets (this test asserted that the 1 MiB was "per packet size, not per session").
+/// E-VIEW-8 (E7-QA-7) follows the LARGEST size announced since the queue was last empty: the walk below
+/// queues the five packets of the first Open and every later Open finds the queue full, so the payload
+/// stays at its 960 000 bytes; once the loop has taken them the small packets get their room (4096 of them).
 #[test]
-fn the_payload_across_reopens_is_bounded_by_a_harmonic_sum() {
+fn the_payload_across_reopens_stays_within_one_mib() {
     let delivered = Arc::new(AtomicU64::new(0));
     let queued = Arc::new(AtomicUsize::new(0));
     let (d, q) = (delivered.clone(), queued.clone());
@@ -355,44 +380,133 @@ fn the_payload_across_reopens_is_bounded_by_a_harmonic_sum() {
         ..Default::default()
     };
     let mut opens = 0usize;
-    // packet sizes 1 MiB / k, even, for k = 5 .. 4096: the largest (209 715 -> 192 000 is the reachable
-    // maximum) first, the count of the limit rises by one at every open
+    // the largest reachable packet first, then ever smaller ones (the QA's walk had 1316 Opens: here 0.5 %
+    // smaller each time, about 1320)
     let mut size = 192_000usize;
-    loop {
+    let mut worst = 0usize;
+    while size >= 256 {
         st.packet_size = size;
         st.pending.clear();
         opens += 1;
-        let room = st
-            .uplink_limit()
-            .saturating_sub(queued.load(Ordering::Acquire));
-        for _ in 0..room {
+        // the loop takes nothing: every packet that fits is queued, the rest is dropped and counted
+        for _ in 0..st.uplink_limit() + 3 {
             st.push(&vec![0u8; size]);
         }
-        let held = queued.load(Ordering::Acquire);
-        assert!(held <= MIC_UPLINK_MAX_ITEMS);
-        if held >= MIC_UPLINK_MAX_ITEMS {
-            break;
+        let payload = delivered.load(Ordering::Acquire) as usize;
+        worst = worst.max(payload);
+        assert!(
+            payload <= MIC_UPLINK_MAX_BYTES,
+            "open {opens} (packet size {size}): {payload} bytes of payload wait"
+        );
+        size = (size * 995 / 1000) & !1;
+        if opens > 200_000 {
+            panic!("the walk does not end");
         }
-        // the next size that gives room for exactly one more packet: the largest even size s with
-        // limit(s) > held
-        let mut next = size;
-        while (MIC_UPLINK_MAX_BYTES / next).clamp(1, MIC_UPLINK_MAX_ITEMS) <= held {
-            next -= 2;
-        }
-        size = next;
     }
-    let payload = delivered.load(Ordering::Acquire) as usize;
-    println!(
-        "QA E7: {opens} opens, {} packets, {payload} bytes of payload ({} KiB)",
+    assert!(opens > 1000, "{opens} opens: the walk is too short");
+    println!("QA E8: {opens} opens, worst payload {worst} bytes");
+    assert_eq!(
         queued.load(Ordering::Acquire),
-        payload / 1024
+        MIC_UPLINK_MAX_BYTES / 192_000,
+        "the five packets of the first Open"
     );
+    assert_eq!(worst, 5 * 192_000);
+    // the loop catches up: the queue is empty, the next Open's packets get the whole room again
+    queued.store(0, Ordering::Release);
+    delivered.store(0, Ordering::Release);
+    st.packet_size = 256;
+    for _ in 0..MIC_UPLINK_MAX_ITEMS + 10 {
+        st.push(&[0u8; 256]);
+    }
     assert_eq!(queued.load(Ordering::Acquire), MIC_UPLINK_MAX_ITEMS);
-    assert!(
-        payload > MIC_UPLINK_MAX_BYTES,
-        "the 1 MiB is per packet size: {payload}"
+    assert_eq!(
+        delivered.load(Ordering::Acquire) as usize,
+        MIC_UPLINK_MAX_BYTES
     );
-    assert!(payload <= 8 << 20, "but never more than 8 MiB: {payload}");
+}
+
+/// A seeded walk over Opens (random packet size), pushes (random chunks) and takes (a stalled loop for long
+/// stretches), with the sink and the loop as one FIFO of payload sizes: at EVERY step the payload that waits
+/// is at most 1 MiB and the packets that wait at most 4096, and what the loop takes comes out in order.
+#[test]
+fn the_payload_that_waits_is_within_one_mib_at_every_step_of_a_random_walk() {
+    struct Lcg(u64);
+    impl Lcg {
+        fn next(&mut self) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            self.0 >> 33
+        }
+    }
+    let mut best = 0usize;
+    for seed in 1..=6u64 {
+        let mut rng = Lcg(seed);
+        let queued = Arc::new(AtomicUsize::new(0));
+        let fifo = Arc::new(Mutex::new(std::collections::VecDeque::<usize>::new()));
+        let (q, f) = (queued.clone(), fifo.clone());
+        let mut st = MicState {
+            sink: Some(Box::new(move |packet| {
+                q.fetch_add(1, Ordering::AcqRel);
+                f.lock().unwrap().push_back(packet.len());
+            })),
+            queued: queued.clone(),
+            ..Default::default()
+        };
+        let mut stall = 0u32;
+        let mut worst_payload = 0usize;
+        for _step in 0..60_000 {
+            match rng.next() % 10 {
+                0 => {
+                    // an Open: a new packet size, small or large
+                    st.packet_size = match rng.next() % 4 {
+                        0 => 2 + (rng.next() % 255) as usize * 2,
+                        1 => 256 + (rng.next() % 4000) as usize,
+                        2 => 3840,
+                        _ => 2 + (rng.next() % 96_000) as usize * 2,
+                    };
+                    st.pending.clear();
+                }
+                1 => {
+                    // the loop: stalls for a while, then takes a few
+                    if stall > 0 {
+                        stall -= 1;
+                    } else {
+                        for _ in 0..rng.next() % 40 {
+                            if fifo.lock().unwrap().pop_front().is_some() {
+                                st.uplink_taken();
+                            }
+                        }
+                        if rng.next() % 5 == 0 {
+                            stall = (rng.next() % 3000) as u32;
+                        }
+                    }
+                }
+                _ => {
+                    let len = 1 + (rng.next() % 20_000) as usize;
+                    if st.packet_size > 0 {
+                        st.push(&vec![0u8; len.min(st.packet_size * 3)]);
+                    }
+                }
+            }
+            let waiting: usize = fifo.lock().unwrap().iter().sum();
+            let packets = fifo.lock().unwrap().len();
+            worst_payload = worst_payload.max(waiting);
+            assert!(
+                waiting <= MIC_UPLINK_MAX_BYTES,
+                "seed {seed}: {waiting} bytes of payload wait ({packets} packets)"
+            );
+            assert!(packets <= MIC_UPLINK_MAX_ITEMS, "seed {seed}: {packets}");
+        }
+        best = best.max(worst_payload);
+    }
+    // the walk is not vacuous: some seed filled the queue to more than half of the limit (seeded: the same
+    // 574 513 bytes every time)
+    assert!(
+        best > MIC_UPLINK_MAX_BYTES / 2,
+        "no seed filled the queue ({best} bytes at most)"
+    );
 }
 
 /// The stages bound each other. The viewer's chunks go into the E-STALL input queue (8 MiB, 65 536
