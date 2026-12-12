@@ -760,6 +760,8 @@ T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:233
 T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:296
 T01 agent/src/vnc/bridge_resume_win_qa_tests.rs:400
 T01 agent/src/vnc/capture.rs:725
+T01 agent/src/vnc/capture_pool_qa_tests.rs:1
+T01 agent/src/vnc/capture_pool_win_qa_tests.rs:1
 T01 agent/src/vnc/heartbeat.rs:1
 T01 agent/src/vnc/heartbeat.rs:14
 T01 agent/src/vnc/heartbeat.rs:23
@@ -804,6 +806,9 @@ T01 agent/src/vnc/mod.rs:837
 T01 agent/src/vnc/mod.rs:841
 T01 agent/src/vnc/mod.rs:845
 T01 agent/src/vnc/mod.rs:849
+T01 agent/src/vnc/mod.rs:853
+T01 agent/src/vnc/mod.rs:857
+T01 agent/src/vnc/mod.rs:861
 T01 agent/src/vnc/platform.rs:1
 T01 agent/src/vnc/platform.rs:7
 T01 agent/src/vnc/platform.rs:16
@@ -890,6 +895,7 @@ T01 agent/src/vnc/rdp_r4aqa_tests.rs:1
 T01 agent/src/vnc/secret.rs:1
 T01 agent/src/vnc/secret.rs:29
 T01 agent/src/vnc/secret_tests.rs:1
+T01 agent/src/vnc/start_registered_qa_tests.rs:1
 T01 agent/src/vnc/testing.rs:1
 T01 agent/src/vnc/testing.rs:69
 T01 agent/src/vnc/testing.rs:178
