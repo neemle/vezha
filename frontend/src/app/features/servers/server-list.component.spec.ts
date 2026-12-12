@@ -48,7 +48,6 @@ describe('ServerListComponent', () => {
   const mockOtp: OtpResponse = {
     otp: '123456',
     expiresAt: '2024-01-01T01:00:00Z',
-    serverId: null,
   };
 
   beforeEach(async () => {
@@ -157,7 +156,8 @@ describe('ServerListComponent', () => {
     component.generateReconnectOtp('server-1');
 
     expect(serverServiceSpy.generateReconnectOtp).toHaveBeenCalledWith('cluster-1', 'server-1');
-    expect(component.otpResult()).toEqual(mockOtp);
+    // E-UX3 (Q2): the card is the reconnect card of the server that was asked about, whatever the answer says
+    expect(component.otpResult()).toEqual({ ...mockOtp, serverId: 'server-1' });
   });
 
   it('should handle reconnect OTP error', () => {
@@ -756,9 +756,14 @@ describe('ServerListComponent', () => {
       expect(reconnect).toContain('--server-id server-1');
       expect(reconnect).toContain(`--endpoint ${endpoint} \\`);
       expect(reconnect).toContain(`--ingress-endpoint ${endpoint}`);
-      // the otp stays before the endpoints and the last line has no trailing backslash
+      // the last line has no trailing backslash
       expect(join.trimEnd().endsWith(endpoint)).toBe(true);
-      expect(join.indexOf('--otp')).toBeLessThan(join.indexOf('--endpoint'));
+      // VEZHA-208 E-UX1 (finding 8): the code is in VEZHA_OTP, in front of the command, and never
+      // in the deprecated `--otp` flag (visible in the process list); reconnect likewise
+      expect(join.startsWith(`VEZHA_OTP='123456' vezha-agent join`)).toBe(true);
+      expect(reconnect.startsWith(`VEZHA_OTP='123456' vezha-agent reconnect`)).toBe(true);
+      expect(join).not.toMatch(/--otp(\s|$)/);
+      expect(reconnect).not.toMatch(/--otp(\s|$)/);
     });
 
     it('both card titles exist in English and Ukrainian (QA)', () => {

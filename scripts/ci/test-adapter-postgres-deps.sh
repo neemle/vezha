@@ -361,7 +361,9 @@ reset
 add_line "$backend" dependencies 'diesel-async = { version = "0.10", default-features = false }'
 check "the backend depends on diesel-async" red "diesel-async"
 reset
-printf '\n[dev-dependencies]\ndeadpool = "0.13"\n' >>"$p/rust-backend/crates/mock-agent/Cargo.toml"
+# mock-agent has its own [dev-dependencies] table since VEZHA-26 E-VIEW-3 (paused time): the plant goes INTO it
+# (a second table of the same name is a TOML error, exit 2, not the red this case means)
+awk -v l='deadpool = "0.13"' '{ print } /^\[dev-dependencies\]$/ { print l }' "$p/rust-backend/crates/mock-agent/Cargo.toml" >"$p/rust-backend/crates/mock-agent/Cargo.toml.new" && mv "$p/rust-backend/crates/mock-agent/Cargo.toml.new" "$p/rust-backend/crates/mock-agent/Cargo.toml"
 check "mock-agent depends on deadpool in its dev table" red "deadpool"
 reset
 add_line "$backend" dependencies 'db = { package = "diesel-async", version = "0.10" }'

@@ -76,5 +76,9 @@ fn a_failed_write_or_a_cancel_in_the_reactivation_ends_the_session() {
         ),
         "the write of a reactivation step does not end the session on an error or a cancel:\n{reactivation}"
     );
-    assert!(flat.contains("{break'session;}"), "{reactivation}");
+    // ... and says so to the viewer only when it was not a cancel (E-STALL-2, F1), then ends it
+    assert!(
+        flat.contains("{if!cancel.is_cancelled(){out.status(build_connection_closed()).await;}break'session;}"),
+        "{reactivation}"
+    );
 }

@@ -398,7 +398,7 @@ async fn a_bridge_stuck_on_a_stream_with_no_room_is_ended_by_the_cancel_and_rele
     let filler = Out::new(tx.clone(), "sess-9".to_owned(), CancellationToken::new());
     assert!(filler.send(vec![0xEE]).await, "the stream is full now");
     let cancel = CancellationToken::new();
-    let (_input_tx, input_rx) = mpsc::unbounded_channel();
+    let (_input_tx, input_rx) = input_queue::channel();
     let ops: Arc<dyn HostOps> = host.clone();
     let mut done = Box::pin(run_with_host(
         async move { HostGuard::acquire_with(ops, Arc::new(HostState::default())) },
@@ -485,7 +485,11 @@ fn every_write_of_the_session_loop_is_ended_by_the_cancel_or_bounded() {
     );
     let flat = squash(body);
     assert!(flat.contains("write_to_server(&cancel,&mutwriter,&f).await"));
-    assert!(flat.contains("if!write_to_server(&cancel,&mutwriter,&f).await{break'session;}"));
+    // (E-STALL-2, F1: a write that FAILED by itself is told to the viewer before the session ends;
+    // a cancelled one ends in silence)
+    assert!(flat.contains(
+        "if!write_to_server(&cancel,&mutwriter,&f).await{if!cancel.is_cancelled(){out.status(build_connection_closed()).await;}break'session;}"
+    ));
     // the goodbye of the cancel arm is the bounded one
     let arm = body
         .split("'session: loop {")

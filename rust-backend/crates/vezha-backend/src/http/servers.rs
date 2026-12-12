@@ -23,6 +23,9 @@ pub(crate) async fn list_servers_by_cluster(
         return Err(ApiError::forbidden(0x00030002, "cluster access denied"));
     }
 
+    // E-UX2 (F-6): the owner's standing is the cluster's: read it once for the whole list, on the directory
+    // pool and BEFORE the connection of the in-tree pool is taken (PG2c-1b QA F-1)
+    let owner_runs_agents = owner_may_run_agents_via_port(&state, cluster_id).await;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -38,7 +41,7 @@ pub(crate) async fn list_servers_by_cluster(
     for row in &rows {
         let server = server_from_row(row);
         let mut resp = server_to_response(&server);
-        resp.effective_license_level = resolve_effective_license_level(client, server.id).await;
+        apply_licence_state(&mut resp, client, &server, owner_runs_agents).await;
         servers.push(resp);
     }
     Ok(Json(servers))
@@ -76,6 +79,8 @@ pub(crate) async fn get_server(
         return Err(ApiError::forbidden(0x00030007, "server access denied"));
     }
 
+    // E-UX2 (F-6): the owner's standing, on the directory pool, before the in-tree connection is taken
+    let owner_runs_agents = owner_may_run_agents_via_port(&state, server_cluster).await;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -89,7 +94,7 @@ pub(crate) async fn get_server(
     };
     let server = server_from_row(&server_row);
 
-    let mut resp = server_response_db(client, &server).await;
+    let mut resp = server_response_db(client, &server, owner_runs_agents).await;
     // VEZHA-33 D2 QA-fix: the connection goes back BEFORE the Redis read of the telemetry sample.
     drop(_pool_guard);
     enrich_web_discovery(&mut resp, &state, server.id).await;
@@ -127,7 +132,10 @@ pub(crate) async fn update_server(
     });
 
     // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): no connection of the in-tree pool is held while it waits for the directory pool
-    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+    let server_cluster =
+        require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+    // E-UX2 (F-6): the owner's standing, on the directory pool, before the in-tree connection is taken
+    let owner_runs_agents = owner_may_run_agents_via_port(&state, server_cluster).await;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -189,7 +197,7 @@ pub(crate) async fn update_server(
     let server = server_from_row(&updated);
     // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
     // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
-    let mut resp = server_response_db(client, &server).await;
+    let mut resp = server_response_db(client, &server, owner_runs_agents).await;
     drop(_pool_guard);
     enrich_web_discovery(&mut resp, &state, server.id).await;
     Ok(Json(resp))
@@ -205,7 +213,10 @@ pub(crate) async fn pause_server(
     let server_id = parse_uuid(&server_id)?;
 
     // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1)
-    require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+    let server_cluster =
+        require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
+    // E-UX2 (F-6): the owner's standing, on the directory pool, before the in-tree connection is taken
+    let owner_runs_agents = owner_may_run_agents_via_port(&state, server_cluster).await;
     let pool = &state.business_db;
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
@@ -227,7 +238,7 @@ pub(crate) async fn pause_server(
     let server = server_from_row(&row);
     // VEZHA-71: the answer is the one `get_server` gives (the connection goes back before the
     // Redis read of the telemetry sample, VEZHA-33 D2 QA-fix).
-    let mut resp = server_response_db(client, &server).await;
+    let mut resp = server_response_db(client, &server, owner_runs_agents).await;
     drop(_pool_guard);
     enrich_web_discovery(&mut resp, &state, server.id).await;
     Ok(Json(resp))

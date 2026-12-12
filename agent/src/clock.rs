@@ -153,6 +153,11 @@ pub fn unix_secs(t: Timestamp) -> i64 {
     t.0.unix_timestamp()
 }
 
+/// The nanoseconds after the whole second of `t` (0..1e9).
+pub fn subsec_nanos(t: Timestamp) -> u32 {
+    t.0.nanosecond()
+}
+
 /// A duration of `days`, bounded like chrono's (panics outside the bound).
 fn delta_days(days: i64) -> Duration {
     let seconds = days.checked_mul(86_400).expect("Duration out of bounds");

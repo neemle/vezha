@@ -7,6 +7,29 @@
 //! through the appropriate format (nginx/apache CLF, Traefik JSON), and
 //! maintains a rolling 60 s per-IP offender aggregator.
 //!
+//! # The cursor (VEZHA-208 E-CONT-6)
+//!
+//! Each poll asks for `timestamps=true` and keeps, per container, the newest engine stamp it has seen. A line is
+//! delivered only when its stamp is after that cursor, and the stamp is cut off before the collector sees the line,
+//! so a line written in the boundary second of a read is counted once, not in two polls. The rules (a clock step, a
+//! line without a stamp, a line cut in the middle, a restart) are in `streamweb_cursor.rs`.
+//!
+//! # The cycle (VEZHA-208 E-CONT-7)
+//!
+//! A read of the engine is capped at 8 MiB. A window over the cap is read in PIECES, each from the cursor of the one
+//! before (`since` is the cursor's own stamp, to the nanosecond), within the same cycle: every container gets its first
+//! piece, then the ones whose answer was cut get the next while the cycle's budget ([`CATCH_UP_BUDGET`], 20 s) lasts. A
+//! container that is still behind at the end goes on from its cursor in the next cycle; a lag of more than one window is
+//! counted (`log_polls_behind`) and warned about, once per container per ten minutes; past [`MAX_LAG_SECS`] (15 min)
+//! the poll jumps to one window behind the engine's clock and the log in between is NOT counted (counted:
+//! `log_lag_skips`, `log_lag_skipped_secs`, warned about each time). `requests_per_min` and the status classes of an
+//! entry are the lines COUNTED in the cycle: a cycle that catches up a backlog counts more than a minute's lines, and a
+//! cycle that is behind counts what it read (late, not saturated at what one read holds); the lag is the signal.
+//!
+//! Every call to the engine of the poll and of the log command has a timeout ([`crate::process::docker::ENGINE_CALL_TIMEOUT`]),
+//! the answer of a log read must be a 200 (a 501 is never log text), and the clock of the cursor is the engine's own
+//! (its `Date` header), see `streamweb_cursor.rs`.
+//!
 //! # Churn resilience (important!)
 //!
 //! Containers are keyed by a **stable identity** (Compose service name →
@@ -16,7 +39,7 @@
 //!
 //! `reconcile()` runs on every cycle, re-lists running containers, and:
 //! * adds new entries for newly classified containers,
-//! * resets the `since` cursor to `now` when a known key's ID changes
+//! * resets the cursor (and `since`) to `now` when a known key's ID changes
 //!   (a redeploy — don't reprocess the new container's history buffer),
 //! * removes entries whose key is gone.
 //!
@@ -136,7 +159,13 @@ async fn refresh_discovery() {
             let Some(server_type) = crate::metrics::webstats::classify_web_image_public(image)
             else { continue };
             let id = match c["Id"].as_str() { Some(s) => s, None => continue };
-            let inspect = crate::process::docker::inspect_container(id).await.ok();
+            let inspect = crate::process::docker::inspect_container_for(
+                crate::process::docker::docker_socket_path(),
+                id,
+                crate::process::docker::InspectUse::StreamWeb,
+            )
+            .await
+            .ok();
 
             let labels = c["Labels"].clone();
             let key = stable_container_key(&c, &labels);
@@ -244,21 +273,54 @@ struct ContainerEntry {
     display_name: String,
     /// None = stdout-only (poll it). Some = bind-mount already handled by file tailer.
     bind_mount: Option<PathBuf>,
-    since_unix: i64,
+    /// Where the poll of this container has read to: the newest engine stamp it has seen, and the second to ask
+    /// `since` for until it has seen one (VEZHA-208 E-CONT-6; the rules are in `streamweb_cursor.rs`).
+    cursor: cursor::Cursor,
+    /// `Config.Tty` of the container `id`, from its inspect (VEZHA-208 E-CONT-5): it says whether the log is the
+    /// framed stream or plain text. Kept with the entry, so a poll never makes an inspect of its own; `None` when
+    /// no inspect of this container has answered (the poll then falls back to the first-byte rule).
+    tty: Option<bool>,
+    /// When this container last had a lag warning, and when it last had a warning for lines stamped past the cap: each at
+    /// most once per [`LAG_WARN_INTERVAL`] (the counters are exact; the log is rate-limited).
+    lag_warned: Option<tokio::time::Instant>,
+    cap_warned: Option<tokio::time::Instant>,
 }
 
-struct StreamWebState {
+/// The `Config.Tty` to keep for a container after a reconcile. A fresh answer always wins. Without one (the inspect
+/// failed or was over its cap) the old value stays ONLY while the container id is the same: the flag belongs to a
+/// container, not to its key, and a recreated container (a new id under the same key) may have another value, so
+/// its old flag is dropped and the poll falls back to the first-byte rule.
+fn kept_tty(same_id: bool, kept: Option<bool>, fresh: Option<bool>) -> Option<bool> {
+    match fresh {
+        Some(_) => fresh,
+        None if same_id => kept,
+        None => None,
+    }
+}
+
+pub(crate) struct StreamWebState {
     /// Key = stable identity (see module docs). Value = per-container state.
     containers: HashMap<String, ContainerEntry>,
     clf_re: Regex,
     /// Where each cycle's snapshots are published.
     snapshots: SnapshotCache,
+    /// The engine's socket (the process-wide one; the tests serve a fake one).
+    socket: String,
+    /// How long one cycle may go on reading further pieces of a window that was over the read cap
+    /// ([`CATCH_UP_BUDGET`]; the tests set their own).
+    catch_up_budget: Duration,
 }
 
 impl StreamWebState {
-    fn new(snapshots: SnapshotCache) -> Self {
+    pub(crate) fn new(snapshots: SnapshotCache) -> Self {
+        Self::on_socket(snapshots, crate::process::docker::docker_socket_path())
+    }
+
+    pub(crate) fn on_socket(snapshots: SnapshotCache, socket: &str) -> Self {
         Self {
             snapshots,
+            socket: socket.to_string(),
+            catch_up_budget: CATCH_UP_BUDGET,
             containers: HashMap::new(),
             // Groups: 1=ip 2=time 3=method 4=path 5=status 6=bytes
             clf_re: Regex::new(
@@ -268,14 +330,18 @@ impl StreamWebState {
         }
     }
 
-    async fn reconcile(&mut self) {
-        let containers = match crate::process::docker::list_running_containers().await {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::debug!(%e, "stream-web: list_running_containers failed");
-                Vec::new()
-            }
-        };
+    pub(crate) async fn reconcile(&mut self) {
+        let containers =
+            match crate::process::docker::list_running_containers_at(&self.socket).await {
+                Ok(c) => c,
+                Err(e) => {
+                    // an engine that cannot be listed (down, or no answer within the call timeout) says nothing about
+                    // the containers: the state, and the cursors in it, are kept (an empty list would drop every
+                    // entry, and the next good list would start each of them a window behind: a window counted twice)
+                    tracing::debug!(%e, "stream-web: list_running_containers failed");
+                    return;
+                }
+            };
 
         let now_unix = now_unix_seconds();
         let mut seen_keys: Vec<String> = Vec::new();
@@ -296,19 +362,30 @@ impl StreamWebState {
 
             seen_keys.push(key.clone());
 
-            let inspect = crate::process::docker::inspect_container(&id).await.ok();
+            let inspect = crate::process::docker::inspect_container_for(
+                &self.socket,
+                &id,
+                crate::process::docker::InspectUse::StreamWeb,
+            )
+            .await
+            .ok();
             let bind_mount = inspect
                 .as_ref()
                 .and_then(|v| find_bind_mount(&server_type, v));
             let format = detect_format(&server_type, inspect.as_ref());
+            let tty = inspect
+                .as_ref()
+                .and_then(crate::process::docker::tty_of_inspect);
 
             match self.containers.get_mut(&key) {
                 Some(existing) => {
-                    if existing.id != id {
+                    let same_id = existing.id == id;
+                    existing.tty = kept_tty(same_id, existing.tty, tty);
+                    if !same_id {
                         tracing::info!(key = %key, old = %existing.id, new = %id,
                             "stream-web: container re-ID'd, resetting cursor");
                         existing.id = id;
-                        existing.since_unix = now_unix;
+                        existing.cursor = cursor::Cursor::starting_at(now_unix);
                     }
                     existing.server_type = server_type;
                     existing.format = format;
@@ -329,7 +406,10 @@ impl StreamWebState {
                             display_name: display,
                             bind_mount,
                             // Start one window behind so the first cycle has data.
-                            since_unix: now_unix - CYCLE_SECS as i64,
+                            cursor: cursor::Cursor::starting_at(now_unix - CYCLE_SECS as i64),
+                            tty,
+                            lag_warned: None,
+                            cap_warned: None,
                         },
                     );
                 }
@@ -340,31 +420,45 @@ impl StreamWebState {
         self.containers.retain(|k, _| seen_keys.contains(k));
     }
 
-    async fn poll_and_snapshot(&mut self) {
-        let mut snapshots: Vec<StreamWebEntry> = Vec::new();
-        let now_unix = now_unix_seconds();
+    pub(crate) async fn poll_and_snapshot(&mut self) {
+        let began = tokio::time::Instant::now();
+        let Self {
+            containers,
+            clf_re,
+            socket,
+            snapshots: published,
+            catch_up_budget,
+        } = self;
+        // file tailer owns the bind-mounted ones
+        let mut reads: Vec<CycleRead<'_>> = containers
+            .values_mut()
+            .filter(|e| e.bind_mount.is_none())
+            .map(CycleRead::new)
+            .collect();
 
-        for entry in self.containers.values_mut() {
-            if entry.bind_mount.is_some() {
-                continue; // file tailer owns it
-            }
-            let since = entry.since_unix;
-            let raw = match crate::process::docker::fetch_logs_since(&entry.id, since).await {
-                Ok(s) => s,
-                Err(e) => {
-                    tracing::debug!(id = %entry.id, %e, "stream-web: log fetch failed");
-                    continue;
+        // Every container gets one piece in the first pass; the ones whose answer was cut at the read cap get the next
+        // piece while the budget of the cycle lasts (VEZHA-208 E-CONT-7, F-QA6-9: one piece per cycle was a queue that
+        // never emptied above ~770 lines a second). The passes go round the containers, so a container that writes a
+        // lot cannot keep the others from their first piece.
+        let mut first_pass = true;
+        loop {
+            for read in reads.iter_mut().filter(|r| r.more) {
+                if !first_pass && began.elapsed() >= *catch_up_budget {
+                    break;
                 }
-            };
-            entry.since_unix = now_unix;
-
-            let lines = demux_docker_log_stream(&raw);
-            let (stats, offenders) = aggregate_window(&self.clf_re, entry.format, &lines);
-            snapshots.push(build_entry(entry, stats, offenders));
+                read.read_piece(socket, clf_re).await;
+            }
+            first_pass = false;
+            if began.elapsed() >= *catch_up_budget || !reads.iter().any(|r| r.more) {
+                break;
+            }
         }
 
+        let snapshots: Vec<StreamWebEntry> =
+            reads.into_iter().filter_map(CycleRead::finish).collect();
+
         // Publish atomically.
-        if let Ok(mut s) = self.snapshots.lock() {
+        if let Ok(mut s) = published.lock() {
             *s = snapshots;
         }
     }
@@ -373,6 +467,220 @@ impl StreamWebState {
     // always-on `spawn_discovery_loop` above, not by this data loop.
     // Keeping the two decoupled ensures the UI sub-nav appears regardless
     // of whether a viewer is currently looking at Web Stats / Stream Web.
+}
+
+// ── The reads of one cycle (VEZHA-208 E-CONT-7) ──────────────────────────────
+
+/// How long ONE cycle of the poll keeps reading further pieces of a window that was over the read cap (8 MiB), all
+/// containers together: past it the cycle ends, the containers that are still behind go on from their cursor in the
+/// next cycle, and the lag is counted and warned about (see [`note_lag`]). Every container is always read once, whatever
+/// the budget. 20 s is a third of the cadence (60 s): the cycle that follows starts on time. A piece is one 8 MiB read
+/// of the engine (some tens of milliseconds on a unix socket), so the budget is hundreds of pieces: it holds only for a
+/// log that is written faster than it can be parsed.
+const CATCH_UP_BUDGET: Duration = Duration::from_secs(20);
+
+/// The hard bound of the lag: a container whose poll is still more than this many seconds behind the engine's clock at
+/// the end of a cycle (it writes more than the agent can take in, for a quarter of an hour on end) is moved to one window
+/// behind the engine's now, and the log in between is not counted: a live view of the last minute is of no use fifteen
+/// minutes late, and a queue that only grows is a memory and a CPU cost for nothing. The loss is counted
+/// ([`log_lag_skips`], [`log_lag_skipped_secs`]) and warned about every time it happens.
+const MAX_LAG_SECS: i64 = 15 * 60;
+
+/// How often one container may have the same warning (the lag, the lines dropped by the cap): the counters are exact,
+/// the log is not a flood.
+const LAG_WARN_INTERVAL: Duration = Duration::from_secs(600);
+
+/// The most distinct client addresses that one container's window tracks as offenders (the window of a cycle of
+/// pieces can hold many more lines than one 8 MiB read did): an address beyond it is counted in the totals and the
+/// status classes, not in the offender list.
+const OFFENDER_TRACK_MAX: usize = 100_000;
+
+/// Cycles in which a container ended behind: its last piece was cut and its read position is more than one window
+/// (`CYCLE_SECS`) behind the engine's clock.
+static LOG_POLLS_BEHIND: AtomicU64 = AtomicU64::new(0);
+/// Times the lag passed [`MAX_LAG_SECS`] and the poll of a container jumped ahead.
+static LOG_LAG_SKIPS: AtomicU64 = AtomicU64::new(0);
+/// The seconds of log (by the engine's clock) those jumps left out.
+static LOG_LAG_SKIPPED_SECS: AtomicU64 = AtomicU64::new(0);
+/// Lines delivered although stamped past the cap of the cursor (a clock stepped back, a bad stamp): the cursor stays
+/// below such a line, so the next poll delivers it again (F-QA6-7).
+static LOG_LINES_PAST_CAP: AtomicU64 = AtomicU64::new(0);
+
+/// The number of container cycles that ended behind since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_polls_behind() -> u64 {
+    LOG_POLLS_BEHIND.load(Ordering::Relaxed)
+}
+
+/// The number of times a container's poll jumped ahead at the hard lag bound since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_lag_skips() -> u64 {
+    LOG_LAG_SKIPS.load(Ordering::Relaxed)
+}
+
+/// The seconds of log those jumps left out, since the agent started.
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_lag_skipped_secs() -> u64 {
+    LOG_LAG_SKIPPED_SECS.load(Ordering::Relaxed)
+}
+
+/// The number of lines delivered although stamped past the cap of the cursor since the agent started (each comes again
+/// in the next poll).
+#[allow(dead_code)] // read by the tests; no runtime consumer until the owner decides on a self-metric for it
+pub fn log_lines_past_cap() -> u64 {
+    LOG_LINES_PAST_CAP.load(Ordering::Relaxed)
+}
+
+/// Whether a warning that was last given at `last` may be given again at `now`.
+fn warn_due(last: Option<tokio::time::Instant>, now: tokio::time::Instant) -> bool {
+    last.is_none_or(|last| now.saturating_duration_since(last) >= LAG_WARN_INTERVAL)
+}
+
+/// What one cycle has read of one container: the totals of its pieces, and where it stands.
+struct CycleRead<'a> {
+    entry: &'a mut ContainerEntry,
+    acc: WindowAcc,
+    /// A piece was read in this cycle (a container whose first read failed publishes nothing, as before).
+    read: bool,
+    /// The next piece should be read in this cycle: the last one was cut at the cap and moved the cursor.
+    more: bool,
+    /// The last piece was cut at the cap: the log goes on past what this cycle has read.
+    cut: bool,
+    /// The engine's clock at its last answer of this cycle.
+    engine_secs: Option<i64>,
+}
+
+impl<'a> CycleRead<'a> {
+    fn new(entry: &'a mut ContainerEntry) -> Self {
+        Self {
+            entry,
+            acc: WindowAcc::default(),
+            read: false,
+            more: true,
+            cut: false,
+            engine_secs: None,
+        }
+    }
+
+    /// Reads the next piece of this container's log from its cursor and takes it into the totals.
+    async fn read_piece(&mut self, socket: &str, clf_re: &Regex) {
+        let entry = &mut *self.entry;
+        // the second this read begins in: a line written after the request is at or after it
+        let started_unix = now_unix_seconds();
+        let piece = match crate::process::docker::fetch_log_piece(
+            socket,
+            &entry.id,
+            entry.cursor.request_since_exact(),
+            entry.tty,
+        )
+        .await
+        {
+            Ok(piece) => piece,
+            Err(e) => {
+                // (a timeout and a refused status are counted and warned about by the client)
+                tracing::debug!(id = %entry.id, %e, "stream-web: log fetch failed");
+                self.more = false;
+                self.cut = false;
+                return;
+            }
+        };
+        self.read = true;
+        self.engine_secs = piece.engine_secs.or(self.engine_secs);
+
+        // the lines the collector has not seen, the engine's stamp cut off (VEZHA-208 E-CONT-6), and the cursor that
+        // goes with them, by the engine's own clock (E-CONT-7)
+        let cap = cursor::cap_for(piece.engine_secs, clock::now());
+        let window = cursor::read_window_capped(
+            &log_text_for(&piece.bytes, entry.tty),
+            entry.cursor.at,
+            Some(cap),
+        );
+        if window.past_cap > 0 {
+            note_past_cap(entry, window.past_cap);
+        }
+        let (next, unstamped) =
+            entry
+                .cursor
+                .after_answer(&window, started_unix, cap, piece.engine_secs);
+        if unstamped {
+            crate::process::docker::note_unstamped_poll_of(&entry.id, window.unstamped);
+        }
+        let progressed = next.at != entry.cursor.at;
+        entry.cursor = next;
+
+        self.acc.add(clf_re, entry.format, &window.lines);
+        self.cut = piece.cut;
+        // a cut answer that moved nothing (one line over the cap, a cursor held by the cap) is not read again now
+        self.more = piece.cut && progressed;
+    }
+
+    /// The end of the cycle for this container: its lag, and the entry it publishes (`None` when no read answered).
+    fn finish(self) -> Option<StreamWebEntry> {
+        if !self.read {
+            return None;
+        }
+        if self.cut {
+            note_lag(self.entry, self.engine_secs);
+        }
+        let (stats, offenders) = self.acc.finish();
+        Some(build_entry(self.entry, stats, offenders))
+    }
+}
+
+/// `entry` ended a cycle with its log still going on past what was read. When that is more than one window behind the
+/// engine's clock (`engine_secs`, else the agent's) it is counted and warned about (at most once per
+/// [`LAG_WARN_INTERVAL`] per container), and past [`MAX_LAG_SECS`] the poll jumps ahead (counted, warned about every time).
+fn note_lag(entry: &mut ContainerEntry, engine_secs: Option<i64>) {
+    let now_secs = engine_secs.unwrap_or_else(now_unix_seconds);
+    let lag = now_secs - entry.cursor.request_since();
+    if lag <= CYCLE_SECS as i64 {
+        return;
+    }
+    let behind = LOG_POLLS_BEHIND.fetch_add(1, Ordering::Relaxed) + 1;
+    if lag > MAX_LAG_SECS {
+        let skips = LOG_LAG_SKIPS.fetch_add(1, Ordering::Relaxed) + 1;
+        LOG_LAG_SKIPPED_SECS.fetch_add((lag - CYCLE_SECS as i64) as u64, Ordering::Relaxed);
+        tracing::warn!(
+            container = %entry.display_name,
+            key = %entry.key,
+            lag_secs = lag,
+            skipped_secs = lag - CYCLE_SECS as i64,
+            lag_skips_total = skips,
+            "stream-web: the log poll of this container fell more than {MAX_LAG_SECS} s behind (it writes faster than the agent can read it): the poll jumps ahead to one window behind the engine's clock and the log in between is not counted"
+        );
+        entry.cursor = cursor::Cursor::starting_at(now_secs - CYCLE_SECS as i64);
+        return;
+    }
+    let now = tokio::time::Instant::now();
+    if warn_due(entry.lag_warned, now) {
+        entry.lag_warned = Some(now);
+        tracing::warn!(
+            container = %entry.display_name,
+            key = %entry.key,
+            lag_secs = lag,
+            polls_behind_total = behind,
+            "stream-web: the log poll of this container is more than one window behind: it writes more than one cycle can read (the reading goes on from where it stopped in the next cycle; the counts of this container are late by the lag)"
+        );
+    }
+}
+
+/// `lines` lines were delivered although stamped past the cap of the cursor (F-QA6-7): counted, and warned about at most
+/// once per [`LAG_WARN_INTERVAL`] per container. Each comes again in the next poll while it stays in the log; no other
+/// line is lost or repeated for it.
+fn note_past_cap(entry: &mut ContainerEntry, lines: usize) {
+    let total = LOG_LINES_PAST_CAP.fetch_add(lines as u64, Ordering::Relaxed) + lines as u64;
+    let now = tokio::time::Instant::now();
+    if warn_due(entry.cap_warned, now) {
+        entry.cap_warned = Some(now);
+        tracing::warn!(
+            container = %entry.display_name,
+            key = %entry.key,
+            lines,
+            lines_past_cap_total = total,
+            "stream-web: log lines of this container are stamped more than {} s ahead of the engine's clock (a clock stepped back, a bad stamp): each is counted again by every poll until the clock reaches it, and nothing else is repeated or lost",
+            cursor::CURSOR_LEAD_SECS
+        );
+    }
 }
 
 // ── Helpers ──────────────────────────────────────────────────────────
@@ -480,35 +788,49 @@ fn detect_format(
 /// for web servers). Frame layout: `[stream_type, 0, 0, 0, size_u32_be]`
 /// followed by `size` bytes of payload. We concatenate payloads, then
 /// split by newline.
-fn demux_docker_log_stream(raw: &str) -> Vec<String> {
-    let bytes = raw.as_bytes();
-    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    // Heuristic: if the first byte is printable ASCII, treat as raw (TTY mode).
-    let tty_mode = bytes
-        .first()
-        .map(|b| (0x20..=0x7e).contains(b))
-        .unwrap_or(false);
-    if tty_mode {
-        out.extend_from_slice(bytes);
-    } else {
-        while i + 8 <= bytes.len() {
-            let size = u32::from_be_bytes([bytes[i + 4], bytes[i + 5], bytes[i + 6], bytes[i + 7]]) as usize;
-            i += 8;
-            if i + size > bytes.len() {
-                break;
-            }
-            out.extend_from_slice(&bytes[i..i + size]);
-            i += size;
-        }
-    }
-    String::from_utf8_lossy(&out)
+///
+/// It takes the RAW BYTES of the answer (VEZHA-208 E-CONT-4, QA finding F20): the size field of a header is a
+/// binary number, and one with a byte over 0x7f (a line of 128 to 255 bytes) is not valid UTF-8, so the old `&str`
+/// came out of a lossy conversion that had replaced it with U+FFFD and read the frames after it out of step. The
+/// payloads become text only after the frames are cut out and joined: a character that a frame boundary splits is
+/// whole again, and a byte that is not UTF-8 becomes U+FFFD inside its own line.
+///
+/// `tty` is the container's `Config.Tty` when it is known (VEZHA-208 E-CONT-5), and it alone decides whether the
+/// bytes are frames or plain text (`crate::process::docker::log_is_framed`): the container has frames exactly when
+/// it has no TTY, whatever its first byte is. Only without it does the first byte decide (printable ASCII: plain).
+///
+/// Since E-CONT-6 the poll reads its lines through `log_text_for` and the cursor (`streamweb_cursor`), which also cut the
+/// engine's stamp off; this plain demux is what the tests of the framing read an answer with.
+#[cfg(test)]
+pub(crate) fn demux_docker_log_stream_for(bytes: &[u8], tty: Option<bool>) -> Vec<String> {
+    log_text_for(bytes, tty)
         .split('\n')
         .filter(|l| !l.is_empty())
         .map(|s| s.to_string())
         .collect()
 }
 
+/// The text of a log answer: the payloads of the frames joined (a container without a TTY), or the bytes as they
+/// are (a TTY), as UTF-8 with U+FFFD for a byte that is not (see [`demux_docker_log_stream_for`]). The poll reads its
+/// lines from it through the cursor (VEZHA-208 E-CONT-6), which needs to see whether the text ends in a line break.
+fn log_text_for(bytes: &[u8], tty: Option<bool>) -> String {
+    let out: Vec<u8> = if crate::process::docker::log_is_framed(tty, bytes) {
+        crate::process::docker::unframe(bytes)
+    } else {
+        bytes.to_vec()
+    };
+    // no second copy when the bytes are valid UTF-8 (an 8 MiB answer)
+    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+}
+
+/// [`demux_docker_log_stream_for`] with no `Config.Tty` (the first-byte rule decides); the tests of E-CONT-3 and
+/// E-CONT-4 read the poll through it.
+#[cfg(test)]
+pub(crate) fn demux_docker_log_stream(bytes: &[u8]) -> Vec<String> {
+    demux_docker_log_stream_for(bytes, None)
+}
+
+#[derive(Default)]
 struct WindowStats {
     total: u64,
     s2: u64,
@@ -525,53 +847,63 @@ struct OffenderAgg {
     last_seen: Option<Timestamp>,
 }
 
-fn aggregate_window(
-    clf_re: &Regex,
-    format: LogFormat,
-    lines: &[String],
-) -> (WindowStats, Vec<(String, OffenderAgg)>) {
-    let mut stats = WindowStats { total: 0, s2: 0, s3: 0, s4: 0, s5: 0 };
-    let mut per_ip: HashMap<String, OffenderAgg> = HashMap::new();
+/// The totals of the lines a container's window has delivered so far in a cycle: one [`WindowAcc::add`] per piece (VEZHA-208
+/// E-CONT-7), and [`WindowAcc::finish`] makes the stats and the offender list of the whole window.
+#[derive(Default)]
+struct WindowAcc {
+    stats: WindowStats,
+    per_ip: HashMap<String, OffenderAgg>,
+}
 
-    for line in lines {
-        let parsed = match format {
-            LogFormat::Clf => parse_clf_line(clf_re, line),
-            LogFormat::TraefikJson => parse_traefik_json(line),
-        };
-        let Some((ip, status, ts)) = parsed else { continue };
-        stats.total += 1;
-        let class = status / 100;
-        match class {
-            2 => stats.s2 += 1,
-            3 => stats.s3 += 1,
-            4 => stats.s4 += 1,
-            5 => stats.s5 += 1,
-            _ => {}
-        }
-        if class == 4 || class == 5 {
-            let agg = per_ip.entry(ip).or_default();
-            agg.total += 1;
-            if class == 4 {
-                agg.count_4xx += 1;
-            } else {
-                agg.count_5xx += 1;
+impl WindowAcc {
+    fn add(&mut self, clf_re: &Regex, format: LogFormat, lines: &[String]) {
+        for line in lines {
+            let parsed = match format {
+                LogFormat::Clf => parse_clf_line(clf_re, line),
+                LogFormat::TraefikJson => parse_traefik_json(line),
+            };
+            let Some((ip, status, ts)) = parsed else {
+                continue;
+            };
+            self.stats.total += 1;
+            let class = status / 100;
+            match class {
+                2 => self.stats.s2 += 1,
+                3 => self.stats.s3 += 1,
+                4 => self.stats.s4 += 1,
+                5 => self.stats.s5 += 1,
+                _ => {}
             }
-            if agg.last_seen.map(|t| ts > t).unwrap_or(true) {
-                agg.last_seen = Some(ts);
+            if class == 4 || class == 5 {
+                // a new address past the bound is in the totals above, not in the offender list
+                if self.per_ip.len() >= OFFENDER_TRACK_MAX && !self.per_ip.contains_key(&ip) {
+                    continue;
+                }
+                let agg = self.per_ip.entry(ip).or_default();
+                agg.total += 1;
+                if class == 4 {
+                    agg.count_4xx += 1;
+                } else {
+                    agg.count_5xx += 1;
+                }
+                if agg.last_seen.map(|t| ts > t).unwrap_or(true) {
+                    agg.last_seen = Some(ts);
+                }
             }
         }
     }
 
-    // Cooldown + top N
-    let mut offenders: Vec<(String, OffenderAgg)> = per_ip
-        .into_iter()
-        .filter(|(_, a)| (a.count_4xx + a.count_5xx) >= OFFENDER_ERROR_THRESHOLD)
-        .collect();
-    offenders.sort_by(|a, b| {
-        (b.1.count_4xx + b.1.count_5xx).cmp(&(a.1.count_4xx + a.1.count_5xx))
-    });
-    offenders.truncate(OFFENDER_TOP_N);
-    (stats, offenders)
+    fn finish(self) -> (WindowStats, Vec<(String, OffenderAgg)>) {
+        // Cooldown + top N
+        let mut offenders: Vec<(String, OffenderAgg)> = self
+            .per_ip
+            .into_iter()
+            .filter(|(_, a)| (a.count_4xx + a.count_5xx) >= OFFENDER_ERROR_THRESHOLD)
+            .collect();
+        offenders.sort_by_key(|o| std::cmp::Reverse(o.1.count_4xx + o.1.count_5xx));
+        offenders.truncate(OFFENDER_TOP_N);
+        (self.stats, offenders)
+    }
 }
 
 fn parse_clf_line(re: &Regex, line: &str) -> Option<(String, u16, Timestamp)> {
@@ -657,6 +989,15 @@ fn build_entry(
 }
 
 
+
+/// The cursor of the poll: where it has read to, by the engine's own stamps (VEZHA-208 E-CONT-6).
+#[path = "streamweb_cursor.rs"]
+mod cursor;
+
+/// The poll lays a log out by the container's `Config.Tty` (VEZHA-208 E-CONT-5), against a fake engine on a unix socket.
+#[cfg(all(test, unix))]
+#[path = "streamweb_econt5_socket_tests.rs"]
+mod econt5_socket_tests;
 
 #[cfg(test)]
 mod tests {

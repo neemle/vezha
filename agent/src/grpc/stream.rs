@@ -5,11 +5,12 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 use uuid::Uuid;
 
+use super::ingest_notice;
 use super::proto::{
     agent_control_client::AgentControlClient,
     agent_to_server, server_to_agent,
     AgentToServer, Hello,
-    CommandResult,
+    CommandResult, IngestMode,
 };
 use crate::config::AgentConfig;
 use crate::events;
@@ -324,6 +325,10 @@ async fn run_stream(
         initial_ingest,
         welcome.effective_license()
     );
+    // VEZHA-208 E-UX1: an agent told to ignore its stream says why it sends no telemetry
+    if let Some(notice) = ingest_notice::ingest_notice(initial_ingest, &welcome.ignore_reasons) {
+        tracing::warn!("{notice}");
+    }
 
     // The cells the telemetry loop reads and the message loop updates (ConfigUpdate, PolicyUpdate)
     let knobs = initial_knobs(&welcome, config.topn_size as u32);
@@ -366,12 +371,7 @@ async fn run_stream(
     crate::adapters::commands::fs::arm(&config.mcp_fs, config_store().config_path());
     serve_messages(
         &mut stream,
-        StreamSession {
-            tx,
-            commands,
-            knobs,
-            collectors,
-        },
+        stream_session(&welcome, tx, commands, knobs, collectors),
     )
     .await
 }
@@ -430,6 +430,31 @@ struct StreamSession {
     knobs: LoopKnobs,
     /// The collectors of the stream: a ConfigUpdate switches them on and off.
     collectors: Arc<CollectorRegistry>,
+    /// The sentence the Welcome logged about an ignored stream (`None`: it started Active). The
+    /// message loop remembers it as the last thing said, so that a refresh that repeats it is
+    /// silent and a change of the reasons is a line of its own (VEZHA-208 E-UX2, F-1).
+    welcome_notice: Option<String>,
+}
+
+/// The session of the message loop of a stream that the given Welcome opened: the one place that
+/// carries what the Welcome said into the loop (the notice of an ignored stream).
+fn stream_session(
+    welcome: &super::proto::Welcome,
+    tx: mpsc::Sender<AgentToServer>,
+    commands: Arc<dyn CommandExecutor>,
+    knobs: LoopKnobs,
+    collectors: Arc<CollectorRegistry>,
+) -> StreamSession {
+    StreamSession {
+        tx,
+        commands,
+        knobs,
+        collectors,
+        welcome_notice: ingest_notice::ingest_notice(
+            welcome.ingest_mode(),
+            &welcome.ignore_reasons,
+        ),
+    }
 }
 
 /// Switches every collector off when the message loop of a stream ends, however it ends (the end of
@@ -458,8 +483,13 @@ where
         commands,
         knobs,
         collectors,
+        welcome_notice,
     } = session;
     let _stop_collectors = StopCollectors(Arc::clone(&collectors));
+
+    // The sentence last logged about an ignored stream (VEZHA-208 E-UX1): the Welcome's own when
+    // the stream started ignored (E-UX2, F-1)
+    let mut last_ingest_notice: Option<String> = welcome_notice;
 
     // Process server-to-agent messages
     loop {
@@ -480,6 +510,26 @@ where
             Some(server_to_agent::Payload::PolicyUpdate(update)) => {
                 let new_mode = update.ingest_mode();
                 tracing::info!("Policy update: ingest_mode={:?}", new_mode);
+                // VEZHA-208 E-UX1: a refresh comes every 30 s; only a change of what the agent
+                // does, or of why, is a line of its own
+                let previous_mode = IngestMode::try_from(knobs.ingest.load(Ordering::Relaxed))
+                    .unwrap_or(IngestMode::Ignore);
+                match ingest_notice::policy_log(
+                    previous_mode,
+                    last_ingest_notice.as_deref(),
+                    new_mode,
+                    &update.ignore_reasons,
+                ) {
+                    ingest_notice::PolicyLog::Silent => {}
+                    ingest_notice::PolicyLog::Ignored(notice) => {
+                        tracing::warn!("{notice}");
+                        last_ingest_notice = Some(notice);
+                    }
+                    ingest_notice::PolicyLog::SendingAgain => {
+                        tracing::info!("The server told this agent to send telemetry again.");
+                        last_ingest_notice = None;
+                    }
+                }
                 knobs.ingest.store(new_mode as i32, Ordering::Relaxed);
             }
             Some(server_to_agent::Payload::ConfigUpdate(update)) => {
@@ -756,3 +806,6 @@ mod knobs_tests;
 
 #[cfg(test)]
 mod collectors_tests;
+
+#[cfg(test)]
+mod ingest_wiring_tests;

@@ -163,6 +163,13 @@ impl VncManager {
         Self::for_test_with(tx, IdlePolicy::default(), platform().0)
     }
 
+    /// The same manager with other bounds for the input queue of its bridges (E-STALL-2): a test
+    /// of the session that floods input and needs every message delivered as sent.
+    pub(crate) fn with_input_limits(mut self, limits: input_queue::Limits) -> Self {
+        self.input_limits = limits;
+        self
+    }
+
     /// A manager on `platform` and `policy`, with no heartbeat.
     pub(crate) fn for_test_with(
         tx: mpsc::Sender<AgentToServer>,
@@ -250,8 +257,16 @@ impl Bridge for ScriptedBridge {
     fn run(&self, job: BridgeJob) -> Pin<Box<dyn Future<Output = ()> + '_>> {
         Box::pin(async move {
             self.runs.fetch_add(1, Ordering::SeqCst);
+            // the input receiver is held to the end of the run, as the real bridge does: a route
+            // that reads as closed while the bridge runs would be a different bridge (QA F-QA-11;
+            // with `..` alone the future captures only the named fields and the receiver is dropped
+            // when `run` returns)
             let BridgeJob {
-                sid, tx, cancel, ..
+                sid,
+                tx,
+                cancel,
+                input_rx: _keep_alive,
+                ..
             } = job;
             let _ = tx
                 .send(status_frame(

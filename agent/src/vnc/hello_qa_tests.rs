@@ -96,7 +96,7 @@ async fn a_probe_storm_on_one_session_does_not_disturb_the_other() {
     let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
     mgr.start_session("first", 50, 10).await;
     mgr.start_session("second", 50, 10).await;
-    let (route_tx, mut route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (route_tx, mut route_rx) = input_queue::channel();
     mgr.sessions
         .write()
         .await
@@ -137,7 +137,7 @@ async fn near_probes_go_where_every_other_message_goes() {
     let mgr = VncManager::for_test_with(tx, IdlePolicy::default(), platform.with_rdp_bridge(true));
     mgr.start_session("s", 50, 10).await;
     frames(&mut rx);
-    let (route_tx, mut route_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let (route_tx, mut route_rx) = input_queue::channel();
     mgr.sessions.write().await.get_mut("s").unwrap().rdp_input = Some(route_tx);
     let near: [&[u8]; 6] = [
         b" {\"type\":\"vnc_probe\"}", // a leading space: not a JSON object start

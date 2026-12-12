@@ -9,6 +9,11 @@ export interface Server {
   ingestMode: string;
   createdAt: string;
   effectiveLicenseLevel: string;
+  /** VEZHA-208 E-UX1: why the agent of this server is told to ignore its telemetry although the server
+   *  is online. Absent while the server ingests (and from a backend that does not know the field).
+   *  Geo and address decisions are per
+   *  connection and are not reflected. */
+  ingestBlockedReason?: IngestBlockedReason;
   alias: string | null;
   agentVersion: string | null;
   latestAgentVersion: string;
@@ -37,10 +42,28 @@ export interface Server {
   hasGui?: boolean;
 }
 
+/** The reasons a server can tell for a not-ingesting agent (`ingestBlockedReason`). `ownerBlocked`: the
+ *  cluster's owner is blocked, deleted or paused, so the agent is refused (E-UX2). `licenceUnknown`: the
+ *  licence lookup failed and nothing else blocks the server, so it is not known whether it ingests. */
+export type IngestBlockedReason =
+  | 'ownerBlocked'
+  | 'licenceRequired'
+  | 'licenceUnknown'
+  | 'platformPaused'
+  | 'ignoreMode';
+
 export interface OtpResponse {
   otp: string;
   expiresAt: string;
-  serverId: string | null;
+  /** Reconnect code only: the server the code is for (the backend sends it since E-UX3; before it the
+   *  answer had no such field, so the page never decides the kind of a code from this field alone).
+   *  Absent on a join code. */
+  serverId?: string | null;
+  /** VEZHA-208 E-UX1, join code only: this code voided a code that was still valid (a cluster holds one
+   *  outstanding join code). Absent on a reconnect code and from a backend that does not say. */
+  replacedPrevious?: boolean;
+  /** Join code only, with `replacedPrevious`: when the voided code would have expired. Never the code. */
+  previousExpiresAt?: string;
 }
 
 export interface UpdateServerDto {

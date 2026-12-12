@@ -10,17 +10,17 @@
         <nz-tag [nzColor]="connected() ? 'green' : 'orange'">
           {{ connected() ? ('liveView.live' | translate) : ('liveView.connecting' | translate) }}
         </nz-tag>
-        <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
-          {{ server()!.ingestMode }}
-        </nz-tag>
+        <app-ingest-state [server]="server()!" [showLink]="true" />
       </div>
     </div>
 
-    @if (server()!.ingestMode !== 'Active') {
+    @if (!ingesting()) {
+      <!-- VEZHA-208 E-UX1: a server without a licence says so instead of "Ingest is not active" -->
       <app-empty-state
         icon="pause-circle"
-        [title]="'liveView.ingestNotActive' | translate"
-        [message]="'liveView.ingestHint' | translate" />
+        data-testid="not-ingesting"
+        [title]="(licenceRequired() ? 'liveView.licenceRequired' : 'liveView.ingestNotActive') | translate"
+        [message]="(licenceRequired() ? 'liveView.licenceRequiredHint' : 'liveView.ingestHint') | translate" />
     } @else {
       <div class="charts-grid">
         @for (group of activeGroups(); track group.id) {

@@ -34,3 +34,8 @@ agent/tests/fixtures/** text eol=lf
 proto/** text eol=lf
 /proto.lock text eol=lf
 /client.lock text eol=lf
+
+# The translation files of the SPA (VEZHA-208 E-UX4, QF-2): the build hashes them into the `?v=` of their url
+# (frontend/scripts/i18n-version.mjs). The hash folds CRLF to LF anyway, but a working tree that holds LF on every
+# platform means a Windows checkout with core.autocrlf=true serves exactly the bytes of the commit too.
+frontend/public/assets/i18n/*.json text eol=lf

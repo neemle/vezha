@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::frame_cadence::{FrameCadence, POLL_EVERY};
 use crate::proto::{
     AgentToServer, CommandType, ServerToAgent, VncAction, VncData, agent_to_server, server_to_agent,
 };
@@ -27,9 +28,6 @@ use crate::rdp_inband::{Action, DEFAULT_FPS, SimSession};
 
 /// The agent's session loop ticks every 20 ms (`rdp.rs`): the frame rate limiter runs on it.
 const SESSION_TICK: Duration = Duration::from_millis(20);
-
-/// How often an old agent's capture loop sent a frame (roughly; the real one ran at about 10 fps).
-const LEGACY_FRAME_EVERY: Duration = Duration::from_millis(500);
 
 enum Msg {
     Input(Vec<u8>),
@@ -54,6 +52,10 @@ pub struct SimOptions {
     /// An agent from before VEZHA-26 E-VIEW-2: the capture loop a sign-in stopped never comes
     /// back when the bridge ends (QA F3).
     pub no_resume: bool,
+    /// The desktop never changes: the capture loop sends its first frame and then only the 5 s
+    /// keep-frame, as the real loop does on a still screen (QA F-QA-4). Without it a frame goes out
+    /// every 500 ms for ever, which no real desktop does for long.
+    pub static_desktop: bool,
 }
 
 pub struct Sim {
@@ -204,7 +206,10 @@ impl Sim {
             .with_resume(!self.opts.no_resume)
             .with_fps(fps);
         let mut tick = tokio::time::interval(SESSION_TICK);
-        let mut legacy_tick = tokio::time::interval(LEGACY_FRAME_EVERY);
+        let mut legacy_tick = tokio::time::interval(POLL_EVERY);
+        // `tokio::time::Instant`, so a test with paused time drives the cadence deterministically
+        let began = tokio::time::Instant::now();
+        let mut cadence = FrameCadence::new(self.opts.static_desktop);
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
@@ -214,6 +219,11 @@ impl Sim {
                     }
                     Some(Msg::Input(data)) => {
                         let (actions, rec) = session.on_input(&data);
+                        if rec["kind"] == "rdp_login" {
+                            // an accepted login stops the capture loop (and a bridge that fails at
+                            // once starts a new one in the same step): the next loop starts afresh
+                            cadence.stopped();
+                        }
                         self.record(&sid, rec);
                         if !self.exec(&sid, actions).await {
                             break;
@@ -233,10 +243,12 @@ impl Sim {
                         break;
                     }
                 }
-                _ = legacy_tick.tick(), if session.captures() => {
-                    let frame = session.legacy_frame();
-                    if !self.send(&sid, frame, VncAction::Frame).await {
-                        break;
+                _ = legacy_tick.tick() => {
+                    if session.captures() && cadence.due(began.elapsed()) {
+                        let frame = session.legacy_frame();
+                        if !self.send(&sid, frame, VncAction::Frame).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -251,3 +263,6 @@ impl Sim {
         }
     }
 }
+
+#[cfg(test)]
+mod cadence_tests;

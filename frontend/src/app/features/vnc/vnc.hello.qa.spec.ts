@@ -3,7 +3,14 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TranslateModule } from '@ngx-translate/core';
 import { of } from 'rxjs';
-import { VncComponent, LEGACY_FIRST_FRAME_TIMEOUT_MS, RDP_LOGIN_ACK_TIMEOUT_MS, agentVersionBefore, BRIDGE_MIN_AGENT_VERSION } from './vnc.component';
+import {
+  VncComponent,
+  BACK_RESUME_WAIT_MS,
+  LEGACY_FIRST_FRAME_TIMEOUT_MS,
+  RDP_LOGIN_ACK_TIMEOUT_MS,
+  agentVersionBefore,
+  BRIDGE_MIN_AGENT_VERSION,
+} from './vnc.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService, ReconnectingOptions } from '../../core/services/websocket.service';
 
@@ -370,6 +377,8 @@ describe('VncComponent: the hello under attack (VEZHA-26 E-VIEW QA)', () => {
       expect(reconnectNow).not.toHaveBeenCalled();
       comp.closeLogin();
       fixture.detectChanges();
+      // E-VIEW-3 (QA F-QA-5): a click this soon after the failure waits for the restarted stream
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow, 'a picture older than the sign-in is not shown as live').toHaveBeenCalledTimes(1);
     });
   });

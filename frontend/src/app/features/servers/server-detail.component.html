@@ -246,13 +246,42 @@
 
       <h3>{{ 'servers.statusLabel' | translate }}</h3>
       <div class="status-tags">
-        <nz-tag [nzColor]="server()!.ingestMode === 'Active' ? 'green' : 'orange'">
-          {{ 'servers.ingest' | translate }} {{ server()!.ingestMode }}
-        </nz-tag>
+        <span class="ingest-label">{{ 'servers.ingest' | translate }}</span>
+        <app-ingest-state [server]="server()!" />
         @if (server()!.platformPaused) {
           <nz-tag nzColor="red">{{ 'servers.platformPaused' | translate }}</nz-tag>
         }
       </div>
+      @if (server()!.ingestBlockedReason === 'licenceRequired') {
+        <!-- VEZHA-208 E-UX1 (finding 6): the server is online and its row says Active, yet its agent is
+             told to ignore the stream: say why and where to act -->
+        <nz-alert class="licence-alert" nzType="warning" nzShowIcon data-testid="licence-required-alert"
+                  [nzMessage]="'servers.licenceRequired.title' | translate"
+                  [nzDescription]="licenceDescription" />
+        <ng-template #licenceDescription>
+          <p>{{ 'servers.licenceRequired.body' | translate }}</p>
+          @if (assignmentsState() === 'loaded') {
+            @if (assignments().length === 0) {
+              <p>{{ 'servers.licenceRequired.trial' | translate }}</p>
+            } @else {
+              <!-- VEZHA-208 E-UX2 (F-11): this server HAD a licence (its own trial included): the sentence
+                   about the trial of the first server would be wrong for it -->
+              <p data-testid="licence-ended">{{ 'servers.licenceRequired.ended' | translate }}</p>
+            }
+          } @else if (assignmentsState() === 'failed') {
+            <!-- VEZHA-208 E-UX3 (Q8): the list could not be read, so it is not known whether the server
+                 ever had a licence: neither sentence about its past is said -->
+            <p data-testid="licence-history-unknown">{{ 'servers.licenceRequired.historyUnknown' | translate }}</p>
+          }
+          @if (isPlatformAdmin()) {
+            <a data-testid="licence-admin-link" [routerLink]="['/admin/servers', server()!.id, 'licenses']">
+              {{ 'servers.licenceRequired.adminLink' | translate }}
+            </a>
+          } @else {
+            <p>{{ 'servers.licenceRequired.askAdmin' | translate }}</p>
+          }
+        </ng-template>
+      }
 
       @if (assignments().length > 0) {
         <nz-divider [nzText]="'servers.licenseAssignments' | translate" />

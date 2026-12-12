@@ -24,18 +24,24 @@ pub async fn capture_loop(
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let sid = session_id.to_string();
 
-    let handle = tokio::task::spawn_blocking(move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-        let rt = tokio::runtime::Handle::current();
-        run_capture(quality, fps, &cancel, |jpeg_bytes| {
-            rt.block_on(tx.send(AgentToServer {
-                payload: Some(agent_to_server::Payload::VncData(VncData {
-                    session_id: sid.clone(),
-                    data: jpeg_bytes,
-                    action: VncAction::Frame.into(),
-                })),
-            })).is_ok()
-        })
-    });
+    // A blocking task of the agent's runtime. The heap its thread grows (the JPEG encode: about
+    // 10.5 MiB per loop) is given back when the thread stops, by the runtime's `on_thread_stop`
+    // (`crate::thread_heap`, E-VIEW-5): the windows-gnu `+crt-static` build never does it by itself.
+    let handle = tokio::task::spawn_blocking(
+        move || -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+            let rt = tokio::runtime::Handle::current();
+            run_capture(quality, fps, &cancel, |jpeg_bytes| {
+                rt.block_on(tx.send(AgentToServer {
+                    payload: Some(agent_to_server::Payload::VncData(VncData {
+                        session_id: sid.clone(),
+                        data: jpeg_bytes,
+                        action: VncAction::Frame.into(),
+                    })),
+                }))
+                .is_ok()
+            })
+        },
+    );
 
     handle.await??;
     Ok(())
