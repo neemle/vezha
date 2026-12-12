@@ -62270,8 +62270,8 @@ Of 11 plants of mine **5 survived the developer's suite** (M2, M3, M4, M6, M7) a
 | `cargo fmt --all --check` | clean |
 | `arch-gate.sh` | **1025 in 186**, baseline 1023 in 186: **RED by +2 findings, +0 groups, exactly as the developer says** (`alert_eval.rs` `raw-sql-call` and `raw-sql-literal` 21 -> 22); my tests add no baseline finding (test SQL is informational); the variant with one finding less is in section 1 |
 | `check-ci-guards.sh`, `check-waiver-scope.sh`, `check-rust-version.sh`, `check-toolchain-pin.sh`, `check-agent-ports.sh`, `test-backend-tests.sh`, the nine `check-*-deps.sh`, `test-baseline-guard.sh`, `test-ci-paths.sh` | all rc 0 |
-| `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` (a repository made of the committed tree) | @@EXPORT@@ |
-| the plain tests that embed this file (`disk_usage_tests`, `enrolment_lockout_tests`, `http_characterization_alerts_tests`, `platform_admin_constraint_tests`, `remote_action_audit_tests`, `pg_test_harness`, `alert_eval::tests::einc`) | @@EMBED@@ |
+| `export-standalone.sh --check-only`, `gen-scrub-checklist.sh --check` (a repository made of the committed tree) | export **532 files**, `RESULT: PASS`, structure and floors in step (rc 0); scrub checklist **929 entries** reproduced exactly (rc 0): both on a repository made of the committed tree with this section |
+| the plain tests that embed this file (`disk_usage_tests`, `enrolment_lockout_tests`, `http_characterization_alerts_tests`, `platform_admin_constraint_tests`, `remote_action_audit_tests`, `pg_test_harness`, `alert_eval::tests::einc`) | **111 passed, 0 failed** (the same 111 as the developer's section: the filter `alert_eval::tests::einc` takes `einc`, `einc2`, `einc3` and `einc4`), run on the tree with this section |
 | function lengths (rulebook 301, `fnlen.py` over the production part) | `find_open` 23, `existing` 16, `run` 110 (a pre-existing violator, 113 before), `report_missing_trial_index` 13, `read_start_up_indexes` 9, `legacy_adoption_at_start` 5, `adoption_of` 6: the developer's figures reproduce; `alert_eval.rs` is 1 995 lines by `wc -l` |
 
 ### 6. Trial merge into local main `bda8f7c8`
