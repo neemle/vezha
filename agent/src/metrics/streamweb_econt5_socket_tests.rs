@@ -1417,3 +1417,7 @@ mod econt7_qa;
 /// answers, against the same fake engine.
 #[path = "streamweb_econt8_socket_tests.rs"]
 mod econt8;
+
+/// QA of E-CONT-8 (run8-agent-econt8-qa): the probes of the real engine and the pins of what the QA measured.
+#[path = "streamweb_econt8_qa_sock_tests.rs"]
+mod econt8_qa;
