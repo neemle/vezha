@@ -191,14 +191,15 @@ fn qa_tls_requirements_in_the_url_form() {
         let text = refused(&url).unwrap_or_else(|| panic!("`{query}` was accepted"));
         assert!(!text.contains(SECRET), "{text}");
     }
-    // percent-encoded key: the refusal does not decode, the DRIVER does (and with NoTls it fails the connect, loudly)
+    // percent-encoded key. FLIPPED in PG2c-7 (rulebook 701.1; it pinned "the refusal does not decode the key, the DRIVER does, and with
+    // NoTls the driver fails the connect, loudly"): the refusal now reads the query with the driver's own sequence (`conn_url`), which
+    // decodes a key as the driver does, so the encoded spelling is refused at the start as the plain one is, naming the key and never the
+    // value; nothing the driver would read as a TLS requirement is accepted by the refusal any more
     let encoded = format!("postgres://u:{SECRET}@db:5432/d?ssl%6Dode=require");
-    let accepted_by_the_refusal = refused(&encoded).is_none();
-    // `PgConfig::new` keeps the URL as given: only the connect decides
-    assert!(
-        accepted_by_the_refusal,
-        "pinned: a percent-encoded key is not decoded by the refusal (the driver fails the connect with NoTls)"
-    );
+    let text =
+        refused(&encoded).expect("a percent-encoded `sslmode` is refused like the plain one");
+    assert!(text.contains("sslmode"), "{text}");
+    assert!(!text.contains(SECRET), "{text}");
     for query in [
         "sslmode=disable",
         "sslmode=allow",

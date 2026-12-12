@@ -139,6 +139,18 @@ fn shape(raw: &str) -> String {
 
 const OPTIONS_BOUNDS: &str = "statement_timeout";
 
+/// The server-side dead-client settings of the production guard (VEZHA-35 PG2c-7, F-4), as the server reads the driver's `options`.
+fn has_server_settings(options: &str) -> bool {
+    [
+        "-c tcp_keepalives_idle=10",
+        "-c tcp_keepalives_interval=5",
+        "-c tcp_keepalives_count=3",
+        "-c tcp_user_timeout=30000",
+    ]
+    .iter()
+    .all(|setting| options.contains(setting))
+}
+
 #[derive(Default)]
 struct Findings {
     seen: usize,
@@ -179,6 +191,14 @@ impl Findings {
         let operator = operator_view(&control);
 
         // the adapter: the guard only, the server-side bounds only, both (the repositories' pools)
+        if is_url && PgConfig::new(raw, 1).is_err() {
+            // PG2c-7: the adapter reads a URL with a parser of its own (`conn_url`), which must accept every URL the driver accepts
+            self.note(
+                "adapter_refused_a_url_the_driver_accepts",
+                raw,
+                "PgConfig::new".to_string(),
+            );
+        }
         if let Ok(config) = PgConfig::new(raw, 1) {
             let guarded = config.clone().with_socket_guard(SocketGuard::production());
             let bounded = config
@@ -233,9 +253,28 @@ impl Findings {
                 }
                 if what != "guard" {
                     match (control.get_options(), parsed.get_options()) {
-                        (None, Some(o)) if o.contains(OPTIONS_BOUNDS) => {}
+                        (None, Some(o))
+                            if o.contains(OPTIONS_BOUNDS)
+                                && (what == "bounds" || has_server_settings(o)) => {}
                         (None, other) => self.note(
                             "bounds_not_in_the_dial_string",
+                            raw,
+                            format!("{what}: options {other:?}"),
+                        ),
+                        (Some(a), Some(b)) if a == b => {}
+                        (Some(a), other) => self.note(
+                            "operator_options_changed",
+                            raw,
+                            format!("{what}: {a:?} -> {other:?}"),
+                        ),
+                    }
+                } else {
+                    // PG2c-7 (F-4): the guard alone brings the server-side dead-client settings in `options`, unless the operator set
+                    // `options` (then it is theirs, unchanged)
+                    match (control.get_options(), parsed.get_options()) {
+                        (None, Some(o)) if has_server_settings(o) => {}
+                        (None, other) => self.note(
+                            "server_keepalive_not_in_the_dial_string",
                             raw,
                             format!("{what}: options {other:?}"),
                         ),
@@ -278,7 +317,7 @@ impl Findings {
                 );
             }
             match (control.get_options(), parsed.get_options()) {
-                (None, Some(o)) if o.contains(OPTIONS_BOUNDS) => {}
+                (None, Some(o)) if o.contains(OPTIONS_BOUNDS) && has_server_settings(o) => {}
                 (None, other) => self.note(
                     "pool_runs_without_its_bounds",
                     raw,
@@ -310,6 +349,23 @@ impl Findings {
                     }
                     if operator_view(&config) != operator && normalized == raw {
                         self.note("in_tree_operator_setting_lost", raw, operator_view(&config));
+                    }
+                    // PG2c-7 (F-4): the in-tree pool sends the server-side settings too, unless the operator's own `options` stand
+                    if normalized == raw {
+                        match (control.get_options(), config.get_options()) {
+                            (None, Some(o)) if has_server_settings(o) => {}
+                            (None, other) => self.note(
+                                "in_tree_server_keepalive_missing",
+                                raw,
+                                format!("options {other:?}"),
+                            ),
+                            (Some(a), Some(b)) if a == b => {}
+                            (Some(a), other) => self.note(
+                                "in_tree_operator_options_changed",
+                                raw,
+                                format!("{a:?} -> {other:?}"),
+                            ),
+                        }
                     }
                 }
                 Err(e) => self.note("in_tree_refused", raw, e.to_string()),
@@ -592,7 +648,15 @@ fn qa_the_strings_the_pools_dial_are_what_the_driver_reads_for_every_shape_of_op
     let mut seeds: Vec<String> = urls.iter().step_by(97).cloned().collect();
     seeds.extend(kvs.iter().step_by(31).cloned());
     seeds.extend(dotnet.iter().cloned());
-    let mutated = mutations(&seeds, 6_000);
+    // 6,000 seeded mutations keep the test at about nine seconds; the QA's first run used 60,000 (and 304,071 strings in all):
+    // `PG2C7_FUZZ_MUTATIONS=60000 cargo test ... qa_the_strings_the_pools_dial` runs the larger corpus (PG2c-7 measured it, TESTING.md)
+    let mutated = mutations(
+        &seeds,
+        std::env::var("PG2C7_FUZZ_MUTATIONS")
+            .ok()
+            .and_then(|text| text.parse().ok())
+            .unwrap_or(6_000),
+    );
     for raw in urls.iter().chain(&kvs).chain(&dotnet).chain(&mutated) {
         findings.check(raw);
     }
@@ -633,28 +697,17 @@ fn qa_the_strings_the_pools_dial_are_what_the_driver_reads_for_every_shape_of_op
         "the key/value and .NET forms diverge from the driver: {:#?}",
         kv_divergences.iter().take(10).collect::<Vec<_>>()
     );
-    // WHAT DOES NOT (the QA findings F-2 and F-3 of `## VEZHA-35 PG2c-6 QA`, rulebook 701.1: a FIX flips the second assertion): every
-    // divergence of a URL has one of four shapes, nothing else. A new shape is red.
-    let unexplained: Vec<&String> = findings
-        .by_kind
-        .values()
-        .flatten()
-        .filter(|item| item.starts_with("plain\t"))
-        .collect();
+    // WHAT DID NOT HOLD IN PG2c-6 AND HOLDS NOW (rulebook 701.1: the QA's two assertions here, "every divergence of a URL has one of four
+    // shapes" and "a raw `?` in the userinfo makes the dial string one the driver refuses", are flipped by the fix of F-1, F-2 and F-3 of
+    // `## VEZHA-35 PG2c-6 QA`; the adapter reads a URL with the driver's own sequence, `conn_url`): NOT ONE divergence of ANY kind, for
+    // URLs as for the other forms, over every shape (a raw `?`, `&`, `=`, `#`, `@` in the userinfo, a value that ends in `?`, a `#`, an
+    // encoded key, IPv6 and unix-socket hosts, ...). The first run of the QA found 70 dial strings refused by the driver, 120 pool dial
+    // strings refused and 14,532 pool configurations on the unbounded fallback; the three of them are zero.
+    let divergences: Vec<&String> = findings.by_kind.values().flatten().collect();
     assert!(
-        unexplained.is_empty(),
-        "a divergence that none of the known shapes explains: {:#?}",
-        unexplained.iter().take(10).collect::<Vec<_>>()
-    );
-    // the known divergences are really there (when they are fixed this is the line to flip to `is_none()`)
-    assert!(
-        findings
-            .by_kind
-            .get("dial_refused_by_the_driver")
-            .is_some_and(|items| items
-                .iter()
-                .any(|item| item.starts_with("raw `?` in the userinfo\t"))),
-        "F-2: a raw `?` in the userinfo makes the string the pool dials one the driver refuses"
+        divergences.is_empty(),
+        "the strings the pools dial diverge from the driver's reading of the operator's string: {:#?}",
+        divergences.iter().take(10).collect::<Vec<_>>()
     );
 }
 
@@ -670,70 +723,81 @@ fn production_dial(raw: &str) -> String {
         .expect("the dial string")
 }
 
-/// F-2 of the QA, CHARACTERISED (rulebook 701.1: this test pins the divergence and is flipped by its fix): the driver reads a raw `?` of the
-/// USERINFO as a character of the password (it cuts the userinfo at the first `@` of the rest of the string), but `push_url_parameter` and
-/// `names_parameter` take the first `?` of the whole string for the start of the query. The guard (and, for the repositories' pools, the
-/// server-side `options`) is then appended with `&` where no query has begun, and the driver reads it as part of the HOST: a string with a
-/// port is refused (`invalid connection string`), one without a port dials a host named `db.example.invalid&tcp_user_timeout=30&...` and no
-/// guard is set at all. The in-tree pool (which sets the guard on the parsed configuration) is not affected. The same fault was in
-/// `dial_string` since PG0b (`contains('?')`): the F-1 fix did not touch it.
+/// F-2 of the QA (rulebook 701.1: PG2c-6 CHARACTERISED the corruption, this test is flipped by the fix of PG2c-7, F-1 of the PG2c-6 QA): the
+/// driver reads a raw `?` of the USERINFO as a character of the password (it cuts the userinfo at the first `@` of the rest of the
+/// string). The adapter used to take the first `?` of the whole string for the start of the query: the guard (and, for the repositories'
+/// pools, the server-side `options`) was appended with `&` where no query had begun and the driver read it as part of the HOST, the
+/// database or the port (a string with a port was refused, one without dialled a host named `db.example.invalid&tcp_user_timeout=30&...`
+/// with no guard at all). Now the string the pool dials is the operator's string with the guard as a query of its own: the host, the port,
+/// the database and the password are the operator's, the guard is set, the repositories' pools keep their bounds.
 #[test]
-fn qa_f2_a_raw_question_mark_in_the_password_corrupts_the_string_the_pool_dials() {
+fn qa_f2_a_raw_question_mark_in_the_password_is_the_passwords_and_the_pool_dials_what_the_driver_reads()
+ {
     let with_port = "postgres://u:pa?ss@db.example.invalid:5433";
     let with_database = "postgres://u:pa?ss@db.example.invalid:5433/vezha";
     let without_port = "postgres://u:pa?ss@db.example.invalid";
-    for raw in [with_port, with_database, without_port] {
+    let options_text = "postgres://u:p?options=x@db.example.invalid/vezha";
+    for raw in [with_port, with_database, without_port, options_text] {
         let control: Config = raw
             .parse()
             .expect("the driver accepts the operator's string");
-        assert_eq!(
-            password_of(&control),
-            "pa?ss",
+        assert!(
+            password_of(&control).starts_with("pa?ss") || password_of(&control).starts_with("p?"),
             "premise: `?` is a character of the password"
         );
+        let dial = production_dial(raw);
+        let parsed: Config = dial.parse().unwrap_or_else(|e| {
+            panic!("the driver refuses the string the pool dials ({e}): {dial}")
+        });
+        assert_eq!(
+            operator_view(&parsed),
+            operator_view(&control),
+            "host, port, database, user and password are the operator's: {dial}"
+        );
+        assert_eq!(
+            guard_of(&parsed).0,
+            Some(Duration::from_secs(30)),
+            "the guard is set: {dial}"
+        );
+        assert!(
+            parsed.get_options().is_some_and(has_server_settings),
+            "the server-side dead-client settings are sent: {dial}"
+        );
+        // the in-tree pool sets the guard on the parsed configuration
+        let in_tree = guarded_config(raw).expect("a configuration");
+        assert_eq!(
+            in_tree.get_tcp_user_timeout().copied(),
+            Some(Duration::from_secs(30))
+        );
+        // the repositories' pools keep their bounds (`options=x` in a password is no `options` parameter: no unbounded fallback)
+        for (pool, built) in [
+            ("directory", repository_pool_config(raw, 10)),
+            ("account", account_pool_config(raw, 10)),
+            ("favourites", favorites_pool_config(raw, 10)),
+            ("notification", notification_pool_config(raw, 10)),
+        ] {
+            let dial = built.expect("a config").dial_url().expect("a dial string");
+            let parsed: Config = dial.parse().unwrap_or_else(|e| {
+                panic!("{pool}: the driver refuses the string the pool dials ({e}): {dial}")
+            });
+            assert!(
+                parsed
+                    .get_options()
+                    .is_some_and(|o| o.contains("statement_timeout=15000")),
+                "{pool}: the pool runs without its statement bound: {dial}"
+            );
+            assert_eq!(operator_view(&parsed), operator_view(&control), "{pool}");
+        }
     }
-    let dial = production_dial(with_port);
-    assert!(
-        dial.parse::<Config>().is_err(),
-        "the string the pool dials is refused by the driver (the port is `5433&tcp_user_timeout=30&...`): {dial}"
-    );
-    let dial = production_dial(with_database);
-    let parsed: Config = dial
-        .parse()
-        .expect("the driver parses it, with another database");
-    assert_eq!(
-        parsed.get_dbname(),
-        Some(
-            "vezha&tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3"
-        ),
-        "the guard became part of the database name: {dial}"
-    );
-    assert_eq!(parsed.get_tcp_user_timeout(), None);
-    let dial = production_dial(without_port);
-    let parsed: Config = dial
-        .parse()
-        .expect("the driver parses it, with another host");
-    let host = format!("{:?}", parsed.get_hosts());
-    assert!(
-        host.contains("db.example.invalid&tcp_user_timeout=30"),
-        "the guard became part of the host name: {host}"
-    );
-    assert_eq!(parsed.get_tcp_user_timeout(), None, "and no guard is set");
-    // the in-tree pool sets the guard on the parsed configuration: not affected
-    let in_tree = guarded_config(without_port).expect("a configuration");
-    assert_eq!(
-        in_tree.get_tcp_user_timeout().copied(),
-        Some(Duration::from_secs(30))
-    );
 }
 
-/// F-3 of the QA, CHARACTERISED (701.1): the F-1 fix takes a string that ENDS in `?` for one with an empty query and adds nothing after
-/// it. A query whose last VALUE ends in `?` (`...?user=u&password=pa?`, the `?` is a character of the password) is the same string: the
-/// guard is appended without a separator and becomes part of that value: the password the driver reads is `pa?tcp_user_timeout=30` (the
-/// connect is refused with an authentication error) and the guard is not set. With PG2c-5's rule (`&` whenever a `?` is present) this
-/// string dialled correctly.
+/// F-3 of the QA (701.1: PG2c-6 CHARACTERISED it, PG2c-7 fixes it, F-2 of the PG2c-6 QA): the F-1 fix of PG2c-6 took a string that ENDS in
+/// `?` for one with an empty query and added nothing after it. A query whose last VALUE ends in `?` (`...?user=u&password=pa?`, the `?` is
+/// a character of the password) is not an empty query: the guard was appended without a separator and became part of that value (the
+/// password the driver read was `pa?tcp_user_timeout=30`, the guard was not set). Now the empty query is decided by the driver's
+/// structure (the FIRST `?` after the authority is the last character), the guard is a parameter of its own.
 #[test]
-fn qa_f3_a_query_value_that_ends_in_a_question_mark_swallows_the_guard() {
+fn qa_f3_a_query_value_that_ends_in_a_question_mark_keeps_its_value_and_the_guard_is_set() {
     let raw = "postgres://db.example.invalid/vezha?user=u&password=pa?";
     let control: Config = raw.parse().expect("the driver accepts it");
     assert_eq!(password_of(&control), "pa?");
@@ -741,10 +805,17 @@ fn qa_f3_a_query_value_that_ends_in_a_question_mark_swallows_the_guard() {
     let parsed: Config = dial.parse().expect("the driver parses it");
     assert_eq!(
         password_of(&parsed),
-        "pa?tcp_user_timeout=30",
-        "the first key of the guard became part of the password: {dial}"
+        "pa?",
+        "the password is the operator's: {dial}"
     );
-    assert_eq!(parsed.get_tcp_user_timeout(), None);
+    assert_eq!(
+        parsed.get_tcp_user_timeout().copied(),
+        Some(Duration::from_secs(30)),
+        "the guard is set: {dial}"
+    );
+    // the genuinely empty query still takes the first parameter right after its `?`
+    let empty = production_dial("postgres://u@db.example.invalid/vezha?");
+    assert!(empty.parse::<Config>().is_ok(), "{empty}");
 }
 
 /// The PG2c-6 fail-open fix HOLDS for the spellings that matter: a password (or any value) that carries the TEXT of `options` or of a

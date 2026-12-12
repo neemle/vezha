@@ -13,6 +13,8 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use crate::conn_url;
+
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
 /// in any segment): it names a key or a position (VEZHA-253).
 #[derive(Clone, PartialEq, Eq)]
@@ -89,11 +91,76 @@ pub const DEFAULT_KEEPALIVE_INTERVAL: Duration = Duration::from_secs(5);
 /// Unanswered keepalive probes after which the connection is dropped (`keepalives_retries`): 3.
 pub const DEFAULT_KEEPALIVE_RETRIES: u32 = 3;
 
+/// The SERVER's half of the dead-client detection (VEZHA-35 PG2c-7, F-4 of the PG2c-6 QA): the server-side settings
+/// `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count` and `tcp_user_timeout` of every connection of the pool, sent
+/// in the startup `options` (`-c name=value`, no SQL). They are user-settable parameters: a plain role may set them for its own
+/// session, no change of the server's configuration is needed.
+///
+/// Why: the client's kernel closes a connection a network has swallowed at 30 s ([`SocketGuard`]), but its RST dies in the same hole,
+/// and the SERVER learns of the dead client only by its own keepalive, which is the operating system's default of two hours
+/// (`tcp_keepalives_idle = 0`). A black hole of more than 30 s therefore left an ORPHAN backend for every connection of the pool: four
+/// pools of 22 through a 45 s hole left 172 of 176 backends two hours after (the PG2c-6 QA, F-4), against a `max_connections` the
+/// connection accounting sized for one backend per connection. With these settings the server closes a backend whose client does not
+/// answer after the same four probes and 30 s as the client does.
+///
+/// A value of zero leaves its setting OUT of the options (the server's own default stays: "off", as `0` means for the server). The
+/// settings are part of the same `options` parameter as the statement and lock bounds ([`PgConfig::dial_string`]); a connection string
+/// that sets `options` itself is the operator's and gets none of them (the server-side bounds are refused for it, these are skipped).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ServerKeepalive {
+    /// `tcp_keepalives_idle`: the server probes a connection after this much silence.
+    pub idle: Duration,
+    /// `tcp_keepalives_interval`: the time between two probes.
+    pub interval: Duration,
+    /// `tcp_keepalives_count`: unanswered probes after which the connection is dropped.
+    pub count: u32,
+    /// `tcp_user_timeout`: data the server sent and nobody acknowledged for this long closes the connection.
+    pub user_timeout: Duration,
+}
+
+impl ServerKeepalive {
+    /// The production values: the same numbers as the client's guard ([`SocketGuard::production`]), so that both ends of a swallowed
+    /// connection give it up at about the same time (30 s).
+    pub const fn production() -> Self {
+        Self {
+            idle: DEFAULT_KEEPALIVE_IDLE,
+            interval: DEFAULT_KEEPALIVE_INTERVAL,
+            count: DEFAULT_KEEPALIVE_RETRIES,
+            user_timeout: DEFAULT_TCP_USER_TIMEOUT,
+        }
+    }
+
+    /// The `(name, value)` pairs of the `options`, in the units the server takes without a suffix (seconds, a count, milliseconds); a
+    /// value that is not zero is never rounded down to zero (that would switch the setting off), and a zero is left out.
+    pub fn settings(&self) -> Vec<(&'static str, u64)> {
+        let seconds = |d: Duration| if d.is_zero() { 0 } else { d.as_secs().max(1) };
+        let millis = |d: Duration| {
+            if d.is_zero() {
+                0
+            } else {
+                u64::try_from(d.as_millis()).unwrap_or(u64::MAX).max(1)
+            }
+        };
+        [
+            ("tcp_keepalives_idle", seconds(self.idle)),
+            ("tcp_keepalives_interval", seconds(self.interval)),
+            ("tcp_keepalives_count", u64::from(self.count)),
+            ("tcp_user_timeout", millis(self.user_timeout)),
+        ]
+        .into_iter()
+        .filter(|(_, value)| *value != 0)
+        .collect()
+    }
+}
+
 /// The kernel-level guard of a connection to the database: `tcp_user_timeout` and TCP keepalive (idle, interval, retries), sent in
 /// the connection string the driver dials (whole seconds; no SQL, no environment variable). The pools' own bounds (acquire, connect,
 /// recycle) are timers of THIS process; none of them ends a statement whose packets a network swallowed, so the guard is what gives
 /// the connection, and the place of the pool it holds, back (VEZHA-35 PG2c-5, F-A of the PG2c-4 QA). A key the connection string
 /// already sets is the operator's and is left as it is.
+///
+/// Since PG2c-7 the guard also carries the SERVER's half ([`ServerKeepalive`], `server`): the production guard is the production
+/// settings of both ends of the connection, so a pool that has a guard cannot forget the server side.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SocketGuard {
     /// `tcp_user_timeout`: data sent and not acknowledged for this long closes the connection.
@@ -104,17 +171,20 @@ pub struct SocketGuard {
     pub keepalive_interval: Duration,
     /// `keepalives_retries`: unanswered probes that drop the connection.
     pub keepalive_retries: u32,
+    /// The server's own detection of a dead client, sent in the startup `options` ([`ServerKeepalive`]), or `None`.
+    pub server: Option<ServerKeepalive>,
 }
 
 impl SocketGuard {
     /// The production values ([`DEFAULT_TCP_USER_TIMEOUT`], [`DEFAULT_KEEPALIVE_IDLE`], [`DEFAULT_KEEPALIVE_INTERVAL`],
-    /// [`DEFAULT_KEEPALIVE_RETRIES`]).
+    /// [`DEFAULT_KEEPALIVE_RETRIES`], and the server's half, [`ServerKeepalive::production`]).
     pub const fn production() -> Self {
         Self {
             tcp_user_timeout: DEFAULT_TCP_USER_TIMEOUT,
             keepalive_idle: DEFAULT_KEEPALIVE_IDLE,
             keepalive_interval: DEFAULT_KEEPALIVE_INTERVAL,
             keepalive_retries: DEFAULT_KEEPALIVE_RETRIES,
+            server: Some(ServerKeepalive::production()),
         }
     }
 
@@ -258,11 +328,26 @@ impl PgConfig {
     /// adds the kernel-level [`SocketGuard`] to it.
     ///
     /// [`dial_url`]: Self::dial_url
+    ///
+    /// Since PG2c-7 the `options` also carry the SERVER's dead-client detection of the pool's [`SocketGuard`] ([`ServerKeepalive`]:
+    /// `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout`), merged into the same parameter
+    /// after the bounds. A string that sets `options` itself keeps them as they are: the bounds are refused for it (as before), the
+    /// dead-client detection is skipped (the operator's `options` win, the pool still starts).
     pub fn dial_string(&self) -> Result<String, ConfigError> {
-        if self.statement_timeout.is_none() && self.lock_timeout.is_none() {
+        let keepalive = self
+            .socket_guard
+            .and_then(|guard| guard.server)
+            .map(|server| server.settings())
+            .unwrap_or_default();
+        if self.statement_timeout.is_none() && self.lock_timeout.is_none() && keepalive.is_empty() {
             return Ok(self.connection.clone());
         }
-        with_server_settings(&self.connection, self.statement_timeout, self.lock_timeout)
+        with_server_settings(
+            &self.connection,
+            self.statement_timeout,
+            self.lock_timeout,
+            &keepalive,
+        )
     }
 
     /// The connection string the pool DIALS: [`dial_string`](Self::dial_string) and, with a [`SocketGuard`], `tcp_user_timeout` and the
@@ -281,58 +366,55 @@ impl PgConfig {
 /// [`push_url_parameter`]), ` key=seconds` for a key/value string. An operator's own value (including `keepalives_idle=0` or a longer
 /// one) is left alone.
 fn with_socket_guard(connection: &str, guard: &SocketGuard) -> String {
-    let is_url = connection.starts_with("postgres://") || connection.starts_with("postgresql://");
     let mut dial = connection.to_string();
+    if conn_url::is_url(connection) {
+        // a URL the driver cannot read is refused by the driver with or without the guard (and refused at the construction of the
+        // configuration, `normalize_connection_string`): nothing is added to it
+        let Ok(url) = conn_url::parse(connection) else {
+            return dial;
+        };
+        let mut separator = url.separator();
+        for (key, seconds) in guard.parameters() {
+            if url.keys().any(|name| name.eq_ignore_ascii_case(key)) {
+                continue;
+            }
+            dial.push_str(separator);
+            dial.push_str(&format!("{key}={seconds}"));
+            separator = "&";
+        }
+        return dial;
+    }
     for (key, seconds) in guard.parameters() {
         if names_parameter(&dial, key) {
             continue;
         }
-        if is_url {
-            push_url_parameter(&mut dial, &format!("{key}={seconds}"));
-        } else {
-            dial.push_str(&format!(" {key}={seconds}"));
-        }
+        dial.push_str(&format!(" {key}={seconds}"));
     }
     dial
 }
 
-/// Appends `parameter` (`key=value`) to the query of a URL: `?` when there is no query yet, `&` when there is one, and NOTHING when the
-/// string already ends in `?` or in `&` (an operator's template `...db?${params}` with no params, a trailing `&`): a separator after a
-/// separator is an EMPTY parameter, which the driver refuses (`invalid connection string`), and the operator's own string works
-/// (VEZHA-35 PG2c-6, F-1 of the PG2c-5 QA).
-fn push_url_parameter(url: &mut String, parameter: &str) {
-    if !url.contains('?') {
-        url.push('?');
-    } else if !(url.ends_with('?') || url.ends_with('&')) {
-        url.push('&');
-    }
-    url.push_str(parameter);
-}
-
-/// Does the connection string SET the parameter `key`: a key of the query of a URL (`?key=`, `&key=`), a key of a libpq key/value string
-/// (a word before its `=`, quoted values skipped)? The rule of the guard's keys, of `options`, and (through
-/// [`names_connection_parameter`]) of the backend's own pool, which dials with the same guard: ONE rule, read like the driver reads the
-/// string, so that the text of a key inside a VALUE (an application name, a password, a quoted value) is not a key and never makes the
-/// guard skip a setting (VEZHA-35 PG2c-6, F-4 of the PG2c-5 QA). The match is ASCII case-insensitive: an upper-case key is not a key the
-/// driver knows, it refuses the string, with or without the guard. A URL-encoded key (`keepalives%5Fidle`) is not recognised: the
-/// driver decodes it, the guard's own value is added after it and wins (stricter, never weaker).
+/// Does the connection string SET the parameter `key`: a key of the query of a URL, a key of a libpq key/value string (a word before
+/// its `=`, quoted values skipped)? The rule of the guard's keys, of `options`, and (through [`names_connection_parameter`]) of the
+/// backend's own pool, which dials with the same guard: ONE rule, read like the driver reads the string, so that the text of a key inside
+/// a VALUE (an application name, a password, a quoted value) is not a key and never makes the guard skip a setting (VEZHA-35 PG2c-6,
+/// F-4 of the PG2c-5 QA).
+///
+/// A URL is read by the parser of [`conn_url`], which is the driver's own sequence (userinfo up to the first `@`, host, path, query; no
+/// fragment) and decodes a key as the driver does (VEZHA-35 PG2c-7: a raw `?` or `#` in a password or a value no longer moves the
+/// query, `keepalives%5Fidle` is the operator's `keepalives_idle`). The match is ASCII case-insensitive: an upper-case key is not a key
+/// the driver knows, it refuses the string, with or without the guard.
 fn names_parameter(connection: &str, key: &str) -> bool {
     parameter_keys(connection)
         .iter()
         .any(|name| name.eq_ignore_ascii_case(key))
 }
 
-/// The keys of the connection string (see [`names_parameter`]), as written (not decoded, not lower-cased).
+/// The keys of the connection string (see [`names_parameter`]): decoded for a URL, as written for a key/value string.
 fn parameter_keys(connection: &str) -> Vec<String> {
-    if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
-        let query = connection
-            .split_once('?')
-            .map(|(_, query)| query.split('#').next().unwrap_or(""))
-            .unwrap_or("");
-        return query
-            .split('&')
-            .filter_map(|pair| pair.split_once('=').map(|(key, _)| key.to_string()))
-            .collect();
+    if conn_url::is_url(connection) {
+        return conn_url::parse(connection)
+            .map(|url| url.keys().map(String::from).collect())
+            .unwrap_or_default();
     }
     // libpq key/value: `key = value` pairs separated by whitespace; a value is a run of non-blanks or `'...'` with `\` escapes
     let chars: Vec<char> = connection.chars().collect();
@@ -399,12 +481,30 @@ pub fn resolve_max_size(mode_default: usize, env_value: Option<&str>) -> usize {
 /// `?options=-c%20statement_timeout%3D<ms>%20-c%20lock_timeout%3D<ms>` for a URL (the settings that are set, the statement bound
 /// first). The values are in milliseconds, which is what the server's two timeouts take without a unit; a bound below a millisecond
 /// is one millisecond, never 0 (0 means NO limit for both).
+///
+/// `keepalive` are the server-side dead-client settings ([`ServerKeepalive::settings`]), appended after the bounds in the same
+/// parameter (the unit of a value is the server's: seconds, a count, milliseconds). A string that already sets `options` takes no
+/// bound (an error, as since PG0b); with only `keepalive` to add it is returned as it is.
 fn with_server_settings(
     connection: &str,
     statement: Option<Duration>,
     lock: Option<Duration>,
+    keepalive: &[(&'static str, u64)],
 ) -> Result<String, ConfigError> {
+    let url = if conn_url::is_url(connection) {
+        match conn_url::parse(connection) {
+            Ok(url) => Some(url),
+            // a URL the driver cannot read is refused by the driver at the first dial, with or without the bounds: it is passed on
+            // untouched (never dialled, so never dialled unbounded), exactly as before PG2c-7
+            Err(_) => return Ok(connection.to_string()),
+        }
+    } else {
+        None
+    };
     if has_options_parameter(connection) {
+        if statement.is_none() && lock.is_none() {
+            return Ok(connection.to_string());
+        }
         return Err(ConfigError::new(
             "the connection string already sets `options`; the per-connection statement_timeout and lock_timeout cannot be added to it",
         ));
@@ -412,15 +512,22 @@ fn with_server_settings(
     let settings: Vec<(&str, u128)> = [("statement_timeout", statement), ("lock_timeout", lock)]
         .into_iter()
         .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1))))
+        .chain(
+            keepalive
+                .iter()
+                .map(|(name, value)| (*name, u128::from(*value))),
+        )
         .collect();
-    if connection.starts_with("postgres://") || connection.starts_with("postgresql://") {
+    if let Some(url) = url {
         let options: Vec<String> = settings
             .iter()
-            .map(|(name, ms)| format!("-c%20{name}%3D{ms}"))
+            .map(|(name, value)| format!("-c%20{name}%3D{value}"))
             .collect();
-        let mut url = connection.to_string();
-        push_url_parameter(&mut url, &format!("options={}", options.join("%20")));
-        Ok(url)
+        Ok(format!(
+            "{connection}{}options={}",
+            url.separator(),
+            options.join("%20")
+        ))
     } else {
         let options: Vec<String> = settings
             .iter()
@@ -608,15 +715,15 @@ fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigErr
     Ok(())
 }
 
-/// The URL form: `sslmode=require | verify-ca | verify-full` (or a value this reader does not know) in the query.
+/// The URL form: `sslmode=require | verify-ca | verify-full` (or a value this reader does not know) in the query. The query is the
+/// driver's (PG2c-7: [`conn_url`], not a split at the first `?`): a raw `?` in a password is not the start of one. A URL that has no
+/// structure (a parameter without `=`, a garbled host literal) is not judged here: the driver refuses it at the first dial, so no TLS
+/// requirement of it can be run in clear.
 fn refuse_tls_in_url(url: &str) -> Result<(), ConfigError> {
-    let Some((_, query)) = url.split_once('?') else {
+    let Ok(parsed) = conn_url::parse(url) else {
         return Ok(());
     };
-    for pair in query.split('&') {
-        let Some((key, value)) = pair.split_once('=') else {
-            continue;
-        };
+    for (key, value) in parsed.pairs() {
         match squashed(key).as_str() {
             "sslmode" => match ssl_mode_requires_tls(value) {
                 Ok(false) => {}
@@ -663,6 +770,9 @@ fn quote_value(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The server-side dead-client settings of the production guard as they stand in the `options` of a URL (PG2c-7).
+    const SERVER_OPTIONS: &str = "-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000";
 
     #[test]
     fn a_url_is_kept_as_it_is() {
@@ -839,6 +949,10 @@ mod tests {
 
     /// VEZHA-35 PG2c-5 (F-A of the PG2c-4 QA): the kernel-level guard travels in the connection string, as whole seconds, next to the
     /// `options` of the server-side bounds and independent of them; a pool without a guard dials the string it always did.
+    ///
+    /// VEZHA-35 PG2c-7 (F-4 of the PG2c-6 QA; rulebook 701.1, flipped): the production guard carries the SERVER's half too, so the
+    /// string a guarded pool dials has `options` with the four server-side dead-client settings in front of the client's keys; the
+    /// strings below are the PG2c-6 strings plus that parameter.
     #[test]
     fn the_socket_guard_goes_into_the_url_and_the_key_value_string() {
         let guard = SocketGuard::production();
@@ -849,7 +963,10 @@ mod tests {
             .with_socket_guard(guard)
             .dial_url()
             .unwrap();
-        assert_eq!(url, format!("postgres://u@h/db?{guarded}"));
+        assert_eq!(
+            url,
+            format!("postgres://u@h/db?options={SERVER_OPTIONS}&{guarded}")
+        );
         let url = PgConfig::new("postgres://u@h/db?sslmode=disable", 2)
             .unwrap()
             .with_statement_timeout(Duration::from_secs(15))
@@ -860,7 +977,7 @@ mod tests {
         assert_eq!(
             url,
             format!(
-                "postgres://u@h/db?sslmode=disable&options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000&{guarded}"
+                "postgres://u@h/db?sslmode=disable&options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20{SERVER_OPTIONS}&{guarded}"
             )
         );
         let kv = PgConfig::new("Host=h;Database=d;Username=u", 2)
@@ -871,6 +988,12 @@ mod tests {
         assert!(
             kv.ends_with(
                 " tcp_user_timeout=30 keepalives_idle=10 keepalives_interval=5 keepalives_retries=3"
+            ),
+            "{kv}"
+        );
+        assert!(
+            kv.contains(
+                " options='-c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000' "
             ),
             "{kv}"
         );
@@ -891,9 +1014,12 @@ mod tests {
             .with_socket_guard(guard)
             .dial_url()
             .unwrap();
+        // (PG2c-7: the server-side `options` of the guard come first, then the client's keys the operator did not set)
         assert_eq!(
             url,
-            "postgres://u@h/db?keepalives_idle=60&TCP_USER_TIMEOUT=0&keepalives_interval=5&keepalives_retries=3"
+            format!(
+                "postgres://u@h/db?keepalives_idle=60&TCP_USER_TIMEOUT=0&options={SERVER_OPTIONS}&keepalives_interval=5&keepalives_retries=3"
+            )
         );
         // (a libpq key/value string as the normaliser makes it from the .NET form: the function that adds the keys, directly)
         let kv = with_socket_guard(
@@ -939,9 +1065,10 @@ mod tests {
             let base = raw.trim_end_matches(['?', '&']);
             let base = base.split('?').next().unwrap_or(base);
             let config = || PgConfig::new(raw, 1).unwrap();
+            // (PG2c-7: the guard now brings its server-side `options` too; the separator rule is the same for each parameter)
             assert_eq!(
                 config().with_socket_guard(guard).dial_url().unwrap(),
-                format!("{base}?{query}{keys}"),
+                format!("{base}?{query}options={SERVER_OPTIONS}&{keys}"),
                 "guard only: {raw}"
             );
             let bounded = || {
@@ -956,7 +1083,7 @@ mod tests {
             );
             assert_eq!(
                 bounded().with_socket_guard(guard).dial_url().unwrap(),
-                format!("{base}?{query}{options}&{keys}"),
+                format!("{base}?{query}{options}%20{SERVER_OPTIONS}&{keys}"),
                 "options and guard: {raw}"
             );
             for dial in [
@@ -999,7 +1126,9 @@ mod tests {
                 false,
             ),
             ("postgres://u:keepalives_idle=1@h/db", false),
-            ("postgres://u@h/db?keepalives%5Fidle=60", false),
+            // PG2c-7 (rulebook 701.1, flipped): the driver DECODES a key, so `keepalives%5Fidle` is the operator's `keepalives_idle`;
+            // it was `false` ("not recognised: the guard's value is added after it and wins") while the keys were cut by hand
+            ("postgres://u@h/db?keepalives%5Fidle=60", true),
             ("host=h keepalives_idle=60", true),
             ("keepalives_idle=60 host=h", true),
             ("host=h keepalives_idle = 60", true),
@@ -1030,8 +1159,327 @@ mod tests {
         .dial_url()
         .expect("a password with the text of an option is not an options parameter");
         assert!(kv.contains(" keepalives_idle=10"), "{kv}");
-        assert!(kv.contains(" options='-c statement_timeout=15000'"), "{kv}");
+        assert!(
+            kv.contains(" options='-c statement_timeout=15000 -c tcp_keepalives_idle=10 "),
+            "{kv}"
+        );
         assert!(kv.contains(" tcp_user_timeout=30"), "{kv}");
+    }
+
+    /// F-1 of the PG2c-6 QA (rulebook 701.1: the QA's characterisation of the corrupted strings is flipped to the correct ones): a raw `?`
+    /// in the userinfo is a character of the password, the query starts after the host and the path, so the guard and the bounds go
+    /// where the driver reads them, and the `options` TEXT inside the password is not an `options` parameter (the pool had no statement
+    /// and lock bounds for `u:p?options=x@h`). The QA found 14,532 pool configurations of this shape on the unbounded fallback.
+    #[test]
+    fn a_raw_question_mark_in_the_password_does_not_move_the_query() {
+        let guard = SocketGuard::production();
+        let guarded =
+            "tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3";
+        for (raw, base) in [
+            ("postgres://u:pa?ss@h/db", "postgres://u:pa?ss@h/db"),
+            (
+                "postgres://u:pa?ss@h:5432/db",
+                "postgres://u:pa?ss@h:5432/db",
+            ),
+            ("postgres://u:pa?ss@h", "postgres://u:pa?ss@h"),
+            (
+                "postgres://u:p?options=x@h/db",
+                "postgres://u:p?options=x@h/db",
+            ),
+            (
+                "postgres://u:p?keepalives_idle=1@h/db",
+                "postgres://u:p?keepalives_idle=1@h/db",
+            ),
+            (
+                "postgres://u:a&b=c#d?e@[::1]:5432/db",
+                "postgres://u:a&b=c#d?e@[::1]:5432/db",
+            ),
+        ] {
+            let config = || PgConfig::new(raw, 1).unwrap();
+            let bounded = || {
+                config()
+                    .with_statement_timeout(Duration::from_secs(15))
+                    .with_lock_timeout(Duration::from_secs(2))
+            };
+            assert_eq!(
+                config().with_socket_guard(guard).dial_url().unwrap(),
+                format!("{base}?options={SERVER_OPTIONS}&{guarded}"),
+                "guard: {raw}"
+            );
+            // the repositories' pool: bounded, NOT the unbounded fallback (`dial_string` does not say "sets options")
+            assert_eq!(
+                bounded().dial_string().unwrap(),
+                format!("{base}?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"),
+                "bounds: {raw}"
+            );
+            assert_eq!(
+                bounded().with_socket_guard(guard).dial_url().unwrap(),
+                format!(
+                    "{base}?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20{SERVER_OPTIONS}&{guarded}"
+                ),
+                "both: {raw}"
+            );
+        }
+        // a real query behind such a password keeps its own keys, and the operator's `options` there is the operator's
+        let with_query = PgConfig::new("postgres://u:p?x@h/db?application_name=a", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert!(
+            with_query.starts_with("postgres://u:p?x@h/db?application_name=a&options="),
+            "{with_query}"
+        );
+        assert!(
+            PgConfig::new("postgres://u:p@h/db?options=-c%20x%3D1", 1)
+                .unwrap()
+                .with_statement_timeout(Duration::from_secs(1))
+                .dial_string()
+                .is_err()
+        );
+    }
+
+    /// F-2 of the PG2c-6 QA (a regression of PG2c-6, flipped): a query whose last VALUE ends in `?` is not an empty query; the guard is
+    /// a new parameter after it (`&`), never a part of the value (`pa?tcp_user_timeout=30`).
+    #[test]
+    fn a_query_value_that_ends_in_a_question_mark_is_not_an_empty_query() {
+        let guard = SocketGuard::production();
+        let url = PgConfig::new("postgres://h/db?user=u&password=pa?", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert_eq!(
+            url,
+            format!(
+                "postgres://h/db?user=u&password=pa?&options={SERVER_OPTIONS}&tcp_user_timeout=30&keepalives_idle=10&keepalives_interval=5&keepalives_retries=3"
+            )
+        );
+        // the genuinely empty query takes the parameter right after its `?`
+        let empty = PgConfig::new("postgres://h/db?", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert!(empty.starts_with("postgres://h/db?options="), "{empty}");
+        // an `@` after the path moves the userinfo like the driver does, and the query that follows is found there
+        let moved = PgConfig::new("postgres://h/db?password=a@b", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_url()
+            .unwrap();
+        assert!(
+            moved.starts_with("postgres://h/db?password=a@b?options="),
+            "{moved}"
+        );
+    }
+
+    /// F-3 of the PG2c-6 QA: the driver has no fragment (a `#` is a character of the value, so the key after it is a key) and decodes a
+    /// key (`%6Fptions` is `options`). The `#` cut of PG2c-6 survived its plant `no_fragment_cut`: this test and
+    /// `conn_url::tests::there_is_no_fragment` are the ones that kill it.
+    #[test]
+    fn a_hash_is_no_fragment_and_an_encoded_key_is_the_operators() {
+        let guard = SocketGuard::production();
+        // the operator's `keepalives_idle=5` stands after a `#` in an earlier value: it is the operator's, the guard leaves it
+        let url = PgConfig::new(
+            "postgres://u@h/db?application_name=a#b&keepalives_idle=5",
+            1,
+        )
+        .unwrap()
+        .with_socket_guard(guard)
+        .dial_url()
+        .unwrap();
+        assert!(url.contains("keepalives_idle=5"), "{url}");
+        assert_eq!(url.matches("keepalives_idle=").count(), 1, "{url}");
+        assert!(names_parameter(
+            "postgres://u@h/db?application_name=a#b&keepalives_idle=5",
+            "keepalives_idle"
+        ));
+        assert!(names_parameter(
+            "postgres://u@h/db?application_name=a#b&options=-c%20work_mem%3D1MB",
+            "options"
+        ));
+        // an `options` the operator wrote, in the encoded spelling the driver decodes: the bounds are refused (the operator's `work_mem`
+        // is not silently replaced), the guard alone keeps the operator's `options`
+        let encoded = "postgres://u@h/db?%6Fptions=-c%20work_mem%3D1MB";
+        assert!(has_options_parameter(encoded));
+        assert!(
+            PgConfig::new(encoded, 1)
+                .unwrap()
+                .with_statement_timeout(Duration::from_secs(15))
+                .dial_string()
+                .is_err()
+        );
+        assert_eq!(
+            PgConfig::new(encoded, 1)
+                .unwrap()
+                .with_socket_guard(guard)
+                .dial_string()
+                .unwrap(),
+            encoded,
+            "the operator's options are used as they are"
+        );
+    }
+
+    /// F-4 of the PG2c-6 QA, the string side: the server's dead-client settings go into `options` with the bounds (one parameter, the
+    /// bounds first), in the server's units, and nowhere else; a pool without a guard sends none; a zero leaves its setting out.
+    #[test]
+    fn the_server_side_dead_client_detection_goes_into_the_options_with_the_bounds() {
+        let production = ServerKeepalive::production();
+        assert_eq!(
+            production.settings(),
+            vec![
+                ("tcp_keepalives_idle", 10),
+                ("tcp_keepalives_interval", 5),
+                ("tcp_keepalives_count", 3),
+                ("tcp_user_timeout", 30_000),
+            ]
+        );
+        // the same numbers as the client's guard: both ends give a swallowed connection up together
+        let guard = SocketGuard::production();
+        assert_eq!(guard.server, Some(production));
+        assert_eq!(production.idle, guard.keepalive_idle);
+        assert_eq!(production.interval, guard.keepalive_interval);
+        assert_eq!(production.count, guard.keepalive_retries);
+        assert_eq!(production.user_timeout, guard.tcp_user_timeout);
+        // a zero is "off": the setting is left out; a value below a unit is the unit, never zero
+        let partly = ServerKeepalive {
+            idle: Duration::ZERO,
+            interval: Duration::from_millis(1),
+            count: 0,
+            user_timeout: Duration::from_micros(1),
+        };
+        assert_eq!(
+            partly.settings(),
+            vec![("tcp_keepalives_interval", 1), ("tcp_user_timeout", 1)]
+        );
+        let off = SocketGuard {
+            server: Some(ServerKeepalive {
+                idle: Duration::ZERO,
+                interval: Duration::ZERO,
+                count: 0,
+                user_timeout: Duration::ZERO,
+            }),
+            ..guard
+        };
+        assert_eq!(
+            PgConfig::new("postgres://u@h/db", 1)
+                .unwrap()
+                .with_socket_guard(off)
+                .dial_string()
+                .unwrap(),
+            "postgres://u@h/db",
+            "all four off: nothing is sent"
+        );
+        // no guard, no server-side detection (the bare pool of `new` is what it always was)
+        assert_eq!(
+            PgConfig::new("postgres://u@h/db", 1)
+                .unwrap()
+                .dial_string()
+                .unwrap(),
+            "postgres://u@h/db"
+        );
+        let no_server = SocketGuard {
+            server: None,
+            ..guard
+        };
+        assert_eq!(
+            PgConfig::new("postgres://u@h/db", 1)
+                .unwrap()
+                .with_socket_guard(no_server)
+                .dial_string()
+                .unwrap(),
+            "postgres://u@h/db"
+        );
+        // with the guard: only the dead-client detection, then with the bounds merged into the SAME parameter
+        let only = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_socket_guard(guard)
+            .dial_string()
+            .unwrap();
+        assert_eq!(only, format!("postgres://u@h/db?options={SERVER_OPTIONS}"));
+        let merged = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(15))
+            .with_lock_timeout(Duration::from_secs(2))
+            .with_socket_guard(guard)
+            .dial_string()
+            .unwrap();
+        assert_eq!(merged.matches("options=").count(), 1, "{merged}");
+        assert_eq!(
+            merged,
+            format!(
+                "postgres://u@h/db?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20{SERVER_OPTIONS}"
+            )
+        );
+        // an operator's `options` is the operator's: the bounds are refused as ever, the dead-client detection is skipped, the pool starts
+        let operators = "postgres://u@h/db?options=-c%20tcp_keepalives_idle%3D99";
+        assert_eq!(
+            PgConfig::new(operators, 1)
+                .unwrap()
+                .with_socket_guard(guard)
+                .dial_string()
+                .unwrap(),
+            operators
+        );
+        assert!(
+            PgConfig::new(operators, 1)
+                .unwrap()
+                .with_socket_guard(guard)
+                .with_statement_timeout(Duration::from_secs(15))
+                .dial_string()
+                .is_err()
+        );
+        // the key/value form
+        let kv = PgConfig::new("Host=h;Database=d;Username=u", 1)
+            .unwrap()
+            .with_statement_timeout(Duration::from_secs(15))
+            .with_socket_guard(guard)
+            .dial_string()
+            .unwrap();
+        assert!(
+            kv.ends_with(" options='-c statement_timeout=15000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000'"),
+            "{kv}"
+        );
+    }
+
+    /// A URL the driver cannot read is passed on UNTOUCHED (the driver refuses it at the first dial, as before PG2c-7: the pools are lazy
+    /// and a garbled string still builds a pool whose first call fails with the driver's text, which holds no part of the string), with
+    /// the guard and the bounds on or off; a TLS requirement is still told apart, and a raw `?` in a password does not hide one or
+    /// invent one (the parse of the TLS gate is the driver's too).
+    #[test]
+    fn a_url_the_driver_cannot_read_is_passed_on_untouched_and_the_tls_gate_reads_the_drivers_query()
+     {
+        for raw in [
+            "postgres://u:secret@h/db?novalue",
+            "postgres://u:secret@h/db?a=1&b",
+            "postgres://u:secret@[::1/db",
+            "postgres://u:secret@h/db?%ff=1",
+        ] {
+            let config = PgConfig::new(raw, 1).expect(raw);
+            let bounded = config
+                .clone()
+                .with_statement_timeout(Duration::from_secs(15))
+                .with_socket_guard(SocketGuard::production());
+            assert_eq!(bounded.dial_string().unwrap(), raw);
+            assert_eq!(bounded.dial_url().unwrap(), raw);
+            assert!(!format!("{config:?}").contains("secret"));
+        }
+        // a `?sslmode=require` inside a password is the password's: no TLS requirement
+        assert!(PgConfig::new("postgres://u:x?sslmode=require@h/db", 1).is_ok());
+        // behind it, the real query counts
+        assert!(
+            PgConfig::new("postgres://u:x?a=b@h/db?sslmode=require", 1)
+                .unwrap_err()
+                .is_tls_refusal()
+        );
+        // an encoded key is the key the driver reads
+        assert!(
+            PgConfig::new("postgres://u@h/db?ssl%6Dode=require", 1)
+                .unwrap_err()
+                .is_tls_refusal()
+        );
+        assert!(PgConfig::new("postgres://u@h/db?application_name=a#b&sslmode=disable", 1).is_ok());
     }
 
     /// The model of what the kernel does with the numbers (see [`SocketGuard::probes_and_silence_before_close`]): the PG2c-5 pair closed
@@ -1044,6 +1492,7 @@ mod tests {
             keepalive_idle: Duration::from_secs(idle),
             keepalive_interval: Duration::from_secs(interval),
             keepalive_retries: 3,
+            server: None,
         };
         let model = |g: SocketGuard| g.probes_and_silence_before_close();
         assert_eq!(model(pair(10, 10, 5)), (1, Duration::from_secs(15)));
@@ -1087,6 +1536,7 @@ mod tests {
             keepalive_idle: Duration::ZERO,
             keepalive_interval: Duration::from_millis(1),
             keepalive_retries: 0,
+            server: None,
         };
         assert!(tiny.parameters().iter().all(|(_, seconds)| *seconds == 1));
     }

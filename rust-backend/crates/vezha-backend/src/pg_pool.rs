@@ -1666,7 +1666,12 @@ impl PgPool {
 /// refused connection or a "starting up" answer still fails at once; this only bounds a
 /// silence.
 #[cfg(not(test))]
-const POSTGRES_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
+const POSTGRES_CONNECT_TIMEOUT: StdDuration = PRODUCTION_CONNECT_TIMEOUT;
+/// The connect bound of a PRODUCTION build, in a constant that exists in a test process too, so that a unit test can read the value a
+/// production build uses instead of the 300 s of [`POSTGRES_CONNECT_TIMEOUT`] in a test process (VEZHA-35 PG2c-7, F-9 of the PG2c-6 QA:
+/// the 10 s bound could be seen only through the source text). It is the adapter's `DEFAULT_CONNECT_TIMEOUT` as well (one rung of the
+/// ladder of pool deadlines, `pg2c6_tests`); `pg2c7_tests` pins both and that the non-test constant IS this one.
+pub(crate) const PRODUCTION_CONNECT_TIMEOUT: StdDuration = StdDuration::from_secs(10);
 /// The same bound in a test process, long enough never to fire by itself (VEZHA-228, the same
 /// reason and the same remedy as `OIDC_HTTP_TIMEOUT`): the database tier opens hundreds of
 /// connections, the test helpers' own among them, to a disposable server that shares the CPU
@@ -1764,6 +1769,22 @@ pub(crate) fn apply_socket_guard(
             "keepalives_interval" => config.keepalives_interval(value),
             _ => config.keepalives_retries(u32::try_from(seconds).unwrap_or(u32::MAX)),
         };
+    }
+    // VEZHA-35 PG2c-7 (F-4 of the PG2c-6 QA): the SERVER's half of the same detection, in the startup `options` of every connection
+    // (the adapter's pools send it the same way, `PgConfig::dial_string`): a client that a black hole swallowed is noticed by the server
+    // after the same four probes and 30 s, not after the operating system's two hours. An `options` the operator wrote (as the DRIVER
+    // reads the string) is the operator's whole server-side set: nothing is added to it.
+    if let Some(server) = guard.server
+        && config.get_options().is_none()
+    {
+        let options: Vec<String> = server
+            .settings()
+            .iter()
+            .map(|(name, value)| format!("-c {name}={value}"))
+            .collect();
+        if !options.is_empty() {
+            config.options(&options.join(" "));
+        }
     }
 }
 

@@ -109,11 +109,12 @@ fn qa_an_upper_case_key_is_refused_by_the_driver_not_silently_unguarded() {
     assert!(in_tree(url).is_err());
 }
 
-/// A URL-encoded key (`keepalives%5Fidle`) is decoded by the driver but not recognised by either rule: the operator's value is parsed
-/// first and the guard's key is added after it, so the GUARD's 10 s wins over the operator's 60 (stricter, not weaker): the operator's
-/// override is ignored in this spelling. (A finding of low severity: the documented override is the plain key.)
+/// A URL-encoded key (`keepalives%5Fidle`) is decoded by the driver, and since PG2c-7 by both rules too (rulebook 701.1, FLIPPED: it was
+/// `qa_a_url_encoded_operator_key_is_overridden_by_the_guard_in_both_rules`, which pinned that neither rule recognised the encoded key, so
+/// the guard's 10 s won over the operator's 60 s; the adapter's rule is now the driver's own sequence, `conn_url`, which decodes a key
+/// like the driver does, F-3 of the PG2c-6 QA): the operator's value is the effective one in the adapter's pools and in the in-tree pool.
 #[test]
-fn qa_a_url_encoded_operator_key_is_overridden_by_the_guard_in_both_rules() {
+fn qa_a_url_encoded_operator_key_is_the_operators_in_both_rules() {
     let url = "postgres://u:p@h/db?keepalives%5Fidle=60";
     let parsed: tokio_postgres::Config = url.parse().expect("the driver decodes the key");
     assert_eq!(
@@ -121,8 +122,9 @@ fn qa_a_url_encoded_operator_key_is_overridden_by_the_guard_in_both_rules() {
         secs(60),
         "the control: the operator's key is understood by the driver"
     );
-    assert_eq!(adapter(url), Ok(PRODUCTION), "the adapter's rule");
-    assert_eq!(in_tree(url), Ok(PRODUCTION), "the in-tree rule");
+    let operators = (Some(secs(30)), true, secs(60), Some(secs(5)), Some(3));
+    assert_eq!(adapter(url), Ok(operators), "the adapter's rule");
+    assert_eq!(in_tree(url), Ok(operators), "the in-tree rule");
 }
 
 /// FLIPPED in PG2c-6 (rulebook 701.1, F-4 of the PG2c-5 QA; it was `qa_the_text_of_a_key_inside_a_value_makes_the_in_tree_rule_lose_that_setting`,
