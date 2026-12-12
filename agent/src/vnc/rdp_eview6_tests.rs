@@ -151,7 +151,11 @@ fn a_message_that_does_not_fit_is_not_appended_first() {
     assert!(st.pending.is_empty(), "the backlog is dropped whole");
     // `clear` keeps the allocation: it would have grown (to twice, past the limit) had the message been
     // appended before the check
-    assert_eq!(st.pending.capacity(), capacity, "the message was appended first");
+    assert_eq!(
+        st.pending.capacity(),
+        capacity,
+        "the message was appended first"
+    );
     assert!(st.pending.capacity() <= MIC_BACKLOG_MAX);
     assert_eq!(st.drops.events, 1);
     assert_eq!(st.drops.bytes, MIC_BACKLOG_MAX as u64 + 1);
