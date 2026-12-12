@@ -427,6 +427,19 @@ const MIC_BACKLOG_PACKETS: usize = 16;
 /// (`MicState::pending`), whatever packet size the server announces: 1 MiB.
 pub(super) const MIC_BACKLOG_MAX: usize = MIC_BACKLOG_PACKET_CAP * MIC_BACKLOG_PACKETS;
 
+/// The most microphone PAYLOAD the uplink queue may hold (VEZHA-26 E-VIEW-7, F4): 1 MiB, the same
+/// number of bytes as the backlog. Every packet handed to the uplink is exactly the server's packet
+/// size, so this is a limit of `MIC_UPLINK_MAX_BYTES / packet size` packets.
+pub(super) const MIC_UPLINK_MAX_BYTES: usize = MIC_BACKLOG_MAX;
+
+/// The most packets the uplink queue may hold, whatever their size (VEZHA-26 E-VIEW-7, F4). The byte
+/// limit alone is a limit of 524 288 queued messages for the smallest packet a server can announce
+/// (2 bytes); each queued message is a `Vec<SvcMessage>` of two encoded PDUs behind an unbounded
+/// channel, measured at 333 bytes resident: about 167 MiB for 1 MiB of payload. The item limit
+/// only bites for a packet under 256 bytes (1 MiB / 4096; 1.3 ms of 48 kHz stereo), which no real
+/// service asks for: a packet of the usual 3840 bytes (20 ms) is held 273 at a time by the byte limit.
+pub(super) const MIC_UPLINK_MAX_ITEMS: usize = 4096;
+
 /// What the microphone drops, counted (never silent): the audio that was thrown away and how often.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct MicDrops {
@@ -478,17 +491,25 @@ impl MicState {
         backlog
     }
 
-    /// The most packets that may wait in the uplink queue: the same number of bytes as the backlog,
-    /// at least one.
+    /// The most packets that may wait in the uplink queue, at least one: bounded by PAYLOAD
+    /// ([`MIC_UPLINK_MAX_BYTES`] in packets of the server's size) and by COUNT
+    /// ([`MIC_UPLINK_MAX_ITEMS`], what a queued message costs in memory whatever it carries; E-VIEW-7, F4).
     fn uplink_limit(&self) -> usize {
-        (MIC_BACKLOG_MAX / self.packet_size.max(1)).max(1)
+        self.uplink_limit_by_bytes().min(MIC_UPLINK_MAX_ITEMS)
+    }
+
+    /// The payload limit of the uplink queue in packets (at least one).
+    fn uplink_limit_by_bytes(&self) -> usize {
+        (MIC_UPLINK_MAX_BYTES / self.packet_size.max(1)).max(1)
     }
 
     /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
     ///
     /// Memory is bounded whatever the server announces and however fast the viewer sends: `pending`
     /// never exceeds [`Self::backlog_limit`] and the uplink queue never exceeds [`Self::uplink_limit`]
-    /// packets (E5-3). Audio that does not fit is DROPPED, counted in `drops` and logged.
+    /// packets: at most [`MIC_UPLINK_MAX_BYTES`] of payload AND [`MIC_UPLINK_MAX_ITEMS`] packets (E5-3,
+    /// E-VIEW-7). Audio that does not fit is DROPPED, counted in `drops` and logged (on the 1st, 2nd,
+    /// 4th ... drop).
     fn push(&mut self, pcm: &[u8]) {
         if self.sink.is_none() || self.packet_size == 0 {
             return;
@@ -2969,3 +2990,8 @@ mod eview6_tests;
 #[cfg(test)]
 #[path = "rdp_eview6_qa_tests.rs"]
 mod eview6_qa_tests;
+
+// VEZHA-26 E-VIEW-7 (F4 of the E-VIEW-6 QA): the uplink queue is bounded by payload (1 MiB) and by count (4096 packets).
+#[cfg(test)]
+#[path = "rdp_eview7_tests.rs"]
+mod eview7_tests;
