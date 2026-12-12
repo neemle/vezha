@@ -128,7 +128,10 @@ fn table(conditions: u32, seed: u64) -> Vec<Member> {
     let mut n = 0;
     for cond in 0..conditions {
         let count = 1 + (rng.next() % 4) as u32;
-        let keyed_at = (rng.next() % 2 == 0).then(|| (rng.next() % u64::from(count)) as u32);
+        let keyed_at = rng
+            .next()
+            .is_multiple_of(2)
+            .then(|| (rng.next() % u64::from(count)) as u32);
         // a shuffled order of the ages, so that the keyed one is anywhere in it
         let mut order: Vec<u32> = (0..count).collect();
         for i in (1..order.len()).rev() {
@@ -148,7 +151,7 @@ fn table(conditions: u32, seed: u64) -> Vec<Member> {
                 acked: rng.next() % 10 < 3,
             });
         }
-        if rng.next() % 5 == 0 {
+        if rng.next().is_multiple_of(5) {
             n += 1;
             members.push(Member {
                 n,
