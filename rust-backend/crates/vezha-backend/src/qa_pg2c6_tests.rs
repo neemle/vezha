@@ -85,8 +85,13 @@ fn expected_guard_with(raw: &str, control: &Config, honour_zero: bool) -> Guard 
     let production = SocketGuard::production();
     let c = guard_of(control);
     // an explicit 0 is the operator's way to switch a key off (`0` means "the system default" to the driver): left alone, by design
+    // (PG2c-7: a key written with its `_` percent-encoded is the operator's key too, the driver decodes it)
     let zero = |key: &str| {
-        honour_zero && (raw.contains(&format!("{key}=0")) || raw.contains(&format!("{key} = 0")))
+        let encoded = key.replace('_', "%5F");
+        honour_zero
+            && (raw.contains(&format!("{key}=0"))
+                || raw.contains(&format!("{key} = 0"))
+                || raw.contains(&format!("{encoded}=0")))
     };
     (
         if zero("tcp_user_timeout") {
