@@ -108,6 +108,18 @@ fn engine_stamp(secs: i64, nanos: u32) -> String {
     format!("{}.{nanos:09}Z", whole.trim_end_matches("+00:00"))
 }
 
+/// `since` as the REAL engine reads it (run8-agent-econt6-qa, measured on Docker 29.10.1): `secs` or `secs.fraction`, exact
+/// to the nanosecond and inclusive (`since=<the stamp of a line>` returns that line and the later ones, one nanosecond
+/// more leaves it out). A value that is not a number is read as 0 here (the engine answers 400).
+fn parse_since(text: &str) -> (i64, u32) {
+    let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
+    let digits: String = fraction.chars().take(9).collect();
+    (
+        whole.parse().unwrap_or(0),
+        format!("{digits:0<9}").parse().unwrap_or(0),
+    )
+}
+
 /// The answer of `GET /containers/{id}/logs?...` the way the REAL engine gives it (Docker 29.9.3, API 1.56, measured by
 /// the QA of E-CONT-4): `stdout` and `stderr` are false unless asked and at least one must be true; `tail=0` is NO lines
 /// at all (not "no limit"), `tail=N` the last N lines, no `tail` all of them; `since` keeps the lines from that second
@@ -126,7 +138,7 @@ fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
             Err(_) => return message(400, "invalid tail"),
         },
     };
-    let since: i64 = q.get("since").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let since = q.get("since").map_or((0, 0), |s| parse_since(s));
     match &c.content {
         // a raw log has no times to put in front of its lines: with `timestamps=true` it is served as it is, i.e. WITHOUT
         // the stamps (the engine quirk the poll's fallback is for, VEZHA-208 E-CONT-6)
@@ -148,7 +160,7 @@ fn log_answer(c: &Cont, path: &str) -> (u16, Vec<u8>) {
         Content::Lines { tty, lines } => {
             let mut keep: Vec<&LogLine> = lines
                 .iter()
-                .filter(|l| l.ts >= since)
+                .filter(|l| (l.ts, l.ns) >= since)
                 .filter(|l| (l.stream == 1 && stdout) || (l.stream == 2 && stderr))
                 .collect();
             if let Some(n) = tail {
@@ -1205,3 +1217,8 @@ async fn e5_real_engine_probe() {
 /// The cursor of the poll (VEZHA-208 E-CONT-6), against the same fake engine.
 #[path = "streamweb_econt6_socket_tests.rs"]
 mod econt6;
+
+/// QA of E-CONT-5 and E-CONT-6 (run8-agent-econt6-qa): a model of a growing log, repros of the QA findings, real-engine
+/// and memory probes.
+#[path = "streamweb_econt6_qa_socket_tests.rs"]
+mod econt6_qa;

@@ -229,3 +229,8 @@ pub(super) fn read_window(text: &str, cursor: Option<Timestamp>) -> Window {
 #[cfg(test)]
 #[path = "streamweb_cursor_tests.rs"]
 mod tests;
+
+/// QA of the cursor (VEZHA-208 E-CONT-6, run8-agent-econt6-qa): the layout of the real engine, a model of it, the clock.
+#[cfg(test)]
+#[path = "streamweb_cursor_qa_tests.rs"]
+mod qa_tests;
