@@ -32,6 +32,7 @@ mod proto {
     tonic::include_proto!("vezha.v1");
 }
 
+mod frame_cadence;
 mod rdp_inband;
 mod rdp_sim;
 
@@ -120,6 +121,12 @@ struct Cli {
     /// the current agent, whose capture loop restarts when the bridge ends.
     #[arg(long)]
     rdp_no_resume: bool,
+    /// With `--rdp-interactive`: the desktop never changes, so the capture loop sends its first
+    /// frame and then only the keep-frame every 5 s, as the real loop does on a still screen
+    /// (VEZHA-26 E-VIEW-3, QA F-QA-4). The default sends a frame every 500 ms for ever, which can
+    /// not tell a viewer with the right 15 s stall deadline from one whose deadline is too short.
+    #[arg(long)]
+    static_desktop: bool,
     /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
     #[arg(long)]
     rdp_log: Option<std::path::PathBuf>,
@@ -137,6 +144,7 @@ impl Cli {
             no_hello: self.rdp_no_hello,
             black: self.rdp_black,
             no_resume: self.rdp_no_resume,
+            static_desktop: self.static_desktop,
         }
     }
 
@@ -444,4 +452,39 @@ fn random_hex(n_bytes: usize) -> String {
     let mut buf = vec![0u8; n_bytes];
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Cli {
+        let mut args = vec![
+            "mock-agent",
+            "--endpoint",
+            "http://localhost:1",
+            "--otp",
+            "x",
+            "--cluster-id",
+            "c",
+        ];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args).expect("the arguments parse")
+    }
+
+    #[test]
+    fn static_desktop_reaches_the_simulator_and_is_off_by_default() {
+        assert!(
+            parse(&["--rdp-interactive", "--static-desktop"])
+                .sim_options()
+                .static_desktop
+        );
+        assert!(!parse(&["--rdp-interactive"]).sim_options().static_desktop);
+    }
+
+    #[test]
+    fn the_other_simulator_flags_still_reach_the_options() {
+        let o = parse(&["--rdp-interactive", "--rdp-no-resume", "--rdp-black"]).sim_options();
+        assert!(o.interactive && o.no_resume && o.black && !o.static_desktop);
+    }
 }

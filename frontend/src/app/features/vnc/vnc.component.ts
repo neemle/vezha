@@ -89,6 +89,18 @@ export const LEGACY_FIRST_FRAME_TIMEOUT_MS = 10_000;
  */
 export const DESKTOP_STALL_RECONNECT_MS = 15_000;
 
+/**
+ * VEZHA-26 E-VIEW-3 (QA F-QA-5): how long after a sign-in ended the viewer gives the agent's
+ * restarted capture loop to send its first raw frame before "Back to the screen" asks for a new
+ * session. The restarted loop's first frame follows the `rdp_error` by 0.55-0.6 s on a release
+ * agent (3.2 s in a debug build); a click inside that time reconnected for nothing, so the click
+ * waits for the frame (a frame drawn meanwhile ends the wait) up to this deadline counted from the
+ * END of the sign-in. An agent that never restarts its stream (every agent from before E-VIEW-2)
+ * costs the user that wait once, then gets the new session as before. A click later than this
+ * after the end asks at once.
+ */
+export const BACK_RESUME_WAIT_MS = 2_000;
+
 /** VEZHA-26 R4v-2: cadence of the status monitor (frame age, black-frame sampling). */
 export const VNC_MONITOR_TICK_MS = 1_000;
 
@@ -498,6 +510,20 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
    * frame frozen.
    */
   private desktopFrameSinceSignInEnded = true;
+  /**
+   * VEZHA-26 E-VIEW-3: when the last sign-in ended, for the wait of "Back to the screen". A MONOTONIC
+   * reading (`performance.now()`, E-VIEW-4, QA F-QA-8): a wall clock that steps back (an NTP step, a
+   * manual change) between the end and the click would stretch the wait by the size of the step.
+   */
+  private signInEndedAtMs = 0;
+  /**
+   * VEZHA-26 E-VIEW-4 (QA F-QA-9): the form was opened INSIDE the wait of a Back click (that ends the
+   * wait, by design), so the picture on the canvas is still the stale one and the next Back, which
+   * finds the state `idle` and no error, must start the wait again. Cleared when a sign-in ends.
+   */
+  private backWaitCancelledByForm = false;
+  /** VEZHA-26 E-VIEW-3: the pending "no stream came back, ask for a new session" of a Back click that came early. */
+  private backResumeTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -546,6 +572,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.clearProbeTimers();
     this.clearFirstFrameTimer();
     this.clearDesktopStallTimer();
+    this.clearBackResumeTimer();
     this.stopMonitor();
     void this.audioCtx?.close().catch(() => undefined);
     this.wsConn?.close();
@@ -623,6 +650,11 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
 
   /** "Sign in with a Windows account" beside the desktop picture: open the form. */
   openLogin(): void {
+    // the form ends a pending Back wait (it is the form that is shown now); remember it (QA F-QA-9)
+    if (this.backResumeTimer) {
+      this.clearBackResumeTimer();
+      this.backWaitCancelledByForm = true;
+    }
     this.loginOpen.set(true);
   }
 
@@ -630,6 +662,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   closeLogin(): void {
     if (this.rdpState() === 'connecting') return;
     const afterFailure = this.rdpState() === 'error';
+    const resumeWaitOwed = afterFailure || this.backWaitCancelledByForm;
+    this.backWaitCancelledByForm = false;
     this.loginOpen.set(false);
     this.rdpError.set('');
     this.rdpProblem.set('none');
@@ -638,9 +672,40 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     // the agent starts it again when the bridge ends. An agent that does not (one from before that
     // fix) leaves the canvas holding the last frame of the stream, which is not a live picture:
     // ask for a new session instead of showing it, and the stall watch (below) guards the rest.
-    if (afterFailure && this.viewerPath() === 'legacy' && this.bridgeOffered() && !this.desktopFrameSinceSignInEnded) {
-      this.wsConn?.reconnectNow();
+    if (resumeWaitOwed && this.viewerPath() === 'legacy' && this.bridgeOffered() && !this.desktopFrameSinceSignInEnded) {
+      // E-VIEW-3 (QA F-QA-5): the restarted loop's first frame follows the error by about half a
+      // second; a click inside that time waits for it, a click later asks at once
+      const wait = BACK_RESUME_WAIT_MS - (performance.now() - this.signInEndedAtMs);
+      if (wait <= 0) {
+        this.wsConn?.reconnectNow();
+        return;
+      }
+      this.clearBackResumeTimer();
+      this.backResumeTimer = setTimeout(() => {
+        this.backResumeTimer = null;
+        // a frame, a new sign-in, a new connection or a destroyed view since: nothing to ask for.
+        // The form opened again is not a case here: `openLogin` cancels this timer (QA F-QA-9), so
+        // a timer that fires has the form closed (E-VIEW-5: the dead `loginOpen()` guard is gone)
+        if (this.destroyed || this.desktopFrameSinceSignInEnded || this.rdpState() !== 'idle') return;
+        this.wsConn?.reconnectNow();
+      }, wait);
     }
+  }
+
+  private clearBackResumeTimer(): void {
+    if (this.backResumeTimer) clearTimeout(this.backResumeTimer);
+    this.backResumeTimer = null;
+  }
+
+  /**
+   * A sign-in ended (the agent's `rdp_error`, or the viewer's own deadline): a raw frame must follow
+   * for the picture to be live, and "Back to the screen" is judged against this moment.
+   */
+  private markSignInEnded(): void {
+    this.clearBackResumeTimer();
+    this.desktopFrameSinceSignInEnded = false;
+    this.signInEndedAtMs = performance.now();
+    this.backWaitCancelledByForm = false;
   }
 
   // ───────────────────── the desktop stream goes silent (E-VIEW-2) ─────────────────────
@@ -742,7 +807,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private failLogin(problem: Exclude<RdpProblem, 'none'>): void {
     this.clearLoginTimers();
     this.clearFirstFrameTimer();
-    this.desktopFrameSinceSignInEnded = false;
+    this.markSignInEnded();
     this.rdpProblem.set(problem);
     this.rdpError.set('');
     this.rdpState.set('error');
@@ -776,6 +841,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private resetFrameWatch(): void {
     this.clearFirstFrameTimer();
     this.clearDesktopStallTimer();
+    this.clearBackResumeTimer(); // a new sign-in or a new session ends a pending Back wait
     this.stopMonitor();
     this.frameProblem.set('none');
     this.hasFrame.set(false);
@@ -1083,6 +1149,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       // a bridge session owns the picture: a frame that was still in flight is stale
       if (this.rdpState() === 'connected') return;
       this.desktopFrameSinceSignInEnded = true;
+      this.clearBackResumeTimer(); // the restarted stream arrived: the wait of an early Back is over
       this.awaitingFrame.set(false);
       this.drawJpeg(data);
       return;
@@ -1192,7 +1259,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clearFirstFrameTimer();
         this.frameProblem.set('none');
         // E-VIEW-2: the bridge ended; a raw frame must follow it for the picture to be live
-        this.desktopFrameSinceSignInEnded = false;
+        this.markSignInEnded();
         // QA R4v-2: the session is over: its black hint must not stay beside the login form
         this.blackRun = 0;
         this.blackScreen.set(false);

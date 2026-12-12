@@ -3,7 +3,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TranslateModule } from '@ngx-translate/core';
 import { of } from 'rxjs';
-import { VncComponent, DESKTOP_STALL_RECONNECT_MS, LEGACY_FIRST_FRAME_TIMEOUT_MS } from './vnc.component';
+import { VncComponent, BACK_RESUME_WAIT_MS, DESKTOP_STALL_RECONNECT_MS, LEGACY_FIRST_FRAME_TIMEOUT_MS } from './vnc.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService, ReconnectingOptions } from '../../core/services/websocket.service';
 import en from '../../../../public/assets/i18n/en.json';
@@ -203,6 +203,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       paintRaw(); // sent by the old capture loop before it was stopped, delivered after the login
       deliver(status({ type: 'rdp_error', code: 'auth', message: 'logon failure' }));
       comp.closeLogin();
+      advance(BACK_RESUME_WAIT_MS); // E-VIEW-3 (QA F-QA-5): an early click waits for the stream to come back
       expect(reconnectNow).toHaveBeenCalledTimes(1);
     });
 
@@ -236,6 +237,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       signIn();
       failedByAgent();
       comp.closeLogin();
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow).toHaveBeenCalledTimes(1);
     });
 
@@ -246,6 +248,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       signIn();
       failedByAgent();
       comp.closeLogin();
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow).toHaveBeenCalledTimes(1);
       reopen(); // what the socket does after the reconnect
       comp.openLogin();
@@ -261,6 +264,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       signIn();
       failedByAgent();
       comp.closeLogin();
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow).toHaveBeenCalledTimes(2);
     });
 
@@ -283,6 +287,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       signIn();
       failedByAgent();
       comp.closeLogin(); // no raw frame since the failure: a new session is asked for (the mock does not reopen)
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow).toHaveBeenCalledTimes(1);
       comp.openLogin();
       fixture.detectChanges();
@@ -312,6 +317,7 @@ describe('VncComponent: the desktop stream after a sign-in and when it goes sile
       deliver(status({ type: 'rdp_error', message: 'Remote Desktop connection closed' }));
       expect(comp.rdpState()).toBe('error');
       comp.closeLogin();
+      advance(BACK_RESUME_WAIT_MS);
       expect(reconnectNow, 'no raw frame after the bridge ended').toHaveBeenCalledTimes(1);
     });
   });

@@ -258,6 +258,10 @@ fn qa_nothing_is_written_to_the_server_after_the_loop_and_the_host_is_the_last_t
         .rsplit_once("tracing::info!(\"RDP bridge {} ended\", sid);")
         .expect("the end of the session")
         .1;
+    // `run_bridge` ends there; `run_session` (VEZHA-26 E-STALL: the loop, moved out of
+    // `run_bridge` unchanged) follows it in the file, and is checked below
+    let end = tail.find("\n}\n").expect("the end of run_bridge") + 2;
+    let tail = &tail[..end];
     assert!(
         !tail.contains("writer"),
         "something touches the writer after the loop: {tail}"
