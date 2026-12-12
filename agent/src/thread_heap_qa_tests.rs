@@ -307,6 +307,44 @@ fn a_runtime_dropped_with_a_blocking_task_running_still_hooks_that_thread() {
     );
 }
 
+/// WHEN the hook of a current-thread runtime runs: at the STOP of the blocking thread, not at its
+/// start. A hook at the start would give nothing back (the heap of the thread is made by the work that
+/// follows) and pass every test that only counts calls. The dev's test of this builder
+/// (`the_current_thread_runtime_calls_the_hook_as_a_blocking_thread_stops`) has no "not before" half
+/// (the multi-thread one has); plant Q9 survives it. Through the recorder and through the production
+/// hook of `runtime_builder()`.
+#[test]
+fn the_current_thread_hook_runs_when_the_thread_stops_not_when_it_starts() {
+    static STOPPED: Mutex<Vec<ThreadId>> = Mutex::new(Vec::new());
+    fn record() {
+        STOPPED.lock().unwrap().push(id());
+    }
+    let mut builder = current_thread_builder_with(record);
+    builder.thread_keep_alive(std::time::Duration::from_secs(3600));
+    let rt = builder.build().unwrap();
+    let blocking = rt.block_on(async { tokio::task::spawn_blocking(id).await.unwrap() });
+    assert!(
+        !STOPPED.lock().unwrap().contains(&blocking),
+        "the hook ran before the blocking thread stopped"
+    );
+    drop(rt);
+    assert!(STOPPED.lock().unwrap().contains(&blocking));
+
+    // the production builder, through the production hook
+    seen_in_tests::start();
+    let mut builder = runtime_builder();
+    builder.thread_keep_alive(std::time::Duration::from_secs(3600));
+    let rt = builder.build().unwrap();
+    let blocking = rt.block_on(async { tokio::task::spawn_blocking(id).await.unwrap() });
+    assert_eq!(
+        seen_in_tests::calls_on(blocking),
+        0,
+        "the production hook ran before the blocking thread stopped"
+    );
+    drop(rt);
+    assert_eq!(seen_in_tests::calls_on(blocking), 1);
+}
+
 /// A blocking task that panics does not stop the thread's hook from running when the runtime goes
 /// (tokio catches the panic and keeps the thread; the hook runs when the thread stops).
 #[test]
