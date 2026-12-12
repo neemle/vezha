@@ -6,8 +6,6 @@
 use std::net::IpAddr;
 use std::process::Command;
 
-use super::netfault::{host_port, parse_keepalive_timers};
-
 const TAG: &str = "qapg2c6-hole";
 
 /// What the hole drops.
@@ -172,4 +170,60 @@ impl Drop for Hole {
     fn drop(&mut self) {
         self.heal();
     }
+}
+
+/// `host:port` of a `postgres://[user[:password]@]host[:port]/db` URL (the port defaults to 5432). (A copy of `netfault::host_port`: this
+/// file is included by the backend's tests too, whose own include of `netfault.rs` belongs to another module of the same crate, and the
+/// same file as two modules is `clippy::duplicate_mod`.)
+pub fn host_port(url: &str) -> (String, u16) {
+    let authority = url
+        .split_once("://")
+        .map(|(_, rest)| rest)
+        .and_then(|rest| rest.split(['/', '?']).next())
+        .unwrap_or("");
+    let hostport = authority.rsplit('@').next().unwrap_or("");
+    match hostport.rsplit_once(':') {
+        Some((host, port)) => (host.to_string(), port.parse().unwrap_or(5432)),
+        None => (hostport.to_string(), 5432),
+    }
+}
+
+/// The remaining seconds of every `timer:(keepalive,<time>,<n>)` of `ss -o` output (`7.512ms`, `8.5sec`, `1min12sec`, `2hour`).
+pub fn parse_keepalive_timers(output: &str) -> Vec<f64> {
+    output
+        .split("timer:(keepalive,")
+        .skip(1)
+        .filter_map(|rest| rest.split(',').next())
+        .map(parse_ss_time)
+        .collect()
+}
+
+fn parse_ss_time(text: &str) -> f64 {
+    let (mut total, mut number) = (0.0, String::new());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c.is_ascii_digit() || c == '.' {
+            number.push(c);
+            continue;
+        }
+        let mut unit = c.to_string();
+        while let Some(next) = chars.peek() {
+            if next.is_ascii_alphabetic() {
+                unit.push(*next);
+                chars.next();
+            } else {
+                break;
+            }
+        }
+        let value: f64 = number.parse().unwrap_or(0.0);
+        total += match unit.as_str() {
+            "ms" => value / 1000.0,
+            "sec" => value,
+            "min" => value * 60.0,
+            "hour" => value * 3600.0,
+            _ => 0.0,
+        };
+        number.clear();
+    }
+    total
 }

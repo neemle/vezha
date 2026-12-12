@@ -309,11 +309,7 @@ impl Findings {
                         );
                     }
                     if operator_view(&config) != operator && normalized == raw {
-                        self.note(
-                            "in_tree_operator_setting_lost",
-                            raw,
-                            format!("{}", operator_view(&config)),
-                        );
+                        self.note("in_tree_operator_setting_lost", raw, operator_view(&config));
                     }
                 }
                 Err(e) => self.note("in_tree_refused", raw, e.to_string()),

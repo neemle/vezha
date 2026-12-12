@@ -12,8 +12,6 @@ use std::time::{Duration, Instant};
 use super::*;
 use crate::pg_pool::PoolConfig;
 
-#[path = "../../vezha-adapter-postgres/tests/common/netfault.rs"]
-mod netfault;
 #[path = "../../vezha-adapter-postgres/tests/common/qa_hole.rs"]
 mod qa_hole;
 use qa_hole::{Hole, Kind};
