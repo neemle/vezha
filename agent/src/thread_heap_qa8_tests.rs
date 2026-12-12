@@ -66,8 +66,11 @@ fn the_scan_flags_these_shapes() {
             "fn f() { let _ = std::thread::spawn(|| {}); }\n#[cfg(test)]\nmod t { #![cfg(test)] }\n",
         ),
         (
-            "cfg!(test) is an expression, not an item",
-            "fn f() { if cfg!(test) { let _ = std::thread::spawn(|| {}); } }\n",
+            "the cfg macro of test is an expression, not an item",
+            concat!(
+                "fn f() { if cfg!(",
+                "test) { let _ = std::thread::spawn(|| {}); } }\n"
+            ),
         ),
         (
             "a char literal of a double quote, twice",
