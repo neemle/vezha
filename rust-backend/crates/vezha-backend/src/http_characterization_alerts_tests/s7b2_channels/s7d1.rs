@@ -381,8 +381,13 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     // "equal" within the estimator's own jitter: even a paced sample can count the probe's own commit one reading early or late (the first
     // run of this re-base read 18 for 2 channels and 17 for 50 with the SAME steady cost), so the two are compared with `JITTER` of
     // transactions; a read per channel adds 48 or more (the plant `n_plus_one` of the PG2c-6 record, a read of the list per channel, measured
-    // 213 and 231 transactions for 50 channels against 25 for 2 with the first form of this estimator)
-    const JITTER: i64 = 4;
+    // 213 and 231 transactions for 50 channels against 25 for 2 with the first form of this estimator).
+    //
+    // PG2c-7 (F-7 of the PG2c-6 QA, rulebook 701.1: the tolerance was 4, an assertion that let a regression through is TIGHTENED, the
+    // property is unchanged): a read of the delivery log costs TWO transactions, so a jitter of 4 admitted two extra reads (17 -> 21,
+    // green 2 of 2 in the QA's plant `plus2`). The estimator's noise measured under load is 0 (the QA's 26 runs read 17 and 17 each time,
+    // the dev's one 17/18 is the largest ever seen), so one transaction of tolerance is all it needs and an extra read (+2) is red.
+    const JITTER: i64 = 1;
     assert!(
         (with_fifty - with_two).abs() <= JITTER,
         "a list of 50 channels ran {with_fifty} transactions, a list of 2 ran {with_two}: the cost grows with the channels (a read per channel)"
