@@ -1088,8 +1088,9 @@ async fn qa_a_percent_encoded_sslmode_is_refused_at_the_configuration_and_never_
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let encoded = format!("{}?ssl%6Dode=require", db.url());
-    let refusal = vezha_adapter_postgres::PgConfig::new(&encoded, 1)
-        .expect_err("the percent-encoded `sslmode=require` was accepted: the link could run in clear");
+    let refusal = vezha_adapter_postgres::PgConfig::new(&encoded, 1).expect_err(
+        "the percent-encoded `sslmode=require` was accepted: the link could run in clear",
+    );
     eprintln!("qa percent-encoded sslmode=require: {refusal}");
     assert!(refusal.is_tls_refusal());
     assert!(refusal.to_string().contains("sslmode"));
