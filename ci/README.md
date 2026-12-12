@@ -204,9 +204,10 @@ then the only red step.
   can lower (a group allow, `#[allow(clippy::disallowed_methods)]` or `#[expect]` over a raw spawn hides it from
   the `-D` run, not from this one): every report of the second run must be in `src/thread_heap.rs`, and a run that
   reports nothing is a failure. Its preconditions require every path of the list (the script, `clippy.toml` and
-  the canary hold the same 13; the self-test compares the three). The list also holds `on_thread_stop` (it
-  REPLACES the heap hook of a helper's runtime builder) and the raw OS thread starters (`libc::pthread_create`,
-  `CreateThread`, `_beginthread`, `_beginthreadex`: foreign functions, `allow-invalid = true`).
+  the canary hold the same 11; the self-test compares the three). The list also holds `on_thread_stop` (it
+  REPLACES the heap hook of a helper's runtime builder) and two raw OS thread starters (`libc::pthread_create`,
+  `winapi::um::processthreadsapi::CreateThread`: foreign functions, `allow-invalid = true`); the text scan knows
+  the names of those two and of `_beginthread[ex]` (no crate of the lockfile declares the CRT ones).
   `agent/tests/clippy_disallowed_canary.rs` has one `#[expect(clippy::disallowed_methods)]` per listed path: a
   path deleted from the list makes an unfulfilled expectation, a new warning the clippy gate rejects. A text scan
   in `thread_heap_tests.rs` backs it up for code of another `cfg`. Do not add `#[allow(clippy::disallowed_methods)]`

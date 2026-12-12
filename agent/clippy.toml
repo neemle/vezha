@@ -43,14 +43,15 @@ large-error-threshold = 177
 # the hook (`multi_thread_builder_with`, `current_thread_builder_with`) already carry the allow.
 #
 # The raw OS thread starters are listed as well (a thread that Rust code runs on, whose heap nothing hands
-# back, exactly as for a `std::thread`): `libc::pthread_create` (Unix), `winapi::um::processthreadsapi::
-# CreateThread` and `winapi::um::process::{_beginthread, _beginthreadex}` (Windows; the last two are behind
-# a winapi feature the agent does not enable). They are foreign functions, not methods, and clippy
-# resolves them by path all the same. `allow-invalid = true`: a path that does not exist on the target
-# being linted (`libc::pthread_create` on windows, `winapi` on Linux) is not an error. Nothing in the agent
-# calls any of them; the backstop scan (thread_heap_scan_tests.rs) also knows the names, for the code no
-# clippy run compiles (a `windows-sys` or `windows` crate binding of the same functions is not listed: the
-# agent has neither dependency, and the scan sees the NAME).
+# back, exactly as for a `std::thread`): `libc::pthread_create` (Unix) and `winapi::um::processthreadsapi::
+# CreateThread` (Windows). They are foreign functions, not methods, and clippy resolves them by path all
+# the same. `allow-invalid = true`: a path that does not exist on the target being linted
+# (`libc::pthread_create` on windows, `winapi` on Linux) is not an error. Nothing in the agent calls
+# either. `_beginthread` and `_beginthreadex` (the CRT) are NOT listed: no crate of the agent's lockfile
+# declares them (winapi 0.3.9 has no `um::process`, libc and windows have none), so there is no path to
+# list. The backstop scan (thread_heap_scan_tests.rs) knows all four NAMES, for the code no clippy run
+# compiles and for a local `extern` declaration or a binding of a crate the agent does not depend on yet
+# (`windows-sys`, `windows`): the scan sees the name, clippy would only see a path.
 #
 # tests/clippy_disallowed_canary.rs holds one `#[expect(clippy::disallowed_methods)]` per path below (the
 # Windows ones under `#[cfg(windows)]`, the pthread one under `#[cfg(unix)]`), so a path that is deleted
@@ -70,6 +71,4 @@ disallowed-methods = [
     { path = "tokio::runtime::Builder::on_thread_stop", reason = "the heap hook of thread_heap's builders is replaced by this; set no other on_thread_stop (extend release_thread_heap instead)" },
     { path = "libc::pthread_create", allow-invalid = true, reason = "a raw OS thread never hands its heap back: start it with thread_heap::spawn" },
     { path = "winapi::um::processthreadsapi::CreateThread", allow-invalid = true, reason = "a raw OS thread never hands its heap back: start it with thread_heap::spawn" },
-    { path = "winapi::um::process::_beginthreadex", allow-invalid = true, reason = "a raw OS thread never hands its heap back: start it with thread_heap::spawn" },
-    { path = "winapi::um::process::_beginthread", allow-invalid = true, reason = "a raw OS thread never hands its heap back: start it with thread_heap::spawn" },
 ]

@@ -178,7 +178,7 @@ fresh; edit clippy.toml 's/^(\]\s*)$/\1\ndisallowed-types = [\n    { path = "std
 check "PASS entries of another array after the list are not counted (the list itself is complete)" 0 'OK'
 # every path of the script's list, removed from the toml one by one, and commented out
 mapfile -t required < <(awk '/^REQUIRED_PATHS=\(/{f=1;next} f&&/^\)/{exit} f{gsub(/^[ \t]+|[ \t]+$/,"");print}' "$root/scripts/ci/check-agent-thread-lint.sh")
-if [ "${#required[@]}" -lt 13 ]; then
+if [ "${#required[@]}" -lt 11 ]; then
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: could not read REQUIRED_PATHS from the script (${#required[@]} read)"
 else
   cases=$((cases + 1)); echo "ok: REQUIRED_PATHS of the script has ${#required[@]} paths"
@@ -190,9 +190,9 @@ for p in "${required[@]}"; do
   check "PLANTED the entry for $p is only commented out" 1 "does not disallow ${p//./\\.}"
 done
 fresh; edit clippy.toml 's/^\]\s*$/    { path = "std::process::exit", reason = "x" },\n]/'; run
-check "PLANTED a path the script does not know is added (the three copies must move together)" 1 'disallows 14 paths'
+check "PLANTED a path the script does not know is added (the three copies must move together)" 1 'disallows 12 paths'
 fresh; edit clippy.toml 's/^(\s*)\{ path = "std::thread::spawn"(.*)$/&\n\1{ path = "std::thread::spawn"\2/'; run
-check "PLANTED a path listed twice" 1 'disallows 14 paths'
+check "PLANTED a path listed twice" 1 'disallows 12 paths'
 
 # the three copies of the list: the script's, the toml's and the canary's agree
 tomlpaths=$(sed -n 's/^[[:space:]]*{ path = "\([^"]*\)".*/\1/p' "$root/agent/clippy.toml" | sort)

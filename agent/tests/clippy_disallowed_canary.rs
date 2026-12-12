@@ -6,9 +6,9 @@
 //! calls (it resolves the path of the call, which a text scan cannot). This file is a separate crate, so
 //! the `#![cfg_attr(test, allow(..))]` of the agent does not reach it: the config must be read for it.
 //!
-//! One function per path of the list (E-VIEW-8: but the two `winapi::um::process` ones, whose winapi feature
-//! the agent does not enable, so no call of them compiles; and `CreateThread`, which only a Windows build
-//! sees), each under `#[expect(clippy::disallowed_methods)]`: the call must be flagged HERE. If a path is deleted from clippy.toml, the file is no longer read, or the lint is
+//! One function per path of the list (E-VIEW-8: `libc::pthread_create` only exists, and is only compiled, on
+//! Unix, `CreateThread` only on Windows), each under `#[expect(clippy::disallowed_methods)]`: the call must
+//! be flagged HERE. If a path is deleted from clippy.toml, the file is no longer read, or the lint is
 //! turned off, the expectation is unfulfilled (`unfulfilled_lint_expectations`), a new warning that
 //! `scripts/ci/clippy-gate.sh agent` rejects (the same mechanism as `clippy_threshold_canary.rs`). The
 //! functions are never called.
@@ -125,14 +125,6 @@ const FOREIGN_PATHS: [&str; 2] = [
     "winapi::um::processthreadsapi::CreateThread",
 ];
 
-/// Listed, but NO canary can be written: the winapi feature `process` is not enabled for the agent, so no
-/// call of them compiles. Proven once on a throw-away copy with the feature on (TESTING.md, E-VIEW-8). If the
-/// agent ever enables the feature, move them to `FOREIGN_PATHS` with a canary function.
-const UNCANARIED_FOREIGN_PATHS: [&str; 2] = [
-    "winapi::um::process::_beginthreadex",
-    "winapi::um::process::_beginthread",
-];
-
 #[test]
 fn the_config_lists_exactly_the_paths_of_the_canary() {
     let toml = include_str!("../clippy.toml");
@@ -147,10 +139,7 @@ fn the_config_lists_exactly_the_paths_of_the_canary() {
         .filter_map(|l| l.strip_prefix("{ path = \""))
         .filter_map(|l| l.split('"').next())
         .collect();
-    let all_listed = PATHS
-        .iter()
-        .chain(&FOREIGN_PATHS)
-        .chain(&UNCANARIED_FOREIGN_PATHS);
+    let all_listed = PATHS.iter().chain(&FOREIGN_PATHS);
     let mut expected = 0;
     for path in all_listed {
         expected += 1;
@@ -165,7 +154,7 @@ fn the_config_lists_exactly_the_paths_of_the_canary() {
         "agent/clippy.toml disallows a path that has no canary function here: {entries:?}"
     );
     // a foreign function does not exist on every target: the path must be allowed to be invalid there
-    for path in FOREIGN_PATHS.iter().chain(&UNCANARIED_FOREIGN_PATHS) {
+    for path in FOREIGN_PATHS {
         let line = lines
             .iter()
             .find(|l| l.starts_with(&format!("{{ path = \"{path}\"")))

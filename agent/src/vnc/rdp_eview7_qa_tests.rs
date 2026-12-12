@@ -478,7 +478,7 @@ fn the_payload_that_waits_is_within_one_mib_at_every_step_of_a_random_walk() {
                                 st.uplink_taken();
                             }
                         }
-                        if rng.next() % 5 == 0 {
+                        if rng.next().is_multiple_of(5) {
                             stall = (rng.next() % 3000) as u32;
                         }
                     }

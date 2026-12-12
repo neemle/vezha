@@ -51,8 +51,6 @@ REQUIRED_PATHS=(
   tokio::runtime::Builder::on_thread_stop
   libc::pthread_create
   winapi::um::processthreadsapi::CreateThread
-  winapi::um::process::_beginthreadex
-  winapi::um::process::_beginthread
 )
 
 root=$(cd "$(dirname "$0")/../.." && pwd)

@@ -217,6 +217,10 @@ fn the_allows_of_the_thread_guard_outside_src_are_pinned() {
     assert!(files.len() >= 8, "the walk is broken: {files:?}");
     let mut allows: Vec<String> = Vec::new();
     let mut expects: Vec<String> = Vec::new();
+    let attrs = regex::Regex::new(
+        r"#!?\[\s*(allow|expect|warn)\s*\(\s*clippy\s*::\s*disallowed_methods\s*\)\s*\]",
+    )
+    .unwrap();
     for file in &files {
         let rel = file
             .strip_prefix(&root)
@@ -230,10 +234,6 @@ fn the_allows_of_the_thread_guard_outside_src_are_pinned() {
             super::qa7::group_level_attributes(&masked).is_empty(),
             "{rel}: a clippy group is allowed here, which hides a raw thread from clippy"
         );
-        let attrs = regex::Regex::new(
-            r"#!?\[\s*(allow|expect|warn)\s*\(\s*clippy\s*::\s*disallowed_methods\s*\)\s*\]",
-        )
-        .unwrap();
         for m in attrs.captures_iter(&masked) {
             let entry = format!("{rel}: {}", m[0].replace(' ', ""));
             if &m[1] == "expect" {
@@ -275,8 +275,6 @@ fn clippy_toml_lists_the_replaced_hook_and_the_raw_thread_starters() {
         "tokio::runtime::Builder::on_thread_stop",
         "libc::pthread_create",
         "winapi::um::processthreadsapi::CreateThread",
-        "winapi::um::process::_beginthreadex",
-        "winapi::um::process::_beginthread",
     ] {
         let line = toml
             .lines()
