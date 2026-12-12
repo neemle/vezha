@@ -817,3 +817,60 @@ async fn econt10qa_a_read_ending_with_the_deadline_is_hung_and_one_second_earlie
         );
     }
 }
+
+// ---- an error that is not a timeout is not a hang --------------------------------------------------------------------------------
+
+/// A read that comes back with an ERROR that is not the call timeout (the engine answers 500, or drops the connection) says the container
+/// did not hang: it is never marked, and it clears the mark a hang left (the engine answered, E-CONT-10: "an answer, an error or its own
+/// timeout" comes back; only the last one marks). Two containers, one of each kind of error, among healthy ones, from the first poll and
+/// after being hung. (Plant: any error marks hung: nothing else in the suite saw it.)
+#[tokio::test(start_paused = true)]
+async fn econt10qa_an_error_that_is_not_a_timeout_does_not_mark_and_clears_the_mark() {
+    let n = 6usize;
+    let mut q = Q::start(answering(n));
+    let mut modes = vec![Mode::Answer; n];
+    modes[1] = Mode::Fail;
+    modes[2] = Mode::Drop;
+    q.set_modes(&modes);
+    for _ in 0..4 {
+        let cy = q.cycle().await;
+        q.idle().await;
+        assert!(
+            q.marked().is_empty(),
+            "an error is not a hang: {:?}",
+            q.marked()
+        );
+        assert!(
+            cy.took < Duration::from_secs(1),
+            "errors come back at once: the poll took {:?}",
+            cy.took
+        );
+    }
+    // the two hang, are marked, then fail instead of hanging: the mark is cleared by the error
+    q.set_modes(&[
+        Mode::Answer,
+        Mode::Hang,
+        Mode::Hang,
+        Mode::Answer,
+        Mode::Answer,
+        Mode::Answer,
+    ]);
+    for _ in 0..4 {
+        let _ = q.cycle().await;
+        q.idle().await;
+    }
+    assert_eq!(
+        q.marked(),
+        BTreeSet::from(["web01".to_string(), "web02".to_string()])
+    );
+    q.set_modes(&modes);
+    for _ in 0..4 {
+        let _ = q.cycle().await;
+        q.idle().await;
+    }
+    assert!(
+        q.marked().is_empty(),
+        "the errors cleared the marks: {:?}",
+        q.marked()
+    );
+}

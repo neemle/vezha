@@ -27,6 +27,10 @@ enum Mode {
     Slow(u64),
     /// The log request is accepted and never answered.
     Hang,
+    /// The log request is answered at once with an error status (E-CONT-10 QA).
+    Fail,
+    /// The log request is accepted and the connection is dropped without an answer (E-CONT-10 QA).
+    Drop,
 }
 
 #[derive(Clone)]
@@ -139,7 +143,7 @@ async fn q_serve(mut stream: UnixStream, engine: Arc<Mutex<QEngine>>) {
                     match c.mode {
                         Mode::Hang => hang = true,
                         Mode::Slow(s) => delay = Some(Duration::from_secs(s)),
-                        Mode::Answer => {}
+                        Mode::Answer | Mode::Fail | Mode::Drop => {}
                     }
                     let log_now = now + e.log_skew;
                     let since = query_of(&path)
@@ -165,7 +169,15 @@ async fn q_serve(mut stream: UnixStream, engine: Arc<Mutex<QEngine>>) {
                         },
                     };
                     let (status, body) = log_answer(&cont, &path, false, false);
-                    Some((status, body, e.log_date.then_some(log_now)))
+                    match c.mode {
+                        Mode::Fail => Some((
+                            500,
+                            br#"{"message":"the log driver failed"}"#.to_vec(),
+                            e.log_date.then_some(log_now),
+                        )),
+                        Mode::Drop => None,
+                        _ => Some((status, body, e.log_date.then_some(log_now))),
+                    }
                 }
                 _ => Some((404, br#"{"message":"no such container"}"#.to_vec(), None)),
             }
