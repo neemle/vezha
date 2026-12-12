@@ -141,6 +141,22 @@ unset FAKE_FORCE_HITS
 fresh; FAKE_FORCE_HITS='tools/pack_sign.rs:3:5: warning: use of a disallowed method `std::thread::spawn`'; export FAKE_FORCE_HITS; run
 check "PLANTED a call in another bin of the package" 1 'pack_sign.rs'
 unset FAKE_FORCE_HITS
+# E-VIEW-8 QA: a renamed copy of the guard file in a sub-directory is not the guard file (the real script flags it:
+# plant `src/qa_x/thread_heap.rs` under `#![allow(clippy::all)]`); only `src/thread_heap.rs` itself is allowed
+fresh; FAKE_FORCE_HITS='src/thread_heap.rs:129:5: warning: use of a disallowed method `std::thread::spawn`
+src/qa_x/thread_heap.rs:2:20: warning: use of a disallowed method `std::thread::spawn`'; export FAKE_FORCE_HITS; run
+check "PLANTED a copy of thread_heap.rs in a sub-directory (Unix path)" 1 'qa_x/thread_heap.rs'
+unset FAKE_FORCE_HITS
+fresh; FAKE_FORCE_HITS='src/thread_heap.rs:129:5: warning: use of a disallowed method `std::thread::spawn`
+src\qa_x\thread_heap.rs:2:20: warning: use of a disallowed method `std::thread::spawn`'; export FAKE_FORCE_HITS; run
+check "PLANTED a copy of thread_heap.rs in a sub-directory (Windows path)" 1 'qa_x.thread_heap.rs'
+unset FAKE_FORCE_HITS
+fresh; FAKE_FORCE_HITS='tools/thread_heap.rs:2:20: warning: use of a disallowed method `std::thread::spawn`'; export FAKE_FORCE_HITS; run
+check "PLANTED a file called thread_heap.rs outside src/" 1 'tools/thread_heap.rs'
+unset FAKE_FORCE_HITS
+fresh; FAKE_FORCE_HITS='./src/thread_heap.rs:129:5: warning: use of a disallowed method `std::thread::spawn`'; export FAKE_FORCE_HITS; run
+check "PLANTED the guard file under a different spelling of its path (fails closed, never passes)" 1 'thread_heap.rs:129:5'
+unset FAKE_FORCE_HITS
 fresh; FAKE_FORCE_HITS='src\thread_heap.rs:129:5: warning: use of a disallowed method `std::thread::spawn`
 src\thread_heap.rs:151:10: warning: use of a disallowed method `std::thread::Builder::spawn`'; export FAKE_FORCE_HITS; run
 check "PASS only calls of the helpers, Windows path" 0 'OK'

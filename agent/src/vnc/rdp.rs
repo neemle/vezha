@@ -3030,3 +3030,8 @@ mod eview7_tests;
 #[cfg(test)]
 #[path = "rdp_eview7_qa_tests.rs"]
 mod eview7_qa_tests;
+
+// VEZHA-26 E-VIEW-8 QA: hostile Open sequences against the byte bound, the real client's re-Open storm, two threads, the books.
+#[cfg(test)]
+#[path = "rdp_eview8_qa_tests.rs"]
+mod eview8_qa_tests;
