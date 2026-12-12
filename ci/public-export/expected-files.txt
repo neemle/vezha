@@ -331,7 +331,9 @@ agent/src/terminal/pty_session.rs
 agent/src/terminal/qa8_real_hostconfigs.json
 agent/src/terminal/qa8_tests.rs
 agent/src/thread_heap.rs
+agent/src/thread_heap_eview7_tests.rs
 agent/src/thread_heap_qa_tests.rs
+agent/src/thread_heap_scan_tests.rs
 agent/src/thread_heap_tests.rs
 agent/src/thread_heap_win_qa_tests.rs
 agent/src/thread_heap_win_real_tests.rs
@@ -391,6 +393,7 @@ agent/src/vnc/rdp_eview5_qa_tests.rs
 agent/src/vnc/rdp_eview5_tests.rs
 agent/src/vnc/rdp_eview6_qa_tests.rs
 agent/src/vnc/rdp_eview6_tests.rs
+agent/src/vnc/rdp_eview7_tests.rs
 agent/src/vnc/rdp_host.rs
 agent/src/vnc/rdp_host_fix_tests.rs
 agent/src/vnc/rdp_host_marker_tests.rs
@@ -417,6 +420,7 @@ agent/src/vnc/testing.rs
 agent/src/vnc/win_desktop.rs
 agent/src/wake_lock.rs
 agent/src/wire.rs
+agent/tests/clippy_disallowed_canary.rs
 agent/tests/clippy_threshold_canary.rs
 agent/tests/conformance.rs
 agent/tests/fixtures/mcp_fs/agent_command_result_disabled.hex
