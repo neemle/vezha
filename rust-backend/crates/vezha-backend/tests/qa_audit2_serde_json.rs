@@ -63,16 +63,27 @@ async fn the_json_extractor_of_the_api_refuses_the_payload_with_an_error_not_an_
 
 #[test]
 fn an_ordinary_nesting_limit_and_its_message_are_unchanged() {
-    let ok = format!("{}1{}", "[".repeat(128), "]".repeat(128));
-    assert!(
-        serde_json::from_str::<Value>(&ok).is_ok(),
-        "128 levels are allowed"
-    );
+    // measured on 1.0.154 and on 1.0.157 alike (a standalone crate pinned to each): 127 levels parse, the 128th is refused at its column
+    for (open, close) in [("[", "]"), ("{\"a\":", "}")] {
+        let ok = format!("{}1{}", open.repeat(127), close.repeat(127));
+        assert!(
+            serde_json::from_str::<Value>(&ok).is_ok(),
+            "127 levels of {open:?} are allowed"
+        );
+        let deep = format!("{}1{}", open.repeat(128), close.repeat(128));
+        let err = serde_json::from_str::<Value>(&deep).unwrap_err();
+        assert!(
+            err.to_string()
+                .starts_with("recursion limit exceeded at line 1 column "),
+            "128 levels of {open:?}: {err}"
+        );
+    }
     let deep = format!("{}1{}", "[".repeat(129), "]".repeat(129));
-    let err = serde_json::from_str::<Value>(&deep).unwrap_err();
     assert_eq!(
-        err.to_string(),
-        "recursion limit exceeded at line 1 column 129"
+        serde_json::from_str::<Value>(&deep)
+            .unwrap_err()
+            .to_string(),
+        "recursion limit exceeded at line 1 column 128"
     );
 }
 
