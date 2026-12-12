@@ -683,9 +683,10 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       this.clearBackResumeTimer();
       this.backResumeTimer = setTimeout(() => {
         this.backResumeTimer = null;
-        // a frame, a new sign-in (or its form opened again), a new connection or a destroyed view
-        // since: nothing to ask for
-        if (this.destroyed || this.desktopFrameSinceSignInEnded || this.rdpState() !== 'idle' || this.loginOpen()) return;
+        // a frame, a new sign-in, a new connection or a destroyed view since: nothing to ask for.
+        // The form opened again is not a case here: `openLogin` cancels this timer (QA F-QA-9), so
+        // a timer that fires has the form closed (E-VIEW-5: the dead `loginOpen()` guard is gone)
+        if (this.destroyed || this.desktopFrameSinceSignInEnded || this.rdpState() !== 'idle') return;
         this.wsConn?.reconnectNow();
       }, wait);
     }
