@@ -10,12 +10,13 @@ use vezha_adapter_smtp::SmtpSettings;
 use vezha_application::{MailError, MailStage, Mailer};
 
 /// The headers the builder writes and no others.
-const SIX: [&str; 6] = [
+const SEVEN: [&str; 7] = [
     "from",
     "to",
     "subject",
     "content-type",
     "content-transfer-encoding",
+    "mime-version",
     "date",
 ];
 
@@ -58,8 +59,8 @@ async fn a_subject_cannot_add_a_header_a_recipient_or_a_body_on_the_wire() {
         let parsed = mime::parse(&got.data);
         assert_eq!(
             parsed.names(),
-            SIX,
-            "{subject:?}: the six headers and no others"
+            SEVEN,
+            "{subject:?}: the seven headers and no others"
         );
         assert_eq!(
             parsed.body_text(),
@@ -101,7 +102,7 @@ async fn a_display_name_cannot_add_a_header_or_a_recipient() {
                     "{to:?}: the envelope is the address only"
                 );
                 let parsed = mime::parse(&got.data);
-                assert_eq!(parsed.names(), SIX, "{to:?}");
+                assert_eq!(parsed.names(), SEVEN, "{to:?}");
                 assert_eq!(parsed.count("Bcc"), 0, "{to:?}");
             }
             Err(MailError::Failed { stage, .. }) => {
@@ -257,7 +258,7 @@ async fn a_sender_with_stray_line_ends_or_quotes_is_a_failed_send_not_a_broken_m
         {
             Ok(()) => {
                 let parsed = mime::parse(&server.received().last().unwrap().data);
-                assert_eq!(parsed.names(), SIX, "{from:?}");
+                assert_eq!(parsed.names(), SEVEN, "{from:?}");
                 assert_eq!(parsed.count("Bcc"), 0, "{from:?}");
             }
             Err(MailError::Failed { stage, .. }) => {
