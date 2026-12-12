@@ -382,6 +382,8 @@ mod qa_pg2c6_netfault_tests;
 #[cfg(test)]
 mod qa_pg2c6_tests;
 #[cfg(test)]
+mod qa_pg2c7_tests;
+#[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
 mod raw_h2;
