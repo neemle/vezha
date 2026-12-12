@@ -24,9 +24,14 @@
 //! `std::thread::spawn`, `Builder::spawn`, `spawn_scoped`, `spawn_unchecked`, `Scope::spawn`, the tokio
 //! `Builder::new_current_thread` / `new_multi_thread` and `Runtime::new`, and `Cargo.toml` denies the lint,
 //! so new code that starts a thread or a runtime any other way fails `cargo clippy` (the path of the call
-//! is resolved: a renamed import or a line break does not hide it). The five functions below carry the
+//! is resolved: a renamed import or a line break does not hide it). It lists `Builder::on_thread_stop` too:
+//! the hook is a field of the builder and that method REPLACES it, so a runtime built from one of the
+//! builders below with an `on_thread_stop` of its own would never hand a heap back (extend
+//! [`release_thread_heap`] instead); and the raw OS thread starters (`libc::pthread_create`, `CreateThread`,
+//! `_beginthread`, `_beginthreadex`; VEZHA-26 E-VIEW-8). The five functions below carry the
 //! only `#[allow(clippy::disallowed_methods)]` of the agent (test code has one more, in `main.rs`; both
-//! are pinned by a test). A text scan of the whole source
+//! are pinned by a test; the `--force-warn` run of `scripts/ci/check-agent-thread-lint.sh` is what sees
+//! through every other allow, a lint-group one included). A text scan of the whole source
 //! (`no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap`, in `thread_heap_tests.rs`) is the
 //! backstop for code of another `cfg` than the one clippy was run for.
 //!

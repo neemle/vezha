@@ -13,8 +13,8 @@
 //!   after `thread_heap::multi_thread_builder()`): the builder is the hooked one, the hook is gone.
 //!
 //! The text scan sees the first (it greps the call, whatever allow stands above it) and not the others.
-//! This module holds what is true today as passing tests, and the red repros (`#[ignore]`d, each says what
-//! fixes it) for what is not.
+//! This module holds what is true as passing tests, and the repros of what was not: they were `#[ignore]`d
+//! red repros until E-VIEW-8, which made the five of them pass (each says what fixed it).
 
 use super::*;
 
@@ -51,7 +51,7 @@ fn source_files() -> Vec<(String, String)> {
 /// A lint-level attribute that names a clippy GROUP (`all`, `style`, `restriction`, `nursery`, `pedantic`,
 /// `complexity`, `perf`, `correctness`, `suspicious`, `cargo`) or `clippy` as a whole, with `allow`, `expect`
 /// or `warn`: any of them lowers or hides `disallowed_methods`, which is in `clippy::style`.
-fn group_level_attributes(masked: &str) -> Vec<String> {
+pub(super) fn group_level_attributes(masked: &str) -> Vec<String> {
     let re = regex::Regex::new(
         r"(?s)\b(allow|expect|warn)\s*\(([^)]*\bclippy\s*::\s*(all|style|restriction|nursery|pedantic|complexity|perf|correctness|suspicious|cargo)\b[^)]*|\s*clippy\s*)\)",
     )
@@ -131,7 +131,8 @@ fn the_scan_still_sees_a_spawn_under_a_group_allow() {
 }
 
 // ---------------------------------------------------------------------------
-// RED REPROS (#[ignore]d): what neither guard sees. Each says what closes it.
+// THE RED REPROS of the QA, un-ignored by E-VIEW-8 (their bodies are the QA's, unchanged): what neither
+// guard saw. Each says what closed it.
 // ---------------------------------------------------------------------------
 
 /// A glob import of `std::thread` followed by a bare `spawn(..)`: clippy resolves it (a hit), but for code under a
@@ -139,7 +140,6 @@ fn the_scan_still_sees_a_spawn_under_a_group_allow() {
 /// guard, and it does not see it: the `use` is read only for `spawn|spawn_scoped|spawn_unchecked|Builder|as`,
 /// not for `*`. Fix: add `\*` to the `thread` alternative of `SPAWNER` in `thread_heap_scan_tests.rs`.
 #[test]
-#[ignore = "QA red repro (E7-QA-2): the scan does not read `use std::thread::*;` (fix: `*` in the SPAWNER regex for thread)"]
 fn the_scan_sees_a_glob_import_of_std_thread() {
     for text in [
         "use std::thread::*;\nfn f() { let _ = spawn(|| {}); }",
@@ -153,7 +153,6 @@ fn the_scan_sees_a_glob_import_of_std_thread() {
 /// `without_test_items` reads the word `test` and blanks it as test code. Fix: blank an item only when `test`
 /// is the whole predicate or a conjunct of `all(..)` (an `any(..)` that names `test` keeps the item).
 #[test]
-#[ignore = "QA red repro (E7-QA-3): `#[cfg(any(test, ..))]` is treated as test code and hidden from the scan"]
 fn the_scan_does_not_hide_a_cfg_any_test_item() {
     for text in [
         "use std::thread;\n#[cfg(any(test, target_os = \"macos\"))]\nfn f() { let _ = thread::spawn(|| {}); }",
@@ -166,7 +165,6 @@ fn the_scan_does_not_hide_a_cfg_any_test_item() {
 /// An inner `#![cfg(test)]` anywhere in a file (here: in an inline module) blanks the WHOLE file for the scan
 /// (`masked.contains("#![cfg(test)]")`). Fix: only an inner attribute before the first item counts.
 #[test]
-#[ignore = "QA red repro (E7-QA-4): an inner #![cfg(test)] of a nested module hides the rest of the file from the scan"]
 fn an_inner_cfg_test_of_a_nested_module_does_not_blank_the_file() {
     let text = "mod x {\n    #![cfg(test)]\n}\nfn f() { let _ = std::thread::spawn(|| {}); }\n";
     assert!(
@@ -183,7 +181,6 @@ fn an_inner_cfg_test_of_a_nested_module_does_not_blank_the_file() {
 /// `tests/clippy_disallowed_canary.rs`. Proven on a copy: the real tree stays green on both targets and the
 /// plant is flagged (QA record, section 1).
 #[test]
-#[ignore = "QA red repro (E7-QA-1): clippy.toml does not list tokio::runtime::Builder::on_thread_stop (a replaced hook is invisible)"]
 fn the_config_forbids_replacing_the_heap_hook() {
     let toml = include_str!("../clippy.toml");
     assert!(
@@ -198,7 +195,6 @@ fn the_config_forbids_replacing_the_heap_hook() {
 /// (grep: none). Fix: list both with `allow-invalid = true` (the path does not exist on the other platform):
 /// the prototype flags both and leaves the real tree green on Linux and on windows-gnu.
 #[test]
-#[ignore = "QA red repro (E7-QA-5): clippy.toml does not list libc::pthread_create / CreateThread (raw OS threads)"]
 fn the_config_lists_the_raw_os_thread_starters() {
     let toml = include_str!("../clippy.toml");
     for path in [

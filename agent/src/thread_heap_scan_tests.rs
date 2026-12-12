@@ -11,6 +11,14 @@
 //!
 //! The scan FAILS CLOSED where it cannot tell: a `#[cfg(test)]` on something it does not know how to
 //! end panics instead of hiding the code behind it.
+//!
+//! E-VIEW-8 (the E-VIEW-7 QA, E7-QA-3 and E7-QA-4), the direction is always "when in doubt, scan the code":
+//! `use std::thread::*;` is read as a spawner import; `#[cfg(any(test, X))]` is code (it is compiled when X
+//! holds), only a predicate that holds ONLY in tests (`test`, `all(test, ..)`, an `any(..)` of such) hides an
+//! item; an inner `#![cfg(test)]` hides the whole file only when it is one of the file's own inner attributes
+//! (at its head), not when it belongs to a nested module further down; and the names of the raw OS thread
+//! starters (`pthread_create`, `CreateThread`, `_beginthread`, `_beginthreadex`) are flagged wherever they
+//! appear in code.
 
 use regex::Regex;
 use std::sync::OnceLock;
@@ -138,17 +146,77 @@ fn raw_string_start(c: &[char], i: usize) -> Option<(usize, usize)> {
     (c.get(k) == Some(&'"')).then_some((hashes, k + 1))
 }
 
+/// Whether the predicate of a `cfg` (the text inside `cfg( .. )`) holds ONLY in a test build: `test`, an
+/// `all(..)` with such a conjunct, an `any(..)` of which EVERY alternative is such. Anything else can hold
+/// outside the tests and is code for the scan: a `not(..)`, a feature, a platform, and `any(test, X)` (E-VIEW-8,
+/// E7-QA-3: compiled whenever X holds, tests or not). When in doubt: code.
+pub(super) fn test_only(predicate: &str) -> bool {
+    let p = predicate.trim();
+    if p == "test" {
+        return true;
+    }
+    let Some((head, rest)) = p.split_once('(') else {
+        return false;
+    };
+    let Some(args) = rest.trim_end().strip_suffix(')') else {
+        return false;
+    };
+    // the arguments, split at the commas outside any parenthesis
+    let mut parts = Vec::new();
+    let (mut depth, mut start) = (0i32, 0usize);
+    for (i, ch) in args.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth -= 1,
+            ',' if depth == 0 => {
+                parts.push(&args[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&args[start..]);
+    let parts: Vec<&str> = parts.into_iter().filter(|p| !p.trim().is_empty()).collect();
+    match head.trim() {
+        "all" => parts.iter().any(|p| test_only(p)),
+        "any" => !parts.is_empty() && parts.iter().all(|p| test_only(p)),
+        _ => false,
+    }
+}
+
+/// Whether the file is test code as a whole: an inner `#![cfg(..)]` of the FILE (the inner attributes at its
+/// head, before the first item) holds only in tests. An inner attribute further down belongs to a nested
+/// module and says nothing about the rest of the file (E-VIEW-8, E7-QA-3: it used to blank all of it). The
+/// nested module itself is then scanned: when in doubt, code.
+pub(super) fn file_is_test_only(masked: &str) -> bool {
+    static INNER_CFG: OnceLock<Regex> = OnceLock::new();
+    let inner_cfg = INNER_CFG.get_or_init(|| Regex::new(r"(?s)^\s*cfg\s*\((.*)\)\s*$").unwrap());
+    let b = masked.as_bytes();
+    let mut k = 0;
+    loop {
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        if !masked[k..].starts_with("#![") {
+            return false;
+        }
+        let close = matching(b, k + 2, b'[', b']');
+        if let Some(m) = inner_cfg.captures(&masked[k + 3..close]) {
+            if test_only(&m[1]) {
+                return true;
+            }
+        }
+        k = close + 1;
+    }
+}
+
 /// `masked` (see [`mask`]) with every item under a `cfg` that holds only in tests blanked out, up to
 /// its matching brace (or its `;`). Panics on an attribute target it cannot end (see the module doc).
 pub(super) fn without_test_items(masked: &str) -> String {
     static CFG: OnceLock<Regex> = OnceLock::new();
     let cfg = CFG.get_or_init(|| Regex::new(r"#\s*\[\s*cfg\s*\(([^\]]*)\)\s*\]").unwrap());
-    static WORD_TEST: OnceLock<Regex> = OnceLock::new();
-    let word_test = WORD_TEST.get_or_init(|| Regex::new(r"\btest\b").unwrap());
-    static WORD_NOT: OnceLock<Regex> = OnceLock::new();
-    let word_not = WORD_NOT.get_or_init(|| Regex::new(r"\bnot\b").unwrap());
 
-    if masked.contains("#![cfg(test)]") {
+    if file_is_test_only(masked) {
         return masked
             .chars()
             .map(|ch| if ch == '\n' { '\n' } else { ' ' })
@@ -161,7 +229,7 @@ pub(super) fn without_test_items(masked: &str) -> String {
         let whole = m.get(0).unwrap();
         let inner = m.get(1).unwrap().as_str();
         from = whole.end();
-        if !word_test.is_match(inner) || word_not.is_match(inner) {
+        if !test_only(inner) {
             continue;
         }
         // the item: after further attributes, up to the matching `}` or the first `;`
@@ -371,6 +439,10 @@ pub(crate) fn unhooked_sites(text: &str) -> Vec<(usize, String)> {
             r"\btokio\s*::\s*main\b",
             // the dev's E-VIEW-6 spellings of a scope variable, also when nothing shows its origin
             r"\b(scope|s)\s*\.\s*spawn\s*\(",
+            // E-VIEW-8 (E7-QA-4): the raw OS thread starters, by NAME (clippy lists the paths of `libc` and
+            // `winapi`, but only where the code is compiled; `windows-sys`, `windows` and a local
+            // `extern` declaration spell the same names). A name is never legitimate in the agent.
+            r"\b(pthread_create|CreateThread|_beginthreadex|_beginthread)\b",
         ]
         .iter()
         .map(|p| Regex::new(p).unwrap())
@@ -388,7 +460,9 @@ pub(crate) fn unhooked_sites(text: &str) -> Vec<(usize, String)> {
     let thread = THREAD.get_or_init(|| Regex::new(r"\bthread\b").unwrap());
     static SPAWNER: OnceLock<Regex> = OnceLock::new();
     let spawner = SPAWNER.get_or_init(|| {
-        Regex::new(r"\b(spawn|spawn_scoped|spawn_unchecked|Builder|as)\b").unwrap()
+        // `\*`: `use std::thread::*;` and `use std::{thread::*, io};` bring `spawn` in by a glob (E-VIEW-8,
+        // E7-QA-3). It also flags `use std::{sync::*, thread}`: when in doubt, code.
+        Regex::new(r"\b(spawn|spawn_scoped|spawn_unchecked|Builder|as)\b|\*").unwrap()
     });
     static RUNTIME: OnceLock<Regex> = OnceLock::new();
     let runtime = RUNTIME.get_or_init(|| Regex::new(r"\bruntime\b").unwrap());

@@ -6,8 +6,9 @@
 //! calls (it resolves the path of the call, which a text scan cannot). This file is a separate crate, so
 //! the `#![cfg_attr(test, allow(..))]` of the agent does not reach it: the config must be read for it.
 //!
-//! One function per path of the list, each under `#[expect(clippy::disallowed_methods)]`: the call must
-//! be flagged HERE. If a path is deleted from clippy.toml, the file is no longer read, or the lint is
+//! One function per path of the list (E-VIEW-8: but the two `winapi::um::process` ones, whose winapi feature
+//! the agent does not enable, so no call of them compiles; and `CreateThread`, which only a Windows build
+//! sees), each under `#[expect(clippy::disallowed_methods)]`: the call must be flagged HERE. If a path is deleted from clippy.toml, the file is no longer read, or the lint is
 //! turned off, the expectation is unfulfilled (`unfulfilled_lint_expectations`), a new warning that
 //! `scripts/ci/clippy-gate.sh agent` rejects (the same mechanism as `clippy_threshold_canary.rs`). The
 //! functions are never called.
@@ -63,8 +64,48 @@ pub fn tokio_runtime_new() {
     let _ = tokio::runtime::Runtime::new();
 }
 
-/// The paths of the canary above, as clippy.toml spells them.
-const PATHS: [&str; 8] = [
+/// E-VIEW-8 (E7-QA-1): `on_thread_stop` REPLACES the heap hook of a `thread_heap` builder. The builder comes
+/// in as a parameter, so that the ONLY listed call here is `on_thread_stop` (a `Builder::new_*` in the
+/// same function would be flagged too and hide an unlisted `on_thread_stop`).
+#[expect(clippy::disallowed_methods)]
+pub fn tokio_builder_on_thread_stop(builder: &mut tokio::runtime::Builder) {
+    builder.on_thread_stop(|| {});
+}
+
+/// E-VIEW-8 (E7-QA-4): a raw OS thread, Unix. Never called.
+#[cfg(unix)]
+#[expect(clippy::disallowed_methods)]
+pub fn libc_pthread_create() {
+    extern "C" fn entry(_arg: *mut libc::c_void) -> *mut libc::c_void {
+        std::ptr::null_mut()
+    }
+    // SAFETY: never called
+    unsafe {
+        let mut thread: libc::pthread_t = std::mem::zeroed();
+        let _ = libc::pthread_create(&mut thread, std::ptr::null(), entry, std::ptr::null_mut());
+    }
+}
+
+/// E-VIEW-8 (E7-QA-4): a raw OS thread, Windows. Never called (and only compiled for a Windows target:
+/// `cargo clippy --all-targets --target x86_64-pc-windows-gnu` is what checks the expectation).
+#[cfg(windows)]
+#[expect(clippy::disallowed_methods)]
+pub fn winapi_create_thread() {
+    // SAFETY: never called; no start routine
+    unsafe {
+        let _ = winapi::um::processthreadsapi::CreateThread(
+            std::ptr::null_mut(),
+            0,
+            None,
+            std::ptr::null_mut(),
+            0,
+            std::ptr::null_mut(),
+        );
+    }
+}
+
+/// The paths of the canary above that exist on every target, as clippy.toml spells them.
+const PATHS: [&str; 9] = [
     "std::thread::spawn",
     "std::thread::Builder::spawn",
     "std::thread::Builder::spawn_scoped",
@@ -73,29 +114,77 @@ const PATHS: [&str; 8] = [
     "tokio::runtime::Builder::new_current_thread",
     "tokio::runtime::Builder::new_multi_thread",
     "tokio::runtime::Runtime::new",
+    "tokio::runtime::Builder::on_thread_stop",
+];
+
+/// Raw OS thread starters, foreign functions: `allow-invalid = true` in clippy.toml, a canary function above
+/// on the platform where the path exists (`libc::pthread_create` under `cfg(unix)`, `CreateThread` under
+/// `cfg(windows)`).
+const FOREIGN_PATHS: [&str; 2] = [
+    "libc::pthread_create",
+    "winapi::um::processthreadsapi::CreateThread",
+];
+
+/// Listed, but NO canary can be written: the winapi feature `process` is not enabled for the agent, so no
+/// call of them compiles. Proven once on a throw-away copy with the feature on (TESTING.md, E-VIEW-8). If the
+/// agent ever enables the feature, move them to `FOREIGN_PATHS` with a canary function.
+const UNCANARIED_FOREIGN_PATHS: [&str; 2] = [
+    "winapi::um::process::_beginthreadex",
+    "winapi::um::process::_beginthread",
 ];
 
 #[test]
 fn the_config_lists_exactly_the_paths_of_the_canary() {
     let toml = include_str!("../clippy.toml");
     // the entries of the `disallowed-methods` array: lines that start with `{ path = "..."`
-    let entries: Vec<&str> = toml
+    let lines: Vec<&str> = toml
         .lines()
         .map(str::trim)
+        .filter(|l| l.starts_with("{ path = \""))
+        .collect();
+    let entries: Vec<&str> = lines
+        .iter()
         .filter_map(|l| l.strip_prefix("{ path = \""))
         .filter_map(|l| l.split('"').next())
         .collect();
-    for path in PATHS {
+    let all_listed = PATHS
+        .iter()
+        .chain(&FOREIGN_PATHS)
+        .chain(&UNCANARIED_FOREIGN_PATHS);
+    let mut expected = 0;
+    for path in all_listed {
+        expected += 1;
         assert!(
-            entries.contains(&path),
+            entries.contains(path),
             "agent/clippy.toml does not disallow {path}"
         );
     }
     assert_eq!(
         entries.len(),
-        PATHS.len(),
+        expected,
         "agent/clippy.toml disallows a path that has no canary function here: {entries:?}"
     );
+    // a foreign function does not exist on every target: the path must be allowed to be invalid there
+    for path in FOREIGN_PATHS.iter().chain(&UNCANARIED_FOREIGN_PATHS) {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("{{ path = \"{path}\"")))
+            .expect("listed above");
+        assert!(
+            line.contains("allow-invalid = true"),
+            "{path} is a foreign function of one platform: it needs `allow-invalid = true`"
+        );
+    }
+    for path in PATHS {
+        let line = lines
+            .iter()
+            .find(|l| l.starts_with(&format!("{{ path = \"{path}\"")))
+            .expect("listed above");
+        assert!(
+            !line.contains("allow-invalid"),
+            "{path} exists on every target: `allow-invalid` would hide a misspelled path"
+        );
+    }
     assert!(
         toml.lines()
             .any(|l| l.trim_start().starts_with("disallowed-methods = [")),
