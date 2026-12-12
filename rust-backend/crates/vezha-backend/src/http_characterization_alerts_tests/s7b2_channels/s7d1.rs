@@ -388,6 +388,10 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     // green 2 of 2 in the QA's plant `plus2`). The estimator's noise measured under load is 0 (the QA's 26 runs read 17 and 17 each time,
     // the dev's one 17/18 is the largest ever seen), so one transaction of tolerance is all it needs and an extra read (+2) is red.
     const JITTER: i64 = 1;
+    // (printed so that a run under load shows the estimator's noise: PG2c-7 measured 17 and 17 each time)
+    eprintln!(
+        "s7d1 estimator | a list of 2 channels: {with_two} transactions, a list of 50: {with_fifty}"
+    );
     assert!(
         (with_fifty - with_two).abs() <= JITTER,
         "a list of 50 channels ran {with_fifty} transactions, a list of 2 ran {with_two}: the cost grows with the channels (a read per channel)"
