@@ -265,6 +265,7 @@ agent/src/metrics/streamweb_cursor.rs
 agent/src/metrics/streamweb_cursor_econt7_tests.rs
 agent/src/metrics/streamweb_cursor_qa_tests.rs
 agent/src/metrics/streamweb_cursor_tests.rs
+agent/src/metrics/streamweb_econt10_qa_sock_tests.rs
 agent/src/metrics/streamweb_econt10_sock_tests.rs
 agent/src/metrics/streamweb_econt5_socket_tests.rs
 agent/src/metrics/streamweb_econt6_qa_sock_tests.rs
