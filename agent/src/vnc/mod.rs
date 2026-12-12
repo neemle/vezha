@@ -1046,3 +1046,11 @@ mod start_registered_qa_tests;
 // VEZHA-26 E-VIEW-5 (E4-2): a session that leaves the registry is cancelled inside the registry lock (replace, stop, reap, input-queue end).
 #[cfg(test)]
 mod cancel_under_lock_tests;
+
+// VEZHA-26 E-VIEW-5 QA: the merge seams (`is_closed`, the weak sender, the replayed login through `deliver_to_bridge`, `bridge_ended`) and the interleaved start and removal paths.
+#[cfg(test)]
+mod eview5_qa_tests;
+
+// VEZHA-26 E-VIEW-5 QA: the heap hook on the threads the dev did not measure (unhooked runtimes, a pool that shrinks, a runtime recreated), the safety of `mi_thread_done` from every place, the exit modes of the process, and the pre-existing two-followers handle count taken apart; native Windows only.
+#[cfg(all(test, windows))]
+mod eview5_qa_win_tests;

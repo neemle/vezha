@@ -2836,3 +2836,8 @@ mod estall_tests;
 #[cfg(test)]
 #[path = "rdp_eview5_tests.rs"]
 mod eview5_tests;
+
+// VEZHA-26 E-VIEW-5 QA: the microphone announcement for the sizes a server can say (0, 1, odd, u32::MAX), the viewer's accepted range, the buffer a huge server packet lets grow.
+#[cfg(test)]
+#[path = "rdp_eview5_qa_tests.rs"]
+mod eview5_qa_tests;
