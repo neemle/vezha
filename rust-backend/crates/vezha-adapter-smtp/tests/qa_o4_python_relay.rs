@@ -40,6 +40,7 @@ async fn the_adapter_delivers_to_an_independent_starttls_relay_and_python_reads_
                 "Subject",
                 "Content-Type",
                 "Content-Transfer-Encoding",
+                "MIME-Version",
                 "Date"
             ],
             "case {i}: the header set (python's reading)"
