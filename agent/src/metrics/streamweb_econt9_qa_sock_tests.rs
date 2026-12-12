@@ -64,6 +64,8 @@ struct QEngine {
     started: Vec<String>,
     answered: Vec<String>,
     lists: u64,
+    /// What the list says for `Created` instead of the integer (E-CONT-10 QA: every shape the field could have); `None`: the integer.
+    created_override: Option<serde_json::Value>,
 }
 
 impl QEngine {
@@ -100,12 +102,17 @@ async fn q_serve(mut stream: UnixStream, engine: Arc<Mutex<QEngine>>) {
                     .conts
                     .iter()
                     .map(|c| {
-                        serde_json::json!({
+                        let mut item = serde_json::json!({
                             "Id": c.id, "Image": "nginx:alpine",
                             "Names": [format!("/{}", c.name)], "Labels": {},
-                            // the engine's clock when the container was created (E-CONT-10): the real list has it
-                            "Created": c.born + e.list_skew
-                        })
+                            // the engine's clock when the container was created (E-CONT-10): the real list has it. `born` is on the
+                            // clock of the logs, the list says it on its own (E-CONT-10 QA: the two differ when the skews do)
+                            "Created": c.born - e.log_skew + e.list_skew
+                        });
+                        if let Some(shape) = &e.created_override {
+                            item["Created"] = shape.clone();
+                        }
+                        item
                     })
                     .collect();
                 Some((
@@ -239,6 +246,7 @@ impl Q {
             started: Vec::new(),
             answered: Vec::new(),
             lists: 0,
+            created_override: None,
         }));
         let dir = tempfile::tempdir().expect("a temporary directory");
         let listener = UnixListener::bind(dir.path().join("docker.sock")).expect("bind");
@@ -1129,3 +1137,7 @@ fn econt9qa_the_drop_warns_once_per_drop() {
 /// E-CONT-10 (the fixes for the findings of this QA) runs on the engine and the rig above.
 #[path = "streamweb_econt10_sock_tests.rs"]
 mod econt10;
+
+/// The QA of E-CONT-10 (run8-agent-econt10-qa) on the same engine and rig.
+#[path = "streamweb_econt10_qa_sock_tests.rs"]
+mod econt10_qa;
