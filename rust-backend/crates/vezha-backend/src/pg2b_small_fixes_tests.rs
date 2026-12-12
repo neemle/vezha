@@ -30,15 +30,17 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
     assert_eq!(REPOSITORY_STATEMENT_TIMEOUT, Duration::from_secs(15));
     let url = repository_pool_config("postgres://u@h/d", 10).unwrap();
     assert_eq!(url.statement_timeout, Some(REPOSITORY_STATEMENT_TIMEOUT));
-    // (PG2c-1b: the DIRECTORY pool's connections carry the `lock_timeout` of 2 s in the same `options`, after the statement bound)
+    // (PG2c-1b: the DIRECTORY pool's connections carry the `lock_timeout` of 2 s in the same `options`, after the statement bound.
+    // PG2c-7, rulebook 701.1, FLIPPED: the production guard brings the SERVER's dead-client detection into the same `options` after the
+    // bounds, so the string had ended with the lock bound and now ends with the four settings of `ServerKeepalive::production`)
     assert_eq!(
         url.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000"
     );
     let key_value = repository_pool_config(&dotnet("SSL Mode=Disable"), 10).unwrap();
     let dialled = key_value.dial_string().unwrap();
     assert!(
-        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000'"),
+        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000'"),
         "{dialled}"
     );
     let short = repository_pool_config_with("postgres://u@h/d", 4, Duration::from_secs(1)).unwrap();
@@ -132,8 +134,8 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
     );
     assert_eq!(
         favorites.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000",
-        "the favourites' connections carry the statement bound alone"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000",
+        "the favourites' connections carry the statement bound alone (PG2c-7, flipped: and the server's dead-client detection, no lock bound)"
     );
     // `DB_POOL_MAX_SIZE` makes both smaller
     assert_eq!(
