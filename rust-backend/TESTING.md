@@ -68759,7 +68759,7 @@ No plant was a compile error. Survivors that are findings: Q1b, Q1c (F1), Q9b (F
 
 ### 9. Trial merge into the CURRENT local main
 
-Local main is `refactor/backend-hexagonal` = `74610c2a`: it has NOT moved past the dev's base (the dev's 4 commits and my commits sit on it). `git merge-tree --write-tree refactor/backend-hexagonal run8-fe-eview6-qa`: **clean**, tree `6b1ecdbd8efb`; the dev tip alone: clean, tree `26bb125b83d6`. The merge base is main itself, so the merge is a fast-forward. The `main` branch of the repository (`02254453`, the pre-hexagonal history) is a different line and was not used.
+Local main is `refactor/backend-hexagonal` = `74610c2a`: it has NOT moved past the dev's base (the dev's 4 commits and my commits sit on it). `git merge-tree --write-tree refactor/backend-hexagonal run8-fe-eview6-qa`: **clean** (for `a5ba57b2`, the gated tip: tree `6b1ecdbd8efb`; for the final docs-only tip with this section: clean again); the dev tip alone: clean, tree `26bb125b83d6`. The merge base is main itself, so the merge is a fast-forward. The `main` branch of the repository (`02254453`, the pre-hexagonal history) is a different line and was not used.
 
 ### 10. Not verified
 
