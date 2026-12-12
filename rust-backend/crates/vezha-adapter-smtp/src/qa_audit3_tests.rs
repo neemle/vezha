@@ -142,10 +142,8 @@ fn the_adapter_answers_every_shape_as_lettre_0_11_24_did_except_for_the_listed_o
             }
         }
     }
-    eprintln!(
-        "differences from lettre 0.11.24:\n{}",
-        differences.join("\n")
-    );
+    // every listed difference is really there, in each of the three roles (a listed shape that stopped differing is a stale entry)
+    assert_eq!(differences.len(), KNOWN.len() * 3, "{differences:#?}");
     assert!(
         unexpected.is_empty(),
         "answers that differ from lettre 0.11.24 and are not listed:\n{}",

@@ -236,10 +236,8 @@ fn every_single_byte_change_of_the_mime_version_line_is_refused_unless_it_only_c
         line.push(b);
         check(line, "append");
     }
-    eprintln!(
-        "{cases} single-byte variants of the line, {accepted} accepted (the identity and the case changes of the name)"
-    );
-    assert!(cases > 6000);
-    // the name has 12 letters, each in two cases: the substitutions that keep the line (identity included) are accepted, nothing else
-    assert!(accepted > 0 && accepted < 100);
+    // 17 positions x (256 substitutions + 256 insertions + 1 deletion) + 256 appended bytes
+    assert_eq!(cases, 17 * 513 + 256);
+    // the accepted ones: 11 letters x 2 cases + 6 other bytes x 1 (the identity at each position is among them)
+    assert_eq!(accepted, 28);
 }
