@@ -8,7 +8,8 @@ import { i18nVersion } from '../../../../scripts/i18n-version.mjs';
  * code and message are pinned without a 60 s Angular build.
  *
  * `it.fails` marks QA FINDINGS: each states what a fail-closed wrapper must do and flips into a failing
- * "unexpected pass" the day the defect is fixed (then turn it into a plain `it`).
+ * "unexpected pass" the day the defect is fixed (then turn it into a plain `it`). VEZHA-208 E-UX4 fixed all
+ * three (QF-1 twice, QF-2), so they are plain cases now; `build-wrapper.eux4.spec.ts` holds the rest of the contract.
  *
  * The spec tsconfig has no Node types (the app is a browser app), so the Node modules are reached the way
  * `core/api/testing/real-otp-answers.testing.ts` does it: a dynamic import with a minimal local type.
@@ -137,12 +138,12 @@ describe('the build wrapper scripts/build.mjs fails closed (VEZHA-208 E-UX3, Q1)
   // QA-EUX3-1 (low): the check looks at ONE fixed directory. A build that leaves no output there is not
   // refused (rc 0 with nothing checked), and neither is one that writes its bundle elsewhere while an old good
   // `dist/vezha/browser` is still standing.
-  it.fails('refuses a build that left no bundle where the wrapper looks (nothing was checked)', () => {
+  it('refuses a build that left no bundle where the wrapper looks (nothing was checked)', () => {
     const { rc } = run(tree(), 'silent');
     expect(rc).not.toBe(0);
   });
 
-  it.fails('refuses an unversioned bundle written to another --output-path, with a good old dist still standing', () => {
+  it('refuses an unversioned bundle written to another --output-path, with a good old dist still standing', () => {
     const root = tree();
     expect(run(root, 'carries').rc).toBe(0); // the old, good dist
     const { rc } = run(root, 'plain', ['--output-path', join(root, 'elsewhere')]);
@@ -154,7 +155,7 @@ describe('the build wrapper scripts/build.mjs fails closed (VEZHA-208 E-UX3, Q1)
   // in `public/assets/i18n/*.json`; `.gitattributes` has no rule for them) builds a different version than the
   // Linux CI from the same commit. Nothing breaks (the url and the served bytes agree inside one build) but the
   // same commit no longer gives the same bundle.
-  it.fails('the version does not depend on the line endings of the checkout', () => {
+  it('the version does not depend on the line endings of the checkout', () => {
     const lf = tree();
     const crlf = tree();
     for (const f of fs.readdirSync(i18nDir(crlf))) {
