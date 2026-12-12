@@ -19,6 +19,8 @@ mod rdp_host;
 mod heartbeat;
 // The capability hello a viewer asks for (VEZHA-26 E-VIEW): what the session shows, said by the agent.
 mod hello;
+// The bounded queue of a bridge's input: stall, backlog and message limits (VEZHA-26 E-STALL-2).
+mod input_queue;
 mod platform;
 mod secret;
 #[cfg(feature = "enigo")]
@@ -81,7 +83,7 @@ struct VncSessionEntry {
     /// Set while an RDP bridge session is running for this viewer; input
     /// bytes are forwarded to it instead of the local injector.
     #[cfg_attr(not(windows), allow(dead_code))]
-    rdp_input: Option<mpsc::UnboundedSender<Vec<u8>>>,
+    rdp_input: Option<input_queue::InputTx>,
     quality: u8,
     fps: u32,
     /// Last time the backend sent anything for this session (the start, or an
@@ -149,6 +151,11 @@ pub struct VncManager {
     /// `capture::CaptureThreads`). A test can give its manager a pool of its own.
     #[cfg(any(windows, test))]
     capture_threads: &'static capture::CaptureThreads,
+    /// The bounds of the input queue of every RDP bridge this manager starts (VEZHA-26
+    /// E-STALL-2): the production ones; a test that needs every message delivered as sent builds
+    /// the manager with [`input_queue::Limits::exact`].
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
+    input_limits: input_queue::Limits,
 }
 
 impl VncManager {
@@ -174,6 +181,7 @@ impl VncManager {
             heartbeat_every: Some(VNC_HEARTBEAT_INTERVAL),
             #[cfg(any(windows, test))]
             capture_threads: capture::capture_threads(),
+            input_limits: input_queue::Limits::production(),
         };
         mgr.spawn_idle_reaper(policy);
         mgr
@@ -351,7 +359,7 @@ impl VncManager {
     /// any message that comes while one runs (the live bridge handles one login).
     #[cfg(any(windows, test))]
     async fn start_rdp(&self, session_id: &str, login: rdp::Login, raw: &[u8]) {
-        let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (rdp_tx, rdp_rx) = input_queue::channel_with(self.input_limits);
         // Identifies THIS bridge when it ends (see `clear_rdp_input`); weak, so it
         // does not keep the input channel open.
         let bridge = rdp_tx.downgrade();
@@ -374,6 +382,16 @@ impl VncManager {
             entry.bridge.set(progress.clone());
             (entry.cancel.child_token(), entry.quality, entry.fps)
         };
+        // E-STALL-2: ends the session when the bridge stops taking the viewer's input for the
+        // stall limit (a bridge parked in a write to a peer that stopped reading). Ends with the
+        // bridge's token, or when the bridge's queue is gone.
+        tokio::spawn(watch_input_stall(
+            self.sessions.clone(),
+            self.tx.clone(),
+            session_id.to_string(),
+            bridge.clone(),
+            cancel.clone(),
+        ));
         // From now on this session is an RDP-bridge session: a desktop that does not change sends
         // no frame, so the heartbeat keeps the viewer's 120 s watchdog and the NATS tunnel alive
         // (a no-op when the session already has one). It stays after the bridge ends, also when
@@ -481,8 +499,25 @@ impl VncManager {
                     Some(entry) => entry.rdp_input.clone().filter(|tx| !tx.is_closed()),
                 }
             };
-            if let Some(tx) = existing {
-                let _ = tx.send(data.to_vec());
+            if let Some(queue) = existing {
+                match queue.push(data) {
+                    Ok(_) => {}
+                    // the bridge is gone, or this queue's end was already reported
+                    Err(input_queue::Refusal::Closed) => {}
+                    // the queue refused for good: the session ends, from a task of its own (the
+                    // teardown awaits the uplink, and this is the command loop of every session)
+                    Err(refusal) => {
+                        let end = match refusal {
+                            input_queue::Refusal::TooLarge => rdp::InputEnd::TooLarge,
+                            _ => rdp::InputEnd::Backlog,
+                        };
+                        let (sessions, tx) = (self.sessions.clone(), self.tx.clone());
+                        let (sid, bridge) = (session_id.to_string(), queue.downgrade());
+                        tokio::spawn(async move {
+                            end_for_input(&sessions, &tx, sid, bridge, end).await;
+                        });
+                    }
+                }
                 return;
             }
             if data.first() == Some(&b'{') {
@@ -575,7 +610,7 @@ async fn end_session(
 fn clear_rdp_input(
     sessions: &mut HashMap<String, VncSessionEntry>,
     session_id: &str,
-    bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
+    bridge: &input_queue::WeakInputTx,
 ) -> bool {
     let Some(entry) = sessions.get_mut(session_id) else {
         return false;
@@ -607,7 +642,7 @@ fn clear_rdp_input(
 async fn bridge_ended(
     sessions: &RwLock<HashMap<String, VncSessionEntry>>,
     session_id: &str,
-    bridge: &mpsc::WeakUnboundedSender<Vec<u8>>,
+    bridge: &input_queue::WeakInputTx,
     capture: &dyn platform::Capture,
     tx: &mpsc::Sender<AgentToServer>,
 ) {
@@ -703,6 +738,89 @@ fn bridge_thread_main<F: std::future::Future<Output = ()>>(
     };
     let _end = end; // declared after `rt`: dropped before it
     rt.block_on(run());
+}
+
+/// The watchdog of one bridge's input queue (VEZHA-26 E-STALL-2): looks at the queue's clock every
+/// [`input_queue::WATCH_EVERY`] and, when the queue holds input that the bridge has not taken for
+/// the stall limit, ends the session ([`end_for_input`]). It ends by itself with the bridge's token
+/// or when the queue is gone or has ended. It never sleeps in a way a test cannot pause: it is a
+/// plain tokio timer.
+#[cfg(any(windows, test))]
+async fn watch_input_stall(
+    sessions: Arc<RwLock<HashMap<String, VncSessionEntry>>>,
+    tx: mpsc::Sender<AgentToServer>,
+    session_id: String,
+    bridge: input_queue::WeakInputTx,
+    cancel: CancellationToken,
+) {
+    loop {
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => return,
+            _ = tokio::time::sleep(input_queue::WATCH_EVERY) => {}
+        }
+        match bridge.watch(Instant::now()) {
+            input_queue::Watch::Gone => return,
+            input_queue::Watch::Healthy => {}
+            input_queue::Watch::Stalled => {
+                // the first cause to end the queue reports it (a refusal may have won)
+                if bridge.end() {
+                    end_for_input(&sessions, &tx, session_id, bridge, rdp::InputEnd::Stalled).await;
+                }
+                return;
+            }
+        }
+    }
+}
+
+/// End the session of `bridge` because of its input queue (a stall, a backlog, an oversized
+/// message): the whole `stop_session` teardown (VEZHA-26 E-STALL-2). The session is removed from
+/// the registry, its token is cancelled (which ends the bridge, restores the Remote Desktop setting
+/// and closes the socket), the wake-lock is released with the entry, the viewer is told why with an
+/// `rdp_error` status that carries the error class (`code`), and the backend is told `Stopped`.
+///
+/// Only the bridge that is STILL the session's own ends it (a session replaced under the same id
+/// has a bridge of its own, which must not be cut by the old one's queue). The notifications wait
+/// for room on the uplink, so this runs on a task of its own, after the teardown.
+#[cfg(any(windows, test))]
+async fn end_for_input(
+    sessions: &RwLock<HashMap<String, VncSessionEntry>>,
+    tx: &mpsc::Sender<AgentToServer>,
+    session_id: String,
+    bridge: input_queue::WeakInputTx,
+    end: rdp::InputEnd,
+) {
+    let removed = {
+        let mut map = sessions.write().await;
+        let ours = map
+            .get(&session_id)
+            .and_then(|entry| entry.rdp_input.as_ref())
+            .is_some_and(|current| bridge.points_to(current));
+        if ours {
+            map.remove(&session_id)
+        } else {
+            None
+        }
+    };
+    let Some(entry) = removed else {
+        return;
+    };
+    teardown(entry);
+    tracing::warn!(
+        "VNC session {}: ended because of its input queue ({})",
+        session_id,
+        end.code()
+    );
+    let _ = tx
+        .send(AgentToServer {
+            payload: Some(agent_to_server::Payload::VncData(VncData {
+                session_id: session_id.clone(),
+                data: rdp::build_input_ended(end),
+                action: VncAction::Frame.into(),
+            })),
+        })
+        .await;
+    notify_stopped(tx, &session_id).await;
 }
 
 /// The synchronous half of ending a session: stop the capture loop and the RDP

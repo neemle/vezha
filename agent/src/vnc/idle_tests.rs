@@ -602,14 +602,8 @@ async fn dropped_manager_never_announces_after_the_drop() {
 impl VncManager {
     /// Install an RDP input route on a session (what `start_rdp` does) and
     /// return the weak handle its bridge thread keeps.
-    async fn attach_rdp(
-        &self,
-        id: &str,
-    ) -> (
-        mpsc::WeakUnboundedSender<Vec<u8>>,
-        mpsc::UnboundedReceiver<Vec<u8>>,
-    ) {
-        let (rdp_tx, rdp_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    async fn attach_rdp(&self, id: &str) -> (input_queue::WeakInputTx, input_queue::InputRx) {
+        let (rdp_tx, rdp_rx) = input_queue::channel();
         let bridge = rdp_tx.downgrade();
         self.sessions.write().await.get_mut(id).unwrap().rdp_input = Some(rdp_tx);
         (bridge, rdp_rx)
@@ -623,7 +617,7 @@ impl VncManager {
             .is_some_and(|e| e.rdp_input.is_some())
     }
 
-    async fn clear_rdp(&self, id: &str, bridge: &mpsc::WeakUnboundedSender<Vec<u8>>) {
+    async fn clear_rdp(&self, id: &str, bridge: &input_queue::WeakInputTx) {
         let mut map = self.sessions.write().await;
         clear_rdp_input(&mut map, id, bridge);
     }

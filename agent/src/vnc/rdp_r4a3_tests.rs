@@ -123,14 +123,17 @@ fn every_wait_of_the_reactivation_goes_through_the_cancel() {
         .next()
         .unwrap();
     // the two waits of the loop (the read of a step, the write of its answer) are the ONLY awaits
-    // in the arm, and each is the argument of `until_cancelled`
+    // in the arm that wait for the server, and each is the argument of `until_cancelled`; the one
+    // other await is the status of E-STALL-2's F1 (a write that failed by itself is told to the
+    // viewer), which the cancel ends too (`Out::send`) and which a cancelled session never runs
     assert_eq!(
         reactivation.matches(".await").count(),
-        2,
+        3,
         "an await in the reactivation that does not look at the cancel:\n{reactivation}"
     );
     assert_eq!(reactivation.matches("until_cancelled(").count(), 2);
     let flat = squash(reactivation);
+    assert!(flat.contains("if!cancel.is_cancelled(){out.status(build_connection_closed()).await;}"));
     assert!(flat.contains("until_cancelled(&cancel,single_sequence_step_read("));
     assert!(flat.contains("until_cancelled(&cancel,writer.write_all(buf.filled()))"));
     // a cancelled wait ends the session (no `continue`, no retry of the step)
