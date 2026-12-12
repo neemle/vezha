@@ -327,6 +327,11 @@ async fn read_by_name(engine: &LiveEngine, socket: &str, name: &str) -> Result<(
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_answer_over_the_cap_is_an_error_for_the_list_the_stats_and_the_inspect() {
     for name in READS {
+        // E-CONT-3 (F14): the stats and the inspect of ONE container are capped at 1 MiB, the lists keep 32 MiB
+        let cap = match name {
+            "stats" | "inspect" => super::docker::MAX_OBJECT_ANSWER,
+            _ => CAP,
+        };
         let server = Server::start(Mode::Endless(64 * MIB_BYTES));
         let socket = server.dir.path().join("docker.sock").display().to_string();
         let engine = server.engine();
@@ -335,15 +340,15 @@ async fn an_answer_over_the_cap_is_an_error_for_the_list_the_stats_and_the_inspe
         let result = result.unwrap_or_else(|_| panic!("{name}: no answer within 30 s: not capped"));
         let error = result.expect_err(&format!("{name}: an answer over the cap must be an error"));
         assert!(
-            error.contains(&CAP.to_string()),
+            error.contains(&cap.to_string()),
             "{name}: the error names the cap: {error}"
         );
         let sent = server.sent.load(Ordering::SeqCst);
         assert!(
-            (CAP..=SENT_AT_MOST).contains(&sent),
+            (cap..=cap + 8 * MIB_BYTES).contains(&sent),
             "{name}: the engine was read for {} MiB (the cap is {} MiB)",
             sent / MIB_BYTES,
-            CAP / MIB_BYTES
+            cap / MIB_BYTES
         );
     }
 }

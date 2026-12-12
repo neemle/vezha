@@ -372,7 +372,7 @@ async fn qa_spike_table() {
 /// F12 (repro): a spike of timeouts that is over must be over within a few cycles. Struck containers wait
 /// for the one probe a cycle behind the whole round robin, and go out with zeros once their 5 carried cycles end.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F12: repro, fails until a strike needs more than one miss to send a container to the back"]
+#[ignore = "QA finding F12: a repro that no schedule can pass (a 6-cycle spike outlasts the 5 carried cycles); E-CONT-3 brings the last container back after 8 cycles, pinned in container_sweep_econt3_tests"]
 async fn a_spike_of_timeouts_that_is_over_does_not_leave_containers_without_values() {
     let (missing, _) = spike_on_a_big_host(30, 6).await;
     let worst = missing.iter().max().copied().unwrap_or(0);
@@ -451,7 +451,7 @@ async fn qa_sudden_fault_table() {
 /// hung ones, last answered earlier, are in front of them). 60 of 90 are absorbed by the 5 carried cycles; with
 /// 120 of 150 the healthy ones lose their values twice, for five or six cycles each.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F13: repro, fails while the hung containers are found a dozen a cycle"]
+#[ignore = "QA finding F13: documented, not fixed (E-CONT-3): the healthy ones lose their values once, for 5 cycles, from cycle 6"]
 async fn a_hundred_and_twenty_containers_that_start_to_hang_do_not_take_the_values_of_the_healthy_ones(
 ) {
     let by_cycle = values_after_the_fault(120, 30, 20, false, 40).await;
@@ -483,19 +483,18 @@ async fn qa_cut_before_the_limit_table() {
     }
 }
 
-/// F10 (repro): a list that takes 2.1 s (the real engine took 0.7 to 2.1 s for 63 containers on this loaded
+/// F10 (was an ignored repro; fixed in E-CONT-3: a call cut by the budget after half the base limit is a strike):
+/// a list that takes 2.1 s (the real engine took 0.7 to 2.1 s for 63 containers on this loaded
 /// host) leaves each call 1.9 s of budget, less than its own 2 s limit: every call of a hung container is
 /// cut by the end of the budget, which is no strike, so the hung ones stay in front of the healthy ones for ever.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F10: repro, fails until a call cut by the budget after it ran as long as a call may is a strike"]
 async fn twelve_hung_containers_starve_nobody_when_the_list_takes_2_1_seconds() {
     assert_eq!(after_the_fault(12, 30, 2100, false).await, 30);
 }
 
-/// F11 (repro): the same through an engine that answers with two samples: the call limit doubles to 4 s, as
+/// F11 (was an ignored repro; fixed in E-CONT-3 with F10): the same through an engine that answers with two samples: the call limit doubles to 4 s, as
 /// long as the budget, so no call can end at its own limit before the budget ends it.
 #[tokio::test(start_paused = true)]
-#[ignore = "QA finding F11: repro, fails until a call cut by the budget after it ran as long as a call may is a strike"]
 async fn twelve_hung_containers_starve_nobody_with_a_two_sample_engine() {
     assert_eq!(after_the_fault(12, 30, 20, true).await, 30);
 }
