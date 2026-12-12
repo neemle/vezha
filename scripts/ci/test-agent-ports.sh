@@ -496,6 +496,10 @@ reset; plant adapters/declarative/emit.rs 'use super::naming::MAX_KEY_BYTES; use
 reset; plant adapters/declarative/net.rs 'let h = crate::thread_heap::spawn_named("x", || ()); use crate::thread_heap;'; check "rule 3f harmless: crate::thread_heap (E-VIEW-6: the threads of the engine give their heap back)" green
 reset; plant adapters/declarative/net.rs 'use crate::thread_heap_extra::spawn;'; check "rule 3f: a module that only starts with thread_heap is not crate::thread_heap" red "rule 3f"
 reset; plant adapters/declarative/net.rs 'use crate::thread_heap::spawn; use crate::process::docker;'; check "rule 3f: crate::thread_heap does not let a subsystem through beside it" red "rule 3f"
+reset; plant adapters/declarative/sources/statsd.rs 'use crate::thread_heap::{spawn, runtime_builder}; use crate::thread_heap as t;'; check "rule 3f harmless (E-VIEW-6 QA): crate::thread_heap from a source file, with braces below it and an alias" green
+reset; plant adapters/declarative/net.rs 'use crate::vnc::thread_heap;'; check "rule 3f (E-VIEW-6 QA): the name thread_heap later in a path is not crate::thread_heap" red "rule 3f"
+reset; plant adapters/declarative/net.rs 'use crate::{thread_heap};'; check "rule 3 (E-VIEW-6 QA): a brace import of crate is refused for thread_heap too" red "brace import of crate"
+reset; plant adapters/declarative/net.rs 'use crate::thread_heap as t; use crate::vnc::x as y;'; check "rule 3f (E-VIEW-6 QA): an alias of crate::thread_heap does not let a second path through" red "rule 3f"
 reset; plant adapters/declarative/sources/scrape.rs 'use super::super::emit::Emitter;'; check "rule 3f harmless: super::super inside the engine from a source" green
 reset; plant adapters/declarative/emit.rs '// use crate::process::docker;'; check "rule 3f harmless: a path in a comment" green
 reset; plant adapters/declarative/emit.rs 'const N: &str = "crate::process::docker";'; check "rule 3f harmless: a path in a string" green

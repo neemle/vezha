@@ -2964,3 +2964,8 @@ mod eview5_qa_tests;
 #[cfg(test)]
 #[path = "rdp_eview6_tests.rs"]
 mod eview6_tests;
+
+// VEZHA-26 E-VIEW-6 QA: attacks on the microphone bound (E5-3, E6-2): boundaries, bursts, conservation of bytes, the log, the item count of the uplink queue.
+#[cfg(test)]
+#[path = "rdp_eview6_qa_tests.rs"]
+mod eview6_qa_tests;

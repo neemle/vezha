@@ -228,3 +228,7 @@ mod win_real_tests;
 #[cfg(all(test, windows))]
 #[path = "thread_heap_win_tests.rs"]
 mod win_tests;
+// E-VIEW-6 QA, native Windows only: what the guard does not cover (third-party threads) and edge shapes.
+#[cfg(all(test, windows))]
+#[path = "thread_heap_win_qa_tests.rs"]
+mod win_qa_tests;

@@ -519,3 +519,7 @@ fn the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones() {
     .join("\n");
     assert_eq!(unhooked_sites(&on_fn).len(), 1);
 }
+
+// VEZHA-26 E-VIEW-6 QA: attacks on the scanner above (declared here so that it can call the private scanner).
+#[path = "thread_heap_qa_tests.rs"]
+mod qa;
