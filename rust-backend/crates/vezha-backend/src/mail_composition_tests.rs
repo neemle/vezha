@@ -417,6 +417,60 @@ fn the_error_table_maps_every_stage_to_its_code_and_the_fixed_text() {
     );
 }
 
+/// AUDIT-3 (F2 of the AUDIT-2 QA), through the REAL adapter and the real configuration reader: an address literal as the sender
+/// (`SMTP_FROM`) or as the recipient is refused with the codes lettre 0.11.24 gave (`0x00FF0008` and `0x00FF0009`, not `0x00FF000A`),
+/// and no connection is made for it.
+#[tokio::test]
+async fn an_address_literal_sender_or_recipient_is_refused_with_the_old_codes_and_nothing_is_sent() {
+    let stub = SmtpStub::start().await;
+    let port = stub.port().to_string();
+    let literals = [
+        "ops@[1.2.3.4]",
+        "Vezha <alerts@[IPv6:::1]>",
+        "<alerts@[127.0.0.1]>",
+    ];
+    for literal in literals {
+        // the recipient is a literal, the sender is fine
+        let env = [
+            ("SMTP_HOST", "127.0.0.1"),
+            ("SMTP_PORT", port.as_str()),
+            ("SMTP_FROM", "Vezha <v@vezha.test>"),
+        ];
+        let error = notification_mailer(&lookup(&env))
+            .send(&mail(literal), LIMITS)
+            .await
+            .expect_err(literal);
+        let MailError::Failed { stage, .. } = error else {
+            panic!("{literal:?}: {error:?}")
+        };
+        assert_eq!(
+            (stage, mail_stage_code(stage)),
+            (MailStage::InvalidTo, 0x00FF0009),
+            "recipient {literal:?}"
+        );
+        // the sender is a literal (SMTP_FROM), the recipient is fine
+        let env = [
+            ("SMTP_HOST", "127.0.0.1"),
+            ("SMTP_PORT", port.as_str()),
+            ("SMTP_FROM", literal),
+        ];
+        let error = notification_mailer(&lookup(&env))
+            .send(&mail("ops@vezha.test"), LIMITS)
+            .await
+            .expect_err(literal);
+        let MailError::Failed { stage, .. } = error else {
+            panic!("{literal:?}: {error:?}")
+        };
+        assert_eq!(
+            (stage, mail_stage_code(stage)),
+            (MailStage::InvalidFrom, 0x00FF0008),
+            "sender {literal:?}"
+        );
+    }
+    assert!(stub.connections().is_empty(), "nothing was connected to");
+    assert!(stub.messages().is_empty());
+}
+
 /// Decision (d): an alert subject longer than 989 octets (the group name is unbounded TEXT) is cut at a character boundary; shorter
 /// ones are untouched; the cut is a prefix and valid UTF-8 for every length around the limit and for every width of character.
 #[test]

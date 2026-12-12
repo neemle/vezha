@@ -24,6 +24,8 @@ pub use mailer::{DisabledMailer, SmtpMailer};
 #[cfg(test)]
 mod address_tests;
 #[cfg(test)]
+mod audit3_tests;
+#[cfg(test)]
 mod classify_tests;
 #[cfg(test)]
 mod config_tests;

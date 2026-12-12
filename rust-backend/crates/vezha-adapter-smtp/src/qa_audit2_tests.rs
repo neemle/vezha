@@ -414,9 +414,9 @@ fn a_body_of_many_line_feeds_becomes_crlf_exactly_and_never_reaches_the_head() {
 }
 
 #[test]
-fn the_literal_refusal_is_by_the_recipient_only_and_a_plain_ip_domain_is_still_the_senders_old_answer()
- {
-    // what 0.11.24 said and 0.11.26 says alike (probe on both trees): a bare IP as a domain is a host name to the parser, not a literal
+fn a_plain_ip_domain_and_a_literal_inside_a_display_name_are_not_address_literals() {
+    // AUDIT-3: renamed (it said "by the recipient only"; the sender's literal is refused too since F2, `audit3_tests.rs`); the assertions are
+    // unchanged. What 0.11.24 said and 0.11.26 says alike (probe on both trees): a bare IP as a domain is a host name to the parser, not a literal
     assert!(build_checked(FROM, &mail("user@127.0.0.1", "s", "b")).is_ok());
     // a literal inside a display name is a display name
     assert!(build_message(FROM, &mail("\"x@[127.0.0.1]\" <a@example.test>", "s", "b")).is_ok());
