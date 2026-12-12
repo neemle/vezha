@@ -182,6 +182,31 @@ async fn a_poll_without_budget_goes_on_next_cycle_and_says_so_once() {
     assert!(text.contains("web"), "it names the container:\n{text}");
 }
 
+/// The lag is measured by the ENGINE's clock: an engine whose clock is 10 minutes ahead stamps its lines in what is, for
+/// the agent, the future; the poll that is 250 s behind THAT clock says so, and does not read the agent's clock (by which
+/// it would be ahead of time, not behind). (Plant: the lag by the agent's clock only.)
+#[tokio::test]
+async fn the_lag_is_measured_by_the_engines_clock() {
+    let (_guard, log) = capture_logs();
+    let first = now_unix_seconds() + 600 - 300;
+    let mut rig = Rig::new(vec![web(
+        "lagskew00001",
+        false,
+        timed(first, 160_000, 1000),
+    )]);
+    rig.fake.set_clock_skew(600);
+    rig.state.catch_up_budget = Duration::ZERO;
+    rig.reconcile().await;
+    rig.start_at(KEY, first - 1);
+    assert!(rig.poll().await > 0);
+    let text = log.text();
+    assert_eq!(
+        text.matches("is more than one window behind").count(),
+        1,
+        "{text}"
+    );
+}
+
 /// A container that was already behind a bound of a quarter of an hour at the end of a cycle is moved to one window
 /// behind the engine's clock: the lines in between are NOT counted, and it is counted and warned about each time.
 /// (Plants: no skip; the skip is not counted.)
@@ -541,6 +566,46 @@ async fn an_engine_that_never_answers_is_given_up_on_by_every_call() {
     .await
     .expect("the inspect did not return in 10 (virtual) minutes");
     assert!(inspected.is_err());
+}
+
+/// A call that was given up on does not leave its connection open: the engine sees the socket close (hyper ends the
+/// connection of a request that is dropped). The test waits for the close, an event, and looks at no duration. It pins
+/// the fact the poll relies on: an engine that never answers does not collect a task and a socket per call, for ever.
+/// (A guard that ended the connection task by hand was written first; its planted removal changed nothing, as this
+/// test shows, and it was taken out.)
+#[tokio::test]
+async fn a_call_given_up_on_closes_its_connection() {
+    let _short = set_call_timeout_for_test(Duration::from_millis(200));
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let path = dir.path().join("docker.sock");
+    let listener = UnixListener::bind(&path).expect("bind");
+    let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = closed.clone();
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let seen = seen.clone();
+            tokio::spawn(async move {
+                let mut buf = [0u8; 1024];
+                // the request is read, never answered; the end of the connection is what is waited for
+                while matches!(stream.read(&mut buf).await, Ok(n) if n > 0) {}
+                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            });
+        }
+    });
+    let socket = path.display().to_string();
+    let answer = inspect_container_for(&socket, "hungconn0001", InspectUse::StreamWeb).await;
+    assert!(answer.is_err(), "no answer: the call is given up on");
+    for _ in 0..1000 {
+        if closed.load(std::sync::atomic::Ordering::SeqCst) == 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(
+        closed.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the engine never saw the connection of the dropped call close"
+    );
 }
 
 /// One container whose log read never gets an answer does not keep the others from being counted: its call times out

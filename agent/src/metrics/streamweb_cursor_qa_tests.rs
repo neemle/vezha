@@ -397,7 +397,7 @@ fn qa6_repro_a_line_that_is_appended_late_with_an_earlier_stamp_is_lost() {
 /// cursor, and the next poll asks the engine from the cursor's second, so they are never read: lost, a poll after a poll,
 /// for as long as the bad line stays in the log (the engine returns it every time, so the cursor is capped every time).
 #[test]
-#[ignore = "repro of F-QA6-7, ACCEPTED and COUNTED in E-CONT-7 (documented in TESTING.md; the drop is counted by `log_lines_dropped_by_cap`, see the pure test of the count): while a future-stamped line is in the log, the 5 s after each poll are lost"]
+#[ignore = "repro of F-QA6-7: FIXED in E-CONT-7 for an engine that sends `Date` (see `an_engine_far_future_stamp_loses_no_other_line_and_repeats_only_itself`); this model is the agent-clock fallback (no `Date`), where the hold at the cap and its loss stay (documented in TESTING.md, VEZHA-208 E-CONT-7)"]
 fn qa6_repro_a_future_stamped_line_makes_the_cap_drop_the_lines_written_after_the_poll() {
     let mut cursor = Cursor::starting_at(BASE - 100_000);
     let mut seen: Vec<String> = Vec::new();

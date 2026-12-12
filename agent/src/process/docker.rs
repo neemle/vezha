@@ -104,7 +104,7 @@ pub(crate) async fn docker_logs_at(
     // within the call timeout, and only a 200 is log text (E-CONT-7, F-QA6-6 and F-QA6-8): the 501 of a log driver
     // that cannot be read is an error of the command, not a line of the log
     let (bytes, dropped) = within_call_timeout("log read", async {
-        let (resp, _conn) = docker_get_response(socket, &path).await?;
+        let resp = docker_get_response(socket, &path).await?;
         let resp = require_ok_log(id, resp).await?;
         collect_tail(resp.into_body(), LOG_READ_MAX).await
     })
@@ -641,7 +641,7 @@ pub(crate) fn note_unstamped_poll_of(id: &str, lines: usize) -> bool {
 /// 8 MiB are kept (whole frames, so the demux still reads them), the rest is not read, and the answer ends
 /// with a marker line (a stderr frame, or a line in TTY mode) so the collected data shows the cut.
 /// [`log_reads_truncated`] counts the cuts.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn fetch_logs_since_for(
     socket: &str,
     id: &str,
@@ -705,7 +705,7 @@ async fn fetch_log_piece_inner(
         "/containers/{id}/logs?stdout=true&stderr=true&since={}&timestamps=true",
         format_since(since)
     );
-    let (resp, _conn) = docker_get_response(socket, &path).await?;
+    let resp = docker_get_response(socket, &path).await?;
     let engine_secs = engine_date_secs(resp.headers());
     let resp = require_ok_log(id, resp).await?;
     let (bytes, cut) = collect_prefix(resp.into_body(), LOG_READ_MAX).await?;
@@ -1004,13 +1004,14 @@ type BoxError = Box<dyn std::error::Error + Send + Sync>;
 /// their answer needs (capped as text, or a tail or a prefix of a log). On Windows the pipe is opened with the retry
 /// while it is busy ([`open_pipe`]).
 ///
-/// The connection runs in a task of its own; the returned [`ConnGuard`] ends it when it is dropped, so a call that is
-/// given up (a timeout, a cut read) does not leave a task and a socket behind for an engine that never closes
-/// (VEZHA-208 E-CONT-7). The caller keeps the guard until it has read what it wants of the body.
+/// A call that is given up (a timeout, a cut read) drops its request and its body, and hyper closes the connection
+/// of a request that is dropped: the task of the connection ends with the call and no socket is left for an engine
+/// that never closes (`a_call_given_up_on_closes_its_connection` pins it: E-CONT-7 first ended the task by hand,
+/// and the planted removal of that code was not caught because the engine saw the close all the same).
 async fn docker_get_response(
     socket: &str,
     path: &str,
-) -> Result<(hyper::Response<hyper::body::Incoming>, ConnGuard), BoxError> {
+) -> Result<hyper::Response<hyper::body::Incoming>, BoxError> {
     use http_body_util::Empty;
     use hyper::Request;
     use hyper_util::rt::TokioIo;
@@ -1020,26 +1021,16 @@ async fn docker_get_response(
     #[cfg(windows)]
     let io = TokioIo::new(open_pipe(socket).await?);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    let guard = ConnGuard(tokio::spawn(async move {
+    tokio::spawn(async move {
         if let Err(e) = conn.await {
             tracing::debug!("Docker connection error: {}", e);
         }
-    }));
+    });
     let req = Request::builder()
         .uri(path)
         .header("Host", "localhost")
         .body(Empty::<hyper::body::Bytes>::new())?;
-    let resp = sender.send_request(req).await?;
-    Ok((resp, guard))
-}
-
-/// Ends the task of a connection to the engine when dropped.
-struct ConnGuard(tokio::task::JoinHandle<()>);
-
-impl Drop for ConnGuard {
-    fn drop(&mut self) {
-        self.0.abort();
-    }
+    Ok(sender.send_request(req).await?)
 }
 
 /// A GET that hands back the status with the body (a plain read of the body keeps only the body and so reads
@@ -1052,7 +1043,7 @@ pub(super) async fn docker_get_status_max(
     max: usize,
 ) -> Result<(hyper::StatusCode, String), BoxError> {
     within_call_timeout("request", async {
-        let (resp, _conn) = docker_get_response(socket, path).await?;
+        let resp = docker_get_response(socket, path).await?;
         let status = resp.status();
         let body = read_capped(resp.into_body(), max).await?;
         Ok((status, body))
@@ -1090,7 +1081,7 @@ thread_local! {
 }
 
 /// Test only: the calls made from this thread time out after `timeout` until the returned guard is dropped.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn set_call_timeout_for_test(timeout: std::time::Duration) -> impl Drop {
     struct Restore;
     impl Drop for Restore {
