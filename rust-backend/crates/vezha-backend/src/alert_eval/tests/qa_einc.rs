@@ -132,11 +132,23 @@ async fn qa_sixty_four_racers_of_one_breach_keep_one_open_incident_and_the_count
         .await
         .unwrap()
         .get(0);
-    assert_eq!(repeats, 4);
-    assert_eq!(events_of(&w, "AlertRepeated").await, i64::from(repeats));
+    // E-INC-4 (N-7 of the E-INC-3 QA review; 701.1, test-only): the test assumed that the Critical racer 0 creates the
+    // incident. The spawn order is not the order of the lock, so the creator is whoever wins it. When it is a Warning
+    // racer a Critical one RAISES the incident once, and a raise counts as a repeat (`TOUCH_INCIDENT_SQL`, by design),
+    // is a notice at once and stores a `SeverityRaised` event, not an `AlertRepeated` one: the counter is 5, not 4.
+    // The four later rounds repeat once each. Whichever racer won, the arithmetic is the same.
+    let raised = events_of(&w, "SeverityRaised").await;
+    assert!(raised <= 1, "a severity can be raised once: {raised}");
+    assert_eq!(i64::from(repeats), 4 + raised, "a raise counts as a repeat");
+    assert_eq!(events_of(&w, "AlertRepeated").await, 4);
+    assert_eq!(
+        events_of(&w, "AlertRepeated").await + raised,
+        i64::from(repeats),
+        "the counter equals its events, the raise's included"
+    );
     assert_eq!(w.published("vezha.incident.started").await.len(), 1);
-    // five notices (one opening, four repeats) times the owner's two verified channels, never more
-    assert_eq!(subjects(&w).await.len(), 10);
+    // the opening, the four repeats and the raise (if there was one) times the owner's two verified channels, no more
+    assert_eq!(subjects(&w).await.len() as i64, 2 * (5 + raised));
 }
 
 #[tokio::test]

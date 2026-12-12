@@ -4033,6 +4033,7 @@ mod einc;
 // VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
 mod einc2;
 mod einc3;
+mod einc4;
 mod qa_einc;
 mod qa_einc2;
 mod qa_einc3;

@@ -11,7 +11,7 @@ use super::*;
 use vezha_domain::alerting_incident::legacy_alert_key;
 
 /// The metadata the release before the keys wrote for a rule incident (`dim_hash` default).
-fn old_metadata(rule: &EvaluatorRule, dim: Option<&str>) -> String {
+pub(super) fn old_metadata(rule: &EvaluatorRule, dim: Option<&str>) -> String {
     let dim = dim.map_or(String::new(), |d| format!(r#","dim_hash":"{d}""#));
     format!(
         r#"{{"rule_id":"{}","metric_key":"{}","avg_value":90.0,"threshold":80{dim}}}"#,
@@ -20,7 +20,12 @@ fn old_metadata(rule: &EvaluatorRule, dim: Option<&str>) -> String {
 }
 
 /// An open `MetricAlert` of the fixture's server stored WITHOUT a key, as the release before the keys left it.
-async fn old_incident(w: &World, severity: &str, started_ago_secs: i64, metadata: Option<&str>) {
+pub(super) async fn old_incident(
+    w: &World,
+    severity: &str,
+    started_ago_secs: i64,
+    metadata: Option<&str>,
+) {
     w.biz
         .execute(
             "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
@@ -39,8 +44,8 @@ async fn old_incident(w: &World, severity: &str, started_ago_secs: i64, metadata
         .unwrap();
 }
 
-/// The next start-up of a service on a database with `padding` open incidents of another type (so that the count is over
-/// the refusal threshold), the one-open index missing: the schema script refuses and keys nothing.
+/// The next start-up of a service on a database with `padding` open incidents of another type (so that the count is
+/// over the refusal threshold), the one-open index missing: the schema script refuses and keys nothing.
 async fn refused_start_up(w: &World, padding: i32) {
     w.biz
         .execute(
@@ -119,8 +124,11 @@ async fn qa_qf1_a_refused_start_up_keeps_the_old_incidents_and_tells_nobody_agai
     );
     assert!(w.published("vezha.incident.started").await.is_empty());
     assert_eq!(
-        w.count("SELECT count(*) FROM incidents WHERE title = 'old' AND alert_key LIKE 'rule:%:default' AND last_notified_at IS NOT NULL AND repeat_count = 0 AND ended_at IS NULL")
-            .await,
+        w.count(
+            "SELECT count(*) FROM incidents WHERE title = 'old' AND alert_key LIKE 'rule:%:default' \
+             AND last_notified_at IS NOT NULL AND repeat_count = 0 AND ended_at IS NULL"
+        )
+        .await,
         4,
         "the old incidents are keyed, have a last notice of now and no repeat"
     );
@@ -217,7 +225,7 @@ async fn an_adopted_incident_that_is_raised_by_the_same_breach_is_announced_as_a
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn an_old_incident_of_another_dimension_or_rule_is_not_adopted_and_two_old_ones_of_one_condition_adopt_the_oldest()
+async fn an_old_incident_of_another_dimension_or_rule_is_not_adopted_and_two_old_ones_adopt_the_oldest()
  {
     let w = world().await;
     w.channels().await;
@@ -346,7 +354,7 @@ async fn an_old_group_incident_is_adopted_and_a_damaged_one_never_is() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_adoption_reads_the_condition_the_way_the_migration_and_legacy_alert_key_do() {
-    // the lookup of `OPEN_INCIDENT_SQL` matches a keyless row by the key it is asked for; `legacy_alert_key` is the
+    // the lookup (`find_open`) matches a keyless row by the key it is asked for; `legacy_alert_key` is the
     // domain's reading of the same metadata. Over a table of shapes the two agree on every probe (a mismatch would let
     // an old incident be announced again, or adopt an incident of another condition).
     let w = world().await;
@@ -418,16 +426,17 @@ async fn the_adoption_reads_the_condition_the_way_the_migration_and_legacy_alert
         old_incident(&w, "Warning", 600, metadata.as_deref()).await;
         let domain = legacy_alert_key("MetricAlert", metadata.as_deref());
         for probe in &probes {
-            let found = w
-                .biz
-                .query_opt(
-                    OPEN_INCIDENT_SQL,
-                    &[&w.id("cluster_id"), &w.id("server_id"), probe],
-                )
-                .await
-                .unwrap();
+            // (E-INC-4: the lookup is two statements now; this is the whole of it, as `existing` runs it)
+            let found = find_open(
+                &w.biz,
+                (w.id("cluster_id"), w.id("server_id"), probe),
+                LegacyAdoption::Possible,
+                LEGACY_CANDIDATES_MAX,
+            )
+            .await
+            .unwrap();
             assert_eq!(
-                found.as_ref().map(|r| r.get::<_, bool>("legacy")),
+                found.as_ref().map(|open| open.legacy),
                 (domain.as_deref() == Some(probe.as_str())).then_some(true),
                 "{label}: probe {probe}, the domain reads {domain:?}"
             );
@@ -435,12 +444,15 @@ async fn the_adoption_reads_the_condition_the_way_the_migration_and_legacy_alert
     }
 }
 
-/// The plan of the open-incident lookup for `key`, as text.
-async fn lookup_plan(w: &World, key: &str) -> String {
-    let sql = format!("EXPLAIN (ANALYZE) {OPEN_INCIDENT_SQL}");
+/// The plan of a statement of the lookup for `params`, as text (no timing: the tests read the shape, never a duration).
+async fn lookup_plan(
+    w: &World,
+    sql: &str,
+    params: &[&(dyn tokio_postgres::types::ToSql + Sync)],
+) -> String {
     let rows = w
         .biz
-        .query(&sql, &[&w.id("cluster_id"), &w.id("server_id"), &key])
+        .query(&format!("EXPLAIN {sql}"), params)
         .await
         .unwrap();
     rows.iter()
@@ -451,19 +463,22 @@ async fn lookup_plan(w: &World, key: &str) -> String {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_hot_path_of_the_lookup_never_reads_the_legacy_rows_and_the_cold_path_parses_only_the_rows_that_hold_the_id()
+async fn the_hot_statement_is_the_keyed_lookup_alone_and_the_legacy_one_parses_only_rows_that_hold_the_id()
  {
-    // the lookup is on the path of EVERY breaching message, and the evaluator may run on a table that still holds
-    // thousands of keyless open incidents of one server (the previous release's, above the refusal threshold): while a
-    // keyed incident is open the legacy arm is not executed at all (the plan says so, no timing), and when there is
-    // none the legacy arm is filtered by the kind of the key and by a text match on the id before any row is parsed
+    // FLIPPED (E-INC-4, F-1 of the E-INC-3 QA review; 701.1): this test used to read the plan of ONE statement that
+    // held both arms and assert that the legacy arm was "never executed" while a keyed incident is open. That is true
+    // of the scan and not of the statement: the plan still held a `Gather` for the arm, and on a server with a long
+    // history the executor launched parallel workers for it. Now the hot path is a statement of its own: its plan has
+    // no arm for legacy rows at all (no text filter, no parse, no parallel node), and the legacy lookup, a second
+    // statement, is filtered by the kind of the key and by a text match on the id before any row is parsed.
     let w = world().await;
     let rule = w
         .rule("cpu.total", "Above", Some(80), None, 300, None)
         .await;
     w.biz
         .execute(
-            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at, metadata_json)
+            "INSERT INTO incidents (id, cluster_id, server_id, title, type, severity, is_global, started_at,
+                                    metadata_json)
              SELECT gen_random_uuid(), $1, $2, 'old', 'MetricAlert', 'Warning', false, NOW() - interval '2 days',
                     '{\"rule_id\":\"' || gen_random_uuid() || '\",\"dim_hash\":\"default\"}'
              FROM generate_series(1, 5000)",
@@ -478,21 +493,37 @@ async fn the_hot_path_of_the_lookup_never_reads_the_legacy_rows_and_the_cold_pat
         "none of the 5 000 is this rule's"
     );
     w.biz.batch_execute("ANALYZE incidents").await.unwrap();
-    let hot = lookup_plan(&w, &rule_alert_key(rule.id, "default")).await;
+    let (cluster, server) = (w.id("cluster_id"), w.id("server_id"));
+    let hot_key = rule_alert_key(rule.id, "default");
+    let hot = lookup_plan(&w, KEYED_INCIDENT_SQL, &[&cluster, &server, &hot_key]).await;
     assert!(hot.contains("idx_incidents_one_open_per_alert"), "{hot}");
-    assert!(
-        hot.contains("never executed"),
-        "the legacy arm is not executed: {hot}"
-    );
-    // an offline key never looks at the legacy rows either: the arm is cut off by the kind of the key
-    let offline = lookup_plan(&w, "agent-offline").await;
+    for never in ["Gather", "~~*", "metadata_json", "One-Time Filter", "CTE"] {
+        assert!(
+            !hot.contains(never),
+            "the hot statement holds no arm for legacy rows ({never}): {hot}"
+        );
+    }
+    // an offline key never looks at the legacy rows: the statement is cut off by the kind of the key
+    let offline = lookup_plan(
+        &w,
+        LEGACY_INCIDENT_SQL,
+        &[&cluster, &server, &"agent-offline", &LEGACY_CANDIDATES_MAX],
+    )
+    .await;
     assert!(offline.contains("One-Time Filter: false"), "{offline}");
-    // no keyed incident: the text match on the id (`~~*` is ILIKE in a plan) comes before the JSON parse of any row
-    let cold = lookup_plan(&w, &rule_alert_key(uuid::Uuid::new_v4(), "default")).await;
+    // a rule's key: the text match on the id (`~~*` is ILIKE in a plan) comes before the JSON parse of any row, and the
+    // rows taken are cut at the bound (a `Limit` over a sort, inside the candidate set)
+    let cold_key = rule_alert_key(uuid::Uuid::new_v4(), "default");
+    let cold = lookup_plan(
+        &w,
+        LEGACY_INCIDENT_SQL,
+        &[&cluster, &server, &cold_key, &LEGACY_CANDIDATES_MAX],
+    )
+    .await;
     assert!(cold.contains("~~*"), "{cold}");
     assert!(
-        !cold.contains("never executed"),
-        "the legacy arm runs when there is no keyed incident: {cold}"
+        cold.contains("CTE cand") && cold.contains("Limit"),
+        "{cold}"
     );
 }
 
@@ -690,7 +721,8 @@ async fn more_clusters(w: &World, clusters: usize, servers: usize, ago: i64, now
             .execute(
                 "INSERT INTO servers (id, cluster_id, name, hostname, os, pinned_ip, platform_paused, ingest_mode,
                                       last_seen_at)
-                 SELECT gen_random_uuid(), $1, 's-' || g || '-' || gen_random_uuid()::text, 'h', 'linux', '', false, 'Active', $2
+                 SELECT gen_random_uuid(), $1, 's-' || g || '-' || gen_random_uuid()::text, 'h', 'linux', '',
+                        false, 'Active', $2
                  FROM generate_series(1, $3::INT) g",
                 &[&cluster, &seen, &(servers as i32)],
             )

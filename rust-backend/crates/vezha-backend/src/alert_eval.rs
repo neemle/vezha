@@ -22,8 +22,10 @@
 //! write of one key are also serialised by an advisory lock named after it (`lock_cooldown`).
 //! An agent that has not been seen for its cluster's offline threshold has its own incident
 //! (`offline_pass`, below), judged at the DATABASE's clock (`offline_tick`, E-INC-3). An open incident that the release
-//! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`OPEN_INCIDENT_SQL`,
-//! `Touch::adopt`): keyed, given a last notice of now, and not announced again.
+//! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`LEGACY_INCIDENT_SQL`,
+//! `Touch::adopt`): keyed, given a last notice of now, and not announced again. The lookup is two statements (E-INC-4):
+//! the keyed one alone is the hot path, the legacy one is sent only when no keyed incident exists and the start-up
+//! probe found keyless incidents (`LegacyAdoption`), and it is bounded.
 //!
 //! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection
 //! for ONE step and gives it back before the next, and never holds one across a NATS publish or
@@ -98,35 +100,6 @@ macro_rules! sql_failure {
     }};
 }
 
-/// The open incident of a key (`$1` cluster, `$2` server, `$3` key) and how long ago it last notified, by the
-/// database's clock (the age is read, so the rule that decides on it, `is_renotify_due`, has no clock). When the key
-/// has no open incident, the oldest open `MetricAlert` of the same condition that the release before the keys stored
-/// WITHOUT one (`legacy`: the rule, or the group, and the dimension of its metadata; `legacy_alert_key` reads the same)
-/// is answered instead, to be ADOPTED (E-INC-3, QF-1). The legacy arm is filtered once by `NOT EXISTS` (and by the
-/// kind of the key), so the hot path (a keyed incident is open) never looks at it; a row is parsed only when its
-/// metadata text holds the rule's (or the group's) id and is valid JSON (a table of 250 000 old keyless incidents on
-/// one server answered in 27 s without the text filter, `qa110`).
-const OPEN_INCIDENT_SQL: &str = "WITH keyed AS (SELECT id, severity, acknowledged_at IS NOT NULL AS acked, \
-     false AS legacy, \
-     EXTRACT(EPOCH FROM (NOW() - COALESCE(last_notified_at, started_at, created_at)))::DOUBLE PRECISION \
-     AS since_notice FROM incidents \
-     WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL LIMIT 1) \
-     SELECT * FROM keyed UNION ALL \
-     (SELECT i.id, i.severity, i.acknowledged_at IS NOT NULL, true, 0::DOUBLE PRECISION \
-      FROM incidents i CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(i.metadata_json, 'jsonb') \
-           THEN i.metadata_json::JSONB END AS meta) m \
-      WHERE NOT EXISTS (SELECT 1 FROM keyed) AND split_part($3, ':', 1) IN ('rule', 'group') \
-        AND i.cluster_id = $1 AND i.server_id = $2 AND i.ended_at IS NULL AND i.alert_key IS NULL \
-        AND i.type = 'MetricAlert' AND i.metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
-        AND CASE split_part($3, ':', 1) \
-          WHEN 'group' THEN lower(m.meta ->> 'group_id') = split_part($3, ':', 2) \
-          WHEN 'rule' THEN lower(m.meta ->> 'rule_id') = split_part($3, ':', 2) \
-               AND COALESCE(m.meta ->> 'group_id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' \
-               AND CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string' THEN m.meta ->> 'dim_hash' \
-                        ELSE 'default' END = split_part($3, ':', 3) AND char_length(split_part($3, ':', 3)) <= 64 \
-          ELSE false END \
-      ORDER BY COALESCE(i.started_at, i.created_at), i.id LIMIT 1)";
-
 /// A NEW incident: it has just notified (`last_notified_at`). `ON CONFLICT DO NOTHING` is the unique index of the key
 /// saying that another evaluator opened it first: no row, no event, no notice.
 const INSERT_INCIDENT_SQL: &str = "INSERT INTO incidents \
@@ -157,25 +130,19 @@ const ADOPTED_EVENT: &str = "Adopted: this incident was open before the one-open
 /// What the open incident of the condition needs now. A failed read keeps the incident quiet: a missed repeat is
 /// repaired by the next message, a second incident never is.
 async fn existing(db: &impl GenericClient, c: &Condition<'_>) -> Existing {
-    match db
-        .query_opt(OPEN_INCIDENT_SQL, &[&c.cluster_id, &c.server_id, &c.key])
-        .await
-    {
+    let condition = (c.cluster_id, c.server_id, c.key);
+    match find_open(db, condition, legacy_adoption(), LEGACY_CANDIDATES_MAX).await {
         Ok(None) => Existing::Missing,
-        Ok(Some(row)) => {
-            let id: Uuid = row.get("id");
-            let due = is_renotify_due(row.get("since_notice"), c.cooldown_secs, row.get("acked"));
-            let raise = raises_severity(&row.get::<_, String>("severity"), c.severity);
-            match (row.get::<_, bool>("legacy"), due || raise) {
-                (true, _) => Existing::Adopt { id, raise },
-                (false, true) => Existing::Needs { id, raise },
+        Ok(Some(open)) => {
+            let due = is_renotify_due(open.since_notice, c.cooldown_secs, open.acked);
+            let raise = raises_severity(&open.severity, c.severity);
+            match (open.legacy, due || raise) {
+                (true, _) => Existing::Adopt { id: open.id, raise },
+                (false, true) => Existing::Needs { id: open.id, raise },
                 (false, false) => Existing::Quiet,
             }
         }
-        Err(e) => {
-            warn!(failure = %sql_failure!(e), "alert_eval: could not read the open incident");
-            Existing::Quiet
-        }
+        Err(()) => Existing::Quiet,
     }
 }
 
@@ -652,6 +619,12 @@ async fn step_conn(pool: &DbPool, step: &str) -> Option<PgConn> {
     }
 }
 
+/// The most servers whose cluster the evaluator remembers between two sweeps of its lookup cache (moved out of `run`
+/// by E-INC-4, with the interval: the function must not grow).
+const SERVER_CACHE_MAX: usize = 10_000;
+/// How often the cluster lookup cache is flushed.
+const SERVER_CACHE_SWEEP: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Main entry point — runs forever, processing telemetry from NATS.
 pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_calls::SharedBus) {
     info!("AlertEvaluator worker starting");
@@ -663,6 +636,8 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
     // The offline condition of the agents (VEZHA-208 E-INC): a pass of its own, on the database, not on a message.
     let _offline = spawn_offline_watch(business_pool.clone(), nats.clone());
     let mut window_sweeper = IdleSweeper::new();
+    // Whether an adoption can still be needed (E-INC-4), asked once per process at its start
+    let legacy = probe_legacy_adoption(&business_pool).await;
 
     // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
     // cached rules at once (VEZHA-114). Ends with this function.
@@ -707,9 +682,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
     // sweep) and the periodic full-flush is cheap because the cache
     // refills from telemetry within seconds.
     let mut server_cluster_cache: HashMap<Uuid, Uuid> = HashMap::new();
-    const SERVER_CACHE_MAX: usize = 10_000;
     let mut last_cache_sweep = std::time::Instant::now();
-    let cache_sweep_interval = std::time::Duration::from_secs(3600);
 
     // Outer loop: if the subscription stream ends for any reason,
     // re-subscribe and keep going. Without this, a NATS server
@@ -748,7 +721,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
                     // re-enrollments) can't slowly OOM the evaluator.
                     // Hourly sweep also prunes entries for servers that
                     // no longer report telemetry.
-                    if last_cache_sweep.elapsed() > cache_sweep_interval {
+                    if last_cache_sweep.elapsed() > SERVER_CACHE_SWEEP {
                         server_cluster_cache.clear();
                         last_cache_sweep = std::time::Instant::now();
                     }
@@ -795,16 +768,15 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: crate::nats_
             }
 
             // Evaluate: every step of it takes a connection of its own (see `evaluate`)
-            if let Err(e) = evaluate(
+            let evaluation = evaluate(
                 &business_pool,
                 &metrics_pool,
                 &windows,
                 &nats,
                 &telemetry,
                 &rules,
-            )
-            .await
-            {
+            );
+            if let Err(e) = LEGACY_ADOPTION.scope(legacy, evaluation).await {
                 warn!(%e, "alert evaluation failed");
             }
         }
@@ -1939,11 +1911,13 @@ async fn send_notification_requests(
 }
 
 mod channel_selection;
+mod lookup;
 mod malformed_filter;
 mod rule_cache;
 mod stored;
 
 use channel_selection::*;
+use lookup::*;
 use malformed_filter::*;
 use stored::*;
 
