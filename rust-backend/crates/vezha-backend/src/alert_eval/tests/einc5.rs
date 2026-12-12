@@ -77,11 +77,11 @@ fn the_candidate_set_counts_the_conditions_rows_by_a_dimension_text_and_leaves_t
         .split("SELECT c.id")
         .next()
         .unwrap_or_default();
-    let dimension = "metadata_json ILIKE '%' || split_part($3, ':', 3) || '%'";
+    let dimension = "metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%'";
     let mut checks = Checks::default();
     checks.that(
         candidates.contains(dimension),
-        "the candidate set holds the text match on the dimension (before the cut)",
+        "the candidate set holds the text match on the QUOTED dimension (before the cut)",
     );
     checks.that(
         candidates.contains("split_part($3, ':', 3) IN ('', 'default')"),
@@ -466,6 +466,40 @@ async fn on_a_crowded_server_every_condition_is_found_at_the_bounds_500_50_and_7
                 );
             }
         }
+    }
+}
+
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_dimension_that_is_a_prefix_of_hundreds_of_others_is_not_drowned_by_them() {
+    // The QA's own spelling of the crowded server: the dimensions are `d0 .. d799`, so `d1` is contained in `d10`..
+    // `d19` and `d100`..`d199` (111 dimensions hold its text). The filter matches the QUOTED dimension, so the 111 are
+    // not its candidates: every one of the 800 conditions (one row each, `d799` the oldest) is found by its own row at
+    // the bounds 500, 50 and 7. An unquoted text match found 803 of 803 at 500 but lost 6 at 50 and 27 at 7 here.
+    let w = world().await;
+    let meta = format!(r#"'{{"rule_id":"{R1}","dim_hash":"d' || (g - 1) || '","threshold":80}}'"#);
+    rows(&w, 800, ("MetricAlert", false, "NULL"), &meta).await;
+    let table = w
+        .biz
+        .query(
+            "SELECT id, metadata_json::jsonb ->> 'dim_hash' FROM incidents WHERE title = 'crowd'",
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(table.len(), 800);
+    for cap in [500_i64, 50, 7] {
+        let mut missed = Vec::new();
+        for row in &table {
+            let (id, dim): (Uuid, String) = (row.get(0), row.get(1));
+            if found(&w, &format!("rule:{R1}:{dim}"), cap).await != Some(id) {
+                missed.push(dim);
+            }
+        }
+        assert!(
+            missed.is_empty(),
+            "bound {cap}: not found by their own row: {missed:?}"
+        );
     }
 }
 

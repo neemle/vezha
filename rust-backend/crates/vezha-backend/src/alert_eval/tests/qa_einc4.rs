@@ -246,12 +246,12 @@ async fn qa4_many_duplicates_of_one_condition_are_adopted_by_their_oldest_row_fo
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa4_the_oldest_row_of_a_condition_decides_whether_it_is_inside_the_bound_not_its_younger_rows()
  {
-    // E-INC-5 (701.1, F-1): the candidates of a key are the rows that hold the rule's id AND the dimension's text, so
-    // the filler is given dimensions that CONTAIN the texts under test: 700 rows of one rule, `c{r}xy` the r-th oldest
-    // (a sequential scan, stored youngest first) hold both `x` and `y`. The row of dimension `x` at rank 500 (the last
-    // one inside) has a younger one at rank 650: found by the rank-500 row. `y` has its oldest row at
-    // rank 502 and a younger one at 503; `x`'s rank-500 row is not a candidate for `y` (it does not hold `y`), so
-    // `y`'s oldest row is the 501st candidate: outside the bound, although `y` exists twice.
+    // 700 rows of one rule, one dimension each, `q"c{r}` the r-th oldest (a sequential scan, stored youngest first).
+    // E-INC-5 (701.1, F-1): the dimensions contain a QUOTE, a spelling JSON escapes, which the text filter leaves alone
+    // (the exact judge decides), so the candidates of a key are still every row that holds the rule's id, as they all
+    // were before the filter. `q"x` has its oldest row at rank 500 (the last one inside) and a younger one at rank 650:
+    // found by the rank-500 row. `q"y` has its oldest row at rank 501 and a younger one at 502: not found, although it
+    // exists twice.
     let w = world().await;
     w.biz
         .batch_execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
@@ -260,25 +260,26 @@ async fn qa4_the_oldest_row_of_a_condition_decides_whether_it_is_inside_the_boun
     let mut ids = vec![Uuid::nil(); 700];
     for r in (1..=700_i32).rev() {
         let dim = match r {
-            500 | 650 => "x".to_string(),
-            502 | 503 => "y".to_string(),
-            _ => format!("c{r}xy"),
+            500 | 650 => "q\"x".to_string(),
+            501 | 502 => "q\"y".to_string(),
+            _ => format!("q\"c{r}"),
         };
-        ids[(r - 1) as usize] = keyless_row(&w, &rule_meta(R1, &dim), 200_000 - r * 10).await;
+        let meta = rule_meta(R1, &dim.replace('"', "\\\""));
+        ids[(r - 1) as usize] = keyless_row(&w, &meta, 200_000 - r * 10).await;
     }
     assert_eq!(
-        found(&w, &format!("rule:{R1}:x"), LEGACY_CANDIDATES_MAX).await,
+        found(&w, &format!("rule:{R1}:q\"x"), LEGACY_CANDIDATES_MAX).await,
         Some(ids[499]),
         "x is found by its oldest row (rank 500), not by the younger one"
     );
     assert_eq!(
-        found(&w, &format!("rule:{R1}:y"), LEGACY_CANDIDATES_MAX).await,
+        found(&w, &format!("rule:{R1}:q\"y"), LEGACY_CANDIDATES_MAX).await,
         None,
-        "y has its oldest row at candidate rank 501: outside, whatever else it has"
+        "y has its oldest row at rank 501: outside, whatever else it has"
     );
     assert_eq!(
-        found(&w, &format!("rule:{R1}:y"), 501).await,
-        Some(ids[501]),
+        found(&w, &format!("rule:{R1}:q\"y"), 501).await,
+        Some(ids[500]),
         "with a bound of 501 it is found by its oldest"
     );
 }

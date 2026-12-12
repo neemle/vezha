@@ -105,9 +105,9 @@ const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NU
 /// rule or group and the dimension of its metadata, as `legacy_alert_key` reads them), to be ADOPTED (E-INC-3, QF-1):
 /// the SECOND statement, sent only when the keyed one found nothing, the key is a rule's or a group's and an adoption
 /// can still be needed. Bounded (E-INC-4): the rows that hold the id (a text match, before any row is parsed: `qa110`,
-/// 27 s without it) and, E-INC-5 F-1, the dimension (the 16-digit hash; `default`, a group key and a token JSON could
-/// spell differently filter nothing) are taken OLDEST FIRST, at most `$4` are parsed and judged; the cut is a prefix in
-/// the order that picks the survivor: the condition's oldest incident is found, or nothing.
+/// 27 s without it) and, E-INC-5 F-1, the dimension as a quoted JSON string (`"hash"`, so `d1` is not found in `d10`;
+/// `default`, a group key and a token JSON could spell differently filter nothing) are taken OLDEST FIRST, at most `$4`
+/// are parsed and judged; the cut is a prefix in the order that picks the survivor: the oldest incident or nothing.
 const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severity, acknowledged_at, \
          metadata_json, COALESCE(started_at, created_at) AS t FROM incidents \
          WHERE cluster_id = $1 AND server_id = $2 AND ended_at IS NULL AND alert_key IS NULL \
@@ -115,7 +115,7 @@ const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severit
            AND metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
            AND (split_part($3, ':', 3) IN ('', 'default') OR split_part($3, ':', 3) !~ '^[ -~]+$' \
                 OR translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3) \
-                OR metadata_json ILIKE '%' || split_part($3, ':', 3) || '%') \
+                OR metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%') \
          ORDER BY t, id LIMIT $4) \
      SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
          0::DOUBLE PRECISION AS since_notice \

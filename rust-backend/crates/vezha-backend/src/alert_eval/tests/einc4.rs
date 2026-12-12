@@ -410,11 +410,11 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
  {
     // E-INC-5 (701.1, F-1 of the E-INC-4 QA review): the old shape of this test, 700 dimensions of one rule `d0..d699`
     // of which `d500..` were "beyond the bound", was the BUG: the bound counted the rule's rows, so a pile of other
-    // dimensions hid a condition. The candidate set now holds the rows of the CONDITION's dimension text, so every one
-    // of those 700 conditions is found (asserted below). What is still cut is a condition whose OWN text is held by
-    // more rows than the bound: here the dimension `ab` is contained in the 700 dimensions `ab0..ab699` (older), and
-    // `ab`'s own row, the youngest, is the 701st row that holds the text: not found with the production bound (a new,
-    // announced incident), found by a bound that covers the pile, and never mistaken for another condition.
+    // dimensions hid a condition. The candidate set now holds the rows of the CONDITION's quoted dimension, so every
+    // one of those 700 conditions is found (asserted below). What is still cut is a condition that has NO dimension
+    // text to filter by: `default` (documented, E-INC-5 TESTING.md section 6). Here the `default` condition's only
+    // row, the youngest, is the 701st row that holds the rule's id: not found with the production bound (a new,
+    // announced incident), found by a bound that covers the pile, never mistaken for another condition.
     let w = world().await;
     // a sequential scan for this session (what the planner picks for a table this size is its business: with an index
     // that happens to run in `started_at` order a cut with NO order would look right), so that the rows come in the
@@ -423,9 +423,9 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
         .batch_execute("SET enable_indexscan = off; SET enable_bitmapscan = off")
         .await
         .unwrap();
-    // stored YOUNGEST FIRST (`ab`'s own row is the first row of the table, then ab699, ab698 ..), so that a cut that
+    // stored YOUNGEST FIRST (the `default` row is the first row of the table, then ab699, ab698 ..), so that a cut that
     // takes the first rows it meets instead of the oldest ones (no order) is not the same as the right one
-    let own = keyless(&w, R1, "ab", 10).await;
+    let own = keyless(&w, R1, "default", 10).await;
     let mut ids = vec![Uuid::nil(); 700];
     for i in (0..700_i32).rev() {
         ids[i as usize] = keyless(&w, R1, &format!("ab{i}"), 100_000 - i * 10).await;
@@ -444,16 +444,16 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
             "ab{i} is found by its own row whatever the other dimensions of the rule are"
         );
     }
-    let ab = key("ab".to_string());
+    let ab = key("default".to_string());
     assert_eq!(
         lookup(&w, &ab, LegacyAdoption::Possible, LEGACY_CANDIDATES_MAX).await,
         None,
-        "`ab` is the 701st row that holds its text: beyond the bound of {LEGACY_CANDIDATES_MAX}"
+        "`default` is the 701st row that holds the id: beyond the bound of {LEGACY_CANDIDATES_MAX}"
     );
     assert_eq!(
         lookup(&w, &ab, LegacyAdoption::Possible, 700).await,
         None,
-        "700 rows are the pile, `ab` is the 701st"
+        "700 rows are the pile, `default` is the 701st"
     );
     assert_eq!(
         lookup(&w, &ab, LegacyAdoption::Possible, 701).await,
@@ -480,11 +480,11 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
         assert_eq!(
             lookup(&w, &ab, LegacyAdoption::Possible, candidates).await,
             None,
-            "{candidates} candidates, ab"
+            "{candidates} candidates, default"
         );
     }
     // the plan hands exactly the bound of rows to the judging step (the `Limit` inside the candidate set), however it
-    // sorts them, and all 701 rows hold the id and the text of `ab`
+    // sorts them, and all 701 rows hold the id
     w.biz.batch_execute("ANALYZE incidents").await.unwrap();
     let plan = lookup_plan_analyzed(&w, &ab).await;
     let lines: Vec<&str> = plan.lines().collect();
