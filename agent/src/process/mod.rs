@@ -47,6 +47,8 @@ mod docker_econt7_tests;
 mod docker_econt8_tests;
 #[cfg(test)]
 mod docker_econt9_tests;
+#[cfg(test)]
+mod docker_econt9_qa_tests;
 pub mod docker_input;
 #[cfg(all(test, unix))]
 mod docker_logs_cap_tests;

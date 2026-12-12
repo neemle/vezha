@@ -1425,3 +1425,8 @@ mod econt8_qa;
 /// E-CONT-9: the order of the poll under hung containers, the start of a cursor by the engine's clock, the stale entries.
 #[path = "streamweb_econt9_sock_tests.rs"]
 mod econt9;
+
+/// QA of E-CONT-9 (run8-agent-econt9-qa): the order of the poll under churn, slow engines and flapping containers, the start of a
+/// cursor when the clocks disagree, the stale bounds at their edges; an engine of its own that can be slow.
+#[path = "streamweb_econt9_qa_sock_tests.rs"]
+mod econt9_qa;
