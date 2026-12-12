@@ -289,21 +289,71 @@ async fn burst(warmed: usize, connect_delay: StdDur) -> Burst {
     result
 }
 
+/// What ten callers that ALL hold a connection at the same time cost a pool of ten with `warmed` connections open: counted, not timed
+/// (VEZHA-35 PG2c-8). The callers meet at a barrier of ten after each has its connection, so the pool must have ten open at that moment
+/// whatever the host's speed or load, and the number of connections it had to OPEN for them is exactly what the server accepted from it
+/// during the crowd (the forwarding endpoint counts every accepted socket).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Crowd {
+    /// Connections the pool held when the crowd arrived (what the start left it).
+    open_before: usize,
+    /// Connections the server accepted from the pool while the crowd was served: what the pool had to open for it.
+    opened_for_the_crowd: usize,
+    /// Connections the pool held when every caller had been answered.
+    open_after: usize,
+    /// Callers that got a connection that answered `SELECT 1`.
+    answered: usize,
+}
+
+async fn crowd(warmed: usize) -> Crowd {
+    const CALLERS: usize = 10;
+    let db = crate::pg_test_harness::TestDb::create().await.unwrap();
+    let endpoint = FaultyPostgres::forwarding(db.url()).await;
+    // the acquire bound is far above anything a loaded host needs: no caller is refused, whatever the load (the claim is about counts)
+    let pool = PgPool::with_config(endpoint.url(), "business", PoolConfig::new(CALLERS))
+        .await
+        .unwrap()
+        .with_acquire_limit(StdDur::from_secs(120));
+    if warmed > 1 {
+        assert_eq!(pool.warm(warmed).await, warmed);
+    }
+    let open_before = pool.open_connections();
+    let accepted_before = endpoint.accepted();
+    let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(CALLERS));
+    let pool = &pool;
+    let answers = join_all((0..CALLERS).map(|_| {
+        let barrier = barrier.clone();
+        async move {
+            let conn = pool.get().await.unwrap();
+            // nobody lets go before all ten hold one: ten places, ten connections, at once
+            barrier.wait().await;
+            let row = conn.query_one("SELECT 1::int", &[]).await.unwrap();
+            row.get::<_, i32>(0)
+        }
+    }))
+    .await;
+    Crowd {
+        open_before,
+        opened_for_the_crowd: endpoint.accepted() - accepted_before,
+        open_after: pool.open_connections(),
+        answered: answers.iter().filter(|one| **one == 1).count(),
+    }
+}
+
 /// The cold burst, before and after the warm-up, on the same tree: 2000 gate calls at once at pool
 /// 10 and the 5 s bound, every new connection taking 400 ms (a loaded host). The numbers are
 /// printed (`R8_COLD_BURST`); the assertions are that no answer is WRONG (a refusal is the pool's
 /// 503 or the gate's fail-closed 403, never a wrong positive), that every call is accounted for, and
-/// that the warm pool met the crowd with its connections already open and had FEWER connections
-/// left to open than the cold one (counted, from the pool's own state: 4 held and 6 to open against
-/// 1 held and 9 to open, both ending at the pool's size).
+/// that the pool the crowd met held the connections the start left it (4 against 1).
 ///
-/// What this test used to assert, and why it does not any more: that the warm pool refused no more
-/// than the cold one plus 200 of the 2000. The refusals of a burst of 2000 calls over 10 connections
-/// and a 5 s bound are the host's throughput, not the pool's warmth (the 400 ms of a connect is a
-/// twelfth of the bound; the same tree, ALONE on an idle host, refused 1128 calls cold and 812
-/// warm in one run and several hundred more or fewer in the next), so the comparison of the two
-/// totals was a coin that fell the wrong way whenever the host was busy. The claim is the one
-/// counted above, which no load changes; the refusal totals stay in the printed line for a reader.
+/// What this test used to assert, and why it does not any more: (1) that the warm pool refused no more
+/// than the cold one plus 200 of the 2000 (a coin that fell the wrong way whenever the host was busy, PG2c-3);
+/// (2) PG2c-8, rulebook 701.1: that the burst itself took the pool to its size of 10 and that the warm pool then had fewer
+/// connections to open than the cold one (`open_after == 10`, `to_open(warm) < to_open(cold)`). That was a TIMING comparison: whether
+/// 2000 calls over connections that take 400 ms to open get as far as the tenth connection before the answers are in depends on the host
+/// (the PG2c-7 QA's one full database run on a loaded host ended with 8 open where 10 were expected, 5 of 5 green alone). The claim is
+/// kept and made exact: [`crowd`] serves ten callers that all hold a connection at once (a barrier, not a clock) and counts the connections
+/// the server accepted for them, cold and warm; the burst above keeps the claims that hold at any speed.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one() {
@@ -326,14 +376,37 @@ async fn db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one() {
             run.open_before, held_at_the_start,
             "{label}: the pool the crowd met: {run:?}"
         );
-        assert_eq!(
-            run.open_after, 10,
-            "{label}: the crowd took the pool to its size: {run:?}"
+        assert!(
+            (run.open_before..=10).contains(&run.open_after),
+            "{label}: the pool never shrinks under a crowd and never passes its size: {run:?}"
         );
     }
-    let to_open = |run: Burst| run.open_after - run.open_before;
+    // the comparison, counted: ten callers hold a connection each at the same time
+    let cold = crowd(1).await;
+    let warm = crowd(BUSINESS_POOL_WARM).await;
+    eprintln!("R8_COLD_BURST crowd cold[{cold:?}] warm[{warm:?}]");
+    assert_eq!(
+        cold,
+        Crowd {
+            open_before: 1,
+            opened_for_the_crowd: 9,
+            open_after: 10,
+            answered: 10,
+        },
+        "the cold pool held 1 and opened the other 9"
+    );
+    assert_eq!(
+        warm,
+        Crowd {
+            open_before: BUSINESS_POOL_WARM,
+            opened_for_the_crowd: 10 - BUSINESS_POOL_WARM,
+            open_after: 10,
+            answered: 10,
+        },
+        "the warm pool held {BUSINESS_POOL_WARM} and opened the rest"
+    );
     assert!(
-        to_open(warm) < to_open(cold),
+        warm.opened_for_the_crowd < cold.opened_for_the_crowd,
         "the warm pool had as many connections to open as the cold one: warm {warm:?} cold {cold:?}"
     );
 }

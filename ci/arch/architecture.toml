@@ -445,6 +445,11 @@ layer = "adapters"
 note = "PgConfig: the backend's connection string and pool settings as a value; the .NET form normalised (copy of the backend's rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/activity.rs"
+layer = "adapters"
+note = "what a pool's connections were asked to do, counted per pool by a diesel instrumentation (statements, top-level transactions begun, committed, rolled back); the application's own answer to what a request costs (VEZHA-35 PG2c-8)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/conn_url.rs"
 layer = "adapters"
 note = "the structure of a postgres:// URL read the way the driver reads it (userinfo, host, path, query, decoded keys); what PgConfig needs to know about the operator's string (VEZHA-35 PG2c-7)"

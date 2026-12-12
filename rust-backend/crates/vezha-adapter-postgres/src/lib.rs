@@ -14,6 +14,7 @@
 //! port's error.
 
 pub mod access;
+pub mod activity;
 mod call;
 mod channel_json;
 pub mod channels;
@@ -32,11 +33,13 @@ pub mod schema;
 pub mod tx;
 
 pub use access::PgClusterAccess;
+pub use activity::{ActivityCounts, PoolActivity};
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, ServerKeepalive, SocketGuard,
-    names_connection_parameter, normalize_connection_string, refuse_tls_requirement_in,
+    BoundCause, BoundSide, ConfigError, DB_POOL_MAX_SIZE_ENV, DisabledBound, PgConfig,
+    ServerKeepalive, SocketGuard, disabled_bounds, names_connection_parameter,
+    normalize_connection_string, refuse_ssl_negotiation_in_url, refuse_tls_requirement_in,
     resolve_max_size,
 };
 pub use deliveries::{cluster_page_statement, last_per_channel_statement};
