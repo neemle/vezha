@@ -20,6 +20,18 @@ use vezha_adapter_postgres::schema::metric_samples_1m;
 use vezha_adapter_postgres::schema_partitioned::metric_samples_1m as nine;
 
 type Row = (OffsetDateTime, String, String, String, f64, f64, f64, i64);
+/// The nine columns of the partitioned form: the eight of [`Row`] and the generated `labels_key`.
+type NineRow = (
+    OffsetDateTime,
+    String,
+    String,
+    String,
+    f64,
+    f64,
+    f64,
+    i64,
+    String,
+);
 
 fn text(query: &impl diesel::query_builder::QueryFragment<diesel::pg::Pg>) -> String {
     diesel::debug_query::<diesel::pg::Pg, _>(query).to_string()
@@ -163,17 +175,7 @@ async fn on_the_partitioned_form_the_read_table_and_the_nine_column_table_both_r
         .unwrap();
     assert_eq!(found, 3);
     // and the nine-column declaration reads the same row with its generated key
-    let nine_rows: Vec<(
-        OffsetDateTime,
-        String,
-        String,
-        String,
-        f64,
-        f64,
-        f64,
-        i64,
-        String,
-    )> = nine::table.load(&mut conn).await.unwrap();
+    let nine_rows: Vec<NineRow> = nine::table.load(&mut conn).await.unwrap();
     assert_eq!(nine_rows.len(), 1);
     assert_eq!(nine_rows[0].8.len(), 64);
 }
