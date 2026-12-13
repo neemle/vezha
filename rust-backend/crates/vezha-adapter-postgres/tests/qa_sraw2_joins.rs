@@ -1,5 +1,6 @@
-//! VEZHA-29 S-RAW-2 QA, plain tier: GENERATED (qasraw2-genjoins.py) from the foreign keys of the baseline schema and from the
-//! declared tables. A join of every foreign-key pair of the business schema (the joins the later slices write: `child
+//! VEZHA-29 S-RAW-2 QA, plain tier: GENERATED once, by a script of the QA session that is not kept, from the foreign keys of
+//! the baseline schema (`pg_constraint`, 39 edges, all single-column) and from the declared tables; edit it by hand when a
+//! foreign key or a table is added (one line per join). A join of every foreign-key pair of the business schema (the joins the later slices write: `child
 //! INNER/LEFT JOIN parent ON child.fk = parent.id`) and of EVERY pair of the 40 declared tables (the claim of
 //! `allow_tables_to_appear_in_same_query!`) must build; a table that falls out of the macro, a column declared with another
 //! type than the one it references, or a renamed key is a compile error here. Compile-only: nothing is run.
