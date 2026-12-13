@@ -32,6 +32,15 @@ informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 # `raw-sql-in-adapter`, the interim-waiver debt counter (rulebook 202.10, section 5.3.3 waiver approved by the
 # orchestrator on VEZHA-30, review date 2027-02-25), and slice A3 ratchets it to zero.
 sql_adapter_globs = ["rust-backend/crates/vezha-adapter-postgres/**"]
+# S-RAW-0 (VEZHA-29, owner decision 2026-12-13: NO RAW SQL; decision D1 of the removal plan): SQL INSIDE migration files is the one
+# allowed place ("no direct database mutation outside migrations"), and it is this directory. A `*.sql` / `*.psql` file
+# anywhere else is `sql-file-outside-migrations`, an `include_str!` / `include_bytes!` of one that resolves outside it is the
+# same finding in production code, and `embed_migrations!` / `diesel_migrations` outside `sql_adapter_globs` is
+# `embed-migrations-outside-adapter`. Strict: a glob is a directory of 3+ literal segments and a trailing `/**`.
+sql_migration_globs = ["rust-backend/crates/vezha-adapter-postgres/migrations/**"]
+# Directories (exact paths, no glob) the SQL file scan does not enter: only trees that hold planted violations by design.
+# `.git`, `target`, `node_modules` and a nested git checkout (a directory with its own `.git`) are never entered.
+sql_file_skip_dirs = ["tools/arch-check/fixtures"]
 # NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
 infra_allowed_layers = ["adapters"]
 # Every member of these Cargo workspaces must be a [[crate]] below (rule `unmapped-crate`, fail closed): a crate
@@ -835,6 +844,37 @@ layer = "domain"
 # [[test_glob]]
 # glob = "rust-backend/crates/vezha-backend/src/some_helper_tests.rs"
 # reason = "at least 20 characters: why no module declares it"
+
+# [[sql_file_allow]] (S-RAW-0, decision D6 of the removal plan): the operator scripts that are run BY HAND with `psql`, never by the
+# application, so they are tooling and not application code. An EXACT path each (no glob; the checker refuses one), with the reason
+# and the `approval` (a work item key or an http(s) URL that carries the decision) and the owner. There is no `expires`: the entry is a
+# decision, not a waiver; but it is kept equal to reality: an entry that names no SQL file of the tree stops the run (exit 2), so a
+# removed script leaves no dead allowance behind. The eight `sql/*.sql` scripts of the Postgres adapter crate are NOT listed on purpose:
+# they are findings of `sql-file-outside-migrations` in the baseline until slice S-RAW-1 moves them into migrations.
+# D6 is the orchestrator's working default (owner confirmation pending on VEZHA-29); the PR guard (baseline-guard) refuses a NEW entry.
+[[sql_file_allow]]
+file = "scripts/ops/detect-foreign-licence-attachments.sql"
+reason = "VEZHA-195 operator script: read-only detection run by hand with psql against the business database, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/ops/detect-terminal-audit-secrets.sql"
+reason = "VEZHA-204 operator script: read-only detection run by hand with psql on a replica, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/ops/redact-terminal-audit-secrets.sql"
+reason = "VEZHA-204 operator script: dry-run-by-default redaction run by the owner with psql, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/audit/detect-terminal-secrets.sql"
+reason = "VEZHA-138 operator script: read-only detection run by hand with psql as a user that may read audit_log, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
 
 # VEZHA-36 O1a: the typed registry of the NATS subjects. `infra-literal-nats` (a "vezha." literal) is allowed in the adapters layer only and the
 # registry is application code that every layer shares; the checker has no notion of a registry file yet, so this one concrete file is a

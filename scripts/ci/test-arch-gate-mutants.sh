@@ -236,6 +236,64 @@ add 62 "arch-gate.sh accepts ARCH_GATE_CONFIG in GitHub Actions (TL finding 3a)"
 add 63 "arch-gate.sh accepts ARCH_GATE_BASELINE in GitHub Actions (TL finding 3a)" gate \
   'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BASELINE ARCH_GATE_BIN; do' \
   'for hook in ARCH_GATE_ROOT ARCH_GATE_CONFIG ARCH_GATE_BIN; do'
+# Mutants 64 to 81 (S-RAW-0, VEZHA-29): the three rules diesel-raw-escape, sql-file-outside-migrations and
+# embed-migrations-outside-adapter, and the PR guard's reading of the new config entries. The killing check of each is named
+# in rust-backend/TESTING.md, section "VEZHA-29 S-RAW-0" (section 16 of test-arch-gate.sh, the bad fixture's expected.txt
+# and test-baseline-guard.sh).
+add 64 "diesel-raw-escape exempts the adapter again (the blind spot the rule closes)" tool/src/visit.rs \
+  $'    fn escape(&mut self, what: &str, line: usize) {\n        let rule = if self.in_test() {' \
+  $'    fn escape(&mut self, what: &str, line: usize) {\n        if self.cx.in_adapter_sql {\n            return;\n        }\n        let rule = if self.in_test() {'
+add 65 "diesel-raw-escape no longer sees the path form diesel::sql_query / use diesel::sql_query" tool/src/visit.rs \
+  '|| (n >= 2 && last == "sql_query")' \
+  '|| (n >= 3 && last == "sql_query")'
+add 66 "diesel-raw-escape no longer sees the .sql(..) method of SqlLiteral" tool/src/visit.rs \
+  'matches!(name, "sql" | "push_sql") && arity == 1' \
+  'matches!(name, "push_sql") && arity == 1'
+add 67 "an escape hatch in test code is counted as production (the twin is not informational)" tool/src/visit.rs \
+  $'        let rule = if self.in_test() {\n            rules::DIESEL_RAW_ESCAPE_TEST\n        } else {\n            rules::DIESEL_RAW_ESCAPE\n        };' \
+  '        let rule = rules::DIESEL_RAW_ESCAPE;'
+add 68 "the SQL file walk skips hidden directories" tool/src/sqlfiles.rs \
+  'if matches!(name.as_str(), ".git" | "target" | "node_modules")' \
+  $'if name.starts_with(\x27.\x27) || matches!(name.as_str(), "target" | "node_modules")'
+add 69 "a SQL file in ANY directory called migrations is allowed (the glob is not the rule)" tool/src/sqlfiles.rs \
+  'globs.iter().any(|g| glob::matches(g, rel))' \
+  'globs.iter().any(|g| glob::matches(g, rel)) || rel.contains("/migrations/")'
+add 70 "the operator list admits every SQL file of the directory of a listed script" tool/src/sqlfiles.rs \
+  '!allowed.contains(f.as_str()) &&' \
+  $'!allowed.iter().any(|a| a.rsplit_once(\x27/\x27).map(|x| x.0) == f.rsplit_once(\x27/\x27).map(|x| x.0)) &&'
+add 71 "an include_str! path that cannot be resolved counts as inside the migrations" tool/src/visit.rs \
+  '.is_some_and(|r| crate::sqlfiles::in_migrations(self.cx.migration_globs, r));' \
+  '.is_none_or(|r| crate::sqlfiles::in_migrations(self.cx.migration_globs, r));'
+add 72 "an include_str! of a SQL file outside the migrations is not reported" tool/src/visit.rs \
+  'if !inside {' \
+  'if !inside && false {'
+add 73 "the migration facility is allowed in every crate" tool/src/visit.rs \
+  $'    fn migration(&mut self, what: &str, line: usize) {\n        if self.cx.in_adapter_sql {' \
+  $'    fn migration(&mut self, what: &str, line: usize) {\n        if true {'
+add 74 "a diesel_migrations dependency outside the adapter is not looked at" tool/src/main.rs \
+  'if dep == "diesel_migrations"' \
+  'if dep == "diesel_migrations_never"'
+add 75 "the test-code twins of the new rules are counted (they fail the gate)" tool/src/main.rs \
+  '.chain(ALWAYS_INFORMATIONAL.iter().copied())' \
+  '.chain(ALWAYS_INFORMATIONAL.iter().copied().take(0))'
+add 76 "diesel-raw-escape becomes informational (the gate stops counting it)" tool/src/main.rs \
+  '&[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];' \
+  '&[rules::DIESEL_RAW_ESCAPE, rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];'
+add 77 "an allow entry for a SQL file that is gone is tolerated (a dead allowance)" tool/src/sqlfiles.rs \
+  'if !found.contains(allow.file.as_str()) {' \
+  'if false && !found.contains(allow.file.as_str()) {'
+add 78 "the SQL file walk enters a nested git checkout" tool/src/sqlfiles.rs \
+  '|| path.join(".git").exists()' \
+  '|| false'
+add 79 "baseline_guard.py no longer reads [[sql_file_allow]] (a new operator script goes through)" bg \
+  '("sql_file_allow", ("file",))):' \
+  '("sql_file_allow_off", ("file",))):'
+add 80 "baseline_guard.py no longer compares settings.sql_migration_globs" bg \
+  '"infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
+  '"infra_allowed_layers", "sql_file_skip_dirs"):'
+add 81 "baseline_guard.py no longer compares settings.sql_file_skip_dirs" bg \
+  '"infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
+  '"infra_allowed_layers", "sql_migration_globs"):'
 
 copy_tree() { # copy_tree <dir>: a throwaway copy of the tool sources and the gate scripts
   local d=$1
@@ -271,6 +329,10 @@ copy_ci_tree() { # copy_ci_tree <dir>: a throwaway copy of the CI scripts and th
   cp -R "$root/scripts/ci" "$d/scripts/"
   cp -R "$root/ci/." "$d/ci/"
   cp -R "$root/.github" "$d/"
+  # test-ci-guard-calls.sh reads proto/conformance (the conformance guard of check-ci-guards.sh); the copy lacked it, so the
+  # control run of the cg mutants was red on the UNMUTATED copy (found by S-RAW-0 when it ran this script)
+  mkdir -p "$d/proto"
+  cp -R "$root/proto/." "$d/proto/"
   cp "$root/Dockerfile.production" "$root/Dockerfile.tests" "$d/"
   cp "$root/docker/Dockerfile.agent-linux" "$d/docker/"
   cp "$root/rust-backend/clippy.toml" "$d/rust-backend/"

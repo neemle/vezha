@@ -25,6 +25,10 @@ pub struct Config {
     /// Files that no module path reaches but that are test-only (`#[test]` / `#[cfg(test)]` items and imports).
     #[serde(default)]
     pub test_glob: Vec<TestGlob>,
+    /// S-RAW-0 (rule `sql-file-outside-migrations`): the operator scripts that may be SQL files outside the migrations
+    /// directory, by EXACT path (no glob), each with the owner decision that carries it.
+    #[serde(default)]
+    pub sql_file_allow: Vec<SqlFileAllow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -48,6 +52,16 @@ pub struct Settings {
     /// (rule `unmapped-crate`). Required: a crate that is not scanned is a crate that is not governed.
     #[serde(default)]
     pub workspace_manifests: Vec<String>,
+    /// S-RAW-0: globs of the ONE place where SQL files may live (the migrations of the Postgres adapter). A tracked
+    /// `*.sql` / `*.psql` file anywhere else is `sql-file-outside-migrations`; an `include_str!` of a SQL file that
+    /// resolves outside these globs is the same finding in application code.
+    #[serde(default)]
+    pub sql_migration_globs: Vec<String>,
+    /// S-RAW-0: directories (exact paths relative to the root, no glob) the SQL file scan does not enter. Only for trees
+    /// that hold planted violations by design (the checker's own fixtures). `.git`, `target` and `node_modules` are
+    /// never entered, and neither is a nested git checkout (a directory with its own `.git`: another tree).
+    #[serde(default)]
+    pub sql_file_skip_dirs: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -131,6 +145,18 @@ pub struct TestGlob {
     pub reason: String,
 }
 
+/// One operator script (run by hand with `psql`, never by the application) that may sit outside the migrations
+/// directory. An exact path, never a glob. The entry has no expiry (it is a decision, not a waiver) but it names the
+/// decision that carries it.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SqlFileAllow {
+    pub file: String,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+}
+
 /// An `[[allow_sql]]` glob may match at most this many scanned files (checked by the scan, which knows the files).
 pub const MAX_ALLOW_SQL_FILES: usize = 3;
 
@@ -156,6 +182,59 @@ pub fn check_allow_sql_glob(glob: &str) -> Result<(), String> {
     }
     if matches!(parts.last().copied(), Some("main.rs" | "lib.rs" | "mod.rs")) {
         return bad("a crate root or `mod.rs` file may not be waived (name the module file that holds the SQL)");
+    }
+    Ok(())
+}
+
+/// A `[[sql_file_allow]]` path: one concrete file (no wildcard, no `..`, not absolute, no backslash) with a SQL
+/// extension, inside a directory.
+pub fn check_sql_file_path(file: &str) -> Result<(), String> {
+    let bad = |why: &str| Err(format!("[[sql_file_allow]] file '{file}': {why}"));
+    if file.trim().is_empty() || file != file.trim() {
+        return bad("empty or padded path");
+    }
+    if file.contains(['*', '?', '\\']) || file.starts_with('/') {
+        return bad("a concrete relative path with `/` separators, no wildcard");
+    }
+    if file
+        .split('/')
+        .any(|p| p.is_empty() || p == "." || p == "..")
+    {
+        return bad("no empty, `.` or `..` segment");
+    }
+    if !crate::sqlfiles::has_sql_ext(file) {
+        return bad("it is not a SQL file (extension .sql, .psql, .pgsql, .plpgsql or .ddl)");
+    }
+    if !file.contains('/') {
+        return bad(
+            "name the directory too (a file at the repository root is not an operator script)",
+        );
+    }
+    Ok(())
+}
+
+/// A migrations glob: a literal directory prefix of at least 3 segments and nothing but a trailing `/**`
+/// (`rust-backend/crates/vezha-adapter-postgres/migrations/**`), never a wildcard in a directory name.
+pub fn check_migration_glob(glob: &str) -> Result<(), String> {
+    let bad = |why: &str| {
+        Err(format!(
+            "settings.sql_migration_globs '{glob}' is too broad: {why}"
+        ))
+    };
+    let Some(dir) = glob.strip_suffix("/**") else {
+        return bad("it must be a directory followed by `/**`");
+    };
+    let parts: Vec<&str> = dir.split('/').collect();
+    if parts
+        .iter()
+        .any(|p| p.is_empty() || p.contains(['*', '?']) || *p == "." || *p == "..")
+    {
+        return bad("only literal directory names before the final `/**`");
+    }
+    if parts.len() < 3 {
+        return bad(
+            "name at least three literal directories (the crate directory and the migrations directory included)",
+        );
     }
     Ok(())
 }
@@ -405,6 +484,47 @@ impl Config {
                 return Err("[[ignore]] cannot waive the rule waiver-expired".into());
             }
         }
+        let mut seen_sql_files = BTreeSet::new();
+        for a in &self.sql_file_allow {
+            check_sql_file_path(&a.file)?;
+            if !seen_sql_files.insert(a.file.as_str()) {
+                return Err(format!("[[sql_file_allow]] {} is listed twice", a.file));
+            }
+            if !approval_is_reference(&a.approval) {
+                return Err(format!(
+                    "[[sql_file_allow]] {}: `approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the owner decision, got '{}'",
+                    a.file, a.approval
+                ));
+            }
+            if a.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return Err(format!(
+                    "[[sql_file_allow]] {}: `reason` needs at least {MIN_REASON_CHARS} characters",
+                    a.file
+                ));
+            }
+            if a.owner.trim().is_empty() {
+                return Err(format!(
+                    "[[sql_file_allow]] {}: `owner` is required",
+                    a.file
+                ));
+            }
+        }
+        for g in &self.settings.sql_migration_globs {
+            check_migration_glob(g)?;
+        }
+        for d in &self.settings.sql_file_skip_dirs {
+            let bad = d.trim().is_empty()
+                || d != d.trim()
+                || d.contains(['*', '?', '\\'])
+                || d.starts_with('/')
+                || d.ends_with('/')
+                || d.split('/').any(|p| p.is_empty() || p == "." || p == "..");
+            if bad {
+                return Err(format!(
+                    "settings.sql_file_skip_dirs '{d}': a directory path relative to the root, no wildcard, no `..`, no trailing `/`"
+                ));
+            }
+        }
         for t in &self.test_glob {
             if t.reason.trim().chars().count() < MIN_REASON_CHARS {
                 return Err(format!(
@@ -512,6 +632,54 @@ mod tests {
             "rust-backend/crates/vezha-backend/src/db/mod.rs",
         ] {
             assert!(check_allow_sql_glob(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn sql_file_paths_are_concrete() {
+        for ok in [
+            "scripts/ops/detect.sql",
+            "a/b/c.PSQL",
+            "scripts/audit/x.ddl",
+        ] {
+            assert!(check_sql_file_path(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "",
+            "x.sql",
+            "scripts/*.sql",
+            "scripts/ops/?.sql",
+            "scripts/ops/",
+            "/scripts/ops/a.sql",
+            "scripts/../ops/a.sql",
+            "scripts\\ops\\a.sql",
+            "scripts/ops/a.rs",
+            "scripts//a.sql",
+            " scripts/a.sql",
+        ] {
+            assert!(check_sql_file_path(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn migration_globs_are_a_directory() {
+        assert!(
+            check_migration_glob("rust-backend/crates/vezha-adapter-postgres/migrations/**")
+                .is_ok()
+        );
+        assert!(check_migration_glob("crates/core-adapter/migrations/**").is_ok());
+        for bad in [
+            "**",
+            "migrations/**",
+            "crates/migrations/**",
+            "crates/*/migrations/**",
+            "crates/core-adapter/migrations",
+            "crates/core-adapter/migrations/*.sql",
+            "crates/core-adapter/**/migrations/**",
+            "crates/core-adapter/../x/**",
+            "",
+        ] {
+            assert!(check_migration_glob(bad).is_err(), "{bad}");
         }
     }
 

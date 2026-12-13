@@ -562,6 +562,34 @@ commit
 guard
 check "PLANTED a MOVE (one violation from $AF to a new file, the total unchanged) is red for the arch baseline" 1 "new group 'raw-sql-call .*moved_here.rs'"
 
+# S-RAW-0: the three new rules are groups of the same file and are judged by the same rule (no new group, no higher count)
+fresh
+printf '1 diesel-raw-escape rust-backend/crates/vezha-adapter-postgres/src/planted_by_the_pull_request.rs\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a NEW diesel-raw-escape group in the adapter (S-RAW-0)" 1 "new group 'diesel-raw-escape rust-backend/crates/vezha-adapter-postgres/src/planted_by_the_pull_request.rs'"
+
+fresh
+printf '1 embed-migrations-outside-adapter rust-backend/crates/vezha-backend/Cargo.toml\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a NEW embed-migrations-outside-adapter group (S-RAW-0)" 1 "new group 'embed-migrations-outside-adapter rust-backend/crates/vezha-backend/Cargo.toml'"
+
+fresh
+SQLF=$(awk '$2 == "sql-file-outside-migrations" { print $3; exit }' "$(ab)")
+[ -n "$SQLF" ] || { echo "test-baseline-guard: no sql-file-outside-migrations group in ci/arch/baseline.txt (S-RAW-0 baseline): fix the test" >&2; exit 2; }
+sed -i -E "/^1 sql-file-outside-migrations ${SQLF//\//\\/}\$/d" "$(ab)"
+printf '1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/moved_here.sql\n' >>"$(ab)"
+commit
+guard
+check "PLANTED a MOVE of a SQL file outside the migrations (one group out, one in) is a new group (S-RAW-0)" 1 "new group 'sql-file-outside-migrations .*moved_here.sql'"
+
+fresh
+sed -i -E "/^1 sql-file-outside-migrations ${SQLF//\//\\/}\$/d" "$(ab)"
+commit
+guard
+check "PASS a SQL file moved INTO the migrations (its group removed) is allowed (S-RAW-0)" 0 'OK:'
+
 fresh
 aedit "s#^${A} (raw-sql-call ${AFre})\$#$((A - 1)) \\1#"
 commit
@@ -821,7 +849,42 @@ commit
 guard
 check "PLANTED an existing [[allow_sql]] widened to src/*.rs (a changed glob is a new entry: needs the owner)" 1 'new \[\[allow_sql\]\] rust-backend/crates/vezha-adapter-postgres/src/\*\.rs'
 
+# S-RAW-0: the places where a SQL file stops being a finding are as guarded as the allowlists above
+fresh
+cedit 's#^(sql_migration_globs = \[.*)\]$#\1, "rust-backend/crates/vezha-backend/migrations/**"]#'
+commit
+guard
+check "PLANTED sql_migration_globs gains a second migrations directory (S-RAW-0: SQL files may live in one more place)" 1 "settings.sql_migration_globs gains 'rust-backend/crates/vezha-backend/migrations/\\*\\*'"
+
+fresh
+cedit 's#^sql_migration_globs = .*#sql_migration_globs = ["rust-backend/crates/vezha-adapter-postgres/**"]#'
+commit
+guard
+check "PLANTED sql_migration_globs widened to the whole adapter crate" 1 "settings.sql_migration_globs gains 'rust-backend/crates/vezha-adapter-postgres/\\*\\*'"
+
+fresh
+cedit 's#^(sql_file_skip_dirs = \[.*)\]$#\1, "scripts"]#'
+commit
+guard
+check "PLANTED sql_file_skip_dirs gains scripts (the SQL file scan stops entering a directory)" 1 "settings.sql_file_skip_dirs gains 'scripts'"
+
+fresh
+cappend '[[sql_file_allow]]
+file = "scripts/ops/a-new-operator-script.sql"
+reason = "an operator script that someone wants outside the migrations"
+approval = "VEZHA-29"
+owner = "team-core"'
+commit
+guard
+check "PLANTED a new [[sql_file_allow]] (S-RAW-0: another SQL file allowed outside the migrations)" 1 'new \[\[sql_file_allow\]\] scripts/ops/a-new-operator-script.sql'
+
 # -- tightening and neutral edits: green
+fresh
+cedit 's#^sql_migration_globs = .*#sql_migration_globs = []#'
+commit
+guard
+check "PASS sql_migration_globs emptied (tightening: every SQL file is a finding)" 0 'OK:'
+
 fresh
 cedit 's#^informational_rules = .*#informational_rules = ["raw-sql-literal-test"]#'
 commit

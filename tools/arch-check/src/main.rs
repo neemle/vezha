@@ -16,6 +16,7 @@
 
 mod config;
 mod glob;
+mod sqlfiles;
 mod sqlshape;
 mod tree;
 mod visit;
@@ -45,12 +46,29 @@ pub mod rules {
     pub const SQL_INTERPOLATED: &str = "sql-interpolated";
     pub const DB_HANDLE: &str = "db-handle-outside-adapter";
     pub const ORM_ESCAPE: &str = "orm-escape-hatch";
+    /// S-RAW-0: a raw-string escape hatch of diesel / diesel-async in ANY crate, the Postgres adapter included.
+    pub const DIESEL_RAW_ESCAPE: &str = "diesel-raw-escape";
+    /// S-RAW-0: a SQL file outside the migrations directory (and the explicit operator-script list), or an
+    /// `include_str!` of one in production code.
+    pub const SQL_FILE_OUTSIDE_MIGRATIONS: &str = "sql-file-outside-migrations";
+    /// S-RAW-0: `embed_migrations!` / `diesel_migrations` outside the Postgres adapter.
+    pub const EMBED_MIGRATIONS: &str = "embed-migrations-outside-adapter";
     pub const INFRA_NATS: &str = "infra-literal-nats";
     pub const INFRA_REDIS: &str = "infra-literal-redis";
     pub const INFRA_URL: &str = "infra-literal-url";
     pub const FILE_SIZE: &str = "file-size";
     pub const PARSE_ERROR: &str = "parse-error";
+    /// Test-code twins of the S-RAW-0 code rules: always informational (see `ALWAYS_INFORMATIONAL`).
+    pub const DIESEL_RAW_ESCAPE_TEST: &str = "diesel-raw-escape-test";
+    pub const EMBED_MIGRATIONS_TEST: &str = "embed-migrations-outside-adapter-test";
 }
+
+/// The test-code twins of the S-RAW-0 rules are informational BY CONSTRUCTION, not by `settings.informational_rules`:
+/// an entry there is a loosening of the config that the PR guard (`baseline-guard`) refuses, and the twins are new rules
+/// that never had a counted state. They are counted and printed like `raw-sql-literal-test`, never fail a mode and are not
+/// part of the baseline.
+pub const ALWAYS_INFORMATIONAL: &[&str] =
+    &[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];
 
 /// Every rule id with its one-line meaning (the report prints this order).
 pub const RULES: &[(&str, &str)] = &[
@@ -123,6 +141,18 @@ pub const RULES: &[(&str, &str)] = &[
         "ORM escape hatch: Statement::from_string, Expr::cust, sea_query:: outside the adapter",
     ),
     (
+        rules::DIESEL_RAW_ESCAPE,
+        "diesel / diesel-async raw-string escape hatch (sql_query, sql::<T>, .sql(), SqlLiteral, push_sql, ..) in production code of ANY crate, the adapter included",
+    ),
+    (
+        rules::SQL_FILE_OUTSIDE_MIGRATIONS,
+        "SQL file outside the migrations directory (operator scripts need an exact [[sql_file_allow]] entry), or include_str! of one in production code",
+    ),
+    (
+        rules::EMBED_MIGRATIONS,
+        "embed_migrations! / diesel_migrations outside the Postgres adapter",
+    ),
+    (
         rules::INFRA_NATS,
         "NATS subject literal (\"vezha.\") outside an integration adapter",
     ),
@@ -149,6 +179,14 @@ pub const RULES: &[(&str, &str)] = &[
     (
         rules::RAW_SQL_CALL_TEST,
         "database call site in test code (informational)",
+    ),
+    (
+        rules::DIESEL_RAW_ESCAPE_TEST,
+        "diesel / diesel-async raw-string escape hatch in test code (always informational)",
+    ),
+    (
+        rules::EMBED_MIGRATIONS_TEST,
+        "embed_migrations! / diesel_migrations outside the adapter in test code (always informational)",
     ),
 ];
 
@@ -606,6 +644,8 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     }
 
     workspace_check(root, config, &mut findings);
+    // S-RAW-0: SQL files outside the migrations directory (a walk of the tree, not of the Rust sources)
+    findings.extend(sqlfiles::scan(root, config));
 
     let forbidden_for = |layer: &str| -> HashSet<String> {
         config
@@ -638,6 +678,25 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
             }
             if dev {
                 continue;
+            }
+            // S-RAW-0: the migration facility belongs to the Postgres adapter and to no other crate (a dev-dependency
+            // is test code and is not counted)
+            if dep == "diesel_migrations"
+                && !config
+                    .settings
+                    .sql_adapter_globs
+                    .iter()
+                    .any(|g| glob::matches(g, &rel))
+            {
+                findings.push(Finding {
+                    rule: rules::EMBED_MIGRATIONS,
+                    file: rel.clone(),
+                    line: 0,
+                    message: format!(
+                        "diesel_migrations in [{section}] of {}, outside the Postgres adapter",
+                        def.name
+                    ),
+                });
             }
             if forbidden.contains(&dep) {
                 findings.push(Finding {
@@ -920,6 +979,8 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 banned: &banned,
                 modpath,
                 is_root: root_file.as_ref() == Some(path),
+                crate_dir: &def.path,
+                migration_globs: &config.settings.sql_migration_globs,
             };
             let mut visitor = Visitor::new(&cx, &ci, &world);
             syn::visit::Visit::visit_file(&mut visitor, &ast);
@@ -1120,6 +1181,7 @@ fn run() -> i32 {
         .informational_rules
         .iter()
         .map(String::as_str)
+        .chain(ALWAYS_INFORMATIONAL.iter().copied())
         .collect();
     let counted = count(&scan.findings, &informational, false);
     let info_counts = count(&scan.findings, &informational, true);
@@ -1142,7 +1204,7 @@ fn run() -> i32 {
         scan.ignored
     );
     println!();
-    println!("{:<28} {:>7} {:>6}  meaning", "rule", "count", "files");
+    println!("{:<38} {:>7} {:>6}  meaning", "rule", "count", "files");
     for (rule, meaning) in RULES {
         let (map, tag) = if informational.contains(rule) {
             (&info_counts, " [informational]")
@@ -1153,7 +1215,7 @@ fn run() -> i32 {
             .iter()
             .filter(|((r, _), _)| r == rule)
             .fold((0, 0), |(t, f), (_, n)| (t + n, f + 1));
-        println!("{rule:<28} {total:>7} {files:>6}  {meaning}{tag}");
+        println!("{rule:<38} {total:>7} {files:>6}  {meaning}{tag}");
     }
     println!();
     for (rule, _) in RULES {

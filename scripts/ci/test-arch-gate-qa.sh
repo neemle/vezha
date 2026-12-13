@@ -65,6 +65,12 @@ for f in "$fx"/crates/qa/src/*.rs; do
 done
 # the manifest: a renamed dependency and a target-specific table, both forbidden for the domain layer
 judge "Cargo.toml (rename + [target.*.dependencies])" "forbidden-crate=2" "$(actual_of crates/qa/Cargo.toml)" 0
+# S-RAW-0 sql-file-outside-migrations (the walk of the tree, not a Rust file): outside the migrations glob is a finding,
+# inside it is not, the extension is compared case-insensitively and `.sqlite` is not a SQL file
+judge "sql file outside the migrations directory (crates/qa/sql/stray.sql)" "sql-file-outside-migrations=1" "$(actual_of crates/qa/sql/stray.sql)" 0
+judge "sql file inside the migrations directory (crates/qa/migrations/0001.sql)" "" "$(actual_of crates/qa/migrations/0001.sql)" 0
+judge "sql file with a mixed-case extension (crates/qa/docs/Notes.PsqL)" "sql-file-outside-migrations=1" "$(actual_of crates/qa/docs/Notes.PsqL)" 0
+judge "a .sqlite file is not a SQL file (crates/qa/docs/data.sqlite)" "" "$(actual_of crates/qa/docs/data.sqlite)" 0
 
 echo "test-arch-gate-qa: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]

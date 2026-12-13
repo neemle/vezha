@@ -1,6 +1,14 @@
 # architecture baseline (VEZHA-39): '<count> <rule> <file>' = findings of tools/arch-check against ci/arch/architecture.toml.
 # file-size counts the lines of the file; raw SQL in test code is informational and not listed.
 # Refresh: scripts/ci/arch-gate.sh --refresh (see ci/README.md). Regenerated after a rebase, never hand-merged.
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-up-concurrently.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b-down.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b2-down.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-deliveries-s7d1-down.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-deliveries-s7d1-up-concurrently.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b-down.sql
+1 sql-file-outside-migrations rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b2-up-concurrently.sql
 1 unmapped-file rust-backend/crates/vezha-backend/src/abuse_limits.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/admin_server_sort.rs
 26 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs

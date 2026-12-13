@@ -838,7 +838,9 @@ layer map `ci/arch/architecture.toml`. Two checks matter for contributors:
    (`raw-sql-call`), SQL built with `format!` or `+` (`sql-interpolated`), a database handle outside the adapter
    (`db-handle-outside-adapter`) and an ORM escape hatch (`orm-escape-hatch`) are findings everywhere except the Postgres
    adapter crate (`sql_adapter_globs`), and even there raw SQL needs an `[[allow_sql]]` entry (rule `raw-sql-in-adapter`).
-   SQL in test code is counted but informational.
+   SQL in test code is counted but informational. Since S-RAW-0 (VEZHA-29, owner decision 2026-12-13: no raw SQL at all, the
+   existing statements included) three more rules close what those rules could not see, in the crates **outside and inside**
+   the adapter: `diesel-raw-escape`, `sql-file-outside-migrations` and `embed-migrations-outside-adapter` (next section).
 
 **The gate** is `scripts/ci/arch-gate.sh`, job `arch-gate`. It reduces the findings to `<count> <rule> <file>` and compares
 them with `ci/arch/baseline.txt` (the grammar of `ci/baselines/clippy-*.txt`). Mode `ratchet` is the default and the CI mode
@@ -1117,6 +1119,21 @@ then the mode is switched from `ratchet` to `strict` (slice A4: the default in `
 VEZHA-39 "checks switch from warn to fail once the last slice is migrated"). Until then the checks are a ratchet: they fail on
 every new violation from the first day, and they cannot be loosened silently.
 
+**No raw SQL, not even the kind the old rules cannot see (S-RAW-0, VEZHA-29).** `raw-sql-literal` and `raw-sql-call` judge a
+string that LOOKS like a statement and a call that hands a string to a driver; the adapter was exempt from the rest. Three rules
+close the gaps; the counted ones start at the baseline of the day and only go down, like every other rule:
+
+| rule | flags | test code |
+|------|-------|-----------|
+| `diesel-raw-escape` | in production code of **every** crate, the Postgres adapter included: `diesel::sql_query` (also as a `use`, and the bare `sql_query(..)` of a glob import), `diesel::dsl::sql` / `dsl::sql::<T>(..)` / a bare `sql::<T>(..)` or one-argument `sql(..)`, the method `.sql(..)` of `SqlLiteral` and `.push_sql(..)` of `AstPass` (one argument), the type and trait names that exist only for raw strings (`SqlLiteral`, `SqlQuery`, `BoxedSqlQuery`, `UncheckedBind`, `SimpleConnection`, `SimpleAsyncConnection`: importing the last two is what makes `conn.batch_execute(sql)` compile) and the sea-orm raw constructors of the older `orm-escape-hatch` (`Statement::from_string`, `Expr::cust*`, `sea_query::*`) which that rule only reports outside the adapter. Also inside macro bodies the token scanner reads. `[[allow_sql]]` does NOT silence it (nothing allows an escape hatch); a time-boxed `[[ignore]]` is the only waiver. Typed bindings (`define_sql_function!`, `into_sql::<T>()`, `.bind(..)`) are not flagged (decision D7) | `diesel-raw-escape-test`, informational |
+| `sql-file-outside-migrations` | (1) every `*.sql` / `*.psql` (also `.pgsql`, `.plpgsql`, `.ddl`, any case) file of the tree that is neither under `settings.sql_migration_globs` (the migrations directory of the adapter) nor listed BY EXACT PATH in a `[[sql_file_allow]]` entry (the four operator scripts run by hand with `psql`, decision D6; each with `reason`, `approval` = work item key or URL, `owner`; no expiry, it is a decision; the checker stops with exit 2 on a glob, a duplicate, a non-SQL path or an entry that names no file of the tree, so the list cannot hold a dead allowance). (2) `include_str!` / `include_bytes!` of a SQL file in production code whose path RESOLVES outside the migrations globs (relative to the including file, or to the crate with `env!("CARGO_MANIFEST_DIR")`; an absolute or unresolvable path counts as outside). The walk is of the working tree (an untracked file in a checkout is found as early as a tracked one) and does not enter `.git`, `target`, `node_modules`, a nested git checkout (a directory with its own `.git`) or `settings.sql_file_skip_dirs` (today: the checker's own fixtures, which plant violations by design). The eight scripts of `vezha-adapter-postgres/sql/` are findings of this rule until slice S-RAW-1 moves them into migrations | an include in test code stays the informational `raw-sql-literal-test`; a file is a finding wherever it is |
+| `embed-migrations-outside-adapter` | `embed_migrations!`, a path of `diesel_migrations` (also `extern crate`), `diesel::migration::*` and the names `MigrationHarness`, `AsyncMigrationHarness`, `EmbeddedMigrations`, `FileBasedMigrations`, `HarnessWithOutput` outside `sql_adapter_globs`; a normal or build dependency on `diesel_migrations` in the `Cargo.toml` of any crate that is not the adapter | `embed-migrations-outside-adapter-test`, informational; a dev-dependency is not counted |
+
+The two test-code twins are informational **by construction** (`ALWAYS_INFORMATIONAL` in `tools/arch-check/src/main.rs`), not through
+`settings.informational_rules`: an entry there is a loosening of the config that `baseline-guard` refuses, and a rule that never had a
+counted state needs none. They are printed in the report and never fail a mode. The PR guard also reads the new config entries:
+`sql_migration_globs` and `sql_file_skip_dirs` may not gain an entry and a `[[sql_file_allow]]` may not be new without the owner.
+
 **The allowlist** (`[[allow_sql]]` in `ci/arch/architecture.toml`) is the one place where hand-written SQL is allowed: the
 maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each file with a `reason` (at least 20
 characters), an `approval` (**a work item key `VEZHA-<number>` or an http(s) URL**, never free text: the item or page carries the
@@ -1142,10 +1159,39 @@ workspace whether or not `members` lists it). Each must be a `[[crate]]` of the 
 **Detection limits (heuristics, a named residual of the rulebook).** SQL literals: uppercase, lowercase, Title-case and
 mixed-case statements with a second SQL signal; MERGE, COMMENT ON, CALL, DO `$$`, REFRESH MATERIALIZED VIEW, SAVEPOINT,
 RELEASE SAVEPOINT, SHOW, RESET, DISCARD, SET LOCAL / SET SESSION and a utility verb with one plain object name (`TRUNCATE
-sessions`) are recognised; run-time assembly from fragments, `include_str!` of a `.sql` file and prose-shaped statements are not.
+sessions`) are recognised, and so is `concat!` / `format!` text judged as one joined statement and an `include_str!` /
+`include_bytes!` of a `.sql` file (a literal, `raw-sql-literal`, since the QA-fix batch of A2; the sentence that said the
+opposite was stale and is gone; S-RAW-0 adds `sql-file-outside-migrations` on the same include, for every SQL extension and by
+where the path resolves). Prose-shaped statements and run-time assembly from fragments that no `concat!` / `format!` / `+`
+joins are not recognised by the literal rule.
 Calls: `query`, `execute`, `batch_execute`, `prepare` and the `*_cached`, `*_typed`, `*_raw` spellings, the path form
 `Client::execute(&c, ..)`, and a one-argument `execute(stmt)` only when an identifier of the argument says statement (`stmt`,
 `statement`, `sql`, `query`): `client.execute(request)` of an HTTP client stays quiet.
+
+**What S-RAW-0 still does NOT catch** (named, so that "zero findings" is read for what it is):
+
+- **Caught now** that the old rules missed: statement-less raw strings of diesel (`sql_query(..)`, `sql::<Bool>("x ~ 'y'")`, `.sql(..)`,
+  `.push_sql(..)`, `SqlLiteral`) in any crate and the adapter; a `.sql` file anywhere in the tree outside the migrations and the four
+  listed scripts; an `include_str!` of a SQL file by where it resolves; `embed_migrations!` / `diesel_migrations` outside the adapter.
+- **A file that is not read as SQL by its name**: a SQL text in a `.txt`, `.json` or an extension-less file pulled in with
+  `include_str!` (the include is not judged: only a path with a SQL extension is), or a SQL file inside `target`, `node_modules`,
+  a nested git checkout or `settings.sql_file_skip_dirs`.
+- **SQL assembled at run time from pieces the literal rule does not join**: `String::push_str` / `format!` over variables, a `const`
+  split over several `const` items, SQL read from a file by `std::fs::read_to_string(path)` (the FILE is still found by its extension, the
+  read is not), from an environment variable, the network or a database column; `concat!` / `format!` text IS joined and judged.
+- **A proc macro or a build script** that generates SQL or a Rust file holding it: the checker sees the source tokens only
+  (`build.rs` is scanned like any production file, its generated output in `target/` is not). A `.sql` handed to `diesel_migrations`
+  by a path computed in `build.rs` or by `diesel.toml` is only seen as the file.
+- **`include_str!` forms the parser cannot read**: inside a macro whose body is not a comma list of expressions (the token scanner
+  judges the escape hatches and `embed_migrations!` there but not an `include_str!`), or whose path is assembled by anything other
+  than `concat!` / `env!("CARGO_MANIFEST_DIR")` (it resolves to an unresolvable path and is reported as outside, which errs on the red side).
+- **An alias is not followed**: `use diesel::dsl::sql as raw;` is a finding at the `use` (what makes the alias possible), the calls of
+  `raw::<T>(..)` are not found one by one. A `sql` function or method of the code's own that takes exactly one argument is a false
+  positive (an `[[ignore]]` with a reason waives it; none exists today).
+- **tokio-postgres** is covered by the call rules in every crate (`raw-sql-call`, and `raw-sql-in-adapter` inside the adapter), not by
+  `diesel-raw-escape`: a string handed to `client.query` / `batch_execute` is found by its CALL, a statement-shaped literal by its text.
+- **A new dependency that brings an escape hatch under another name** (a driver or ORM other than diesel / diesel-async / tokio-postgres /
+  sea-orm) is not known to the rule; the `[[forbid]]` / `banned-crates` lists and `check-adapter-postgres-deps.sh` keep such crates out.
 
 **Run it locally** (needs the pinned Rust toolchain; `tools/arch-check` is built into its own `target/`):
 
@@ -1153,14 +1199,18 @@ Calls: `query`, `execute`, `batch_execute`, `prepare` and the `*_cached`, `*_typ
 bash scripts/ci/arch-gate.sh                       # the CI check
 bash scripts/ci/arch-gate.sh --refresh             # after a migration: lock the improvement in, then review git diff ci/arch
 bash scripts/ci/test-arch-gate.sh                  # the self-test: planted violations, modes, no slack, waivers
-bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 39 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed
+bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 81 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed
 ```
 
 The self-test plants each failure in a copy of a mini workspace (`tools/arch-check/fixtures/ok`, clean) and runs the gate as CI
 runs it: a domain crate that depends on an adapter crate and on a database driver, a domain module that imports a driver and
 one that reaches into an adapter module, a SQL literal, a raw-query call outside the adapter, raw SQL in an adapter file that is
 not on the allowlist, an allowlist entry without (or with a blank) approval, and an improvement without a refresh. The
-compliant fixture is green in the same mode.
+compliant fixture is green in the same mode. Section 16 (S-RAW-0) plants every spelling of a diesel escape hatch in a domain file and
+in the adapter, SQL files in 11 places outside the migrations (and the controls: the migrations directory, `target`, `node_modules`,
+a nested checkout, a skipped directory), the include forms, the migration facility in a domain file and in a manifest, the refused
+shapes of `[[sql_file_allow]]` and of the new settings, and a moved violation (a new group of the ratchet).
+`bash scripts/ci/test-arch-gate-qa.sh` holds the detection-quality cases (`e_*` files of `fixtures/qa` for the new rules).
 
 ## Public client repository: the proto mirror and the client fetch (VEZHA-59, NOT ARMED)
 

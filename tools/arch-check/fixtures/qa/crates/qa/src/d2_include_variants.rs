@@ -1,4 +1,4 @@
-// EXPECT: raw-sql-literal=4
+// EXPECT: raw-sql-literal=4 sql-file-outside-migrations=4
 // KNOWN-GAP: only the literal kinds ending .sql are SQL files (q.psql is missed)
 // SQL files pulled in at compile time under other spellings
 pub const A: &str = include_str!("../sql/q.sql");

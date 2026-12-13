@@ -47,6 +47,10 @@ pub struct FileCtx<'a> {
     pub banned: &'a HashSet<String>,
     pub modpath: Vec<String>,
     pub is_root: bool,
+    /// Directory of the crate (relative to the root, `/` separated): what `env!("CARGO_MANIFEST_DIR")` stands for.
+    pub crate_dir: &'a str,
+    /// `settings.sql_migration_globs`: where an `include_str!` of a SQL file is allowed to point.
+    pub migration_globs: &'a [String],
 }
 
 pub fn norm(name: &str) -> String {
@@ -137,6 +141,71 @@ fn token_words(tokens: TokenStream, out: &mut String) {
             _ => {}
         }
     }
+}
+
+/// Type and trait names that exist only to hand a raw string to diesel / diesel-async (S-RAW-0, `diesel-raw-escape`):
+/// `SqlLiteral` (the type of `sql::<T>(..)`), `SqlQuery` / `BoxedSqlQuery` (of `sql_query(..)`), `UncheckedBind`, and the
+/// `batch_execute` traits `SimpleConnection` / `SimpleAsyncConnection` (importing one is what makes `conn.batch_execute(sql)`
+/// compile).
+const ESCAPE_TYPES: &[&str] = &[
+    "SqlLiteral",
+    "SqlQuery",
+    "BoxedSqlQuery",
+    "UncheckedBind",
+    "SimpleConnection",
+    "SimpleAsyncConnection",
+];
+
+/// Names of the diesel migration facility that may appear only in the Postgres adapter (S-RAW-0).
+const MIGRATION_TYPES: &[&str] = &[
+    "MigrationHarness",
+    "AsyncMigrationHarness",
+    "EmbeddedMigrations",
+    "FileBasedMigrations",
+    "HarnessWithOutput",
+];
+
+/// Is this path (an expression, a type or one leaf of a `use`) a raw-string escape hatch of the ORM? Returns its text.
+/// The forms: `diesel::sql_query`, `diesel::dsl::sql` / `dsl::sql` / `sql_literal::sql` (also as a `use` leaf, which is
+/// what makes the bare `sql_query(..)` / `sql::<T>(..)` calls of the file possible), the type names of [`ESCAPE_TYPES`],
+/// and the sea-orm / sea-query raw constructors of the older `orm-escape-hatch` rule (which stops at the adapter's border).
+fn escape_path(segs: &[String]) -> Option<String> {
+    let n = segs.len();
+    let last = segs.last()?.as_str();
+    let hit = segs.iter().any(|s| ESCAPE_TYPES.contains(&s.as_str()))
+        || (n >= 2 && last == "sql_query")
+        || (n >= 2
+            && last == "sql"
+            && matches!(segs[n - 2].as_str(), "dsl" | "sql_literal" | "diesel"))
+        || (norm(&segs[0]) == "sea_query" && n >= 2)
+        || (n >= 2
+            && matches!(
+                (segs[n - 2].as_str(), last),
+                ("Statement", "from_string" | "from_sql_and_values")
+                    | (
+                        "Expr" | "Func",
+                        "cust" | "cust_with_values" | "cust_with_expr"
+                    )
+            ));
+    hit.then(|| segs.join("::"))
+}
+
+/// Is this path the migration facility of diesel (S-RAW-0, `embed-migrations-outside-adapter`)?
+fn migration_path(segs: &[String], is_use: bool) -> Option<String> {
+    let first = norm(segs.first()?);
+    let hit = (first == "diesel_migrations" && (segs.len() >= 2 || is_use))
+        || (first == "diesel" && segs.get(1).is_some_and(|s| s == "migration"))
+        || segs.iter().any(|s| MIGRATION_TYPES.contains(&s.as_str()));
+    hit.then(|| segs.join("::"))
+}
+
+/// Does a token stream mention this identifier (nested groups included)?
+fn tokens_have_ident(tokens: &TokenStream, name: &str) -> bool {
+    tokens.clone().into_iter().any(|t| match t {
+        TokenTree::Ident(i) => i == name,
+        TokenTree::Group(g) => tokens_have_ident(&g.stream(), name),
+        _ => false,
+    })
 }
 
 const HANDLE_NAMES: &[&str] = &[
@@ -267,11 +336,54 @@ impl<'a> Visitor<'a> {
         }
     }
 
+    /// S-RAW-0: one raw-string escape hatch of diesel / diesel-async. EVERY crate, the Postgres adapter included (the
+    /// older rules stop at the adapter's border); `[[allow_sql]]` does not apply (nothing allows an escape hatch: a
+    /// time-boxed `[[ignore]]` is the only waiver). Test code is the informational twin.
+    fn escape(&mut self, what: &str, line: usize) {
+        let rule = if self.in_test() {
+            rules::DIESEL_RAW_ESCAPE_TEST
+        } else {
+            rules::DIESEL_RAW_ESCAPE
+        };
+        self.push(rule, line, format!("raw SQL escape hatch: {what}"));
+    }
+
+    /// S-RAW-0: the migration facility outside the Postgres adapter (inside it is the one allowed place).
+    fn migration(&mut self, what: &str, line: usize) {
+        if self.cx.in_adapter_sql {
+            return;
+        }
+        let rule = if self.in_test() {
+            rules::EMBED_MIGRATIONS_TEST
+        } else {
+            rules::EMBED_MIGRATIONS
+        };
+        self.push(
+            rule,
+            line,
+            format!("migration facility outside the Postgres adapter: {what}"),
+        );
+    }
+
+    /// The method forms of the escape hatches: `SqlLiteral::sql(self, "..")` and `AstPass::push_sql("..")`, one argument.
+    fn escape_method(&mut self, name: &str, arity: usize, line: usize) {
+        if matches!(name, "sql" | "push_sql") && arity == 1 {
+            self.escape(&format!(".{name}(..)"), line);
+        }
+    }
+
     /// One path (an expression or type path, or one leaf of a `use` tree).
     fn check_path(&mut self, segs: &[String], line: usize, is_use: bool) {
         let Some(first) = segs.first() else { return };
         let first_norm = norm(first);
         let multi = segs.len() >= 2 || is_use;
+        // S-RAW-0 (test code too: the twin rules are informational)
+        if let Some(what) = escape_path(segs) {
+            self.escape(&what, line);
+        }
+        if let Some(what) = migration_path(segs, is_use) {
+            self.migration(&what, line);
+        }
         if multi && self.cx.banned.contains(&first_norm) {
             self.push(
                 rules::BANNED_USE,
@@ -519,6 +631,33 @@ impl<'a> Visitor<'a> {
                     }
                     let macro_call = is_punct(list.get(j), '!')
                         && matches!(list.get(j + 1), Some(TokenTree::Group(_)));
+                    // S-RAW-0 inside a macro body: the bare `sql_query(..)`, `sql(..)`, `sql::<T>(..)` and `embed_migrations!`
+                    if !paths_only
+                        && !after_dot
+                        && !after_dollar
+                        && segs.len() == 1
+                        && !(i > 0 && matches!(&list[i - 1], TokenTree::Ident(p) if p == "fn"))
+                    {
+                        let group = match list.get(j) {
+                            Some(TokenTree::Group(g))
+                                if g.delimiter() == Delimiter::Parenthesis =>
+                            {
+                                Some(token_arity(g))
+                            }
+                            _ => None,
+                        };
+                        let turbofish = is_punct(list.get(j), ':')
+                            && is_punct(list.get(j + 1), ':')
+                            && is_punct(list.get(j + 2), '<');
+                        if id == "sql_query" && group.is_some_and(|a| a >= 1)
+                            || id == "sql" && (turbofish || group == Some(1))
+                        {
+                            self.escape(&format!("{id}(..)"), line);
+                        }
+                        if id == "embed_migrations" && macro_call {
+                            self.migration("embed_migrations!", line);
+                        }
+                    }
                     if !after_dot && !after_dollar && (segs.len() >= 2 || macro_call && !paths_only)
                     {
                         if segs.len() >= 2 {
@@ -552,6 +691,7 @@ impl<'a> Visitor<'a> {
                         if call_matches(&name, arity, &words) {
                             self.call(&name, list[i - 1].span().start().line);
                         }
+                        self.escape_method(&name, arity, list[i - 1].span().start().line);
                     }
                     self.scan_tokens_in(g.stream(), paths_only);
                 }
@@ -724,6 +864,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         if call_matches(&name, node.args.len(), &words) {
             self.call(&name, node.method.span().start().line);
         }
+        self.escape_method(&name, node.args.len(), node.method.span().start().line);
         visit::visit_expr_method_call(self, node);
     }
 
@@ -738,6 +879,28 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             let words = || { let mut w = String::new(); node.args.iter().skip(1).for_each(|a| expr_words(a, &mut w)); w };
             if !node.args.is_empty() && call_matches(&name, node.args.len() - 1, &words) {
                 self.call(&name, last.ident.span().start().line);
+            }
+        }
+        // S-RAW-0: the calls `check_path` cannot see by their path alone: the bare `sql_query(..)` / `sql(..)` of a glob or
+        // aliased import, and `alias::sql::<T>(..)` (a path whose second-to-last segment is not `dsl`)
+        if let Expr::Path(p) = &*node.func
+            && p.qself.is_none()
+            && let Some(last) = p.path.segments.last()
+        {
+            let n = p.path.segments.len();
+            let turbofish = !last.arguments.is_empty();
+            let name = last.ident.to_string();
+            let line = last.ident.span().start().line;
+            let named_dsl = n >= 2
+                && matches!(
+                    p.path.segments[n - 2].ident.to_string().as_str(),
+                    "dsl" | "sql_literal" | "diesel"
+                );
+            if n == 1 && name == "sql_query" && !node.args.is_empty()
+                || n == 1 && name == "sql" && (turbofish || node.args.len() == 1)
+                || n >= 2 && name == "sql" && turbofish && !named_dsl
+            {
+                self.escape(&format!("{name}(..)"), line);
             }
         }
         visit::visit_expr_call(self, node);
@@ -778,6 +941,32 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             {
                 self.push(rule, line, format!("SQL file included: {file}"));
             }
+            // S-RAW-0: the same include is a `sql-file-outside-migrations` finding in production code unless it points into
+            // the migrations directory (the path is resolved: relative to this file, or to the crate with env!("CARGO_MANIFEST_DIR"))
+            if !self.in_test()
+                && let Some(file) = lits.iter().find(|l| crate::sqlfiles::has_sql_ext(l))
+            {
+                let resolved = crate::sqlfiles::resolve_include(
+                    self.cx.rel,
+                    self.cx.crate_dir,
+                    file,
+                    tokens_have_ident(&node.tokens, "env"),
+                );
+                let inside = resolved
+                    .as_deref()
+                    .is_some_and(|r| crate::sqlfiles::in_migrations(self.cx.migration_globs, r));
+                if !inside {
+                    self.push(
+                        rules::SQL_FILE_OUTSIDE_MIGRATIONS,
+                        line,
+                        format!("{name}! of a SQL file outside the migrations directory: {file}"),
+                    );
+                }
+            }
+        }
+        // S-RAW-0: a bare `embed_migrations!` (the qualified form is a path the visitor above already judged)
+        if name == "embed_migrations" && node.path.segments.len() == 1 {
+            self.migration("embed_migrations!", line);
         }
         self.macros.push(name.clone());
         let parsed = Punctuated::<Expr, Token![,]>::parse_terminated.parse2(node.tokens.clone());
@@ -868,6 +1057,194 @@ mod subject_shape_tests {
             "vezha.x",
         ] {
             assert!(!is_subject_shape(not_subject), "{not_subject}");
+        }
+    }
+}
+
+/// S-RAW-0: the three new rules, one planted case and one compliant case each, on the visitor itself (the fixtures and
+/// scripts/ci/test-arch-gate.sh prove the same on whole trees).
+#[cfg(test)]
+mod s_raw0_tests {
+    use super::*;
+
+    /// (rule, count) of the S-RAW-0 rules for one source text.
+    fn run(src: &str, test_file: bool, adapter: bool) -> BTreeMap<&'static str, usize> {
+        let ast = syn::parse_file(src).expect("the case parses");
+        let (forbidden, banned) = (HashSet::new(), HashSet::new());
+        let migrations = vec!["crates/a/migrations/**".to_string()];
+        let cx = FileCtx {
+            rel: "crates/a/src/lib.rs",
+            layer: None,
+            file_is_test: test_file,
+            in_adapter_sql: adapter,
+            sql_allowed: false,
+            infra_ok: true,
+            forbidden: &forbidden,
+            banned: &banned,
+            modpath: vec![],
+            is_root: false,
+            crate_dir: "crates/a",
+            migration_globs: &migrations,
+        };
+        let ci = CrateInfo {
+            name_norm: "a".into(),
+            root_layer: None,
+            top_names: BTreeSet::new(),
+            top_layer: BTreeMap::new(),
+            uniform: true,
+        };
+        let world = World {
+            edges: BTreeSet::new(),
+            deny_same: BTreeSet::new(),
+            crate_layers: BTreeMap::new(),
+        };
+        let mut visitor = Visitor::new(&cx, &ci, &world);
+        syn::visit::Visit::visit_file(&mut visitor, &ast);
+        let mut counts = BTreeMap::new();
+        for f in visitor.out {
+            if matches!(
+                f.rule,
+                rules::DIESEL_RAW_ESCAPE
+                    | rules::DIESEL_RAW_ESCAPE_TEST
+                    | rules::SQL_FILE_OUTSIDE_MIGRATIONS
+                    | rules::EMBED_MIGRATIONS
+                    | rules::EMBED_MIGRATIONS_TEST
+            ) {
+                *counts.entry(f.rule).or_insert(0) += 1;
+            }
+        }
+        counts
+    }
+
+    fn one(rule: &'static str) -> BTreeMap<&'static str, usize> {
+        BTreeMap::from([(rule, 1)])
+    }
+
+    #[test]
+    fn every_diesel_escape_hatch_is_found_once_in_production_code_and_in_the_adapter_too() {
+        for case in [
+            r#"fn f() { let _ = diesel::sql_query("x"); }"#,
+            r#"fn f() { let _ = sql_query("x"); }"#,
+            r#"fn f() { let _ = diesel::dsl::sql::<Bool>("x ~ 'y'"); }"#,
+            r#"fn f() { let _ = dsl::sql::<Bool>("x"); }"#,
+            r#"fn f() { let _ = sql::<Bool>("x"); }"#,
+            r#"fn f() { let _ = sql("x"); }"#,
+            r#"fn f() { let _ = alias::sql::<Bool>("x"); }"#,
+            r#"fn f(a: A) { let _ = a.sql("x"); }"#,
+            r#"fn f(a: A) { a.push_sql(" FILTER (WHERE "); }"#,
+            "use diesel::sql_query;",
+            "use diesel::dsl::sql;",
+            "use diesel::dsl::{count, sql};",
+            "use diesel::expression::SqlLiteral;",
+            "fn f(_: SqlLiteral<Bool>) {}",
+            "use diesel::connection::SimpleConnection;",
+            "use diesel_async::SimpleAsyncConnection;",
+            "fn f(_: diesel::query_builder::SqlQuery) {}",
+            r#"fn f() { let _ = Statement::from_string(b, "x"); }"#,
+            r#"fn f() { let _ = println!("{:?}", diesel::sql_query("x")); }"#,
+            r#"fn f() { tokio::select! { v = async { sql_query("x") } => { drop(v) } } }"#,
+            r#"fn f() { tokio::select! { v = async { a.sql("x") } => { drop(v) } } }"#,
+            r#"fn f() { tokio::select! { v = async { sql::<Bool>("x") } => { drop(v) } } }"#,
+        ] {
+            for adapter in [false, true] {
+                assert_eq!(
+                    run(case, false, adapter),
+                    one(rules::DIESEL_RAW_ESCAPE),
+                    "adapter={adapter}: {case}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn typed_dsl_and_look_alikes_are_not_escape_hatches() {
+        for case in [
+            "fn f() { let _ = users::table.filter(users::id.eq(1)); }",
+            "fn f() { let _ = 1_i32.into_sql::<Integer>(); }",
+            "fn f() { let sql_query = 1; let _ = sql_query; }",
+            "fn f(sql: &str) -> &str { sql }",
+            "fn sql(a: u32, b: u32) -> u32 { a + b } fn g() { let _ = sql(1, 2); }",
+            "fn f(a: A) { a.sql(1, 2); }",
+            "fn f(a: A) { a.to_sql(); a.as_sql(); }",
+            "diesel::define_sql_function! { fn lower(x: Text) -> Text; }",
+            "macro_rules! m { () => { fn sql(a: u32) {} } }",
+            "use diesel::prelude::*; fn f() { let _ = users::table.select(users::id); }",
+        ] {
+            assert!(run(case, false, false).is_empty(), "{case}");
+        }
+    }
+
+    #[test]
+    fn escape_hatches_in_test_code_are_the_informational_twin() {
+        let case = r#"fn f() { let _ = diesel::sql_query("x"); }"#;
+        assert_eq!(run(case, true, false), one(rules::DIESEL_RAW_ESCAPE_TEST));
+        let inline = format!("#[cfg(test)] mod t {{ {case} }}");
+        assert_eq!(
+            run(&inline, false, false),
+            one(rules::DIESEL_RAW_ESCAPE_TEST)
+        );
+        assert_eq!(
+            run(&inline, false, true),
+            one(rules::DIESEL_RAW_ESCAPE_TEST)
+        );
+    }
+
+    #[test]
+    fn the_migration_facility_belongs_to_the_adapter_only() {
+        for case in [
+            "use diesel_migrations::embed_migrations;",
+            r#"diesel_migrations::embed_migrations!("m");"#,
+            r#"embed_migrations!("m");"#,
+            "fn f(_: &mut impl MigrationHarness<Pg>) {}",
+            "fn f(_: EmbeddedMigrations) {}",
+            "use diesel::migration::Migration;",
+            "extern crate diesel_migrations;",
+            r#"fn f() { tokio::select! { v = async { embed_migrations!("m") } => { drop(v) } } }"#,
+        ] {
+            assert_eq!(
+                run(case, false, false),
+                one(rules::EMBED_MIGRATIONS),
+                "{case}"
+            );
+            assert_eq!(
+                run(case, true, false),
+                one(rules::EMBED_MIGRATIONS_TEST),
+                "test: {case}"
+            );
+            assert!(run(case, false, true).is_empty(), "adapter: {case}");
+        }
+        assert!(run("use diesel::prelude::*; fn migrations() {}", false, false).is_empty());
+    }
+
+    #[test]
+    fn include_of_a_sql_file_must_point_into_the_migrations() {
+        for outside in [
+            r#"const S: &str = include_str!("../sql/q.sql");"#,
+            r#"const S: &[u8] = include_bytes!("q.sql");"#,
+            r#"const S: &str = include_str!("/abs/q.sql");"#,
+            r#"const S: &str = include_str!("../../../../q.sql");"#,
+            r#"const S: &str = include_str!("../migrations2/q.psql");"#,
+            r#"const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/sql/q.sql"));"#,
+        ] {
+            assert_eq!(
+                run(outside, false, true).get(rules::SQL_FILE_OUTSIDE_MIGRATIONS),
+                Some(&1),
+                "{outside}"
+            );
+            assert!(
+                !run(outside, true, false).contains_key(rules::SQL_FILE_OUTSIDE_MIGRATIONS),
+                "test code is judged by the older informational rules only: {outside}"
+            );
+        }
+        for inside in [
+            r#"const S: &str = include_str!("../migrations/1/up.sql");"#,
+            r#"const S: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/1/up.sql"));"#,
+            r#"const S: &str = include_str!("notes.txt");"#,
+        ] {
+            assert!(
+                !run(inside, false, true).contains_key(rules::SQL_FILE_OUTSIDE_MIGRATIONS),
+                "{inside}"
+            );
         }
     }
 }

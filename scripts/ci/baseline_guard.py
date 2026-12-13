@@ -34,8 +34,9 @@ What counts as weaker, per file kind (by file name):
                            `banned_crates_file` points elsewhere, a `workspace_manifests` entry goes, a layer's `same_layer`
                            goes from deny to allow, an `[[edge]]` is new, a (layer, crate) pair of `[[forbid]]` is gone
                            (removed or narrowed), an `[[allow_sql]]` / `[[ignore]]` / `[[test_glob]]` entry is new or its
-                           `expires` is later, a `[[module]]` glob or a `[[crate]]` is mapped to another layer. A new
-                           `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
+                           `expires` is later, `sql_migration_globs` / `sql_file_skip_dirs` (S-RAW-0) gain an entry, a
+                           `[[sql_file_allow]]` operator script is new, a `[[module]]` glob or a `[[crate]]` is mapped to
+                           another layer. A new `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
@@ -268,7 +269,9 @@ def check_arch_config(name, base_path, head_path):
     shape(head_path, isinstance(new, int) and not isinstance(new, bool), "settings.size_limit_lines must be an integer")
     if new > old:
         findings.append(f"{name}: settings.size_limit_lines raised {old} -> {new}")
-    for key in ("sql_adapter_globs", "infra_allowed_layers"):
+    # sql_migration_globs / sql_file_skip_dirs (S-RAW-0): a new migrations glob or a new skipped directory is a place where SQL
+    # files stop being findings
+    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):
         for entry in sorted(set(str_list(head_path, hs, key)) - set(str_list(base_path, bs, key))):
             findings.append(f"{name}: settings.{key} gains '{entry}' (an entry that is not on the base may be wider: it needs the owner)")
     for entry in sorted(set(str_list(base_path, bs, "workspace_manifests")) - set(str_list(head_path, hs, "workspace_manifests"))):
@@ -287,13 +290,14 @@ def check_arch_config(name, base_path, head_path):
     for layer, crate in sorted(arch_forbidden(base_path, base) - arch_forbidden(head_path, head)):
         findings.append(f"{name}: [[forbid]] no longer forbids crate '{crate}' in layer '{layer}' (removed or narrowed)")
 
-    for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",))):
+    for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",)),
+                         ("sql_file_allow", ("file",))):
         was, now = arch_keyed(base_path, base, kind, fields), arch_keyed(head_path, head, kind, fields)
         for key in sorted(now):
             label = " ".join(key)
             if key not in was:
                 findings.append(f"{name}: new [[{kind}]] {label} (a new or reshaped entry may allow more files: it needs the owner)")
-            elif kind != "test_glob" and date_later(now[key].get("expires"), was[key].get("expires")):
+            elif kind not in ("test_glob", "sql_file_allow") and date_later(now[key].get("expires"), was[key].get("expires")):
                 findings.append(f"{name}: [[{kind}]] {label}: expires {was[key].get('expires')} -> {now[key].get('expires')} (a longer waiver)")
 
     for kind, field in (("module", "glob"), ("crate", "name")):

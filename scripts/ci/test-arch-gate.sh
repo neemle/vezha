@@ -100,6 +100,9 @@ if [ -s "$work/ok.txt" ]; then fail "ok fixture emitted findings: $(cat "$work/o
 expect_out '^raw-sql-literal-test +1 +1 ' "test-code SQL literal is counted separately (informational)"
 expect_out '^raw-sql-call-test +1 +1 ' "test-code database call is counted separately (informational)"
 expect_out '1 finding\(s\) dropped by \[\[ignore\]\]' "the [[ignore]] waiver silenced exactly its false positive"
+expect_out '^diesel-raw-escape-test +1 +1 ' "S-RAW-0: an escape hatch in test code is the informational twin (counted, printed, never failing)"
+expect_out '^embed-migrations-outside-adapter +0 +0 ' "S-RAW-0: the migration facility inside the adapter crate is not a finding"
+expect_out '^sql-file-outside-migrations +0 +0 ' "S-RAW-0: the migrations directory and the listed operator script hold SQL files and are not findings"
 
 # ---- 2. bad fixture: every rule fires, with the exact counts
 tool "$fixtures/bad" --emit "$work/bad.txt" --mode report
@@ -112,7 +115,7 @@ else
 fi
 for rule in crate-edge crate-cycle forbidden-crate banned-crate unmapped-file layer-edge forbidden-crate-use \
   banned-crate-use raw-sql-literal raw-sql-call sql-interpolated raw-sql-in-adapter db-handle-outside-adapter \
-  orm-escape-hatch infra-literal-nats infra-literal-redis infra-literal-url file-size; do
+  orm-escape-hatch diesel-raw-escape sql-file-outside-migrations embed-migrations-outside-adapter infra-literal-nats infra-literal-redis infra-literal-url file-size; do
   if grep -Eq "^[0-9]+ $rule " "$work/bad.txt"; then pass "rule $rule fires"; else fail "rule $rule did not fire on the bad fixture"; fi
 done
 tool "$fixtures/bad" --mode strict
@@ -257,6 +260,7 @@ allow() { # allow <name> <printf-body of one [[allow_sql]] table>
 allow a_ok 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 0 "a complete [[allow_sql]] waiver loads"
 if grep -q 'raw-sql.* crates/core-domain/src/leaky.rs$' "$work/a_ok.txt"; then fail "[[allow_sql]] did not silence the SQL of leaky.rs"; else pass "[[allow_sql]] silences the SQL of its file"; fi
+if grep -q '^3 diesel-raw-escape crates/core-domain/src/leaky.rs$' "$work/a_ok.txt"; then pass "S-RAW-0: [[allow_sql]] does not silence diesel-raw-escape (nothing allows an escape hatch)"; else fail "S-RAW-0: [[allow_sql]] silenced diesel-raw-escape of leaky.rs"; fi
 allow a_noapproval 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = ""\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] without an approval"
 allow a_short 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
@@ -518,6 +522,9 @@ if [ -z "${ARCH_TEST_SKIP_REAL:-}" ] && [ -f "$root/ci/arch/architecture.toml" ]
   if [ -n "$unmapped_now" ] && [ "$unmapped_now" -le "$unmapped_base" ]; then pass "the repository holds $unmapped_now unmapped file(s), the baseline allows $unmapped_base (map new modules in ci/arch/architecture.toml)"; else fail "unmapped files: scan '$unmapped_now' against baseline $unmapped_base"; fi
   expect_out '^unmapped-crate +0 +0 ' "every workspace member of the repository is a [[crate]] of the map"
   expect_out '^waiver-expired +0 +0 ' "no waiver of the repository is expired"
+  # S-RAW-0: the adapter was the blind spot of the raw-SQL rules; the new rules find nothing in the production code today
+  expect_out '^diesel-raw-escape +0 +0 ' "S-RAW-0: no raw-string escape hatch of diesel in the production code of any crate, the adapter included"
+  expect_out '^embed-migrations-outside-adapter +0 +0 ' "S-RAW-0: no migration facility outside the adapter"
   expect_out '^parse-error +0 +0 ' "syn parses every file of the repository"
 fi
 
@@ -800,6 +807,235 @@ for n in 1 2 3; do printf 'pub fn f%s() {}\n' "$n" >"$work/al_three/crates/core-
 printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/wide_?.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/al_three/architecture.toml"
 tool "$work/al_three" --mode report
 expect_rc 0 "QA6 control: a glob that matches exactly 3 files is allowed"
+
+# ---- 16. S-RAW-0 (VEZHA-29, gate hardening; owner decision 2026-12-13: NO RAW SQL): the rules diesel-raw-escape,
+# sql-file-outside-migrations and embed-migrations-outside-adapter. Each one fails the gate AS CI RUNS IT (default mode, empty
+# baseline) on ONE planted case in a copy of the compliant fixture, and the compliant fixture stays green (section 14, a2ok).
+plant_rs() { # plant_rs <name> <file in the copy> <text>: a copy of ok/ with the text appended to that file
+  fresh "$1" ok
+  printf '%s\n' "$3" >>"$work/$1/$2"
+}
+plant_file() { # plant_file <name> <path in the copy> <text>: a copy of ok/ with a new file
+  fresh "$1" ok
+  mkdir -p "$(dirname "$work/$1/$2")"
+  printf '%s\n' "$3" >"$work/$1/$2"
+}
+# (a) diesel-raw-escape: every spelling is a finding in a domain file AND in the ADAPTER (the blind spot of the older rules: the
+# adapter was exempt from them, and none of these strings is statement-shaped, so raw-sql-in-adapter never saw them)
+n=0
+for spelling in \
+  'let _ = diesel::sql_query("x");' \
+  'let _ = sql_query("x");' \
+  'let _ = diesel::dsl::sql::<Bool>("x ~ 1");' \
+  'let _ = sql::<Bool>("x");' \
+  'let _ = l.sql("x");' \
+  'p.push_sql("x");' \
+  'let _ = Statement::from_string(b, "x");' \
+  'let _: Option<SqlLiteral<Bool>> = None;' \
+  'let _: Option<diesel::query_builder::SqlQuery> = None;' \
+  'use diesel::connection::SimpleConnection;' \
+  'use diesel_async::SimpleAsyncConnection;'; do
+  n=$((n + 1))
+  plant_rs "s0d$n" crates/core-domain/src/pure.rs "pub fn planted$n(l: L, p: P) { $spelling }"
+  a2 "s0d$n"
+  expect_rc 1 "S-RAW-0 planted (domain): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-domain/src/pure.rs' "S-RAW-0 (domain $n): the escape hatch is named"
+  plant_rs "s0a$n" crates/core-adapter/src/lib.rs "pub fn planted$n(l: L, p: P) { $spelling }"
+  a2 "s0a$n"
+  expect_rc 1 "S-RAW-0 planted (ADAPTER): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0 (adapter $n): the escape hatch is named"
+  expect_no_out '\+[0-9]+  raw-sql-in-adapter' "S-RAW-0 (adapter $n): the older adapter rule did not see it (the blind spot)"
+done
+plant_rs s0dq crates/core-domain/src/pure.rs 'pub fn quiet(a: A, sql_query: u32) -> u32 { a.sql(1, 2); sql_query + sql(1, 2) }'
+a2 s0dq
+expect_rc 0 "S-RAW-0 control: look-alike names (a two-argument sql, a variable called sql_query) are not escape hatches"
+plant_rs s0dt crates/core-domain/src/pure.rs '#[cfg(test)]
+mod more_tests {
+    fn t() {
+        let _ = diesel::sql_query("x");
+    }
+}'
+a2 s0dt
+expect_rc 0 "S-RAW-0 control: an escape hatch in #[cfg(test)] code never fails the gate"
+expect_out '^diesel-raw-escape-test +2 +2 ' "S-RAW-0 control: the test-code escape hatches are counted as the informational twin (2 files)"
+fresh s0dm ok
+printf 'pub fn m() { tokio::select! { v = async { sql_query("x") } => { drop(v) } } }\n' >>"$work/s0dm/crates/core-adapter/src/lib.rs"
+a2 s0dm
+expect_rc 1 "S-RAW-0 planted: an escape hatch inside a free-form macro body of the adapter"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0: the token scanner names it"
+# the same rule is a NEW group for the ratchet: a violation moved to another file fails the PR guard's comparison
+fresh s0mv
+cp "$fixtures/bad/expected.txt" "$work/s0mv-baseline.txt"
+printf 'pub fn m(l: L) { let _ = l.sql("x"); }\n' >"$work/s0mv/crates/core-adapter/src/engine2.rs"
+tool "$work/s0mv" --mode ratchet --baseline "$work/s0mv-baseline.txt"
+expect_rc 1 "S-RAW-0: a diesel-raw-escape in a new adapter file is a new group and fails the ratchet"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/engine2.rs  \(0 -> 1\)' "S-RAW-0: the new group is named"
+run_gate ARCH_GATE_ROOT="$work/s0mv" ARCH_GATE_CONFIG="$work/s0mv/architecture.toml" ARCH_GATE_BASELINE="$work/s0mv-baseline.txt" -- --refresh
+expect_rc 1 "S-RAW-0: --refresh refuses to record the new group (only an owner-accepted --allow-increase does)"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/engine2.rs' "S-RAW-0: the refused increase is printed"
+
+# (b) sql-file-outside-migrations: a SQL file anywhere but the migrations directory and the listed operator scripts
+n=0
+for sqlfile in crates/core-domain/query.sql crates/core-adapter/sql/up.sql crates/core-adapter/migrations2/1.sql \
+  crates/core-domain/migrations/1.sql scripts/ops/other.sql docs/Q.PSQL docs/a.pgsql docs/b.plpgsql docs/c.ddl .hidden/x.sql q.sql; do
+  n=$((n + 1))
+  plant_file "s0f$n" "$sqlfile" '-- planted
+SELECT 1;'
+  a2 "s0f$n"
+  expect_rc 1 "S-RAW-0 planted: the SQL file $sqlfile"
+  expect_out "\\+1  sql-file-outside-migrations  $sqlfile" "S-RAW-0: $sqlfile is named"
+done
+plant_file s0fm crates/core-adapter/migrations/0002_more/up.sql '-- inside the migrations directory
+SELECT 1;'
+a2 s0fm
+expect_rc 0 "S-RAW-0 control: a SQL file inside the migrations directory is the one allowed place"
+for skipped in target/x.sql rust-backend/target/debug/x.sql node_modules/p/x.sql frontend/node_modules/p/y.sql; do
+  plant_file s0fs "$skipped" '-- build output'
+  a2 s0fs
+  expect_rc 0 "S-RAW-0 control: $skipped is build output and is not entered"
+done
+plant_file s0fg vendored/q.sql '-- another tree'
+printf 'gitdir: elsewhere\n' >"$work/s0fg/vendored/.git"
+a2 s0fg
+expect_rc 0 "S-RAW-0 control: a nested git checkout (a directory with its own .git) is another tree and is not entered"
+plant_file s0fk tools/gen/a.sql '-- planted in a skipped directory'
+sed -i 's#^workspace_manifests = .*#&\nsql_file_skip_dirs = ["tools/gen"]#' "$work/s0fk/architecture.toml"
+a2 s0fk
+expect_rc 0 "S-RAW-0 control: a directory of settings.sql_file_skip_dirs is not entered"
+plant_file s0fk2 tools/gen/a.sql '-- planted, nothing skipped'
+a2 s0fk2
+expect_rc 1 "S-RAW-0 planted: the same file without the skip entry is a finding"
+# the listed operator script is the only operator script: its neighbour is not
+plant_file s0fo scripts/ops/report2.sql '-- a new operator script needs its own entry'
+a2 s0fo
+expect_rc 1 "S-RAW-0 planted: an operator script that is not on the list"
+expect_no_out '\+[0-9]+  sql-file-outside-migrations  scripts/ops/report.sql' "S-RAW-0: the listed script itself is not named"
+# a time-boxed [[ignore]] is the one waiver the rule has
+plant_file s0fi scripts/ops/report2.sql '-- waived'
+printf '\n[[ignore]]\nfile = "scripts/ops/report2.sql"\nrule = "sql-file-outside-migrations"\nreason = "a script under review for the migrations directory"\nowner = "fixture-owner"\nexpires = "2026-08-01"\n' >>"$work/s0fi/architecture.toml"
+a2 s0fi
+expect_rc 0 "S-RAW-0: an [[ignore]] waives a SQL file like any other finding"
+# the allow list is kept equal to reality and strict in shape (exit 2: a refused config, never a silent pass)
+fresh s0fs1 ok
+rm -f "$work/s0fs1/scripts/ops/report.sql"
+a2 s0fs1
+expect_rc 2 "S-RAW-0 planted: an allow entry whose file is gone (a dead allowance would admit it again unseen)"
+expect_out 'names no SQL file of the tree' "S-RAW-0: the refusal says so"
+sqlallow() { # sqlallow <name> <printf-body of one [[sql_file_allow]] table>
+  fresh "$1" ok
+  # shellcheck disable=SC2059
+  printf "\n[[sql_file_allow]]\n$2" >>"$work/$1/architecture.toml"
+  a2 "$1"
+}
+good_allow='reason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+sqlallow sa_dup "file = \"scripts/ops/report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: the same operator script listed twice"
+sqlallow sa_glob "file = \"scripts/ops/*.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a glob in [[sql_file_allow]] (an exact path only)"
+sqlallow sa_ext "file = \"scripts/ops/run.sh\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] file that is not a SQL file"
+sqlallow sa_root "file = \"report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] file at the repository root (no directory)"
+sqlallow sa_up "file = \"scripts/../scripts/ops/report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] path with .."
+sqlallow sa_text 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "owner said so"\nowner = "fixture-owner"\n'
+expect_rc 2 "S-RAW-0 planted: a free-text approval in [[sql_file_allow]]"
+sqlallow sa_short 'file = "scripts/ops/other.sql"\nreason = "psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+expect_rc 2 "S-RAW-0 planted: a reason under 20 characters in [[sql_file_allow]]"
+sqlallow sa_noowner 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\n'
+expect_rc 2 "S-RAW-0 planted: no owner in [[sql_file_allow]]"
+sqlallow sa_exp 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\nexpires = "2026-08-01"\n'
+expect_rc 2 "S-RAW-0 planted: an expiry field in [[sql_file_allow]] (it is a decision, not a waiver: unknown field)"
+for glob in '**' 'crates/*/migrations/**' 'crates/core-adapter/migrations' 'migrations/**' 'crates/core-adapter/**/migrations/**'; do
+  fresh s0bg ok
+  sed -i "s#^sql_migration_globs = .*#sql_migration_globs = [\"$glob\"]#" "$work/s0bg/architecture.toml"
+  tool "$work/s0bg" --mode report
+  expect_rc 2 "S-RAW-0 planted: settings.sql_migration_globs '$glob' is too broad or not a directory"
+done
+fresh s0bs ok
+sed -i 's#^workspace_manifests = .*#&\nsql_file_skip_dirs = ["tools/*"]#' "$work/s0bs/architecture.toml"
+tool "$work/s0bs" --mode report
+expect_rc 2 "S-RAW-0 planted: a glob in settings.sql_file_skip_dirs"
+fresh s0bn ok
+sed -i '/^sql_migration_globs/d' "$work/s0bn/architecture.toml"
+a2 s0bn
+expect_rc 1 "S-RAW-0 planted: no migrations glob at all (the migrations directory is then a finding too)"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/migrations/0001_init/up.sql' "S-RAW-0: without sql_migration_globs the former migration is named"
+# a moved SQL file is a new group
+fresh s0fmv
+cp "$fixtures/bad/expected.txt" "$work/s0fmv-baseline.txt"
+mv "$work/s0fmv/crates/core-adapter/sql/stray-up.sql" "$work/s0fmv/crates/core-adapter/sql/stray-moved.sql"
+tool "$work/s0fmv" --mode ratchet --baseline "$work/s0fmv-baseline.txt"
+expect_rc 1 "S-RAW-0: a SQL file renamed or moved is a new group and fails the ratchet"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/sql/stray-moved.sql  \(0 -> 1\)' "S-RAW-0: the new name is a new group"
+# an include_str! / include_bytes! of a SQL file in production code: judged by where the path RESOLVES
+n=0
+for include in \
+  'include_str!("../sql/q.sql")' \
+  'include_bytes!("q.sql")' \
+  'include_str!("../migrations2/q.psql")' \
+  'include_str!("/etc/q.sql")' \
+  'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/sql/q.sql"))'; do
+  n=$((n + 1))
+  plant_rs "s0i$n" crates/core-adapter/src/lib.rs "pub const INC$n: &[u8] = $include;"
+  a2 "s0i$n"
+  expect_rc 1 "S-RAW-0 planted (adapter): $include"
+  expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/src/lib.rs' "S-RAW-0 (include $n): the including file is named"
+done
+for include in \
+  'include_str!("../migrations/0001_init/up.sql")' \
+  'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/0001_init/up.sql"))' \
+  'include_str!("notes.txt")'; do
+  plant_rs s0ii crates/core-adapter/src/lib.rs "pub const INC: &str = $include;"
+  a2 s0ii
+  expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 control: $include is not an include of a SQL file outside the migrations"
+done
+plant_rs s0it crates/core-domain/src/pure.rs '#[cfg(test)]
+mod inc_tests {
+    const Q: &str = include_str!("../sql/q.sql");
+}'
+a2 s0it
+expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 control: an include of a SQL file in test code is judged by the informational raw-sql-literal-test only"
+
+# (c) embed-migrations-outside-adapter: the migration facility belongs to the adapter crate
+n=0
+for use in \
+  'use diesel_migrations::embed_migrations;' \
+  'use diesel_migrations::MigrationHarness;' \
+  'use diesel::migration::Migration;' \
+  'pub fn m() { embed_migrations!("migrations"); }' \
+  'pub fn m() { let _ = diesel_migrations::FileBasedMigrations::find_migrations_directory(); }' \
+  'pub fn m<H: MigrationHarness<Pg>>(_h: &mut H) {}' \
+  'extern crate diesel_migrations;'; do
+  n=$((n + 1))
+  plant_rs "s0e$n" crates/core-domain/src/pure.rs "$use"
+  a2 "s0e$n"
+  expect_rc 1 "S-RAW-0 planted (domain): $use"
+  expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/src/pure.rs' "S-RAW-0 (migrations $n): the facility is named"
+  plant_rs "s0ea$n" crates/core-adapter/src/lib.rs "$use"
+  a2 "s0ea$n"
+  expect_no_out '\+[0-9]+  embed-migrations-outside-adapter' "S-RAW-0 control (adapter): $use is where the facility belongs"
+done
+fresh s0ec ok
+sed -i 's#^\[dependencies\]#[dependencies]\ndiesel_migrations = "2"#' "$work/s0ec/crates/core-domain/Cargo.toml"
+a2 s0ec
+expect_rc 1 "S-RAW-0 planted: a dependency on diesel_migrations in a crate that is not the adapter"
+expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/Cargo.toml' "S-RAW-0: the manifest is named"
+fresh s0ecd ok
+printf '\n[dev-dependencies]\ndiesel_migrations = "2"\n' >>"$work/s0ecd/crates/core-domain/Cargo.toml"
+a2 s0ecd
+expect_rc 0 "S-RAW-0 control: a dev-dependency on diesel_migrations is test code (informational only)"
+fresh s0eca ok
+sed -i 's#^\[dependencies\]#[dependencies]\ndiesel_migrations = "2"#' "$work/s0eca/crates/core-adapter/Cargo.toml"
+a2 s0eca
+expect_rc 0 "S-RAW-0 control: the adapter crate may depend on diesel_migrations"
+plant_rs s0et crates/core-domain/src/pure.rs '#[cfg(test)]
+mod mig_tests {
+    use diesel_migrations::embed_migrations;
+}'
+a2 s0et
+expect_rc 0 "S-RAW-0 control: the migration facility in test code never fails the gate"
+expect_out '^embed-migrations-outside-adapter-test +1 +1 ' "S-RAW-0 control: it is counted as the informational twin"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

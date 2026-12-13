@@ -1,0 +1,2 @@
+-- planted: the extension is compared case-insensitively
+SELECT 3;

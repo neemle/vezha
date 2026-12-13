@@ -1,5 +1,8 @@
+1 sql-file-outside-migrations .hidden/dot.SQL
 1 crate-cycle crates/core-adapter/Cargo.toml
 1 forbidden-crate crates/core-adapter/Cargo.toml
+1 sql-file-outside-migrations crates/core-adapter/sql/stray-up.sql
+6 diesel-raw-escape crates/core-adapter/src/engine.rs
 1 forbidden-crate-use crates/core-adapter/src/lib.rs
 2 raw-sql-in-adapter crates/core-adapter/src/lib.rs
 2 layer-edge crates/core-app/src/rules.rs
@@ -7,7 +10,9 @@
 1 layer-edge crates/core-app/src/store2.rs
 1 banned-crate crates/core-domain/Cargo.toml
 1 crate-edge crates/core-domain/Cargo.toml
+1 embed-migrations-outside-adapter crates/core-domain/Cargo.toml
 1 forbidden-crate crates/core-domain/Cargo.toml
+1 sql-file-outside-migrations crates/core-domain/migrations/0001.sql
 50 file-size crates/core-domain/src/big.rs
 1 raw-sql-call crates/core-domain/src/billing_test.rs
 1 raw-sql-literal crates/core-domain/src/billing_test.rs
@@ -15,8 +20,13 @@
 1 raw-sql-literal crates/core-domain/src/cfg_any.rs
 1 raw-sql-call crates/core-domain/src/deep/inner.rs
 1 raw-sql-literal crates/core-domain/src/deep/inner.rs
+3 diesel-raw-escape crates/core-domain/src/escapes.rs
+2 embed-migrations-outside-adapter crates/core-domain/src/escapes.rs
+3 raw-sql-literal crates/core-domain/src/escapes.rs
+2 sql-file-outside-migrations crates/core-domain/src/escapes.rs
 1 banned-crate-use crates/core-domain/src/leaky.rs
 3 db-handle-outside-adapter crates/core-domain/src/leaky.rs
+3 diesel-raw-escape crates/core-domain/src/leaky.rs
 5 forbidden-crate-use crates/core-domain/src/leaky.rs
 1 infra-literal-nats crates/core-domain/src/leaky.rs
 1 infra-literal-redis crates/core-domain/src/leaky.rs
@@ -29,3 +39,4 @@
 2 forbidden-crate-use crates/core-domain/src/macro_paths.rs
 1 unmapped-file crates/core-domain/src/orphan_mixed_tests.rs
 1 unmapped-file crates/core-domain/src/stray.rs
+1 sql-file-outside-migrations scripts/ops/unlisted.psql

@@ -8,6 +8,8 @@ informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 sql_adapter_globs = ["crates/core-adapter/**"]
 infra_allowed_layers = ["adapters"]
 workspace_manifests = ["Cargo.toml"]
+# S-RAW-0: the one place SQL files may live, and the operator scripts allowed by exact path
+sql_migration_globs = ["crates/core-adapter/migrations/**"]
 
 [[layer]]
 name = "domain"
@@ -142,3 +144,15 @@ layer = "adapters"
 [[test_glob]]
 glob = "crates/core-domain/src/orphan*_tests.rs"
 reason = "orphan test files kept next to the sources (fixture)"
+
+# S-RAW-0 module: the planted escape hatches of the domain
+[[module]]
+glob = "crates/core-domain/src/escapes.rs"
+layer = "domain"
+
+# S-RAW-0: an operator script allowed by exact path (listed.sql); unlisted.psql is planted and is a finding
+[[sql_file_allow]]
+file = "scripts/ops/listed.sql"
+reason = "fixture operator script run by hand with psql"
+approval = "VEZHA-29"
+owner = "fixture-owner"
