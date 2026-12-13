@@ -14,6 +14,7 @@ sql_binding_globs = [
   "crates/qa/src/e_diesel_quiet.rs",
   "crates/qa/src/e_qa_infix.rs",
   "crates/qa/src/e_qa_sql_name.rs",
+  "crates/qa/src/e_qb_operator_rename.rs",
 ]
 sql_operator_tokens = ["~", "!~", "~*", "!~*"]
 

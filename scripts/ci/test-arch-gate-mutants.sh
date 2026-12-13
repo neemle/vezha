@@ -591,6 +591,78 @@ add 172 "the PR guard does not compare settings.ffi_extern_globs" bg \
   '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
   '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs"):'
 
+# ---- S-RAW-0b QA (run8-sraw0b-qa): 19 mutants of the QA, one per rule the first 173 did not break at this spot. A survivor is a gap
+# of the self-test (see rust-backend/TESTING.md, "VEZHA-29 S-RAW-0b QA").
+add 174 "QA: any(test, X) counts as test-only (a production module gated by any(test, unix) becomes informational)" tool/src/tree.rs \
+  '!args.is_empty() && args.iter().all(implies_test)' \
+  '!args.is_empty() && args.iter().any(implies_test)'
+add 175 "QA: an operator text may carry any number of leading spaces" tool/src/visit.rs \
+  "let inner = text.strip_prefix(' ').unwrap_or(text);" \
+  'let inner = text.trim_start();'
+add 176 "QA: a sql_name may start with an upper-case letter" tool/src/visit.rs \
+  ".is_some_and(|c| c.is_ascii_lowercase() || c == '_')" \
+  ".is_some_and(|c| c.is_ascii_alphabetic() || c == '_')"
+add 177 "QA: unreachable-rust-file may be waived by an [[ignore]] (it leaves NO_WAIVER_RULES)" tool/src/main.rs \
+  '    rules::UNKNOWN_DB_SINK,
+    rules::UNREACHABLE_RUST,
+    rules::DB_DEPENDENCY,
+];' \
+  '    rules::UNKNOWN_DB_SINK,
+    rules::DB_DEPENDENCY,
+];'
+add 178 "QA: the database-crate rule judges a renamed dependency by its key, not by its package" tool/src/main.rs \
+  '            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+            out.push(RawDep {' \
+  '            let name = key.as_str();
+            out.push(RawDep {'
+add 179 "QA: [workspace.dependencies] is not read by the database-crate rule" tool/src/main.rs \
+  '.get("workspace")' \
+  '.get("workspace_")'
+add 180 "QA: a Rust file that is not valid UTF-8 is skipped instead of stopping the run" tool/src/main.rs \
+  'Err(e) => die(&format!("{rel}: {e}")),' \
+  'Err(_) => continue,'
+add 181 "QA: an include! whose file cannot be located is not reported" tool/src/tree.rs \
+  'if !include_test {' \
+  'if false && !include_test {'
+add 182 "QA: the file list is the walk only (git ls-files is not united with it)" tool/src/files.rs \
+  'if let Some(tracked) = tracked(root) {' \
+  'if let Some(tracked) = tracked(root).filter(|_| false) {'
+add 183 "QA: the .push_sql(..) method rule needs two arguments" tool/src/visit.rs \
+  'if matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 1 {' \
+  'if matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 2 {'
+add 184 "QA: SimpleAsyncConnection is not an escape type" tool/src/visit.rs \
+  '    "UncheckedBind",
+    "SimpleConnection",
+    "SimpleAsyncConnection",
+];' \
+  '    "UncheckedBind",
+    "SimpleConnection",
+];'
+add 185 "QA: a SQL extension is looked for in the last dot component only" tool/src/sqlfiles.rs \
+  'exts.iter().any(|e| SQL_EXTENSIONS.contains(&e.as_str()))' \
+  'exts.last().is_some_and(|e| SQL_EXTENSIONS.contains(&e.as_str()))'
+add 186 "QA: a Command::new outside the allow list is not a sink" tool/src/visit.rs \
+  '_ if !self.cx.process_ok => self.sink(' \
+  '_ if false => self.sink('
+add 187 "QA: a foreign-function extern block outside the allow list is not a sink" tool/src/visit.rs \
+  'if !self.cx.ffi_ok {' \
+  'if false {'
+add 188 "QA: a database client library is only recognised in a very short literal" tool/src/visit.rs \
+  'value.len() <= 200' \
+  'value.len() <= 2'
+add 189 "QA: sql_query as the last segment of a path needs three segments" tool/src/visit.rs \
+  '|| (n >= 2 && last == "sql_query")' \
+  '|| (n >= 3 && last == "sql_query")'
+add 190 "QA: a database crate is recognised by a name PREFIX instead of a contained part" tool/src/dbdeps.rs \
+  'n.contains(&normalise(p))' \
+  'n.starts_with(&normalise(p))'
+add 191 "QA: a file loaded on demand that does not parse as Rust is not reported even when it is a .rs file" tool/src/tree.rs \
+  'if path.extension().is_some_and(|e| e == "rs") {' \
+  'if false {'
+add 192 "QA: a path whose alias target is a single segment is never an escape (single-segment aliases of glob imports)" tool/src/visit.rs \
+  '.find_map(|t| escape_path(t).map(|_| t.join("::")));' \
+  '.find_map(|t| (t.len() > 9).then(|| t.join("::")));'
+
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0
   for i in "${!ids[@]}"; do

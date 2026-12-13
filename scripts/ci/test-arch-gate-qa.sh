@@ -77,5 +77,10 @@ judge "Rust reached by include! that a #[cfg(test)] mod also names is production
 judge "Rust under a dot-directory reached by #[path] (crates/qa/src/.e_qa_hid/x.rs)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/.e_qa_hid/x.rs)" 0
 judge "Rust outside every crate directory reached by #[path] (outside/x.rs)" "diesel-raw-escape=1" "$(actual_of outside/x.rs)" 0
 
+# run8-sraw0b-qa: payloads that are not read at all (the walk of the tree never reaches them and they are not *.rs files), each a hole of the gate:
+# KNOWN-GAP, and a FAIL the day the hole is closed (flip the last argument to 0)
+judge "production module in a non-.rs file loaded by a #[path] mod in a fn body (crates/qa/src/e_qb_hid_payload.txt)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qb_hid_payload.txt)" 1
+judge "include! of an expression fragment in an .inc file (crates/qa/src/e_qb_incl_expr.inc)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qb_incl_expr.inc)" 1
+
 echo "test-arch-gate-qa: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]

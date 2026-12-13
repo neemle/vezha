@@ -72,3 +72,22 @@ pub mod e_qa_dotdot;
 pub mod e_qa_hid;
 pub mod e_qa_incl;
 pub mod e_qa_outside;
+// run8-sraw0b-qa: the cases of the second evasion campaign (the holes the gate of S-RAW-0b still has); e_qb_mac_hid.rs, e_qb_fn_hid.rs,
+// e_qb_hid_payload.txt and e_qb_incl_expr.inc are PAYLOADS that only their hosts name (the point of the cases)
+pub mod e_qb_glob_rename;
+pub mod e_qb_glob_fnvalue;
+pub mod e_qb_glob_dsl_rename;
+pub mod e_qb_cmd_qself;
+pub mod e_qb_cmd_typealias;
+pub mod e_qb_cmd_value;
+pub mod e_qb_extern_macro;
+pub mod e_qb_binding_rename;
+pub mod e_qb_operator_rename;
+pub mod e_qb_test_shadow;
+pub mod e_qb_mac_launder;
+pub mod e_qb_fn_launder;
+pub mod e_qb_hid_txt;
+pub mod e_qb_incl_expr;
+pub mod e_qb_begin_tx_sql;
+pub mod e_qb_verbs_new;
+pub mod e_qb_dlopen_path;
