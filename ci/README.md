@@ -1211,7 +1211,7 @@ scan can be a backstop, it cannot be the PROOF of zero. The primary guard is the
 of the agent is (`check-agent-thread-lint.sh`): clippy's `disallowed-methods`, `disallowed-types` and `disallowed-macros` over the
 paths of `ci/sql-lint/clippy.toml`. clippy resolves the PATH of every call through the type system, so a renamed import, a glob, UFCS, a
 trait-qualified call, a method on a generic `G: GenericClient`, a function used as a value, a type alias and a local macro all end at the
-listed definition (measured on the worker with 13 spellings, `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-0c`). The list was derived from
+listed definition (measured on the worker with a dozen spellings, `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-0c`). The list was derived from
 the sources of the versions in `rust-backend/Cargo.lock` (tokio-postgres 0.7.18, diesel 2.4.0, diesel-async 0.10.0, postgres-protocol
 0.6.12): every function that takes text which reaches the server as SQL, the two `AstPass` / `QueryBuilder` methods that splice text, the
 carriers of a raw fragment (types), the typed-binding macros, and the process and foreign-function sinks (`unsafe_code` is forced to
