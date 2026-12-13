@@ -212,7 +212,7 @@ fn small_world() -> String {
         for j in 1..=(n % 4) {
             s.push_str(&cluster_sql(n, j, &format!("cl-{n:02}-{j}"), "NULL"));
         }
-        if n % 4 > 0 {
+        if !n.is_multiple_of(4) {
             for k in 1..=(n % 3 + 1) {
                 s.push_str(&server_sql(
                     n,
@@ -1483,7 +1483,7 @@ fn ties_seed() -> String {
                 "NULL",
             ));
         }
-        if n % 3 == 0 {
+        if n.is_multiple_of(3) {
             s.push_str(&licence_sql(n, 1, -5, 5, ""));
         }
     }

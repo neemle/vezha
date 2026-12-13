@@ -675,3 +675,62 @@ async fn qa_servers_that_tie_on_every_key_are_listed_by_id_and_each_carries_its_
         }
     }
 }
+
+#[derive(QueryableByName)]
+struct DayText {
+    #[diesel(sql_type = Text)]
+    day: String,
+}
+
+/// QA note of S-RAW-9 (finding F-10), pinned as it IS today: the access port's licence read (`PgClusterAccess::server_licences`, which the
+/// web API's licence gates reach through `licence_level_through_port`) judges the licence on diesel-async's UTC session date, not on the
+/// database's own zone, the way this slice's reads now do (VEZHA-180). The slice did not introduce it (the access adapter is older) and
+/// does not touch it; the test says what is true so that the fix (the same reset, or one reset at connection set-up) turns the assertion round.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_access_ports_licence_facts_are_judged_on_the_utc_date_today() {
+    use vezha_application::ClusterAccess;
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut admin = db.connection().await;
+    admin.batch_execute(ONE_OF_EACH).await.expect("the data");
+    let day_in =
+        |zone: &'static str| format!("SELECT (now() AT TIME ZONE '{zone}')::date::text AS day");
+    let utc = diesel::sql_query(day_in("UTC"))
+        .get_result::<DayText>(&mut admin)
+        .await
+        .expect("the UTC date")
+        .day;
+    let mut chosen = None;
+    for zone in ["Pacific/Kiritimati", "Etc/GMT+12"] {
+        let there = diesel::sql_query(day_in(zone))
+            .get_result::<DayText>(&mut admin)
+            .await
+            .expect("a zone's date")
+            .day;
+        if there != utc {
+            chosen = Some((zone, there));
+            break;
+        }
+    }
+    let (zone, there) = chosen.expect("one of the two zones is on another day than UTC");
+    admin
+        .batch_execute(&format!(
+            "ALTER DATABASE {} SET timezone TO '{zone}'",
+            database_of(db.url())
+        ))
+        .await
+        .expect("the zone of the database");
+    let access = vezha_adapter_postgres::PgClusterAccess::new(db.pool(2));
+    let facts = access
+        .server_licences(SERVER)
+        .await
+        .expect("the facts")
+        .expect("the server has an assignment");
+    let judged = vezha_domain::datetime::day_to_string(facts.judged_on);
+    assert_eq!(
+        judged, utc,
+        "today the licence is judged on the UTC date ({utc}); the database's zone {zone} says {there}"
+    );
+    assert_ne!(judged, there);
+}
