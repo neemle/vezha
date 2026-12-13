@@ -2598,7 +2598,8 @@ async fn tl_the_module_exports_its_series_and_they_hold_no_secret_path_or_id() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn tl_the_retention_records_the_run_on_the_mcp_rows_on_the_installed_handle() {
-    use crate::audit_retention::{RunLimits, run_once};
+    use crate::audit_retention::RunLimits;
+    use crate::audit_retention_test_support::run_once;
     let sink = crate::metrics::McpMetrics::default();
     crate::metrics::install_mcp_retention_sink(sink.clone());
     let world = World::create().await;

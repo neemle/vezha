@@ -545,6 +545,16 @@ layer = "adapters"
 note = "the single-flight reconnect: one attempt at a time, the shared failure answer, the hold-off, the caller-class bounds (VEZHA-214 / 251)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/audit_log.rs"
+layer = "adapters"
+note = "PgAuditLog: the audit INSERT of every remote action, OTP mint and terminal row, and the cluster audit read, in the typed DSL (VEZHA-29 S-RAW-13)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/audit_retention.rs"
+layer = "adapters"
+note = "PgAuditRetention: the retention worker's batched deletes (SELECT .. FOR UPDATE SKIP LOCKED then DELETE by id in one transaction), the bounded count and the run's own session, in the typed DSL (VEZHA-29 S-RAW-13)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/pool.rs"
 layer = "adapters"
 note = "PgPool: diesel-async on deadpool behind the gate; PooledConn with the condemn rule; health (SELECT 1)"

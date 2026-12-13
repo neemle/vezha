@@ -1854,7 +1854,8 @@ async fn qa_the_audit_route_never_shows_the_human_behind_an_mcp_row() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_retention_edges_in_hours_and_the_global_setting_interplay() {
-    use crate::audit_retention::{RunLimits, count_due, run_once};
+    use crate::audit_retention::RunLimits;
+    use crate::audit_retention_test_support::{count_due, run_once};
     let world = World::create().await;
     let seed = |action: &'static str, hours: i32| {
         let (client, cluster, actor) = (&world.client, world.cluster, world.owner.id);

@@ -12,11 +12,13 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
+// VEZHA-29 S-RAW-13: the worker's functions take the store port now; `connect_for_run`, `count_due`, `run_cycle` and `run_once` of the
+// bodies below are the support module's spelling of them (a client or a URL of the database in, a session through the port inside)
 use super::audit_retention::{
-    DEFAULT_RETENTION_DAYS, DELETE_BATCH_SQL, ENV_DRY_RUN, MAX_RETENTION_DAYS, Retention,
-    RunLimits, RunOutcome, Settings, connect_for_run, count_due, dry_run_from_value,
-    retention_from_value, run_cycle, run_once, start, supervise, wait_after,
+    DEFAULT_RETENTION_DAYS, ENV_DRY_RUN, MAX_RETENTION_DAYS, Retention, RunLimits, RunOutcome,
+    Settings, dry_run_from_value, retention_from_value, start, supervise, wait_after,
 };
+use super::audit_retention_test_support::{connect_for_run, count_due, run_cycle, run_once};
 use super::pg_test_harness::TestDb;
 use super::{PgPool, connect_postgres};
 
@@ -157,22 +159,33 @@ fn no_value_of_the_setting_gives_a_cutoff_later_than_one_day() {
 
 #[test]
 fn the_delete_statement_is_one_bounded_skip_locked_batch_by_created_at() {
-    let sql = DELETE_BATCH_SQL;
-    assert!(sql.contains("FROM audit_log"), "{sql}");
+    // VEZHA-29 S-RAW-13: the statement is two typed statements of one transaction, the selection and the delete of its ids; what this
+    // test pinned of the old text (bounded, skip-locked, by `created_at`, no unbounded form) it pins of the typed text
+    use vezha_adapter_postgres::audit_retention::{delete_statement, doomed_statement};
+    use vezha_application::audit_retention::RowClass;
+    let sql = doomed_statement(RowClass::Ordinary, 30, 500);
+    assert!(sql.contains("FROM \"audit_log\""), "{sql}");
     assert!(
-        sql.contains("created_at < NOW() - make_interval(days => $1::INT)"),
+        sql.contains("\"audit_log\".\"created_at\" < (CURRENT_TIMESTAMP - $"),
+        "the cutoff is the database's clock minus the days: {sql}"
+    );
+    assert!(
+        sql.contains("ORDER BY \"audit_log\".\"created_at\""),
         "{sql}"
     );
-    assert!(sql.contains("ORDER BY created_at"), "{sql}");
-    assert!(sql.contains("LIMIT $2"), "{sql}");
+    assert!(sql.contains("LIMIT $"), "{sql}");
     assert!(sql.contains("FOR UPDATE SKIP LOCKED"), "{sql}");
+    let delete = delete_statement(&[Uuid::nil()]);
     assert!(
-        sql.contains("DELETE FROM audit_log a USING doomed d"),
-        "{sql}"
+        delete.starts_with("DELETE FROM \"audit_log\" WHERE (\"audit_log\".\"id\" = ANY($1))"),
+        "the delete is by the ids the selection locked: {delete}"
     );
-    // no unbounded form: no DELETE without the cutoff, no TRUNCATE
-    assert_eq!(sql.matches("DELETE").count(), 1, "{sql}");
-    assert!(!sql.to_uppercase().contains("TRUNCATE"), "{sql}");
+    // no unbounded form: no DELETE without the cutoff (the delete only takes ids), no TRUNCATE
+    assert_eq!(sql.matches("DELETE").count(), 0, "{sql}");
+    assert_eq!(delete.matches("DELETE").count(), 1, "{delete}");
+    for text in [&sql, &delete] {
+        assert!(!text.to_uppercase().contains("TRUNCATE"), "{text}");
+    }
 }
 
 #[test]
@@ -554,16 +567,16 @@ async fn a_run_writes_one_log_line() {
 async fn a_failing_statement_ends_the_run_as_a_failure_and_logs_one_warning() {
     let w = world().await;
     w.seed(60, 5, "Old").await;
-    let victim = connect_postgres(w._db.url(), "audit-retention-victim")
+    // (the run's session is the store's own connection: its backend is found among the other sessions of the database and ended)
+    let victim = connect_for_run(w._db.url(), &limits(10, 100))
         .await
         .unwrap();
-    let pid: i32 = victim
-        .query_one("SELECT pg_backend_pid()", &[])
-        .await
-        .unwrap()
-        .get(0);
     w.client
-        .execute("SELECT pg_terminate_backend($1)", &[&pid])
+        .execute(
+            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity \
+             WHERE datname = current_database() AND pid <> pg_backend_pid()",
+            &[],
+        )
         .await
         .unwrap();
     let buffer = crate::auth_db_outage_tests::LogBuffer::default();
@@ -642,10 +655,9 @@ fn lookup(value: &'static str) -> impl Fn(&str) -> Option<String> {
     move |key| (key == "AUDIT_DB_RETENTION_DAYS").then(|| value.to_string())
 }
 
-async fn pool_of(w: &World) -> PgPool {
-    PgPool::new(w._db.url(), "audit-retention-worker")
-        .await
-        .unwrap()
+/// What the worker is started over (it was the in-tree pool; it is the store port, over this database).
+async fn pool_of(w: &World) -> std::sync::Arc<dyn vezha_application::AuditRetention> {
+    super::audit_retention_test_support::pool_of_url(w._db.url())
 }
 
 #[tokio::test]
@@ -869,16 +881,7 @@ async fn a_statement_over_the_limit_is_cancelled_by_the_server_and_the_run_fails
     let mut lim = limits(10, 100);
     lim.statement_timeout = Duration::from_millis(300);
     let own = connect_for_run(w._db.url(), &lim).await.unwrap();
-    let statement_timeout: String = own
-        .query_one("SHOW statement_timeout", &[])
-        .await
-        .unwrap()
-        .get(0);
-    let lock_timeout: String = own
-        .query_one("SHOW lock_timeout", &[])
-        .await
-        .unwrap()
-        .get(0);
+    let (statement_timeout, lock_timeout) = own.bounds().await;
     assert_eq!(statement_timeout, "300ms");
     assert_eq!(lock_timeout, "5s");
     let (buffer, _guard) = capture();
@@ -911,9 +914,12 @@ async fn a_running_retention_batch_does_not_delay_a_request_on_the_shared_pool()
     let w = world().await;
     w.seed(60, 3, "Old").await;
     slow_every_delete(&w, 2).await;
-    let shared = pool_of(&w).await;
+    // the pool of business-api (the in-tree one) for the requests, and the store port for the worker
+    let shared = PgPool::new(w._db.url(), "audit-retention-worker")
+        .await
+        .unwrap();
     let worker = start(
-        shared.clone(),
+        pool_of(&w).await,
         &lookup("30"),
         limits(10, 100),
         Duration::ZERO,

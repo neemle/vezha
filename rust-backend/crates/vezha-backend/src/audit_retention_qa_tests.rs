@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::audit_retention::{
-    DELETE_BATCH_SQL, MAX_RETENTION_DAYS, Retention, RunLimits, connect_for_run,
-    retention_from_value, run_once,
-};
+// VEZHA-29 S-RAW-13: `connect_for_run` and `run_once` are the support module's spelling of the worker's (a URL or a client in, a session
+// through the store port inside); the statement is the typed one of the adapter, whose text `doomed_statement` / `delete_statement` give
+use super::audit_retention::{MAX_RETENTION_DAYS, Retention, RunLimits, retention_from_value};
+use super::audit_retention_test_support::{connect_for_run, inline_binds, run_once};
 use super::pg_test_harness::TestDb;
 use super::{BUSINESS_SCHEMA_SQL, connect_postgres};
 
@@ -78,14 +78,26 @@ fn qa_an_invalid_value_never_becomes_a_deleting_value() {
 
 #[test]
 fn qa_the_delete_statement_touches_no_table_but_audit_log() {
-    let sql = DELETE_BATCH_SQL;
-    assert_eq!(sql.matches("audit_log").count(), 2, "{sql}");
-    for other in ["clusters", "servers", "app_users", "incidents", "metrics"] {
-        assert!(!sql.contains(other), "{other}: {sql}");
+    // (VEZHA-29 S-RAW-13: the batch is the typed selection and the typed delete by the ids it took; what the test pinned of the old text
+    // it pins of both: only `audit_log`, the database's clock, no client-side timestamp)
+    use vezha_adapter_postgres::audit_retention::{delete_statement, doomed_statement};
+    use vezha_application::audit_retention::RowClass;
+    let selection = doomed_statement(RowClass::Ordinary, 30, 500);
+    let delete = delete_statement(&[Uuid::nil()]);
+    for sql in [&selection, &delete] {
+        for other in ["clusters", "servers", "app_users", "incidents", "metrics"] {
+            assert!(!sql.contains(other), "{other}: {sql}");
+        }
+        assert!(sql.contains("FROM \"audit_log\""), "{sql}");
+        assert!(!sql.contains("JOIN") && !sql.contains("USING"), "{sql}");
     }
-    // the cutoff reads the database clock, never a client-side timestamp parameter
-    assert!(sql.contains("NOW()"), "{sql}");
-    assert!(!sql.contains("$3"), "{sql}");
+    // the cutoff reads the database clock, never a client-side timestamp parameter: `now()` in the text and an interval, a number and a
+    // text among the binds, no instant
+    assert!(selection.contains("CURRENT_TIMESTAMP"), "{selection}");
+    assert!(
+        !selection.contains("OffsetDateTime") && !selection.contains("Timestamp"),
+        "{selection}"
+    );
 }
 
 /// The developer's claim: the only audit row that carries typed text is `TerminalCommand`. The
@@ -150,7 +162,10 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
         // `grpc_modes.rs` this count was 3 for, and the 4 of `grpc_modes/identity_rotation.rs` (the sweep and the
         // rotation's audit rows, built from ids and counts) that no scan counted before. A cut moves statements
         // between the files of the tree and leaves the sum.
-        (14, 7),
+        // 13 (was 14): VEZHA-29 S-RAW-13 moved the one audit INSERT of `http/audit.rs` (every OTP mint, remote action and terminal row;
+        // metadata of the callers as before: the callers are what this inventory reads) into `PgAuditLog` of the Postgres adapter
+        // (a DSL insert into `audit_log`, `vezha-adapter-postgres/src/audit_log.rs`, one writer)
+        (13, 7),
         "the set of audit writers changed: read the new one for unbounded text"
     );
     // the two audit rows the favourites repository writes (VEZHA-35 PG1): two inserts, one detail key, the name cut to
@@ -433,9 +448,13 @@ async fn qa_the_delete_plan_on_a_populated_table_uses_the_created_at_index() {
     let c = w.cluster().await;
     w.seed_secs(c, -(2 * DAY), 180_000, "Recent").await;
     w.client.batch_execute("ANALYZE audit_log").await.unwrap();
-    let statement = DELETE_BATCH_SQL
-        .replace("$1::INT", "30")
-        .replace("LIMIT $2", "LIMIT 1000");
+    // (the batch is the typed selection of the oldest due ids and the delete of those ids; the plan of the first is the one that read
+    // `idx_audit_log_created_at`, the plan of the second is the one that must go by the primary key)
+    let statement = inline_binds(&vezha_adapter_postgres::audit_retention::doomed_statement(
+        vezha_application::audit_retention::RowClass::Ordinary,
+        30,
+        1000,
+    ));
     let client = &w.client;
     let plan_of = move |sql: String| async move {
         client
@@ -465,26 +484,55 @@ async fn qa_the_delete_plan_on_a_populated_table_uses_the_created_at_index() {
         plan.contains("Index Scan using idx_audit_log_created_at"),
         "{plan}"
     );
-    // the plan was EXPLAIN ANALYZE: it ran the batch, so 1000 rows are gone
+    // the plan was EXPLAIN ANALYZE of a SELECT .. FOR UPDATE: it read and locked, it deleted nothing; one real batch of 1000 takes 1000
+    assert_eq!(w.count("action = 'Old'").await, 20_000);
+    let batch = run_once(
+        &w.client,
+        30,
+        &RunLimits {
+            batch_rows: 1000,
+            max_rows_per_run: 1000,
+            pause: Duration::ZERO,
+            statement_timeout: Duration::from_secs(60),
+        },
+    )
+    .await;
+    assert_eq!(batch.deleted, 1000, "{batch:?}");
     assert_eq!(w.count("action = 'Old'").await, 19_000);
-    // a table of 1.2 million rows: the outer delete must go by primary key, not scan the table
+    // a table of 1.2 million rows: the selection reads the index and the delete of one batch goes by primary key, not by a scan of the
+    // table
     w.seed_secs(c, -(2 * DAY), 1_000_000, "Recent2").await;
     w.client.batch_execute("ANALYZE audit_log").await.unwrap();
-    let plan: String = w
-        .client
-        .query(&format!("EXPLAIN (COSTS OFF) {statement}"), &[])
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>()
-        .join("\n");
+    let explain = |sql: String| {
+        let client = &w.client;
+        async move {
+            client
+                .query(&format!("EXPLAIN (COSTS OFF) {sql}"), &[])
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.get::<_, String>(0))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+    };
+    let plan = explain(statement.clone()).await;
     assert!(
         plan.contains("Index Scan using idx_audit_log_created_at"),
         "{plan}"
     );
     assert!(
-        !plan.contains("Seq Scan on audit_log a"),
+        !plan.contains("Seq Scan on audit_log"),
+        "at 1.2M rows the selection of one batch scans the whole table: {plan}"
+    );
+    let ids: Vec<Uuid> = (0..1000).map(|_| Uuid::new_v4()).collect();
+    let plan = explain(inline_binds(
+        &vezha_adapter_postgres::audit_retention::delete_statement(&ids),
+    ))
+    .await;
+    assert!(plan.contains("audit_log_pkey"), "{plan}");
+    assert!(
+        !plan.contains("Seq Scan on audit_log"),
         "at 1.2M rows the delete of one batch scans the whole table: {plan}"
     );
 }

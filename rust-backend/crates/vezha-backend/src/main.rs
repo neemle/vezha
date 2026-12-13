@@ -90,7 +90,11 @@ mod audit_retention_qa_tests;
 #[cfg(test)]
 mod audit_retention_survivor_tests;
 #[cfg(test)]
+mod audit_retention_test_support;
+#[cfg(test)]
 mod audit_retention_tests;
+#[cfg(test)]
+mod audit_write_semantics_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]

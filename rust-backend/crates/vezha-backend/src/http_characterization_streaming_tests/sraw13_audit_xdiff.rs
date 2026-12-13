@@ -39,11 +39,11 @@ async fn cycle_reporting(
     limits: &RunLimits,
     first: bool,
 ) -> (Duration, bool) {
-    crate::audit_retention::run_cycle_reporting(url, settings, limits, first).await
+    crate::audit_retention_test_support::run_cycle_reporting(url, settings, limits, first).await
 }
 
 async fn cycle(url: &str, settings: Settings, limits: &RunLimits, first: bool) -> Duration {
-    crate::audit_retention::run_cycle(url, settings, limits, first).await
+    crate::audit_retention_test_support::run_cycle(url, settings, limits, first).await
 }
 
 const MATRIX_FILE: &str = concat!(
@@ -182,7 +182,8 @@ async fn probe(built: &Built) -> tokio_postgres::Client {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_sraw13_the_audit_pipeline_answers_and_stores_the_same_before_and_after_its_statements_moved_behind_the_ports() {
+async fn qa_sraw13_the_audit_pipeline_answers_and_stores_the_same_before_and_after_its_statements_moved_behind_the_ports()
+ {
     let mut out = String::new();
     let mut requests = 0usize;
     for situation in SITUATIONS {
@@ -240,7 +241,11 @@ fn scrub(text: &str) -> String {
         // the address the harness gives a request (`next_client_ip`: a counter of the process, so a run beside other tests numbers it
         // differently); the rows still say WHETHER an address was recorded
         const HARNESS_IP: &str = "10.0.0.";
-        if chars[i..].iter().take(HARNESS_IP.len()).copied().eq(HARNESS_IP.chars())
+        if chars[i..]
+            .iter()
+            .take(HARNESS_IP.len())
+            .copied()
+            .eq(HARNESS_IP.chars())
             && (i == 0 || !chars[i - 1].is_ascii_digit())
         {
             let mut end = i + HARNESS_IP.len();
@@ -724,20 +729,29 @@ const RETENTION_SITUATIONS: &[RetentionSituation] = &[
 
 /// Ages in days, ordinary and `Mcp` actions: the boundaries of 1, 7, 30, 180 and 365 days from both sides.
 const AGES: &[f64] = &[
-    0.5, 0.99, 1.01, 3.0, 6.9, 7.1, 20.0, 29.9, 30.1, 45.0, 90.0, 179.0, 181.0, 200.0, 364.0, 366.0,
-    700.0,
+    0.5, 0.99, 1.01, 3.0, 6.9, 7.1, 20.0, 29.9, 30.1, 45.0, 90.0, 179.0, 181.0, 200.0, 364.0,
+    366.0, 700.0,
 ];
 
 fn retention_seed(cluster: &str, owner: &str) -> String {
     let mut sql = String::new();
     for (n, age) in AGES.iter().enumerate() {
-        for action in ["TerminalOpen", "McpCall", "McpTokenCreate", "ServiceRestart"] {
+        for action in [
+            "TerminalOpen",
+            "McpCall",
+            "McpTokenCreate",
+            "ServiceRestart",
+        ] {
             let _ = write!(
                 sql,
                 "INSERT INTO audit_log (id, cluster_id, actor_type, actor_id, action, resource_type, metadata, created_at) \
                  VALUES (gen_random_uuid(), '{cluster}', '{}', '{owner}', '{action}', 'Server', '{{\"n\":{n}}}', \
                  now() - make_interval(secs => {}));",
-                if action.starts_with("Mcp") { "McpToken" } else { "User" },
+                if action.starts_with("Mcp") {
+                    "McpToken"
+                } else {
+                    "User"
+                },
                 age * 86_400.0
             );
         }

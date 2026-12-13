@@ -21,23 +21,27 @@ use crate::pg_test_harness::TestDb;
 type Fut = Pin<Box<dyn Future<Output = ()> + Send>>;
 type Writer = Arc<dyn Fn(Uuid, Uuid) -> Fut + Send + Sync>;
 
-// SHIM: the ONLY lines of this file that differ between the tree before the move and the tree after it. Here: the in-tree pool of business-api
-// (the pool `write_audit_log_on_pool` took, 10 connections in production) and the function that wrote the row.
+// SHIM: the ONLY lines of this file that differ between the tree before the move and the tree after it. Before: the in-tree pool of
+// business-api (the pool `write_audit_log_on_pool` took, 10 connections in production) and the function that wrote the row. After: the
+// audit port over a pool of the Postgres adapter built as the composition root builds the favourites pool (the statement bound and the
+// socket guard of the repositories' pools), of `SRAW13_POOL` connections (default: the favourites pool's own, 2).
 async fn make_writer(url: &str) -> (Writer, String) {
-    // (a test process builds `PgPool::new` with 4 connections; business-api has 10 in production: the pool is built with the size asked)
-    let pool = crate::PgPool::with_config(
-        url,
-        "sraw13-measure",
-        crate::pg_pool::PoolConfig::new(env_number("SRAW13_POOL", 10)),
-    )
-    .await
-    .expect("the in-tree pool");
-    let size = pool.stats().max_size;
+    let size = env_number(
+        "SRAW13_POOL",
+        crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE,
+    );
+    let config = vezha_adapter_postgres::PgConfig::new(url, size)
+        .expect("a usable connection string")
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+        .with_statement_timeout(crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT);
+    let pool = vezha_adapter_postgres::PgPool::build(&config).expect("the pool");
+    let port: Arc<dyn vezha_application::AuditLog> =
+        Arc::new(vezha_adapter_postgres::PgAuditLog::new(pool));
     let writer: Writer = Arc::new(move |cluster, actor| {
-        let pool = pool.clone();
+        let port = port.clone();
         Box::pin(async move {
             crate::write_audit_log_on_pool(
-                &pool,
+                &*port,
                 cluster,
                 actor,
                 "SrawMeasure",
@@ -49,7 +53,7 @@ async fn make_writer(url: &str) -> (Writer, String) {
             .await;
         })
     });
-    (writer, format!("in-tree pool of {size}"))
+    (writer, format!("audit port on an adapter pool of {size}"))
 }
 
 fn env_number(name: &str, default: usize) -> usize {
@@ -97,6 +101,9 @@ async fn qa_sraw13_insert_latency() {
     }
     let started = Instant::now();
     let mut tasks = Vec::new();
+    // `SRAW13_PAUSE_MS`: the time a writer waits after each call (default 0: a closed loop that saturates the pool; a pause makes the load
+    // the realistic one, `writers / pause` inserts a second, which a pool that is big enough carries without queueing)
+    let pause = Duration::from_millis(env_number("SRAW13_PAUSE_MS", 0) as u64);
     for _ in 0..writers {
         let writer = writer.clone();
         tasks.push(tokio::spawn(async move {
@@ -105,6 +112,9 @@ async fn qa_sraw13_insert_latency() {
                 let at = Instant::now();
                 writer(cluster, owner).await;
                 taken.push(at.elapsed());
+                if !pause.is_zero() {
+                    tokio::time::sleep(pause).await;
+                }
             }
             taken
         }));

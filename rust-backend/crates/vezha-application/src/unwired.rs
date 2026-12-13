@@ -16,6 +16,8 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
+use crate::audit_log::{AuditEntry, AuditLog, AuditPage, AuditWindow, PageError, PageStep};
+use crate::audit_retention::{AuditRetention, RetentionRun, RunBounds};
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::{ClusterDirectory, ServerOwner};
@@ -345,5 +347,34 @@ impl TelemetryViewers for Unwired {
 
     async fn viewer_left(&self, _server: Uuid, _feature: OnDemandFeature) {
         loud("telemetry_viewers", "viewer_left")
+    }
+}
+
+// The audit log and its retention (VEZHA-29 S-RAW-13): a write that reached the placeholder is an error the caller COUNTS and logs
+// (`record_audit_write_failure`), never a silent success.
+#[async_trait]
+impl AuditLog for Unwired {
+    async fn append(&self, _entry: &AuditEntry) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("audit_log", "append")))
+    }
+
+    async fn page(
+        &self,
+        _cluster_id: Uuid,
+        _window: &AuditWindow,
+        _limit: i64,
+        _offset: i64,
+    ) -> Result<AuditPage, PageError> {
+        Err(PageError {
+            step: PageStep::Connect,
+            error: RepoError::NotWired(nw("audit_log", "page")),
+        })
+    }
+}
+
+#[async_trait]
+impl AuditRetention for Unwired {
+    async fn open_run(&self, _bounds: RunBounds) -> Result<Box<dyn RetentionRun>, String> {
+        Err(nw("audit_retention", "open_run").to_string())
     }
 }

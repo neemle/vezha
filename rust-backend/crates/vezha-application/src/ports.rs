@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
+use crate::audit_log::AuditLog;
+use crate::audit_retention::AuditRetention;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -48,6 +50,11 @@ pub struct Ports {
     /// What the access rules of the routes read of a cluster: its owner and the owner's standing, the member rows, the legacy
     /// grants (Postgres, VEZHA-35 PG2b).
     pub cluster_access: Arc<dyn ClusterAccess>,
+    /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
+    /// S-RAW-13).
+    pub audit_log: Arc<dyn AuditLog>,
+    /// The store side of the audit retention worker (Postgres, VEZHA-29 S-RAW-13): a session of its own per run.
+    pub audit_retention: Arc<dyn AuditRetention>,
 }
 
 impl Ports {
@@ -72,7 +79,9 @@ impl Ports {
             telemetry_viewers: unwired.clone(),
             favorites: unwired.clone(),
             clusters: unwired.clone(),
-            cluster_access: unwired,
+            cluster_access: unwired.clone(),
+            audit_log: unwired.clone(),
+            audit_retention: unwired,
         }
     }
 }

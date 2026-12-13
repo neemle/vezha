@@ -19,10 +19,12 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
+// VEZHA-29 S-RAW-13: the statements are the typed ones of the store port now (no `DELETE_BATCH_SQL`, `DELETE_MCP_BATCH_SQL`, `DUE_SQL`
+// constant exists); `run_once` and `count_due` are the support module's spelling of the worker's, over a session through the port
 use super::audit_retention::{
-    DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL, DUE_SQL, MAX_RETENTION_DAYS, MCP_RETENTION_DAYS,
-    Retention, RunLimits, count_due, retention_from_value, run_once,
+    MAX_RETENTION_DAYS, MCP_RETENTION_DAYS, Retention, RunLimits, retention_from_value,
 };
+use super::audit_retention_test_support::{count_due, run_once};
 use super::connect_postgres;
 use super::pg_test_harness::TestDb;
 
@@ -268,6 +270,14 @@ impl World {
         let row = self.client.query_one(sql, &[&days_param]).await.unwrap();
         (row.get(0), row.get(1))
     }
+
+    /// `(count, oldest)` of the report of the store port (the typed counterpart of the old `DUE_SQL`).
+    async fn new_report(&self, days: u32) -> (i64, Option<String>) {
+        let due = count_due(&self.client, days.min(MAX_RETENTION_DAYS))
+            .await
+            .unwrap();
+        (due.rows, due.oldest)
+    }
 }
 
 /// The differential over the generated table, for one state of the schema.
@@ -288,7 +298,7 @@ async fn differential(w: &World) -> usize {
         let oracle = w.oracle_survivors(days).await;
         // the report before anything is deleted: old text, new text and the oracle agree
         let (old_count, old_oldest) = w.report(OLD_DUE_SQL, days).await;
-        let (new_count, new_oldest) = w.report(DUE_SQL, days).await;
+        let (new_count, new_oldest) = w.new_report(days).await;
         let due = i64::try_from(total - oracle.len()).unwrap();
         assert_eq!(old_count, due, "old report, days {days}");
         assert_eq!(new_count, due, "new report, days {days}");
@@ -324,7 +334,7 @@ async fn differential(w: &World) -> usize {
         // idempotent: a second run deletes nothing and the report says nothing is due
         let again = run_once(&w.client, days, &limits(7, i64::MAX / 4)).await;
         assert_eq!(again.deleted, 0, "days {days}");
-        assert_eq!(w.report(DUE_SQL, days).await, (0, None), "days {days}");
+        assert_eq!(w.new_report(days).await, (0, None), "days {days}");
 
         // refill: the rows the run deleted are generated again for the next setting
         w.client
@@ -376,16 +386,35 @@ async fn qa_the_two_predicates_partition_every_action_name() {
         // very old: due under both statements whatever their cutoff
         w.insert(action, 4_000 * 86_400, 1).await;
         let before = w.count("TRUE").await;
-        // each statement ALONE over the same table (a rolled-back transaction each): the order of a run (the
-        // ordinary class first) must not hide an overlap, a name that BOTH statements would take
+        // (VEZHA-29 S-RAW-13: the two statements can no longer be run alone inside a rolled-back transaction, they are the store's. The
+        // report counts each class with ITS predicate and adds them, so a name that BOTH predicates take is counted twice and a name
+        // that NEITHER takes is not counted: the sum must be one. Then each class's batch is asked alone, the `Mcp` one first: it takes
+        // the row exactly when the oracle says the name is an `Mcp` name.)
+        let due = count_due(&w.client, 30).await.unwrap().rows;
+        assert_eq!(due, 1, "{action:?} was taken by {due} statements");
         let mut taken = [0u64; 2];
-        for (slot, sql) in [DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL]
-            .into_iter()
-            .enumerate()
-        {
-            w.client.batch_execute("BEGIN").await.unwrap();
-            taken[slot] = w.client.execute(sql, &[&30i32, &1000i64]).await.unwrap();
-            w.client.batch_execute("ROLLBACK").await.unwrap();
+        let url = w.db.url().to_string();
+        let mut session = super::audit_retention_test_support::retention_over(&url)
+            .open_run(vezha_application::audit_retention::RunBounds {
+                statement_timeout: Duration::from_secs(30),
+                lock_timeout: Duration::from_secs(5),
+                connect_limit: Duration::from_secs(10),
+            })
+            .await
+            .unwrap();
+        taken[1] = session
+            .delete_batch(vezha_application::audit_retention::RowClass::Mcp, 30, 1000)
+            .await
+            .unwrap();
+        if taken[1] == 0 {
+            taken[0] = session
+                .delete_batch(
+                    vezha_application::audit_retention::RowClass::Ordinary,
+                    30,
+                    1000,
+                )
+                .await
+                .unwrap();
         }
         let [ordinary, mcp] = taken;
         assert_eq!(
@@ -395,7 +424,12 @@ async fn qa_the_two_predicates_partition_every_action_name() {
             ordinary + mcp
         );
         assert_eq!(mcp == 1, *is_mcp, "{action:?}: the class is wrong");
-        assert_eq!(w.count("TRUE").await, before, "the rollback kept the row");
+        assert_eq!(
+            w.count("TRUE").await,
+            before - 1,
+            "the statement took the row"
+        );
+        w.insert(action, 4_000 * 86_400, 1).await;
         // and the real run takes it exactly once
         let outcome = run_once(&w.client, 30, &limits(10, 100)).await;
         assert_eq!(outcome.deleted, 1, "{action:?}");
@@ -749,29 +783,87 @@ async fn qa_the_optional_partial_index_builds_is_valid_and_serves_the_ordinary_s
             text.join("\n")
         }
     };
+    // (VEZHA-29 S-RAW-13: the ordinary batch is the typed selection of the store. Its `left(action, $n) <> $m` carries the three and the
+    // `Mcp` as BOUND values, where the old text had them as literals: a partial index can be proved for a statement only when the planner
+    // sees the constants, which a CUSTOM plan has (a bound value is a constant there) and a GENERIC plan has not. The typed statement is
+    // held to the partial index in the custom plan and, in the generic one, to the ordinary index and no scan of the table: TESTING.md
+    // `## VEZHA-29 S-RAW-13`, finding, with the owner's options.)
+    let typed = vezha_adapter_postgres::audit_retention::doomed_statement(
+        vezha_application::audit_retention::RowClass::Ordinary,
+        30,
+        500,
+    );
+    let typed_sql = typed
+        .split_once(" -- binds: ")
+        .map(|(sql, _)| sql.to_string())
+        .unwrap_or(typed);
+    let plan_typed = |mode: &'static str| {
+        let (client, typed_sql) = (&w.client, typed_sql.clone());
+        async move {
+            client
+                .batch_execute(&format!("SET plan_cache_mode = {mode}; DEALLOCATE ALL"))
+                .await
+                .unwrap();
+            client
+                .batch_execute(&format!(
+                    "PREPARE pt(interval, int, text, bigint) AS {typed_sql}"
+                ))
+                .await
+                .unwrap();
+            let rows = client
+                .query(
+                    "EXPLAIN EXECUTE pt(make_interval(days => 30), 3, 'Mcp', 500)",
+                    &[],
+                )
+                .await
+                .unwrap();
+            let text: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();
+            client.batch_execute("DEALLOCATE pt").await.unwrap();
+            text.join("\n")
+        }
+    };
     for mode in ["force_custom_plan", "force_generic_plan"] {
-        let new_plan = plan_of(mode, DELETE_BATCH_SQL, "30, 500").await;
-        assert!(
-            new_plan.contains("idx_audit_log_created_at_not_mcp"),
-            "{mode}: the ordinary statement does not use the partial index:\n{new_plan}"
-        );
+        let new_plan = plan_typed(mode).await;
+        if mode == "force_custom_plan" {
+            assert!(
+                new_plan.contains("idx_audit_log_created_at_not_mcp"),
+                "{mode}: the ordinary selection does not use the partial index:\n{new_plan}"
+            );
+        } else {
+            assert!(
+                new_plan.contains("idx_audit_log_created_at")
+                    && !new_plan.contains("Seq Scan on audit_log"),
+                "{mode}: the ordinary selection reads an index of created_at and never the whole table:\n{new_plan}"
+            );
+        }
         let old_plan = plan_of(mode, OLD_DELETE_BATCH_SQL, "30, 500").await;
         assert!(
             !old_plan.contains("idx_audit_log_created_at_not_mcp"),
             "{mode}: the OLD statement uses the partial index (the finding of the TL review no longer holds):\n{old_plan}"
         );
     }
-    // the report's ordinary half uses it too (a custom plan: the report has one parameter)
+    // the report's ordinary half uses it too (a custom plan). (VEZHA-29 S-RAW-13: the half is the typed LISTING of the due rows, the old half
+    // without its outer aggregate: the statement that reads the index and stops at the limit)
+    let listing = vezha_adapter_postgres::audit_retention::listing_statement(
+        vezha_application::audit_retention::RowClass::Ordinary,
+        30,
+    );
+    let listing_sql = listing
+        .split_once(" -- binds: ")
+        .map(|(sql, _)| sql.to_string())
+        .unwrap_or(listing);
     w.client
-        .batch_execute("SET plan_cache_mode = force_custom_plan; PREPARE due(int) AS SELECT count(*)::BIGINT, min(created_at)::TEXT FROM ( \
-             (SELECT created_at FROM audit_log WHERE created_at < NOW() - make_interval(days => $1::INT) AND left(action, 3) <> 'Mcp' ORDER BY created_at LIMIT 1000001) \
-             UNION ALL \
-             (SELECT created_at FROM audit_log WHERE created_at < NOW() - make_interval(days => GREATEST($1::INT, 180)) AND left(action, 3) = 'Mcp' ORDER BY created_at LIMIT 1000001)) due")
+        .batch_execute(&format!(
+            "SET plan_cache_mode = force_custom_plan; DEALLOCATE ALL; PREPARE due(interval, int, text, bigint) AS {listing_sql}"
+        ))
         .await
         .unwrap();
     let rows = w
         .client
-        .query("EXPLAIN EXECUTE due(30)", &[])
+        .query(
+            "EXPLAIN EXECUTE due(make_interval(days => 30), 3, 'Mcp', 1000001)",
+            &[],
+        )
         .await
         .unwrap();
     let plan: Vec<String> = rows.iter().map(|r| r.get::<_, String>(0)).collect();

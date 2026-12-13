@@ -573,6 +573,10 @@ pub(crate) struct PgPorts {
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The facts the access rules read (VEZHA-35 PG2b), on the SAME pool as the cluster directory.
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
+    /// The audit log (VEZHA-29 S-RAW-13), on the FAVOURITES pool (it writes: see `PgRepositories::audit`).
+    pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
+    /// The store side of the audit retention worker (VEZHA-29 S-RAW-13): no pool, a connection of its own for each run.
+    pub(crate) audit_retention: Arc<dyn vezha_application::AuditRetention>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
@@ -607,9 +611,20 @@ pub(crate) fn open_pg_adapters_warning_to(
         favorites_pool_config(connection, business_pool_size)?,
         account_pool_config(connection, business_pool_size)?,
         notification_pool_config(connection, business_pool_size)?,
+        audit_retention_config(connection)?,
     );
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
-    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3)
+    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3, configs.4)
+}
+
+/// The configuration the audit retention worker dials with (VEZHA-29 S-RAW-13): the business connection string and the production socket
+/// guard, nothing else. The worker holds no pool: each run opens ONE connection of its own and sets the bounds of the run on it
+/// (`statement_timeout` and `lock_timeout`, enforced by the database), so the pools' own bounds do not apply and a string that sets
+/// `options` itself is used as it is.
+pub(crate) fn audit_retention_config(connection: &str) -> Result<vezha_adapter_postgres::PgConfig> {
+    Ok(vezha_adapter_postgres::PgConfig::new(connection, 1)
+        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production()))
 }
 
 /// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
@@ -624,6 +639,7 @@ pub(crate) fn open_pg_adapters_with(
         favorites_pool_config_with(connection, business_pool_size, statement_timeout)?,
         account_pool_config_with(connection, business_pool_size, statement_timeout)?,
         notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
+        audit_retention_config(connection)?,
     )
 }
 
@@ -640,6 +656,7 @@ pub(crate) fn open_pg_adapters_for_each_pool(
         favorites_pool_config(favorites_connection, business_pool_size)?,
         account_pool_config(directory_connection, business_pool_size)?,
         notification_pool_config(directory_connection, business_pool_size)?,
+        audit_retention_config(directory_connection)?,
     )
 }
 
@@ -648,6 +665,7 @@ fn open_pg_adapters_on(
     favorites: vezha_adapter_postgres::PgConfig,
     account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
+    retention: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
     let repositories =
         vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
@@ -679,10 +697,14 @@ fn open_pg_adapters_on(
             settings.private_networks.len()
         );
     }
+    let audit_retention = vezha_adapter_postgres::PgAuditRetention::new(&retention)
+        .map_err(|e| anyhow!("the audit retention store cannot be built: {e}"))?;
     Ok(PgPorts {
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
+        audit_log: Arc::new(repositories.audit),
+        audit_retention: Arc::new(audit_retention),
         channels,
     })
 }
@@ -803,12 +825,16 @@ pub(crate) async fn assemble_app_state_with(
         favorites,
         clusters,
         cluster_access,
+        audit_log,
+        audit_retention,
         channels,
     } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         clusters,
         cluster_access,
+        audit_log,
+        audit_retention,
         identity,
         cache,
         mailer,

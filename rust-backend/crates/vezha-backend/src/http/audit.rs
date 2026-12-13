@@ -1,6 +1,9 @@
-// VEZHA-37: the audit read (slice H6).
+// VEZHA-37: the audit read (slice H6). VEZHA-29 S-RAW-13: the statements of this file moved behind the `AuditLog` port of the application
+// crate (`PgAuditLog` of the Postgres adapter); what stays here is what the routes DECIDE: the gates, the paging window, the way an MCP
+// row is shown, and what a lost audit row costs (a count and an ERROR line, never a failed request).
 
 use crate::*;
+use vezha_application::audit_log::{AuditEntry, AuditLog, AuditWindow, PageStep};
 use vezha_domain::access::cluster_role_rank;
 
 /// The cluster audit log: Owner and Admin only (VEZHA-138). Its rows carry what
@@ -53,82 +56,57 @@ pub(crate) async fn get_audit_by_cluster(
     let from = parse_optional_datetime(query.from.as_deref())?;
     let to = parse_optional_datetime(query.to.as_deref())?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    if !table_exists(client, "audit_log").await? {
-        let response = AuditResponse {
-            total: 0,
-            page,
-            page_size,
-            items: Vec::new(),
-        };
-        return Ok(Json(response));
-    }
-
-    let total_row = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS total \
-             FROM audit_log \
-             WHERE cluster_id = $1 \
-             AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
-             AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)",
-            &[&cluster_id, &from, &to],
+    // the count and the page, on the audit port (a store that has no audit table answers an empty page, as the route always did); the
+    // text of a failed step is the one the route always had for that step
+    let read = state
+        .ports
+        .audit_log
+        .page(
+            cluster_id,
+            &AuditWindow { from, to },
+            window.page_size,
+            window.offset,
         )
         .await
-        .map_err(|err| db_error("failed to count audit entries", err))?;
-    let total_count = total_row.get::<_, i64>("total");
-    let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
-    let (limit, offset) = (window.page_size, window.offset);
+        .map_err(|failure| {
+            let message = match failure.step {
+                PageStep::Connect | PageStep::Rows => "failed to list audit entries",
+                PageStep::Exists => "failed to inspect database schema",
+                PageStep::Count => "failed to count audit entries",
+            };
+            repo_read_api_error(message, failure.error)
+        })?;
+    let total = read.total.clamp(0, i64::from(u32::MAX)) as u32;
 
-    let rows = client
-        .query(
-            "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
-             a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
-             COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
-             EXTRACT(EPOCH FROM (now() - a.created_at))::BIGINT AS age_secs, \
-             u.email AS actor_email \
-             FROM audit_log a \
-             LEFT JOIN app_users u ON u.id = a.actor_id \
-             WHERE a.cluster_id = $1 \
-             AND ($2::TIMESTAMPTZ IS NULL OR a.created_at >= $2) \
-             AND ($3::TIMESTAMPTZ IS NULL OR a.created_at <= $3) \
-             ORDER BY a.created_at DESC \
-             LIMIT $4 OFFSET $5",
-            &[&cluster_id, &from, &to, &limit, &offset],
-        )
-        .await
-        .map_err(|err| db_error("failed to list audit entries", err))?;
-
-    let items = rows
+    let items = read
+        .items
         .iter()
         .map(|row| {
-            let metadata_raw: String = row.get("metadata");
-            let mut metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+            let mut metadata = serde_json::from_str::<serde_json::Value>(&row.metadata_text)
                 .unwrap_or(serde_json::Value::Null);
-            let actor_type = row.get::<_, Option<String>>("actor_type");
+            let actor_type = Some(row.actor_type.clone());
             // VEZHA-25 A3 (QA-A3-14): the intent row of an MCP call is `started` until its outcome is
             // recorded; one that nobody finished within the bound is shown as `unknown` (the stored row
             // is not changed)
             if actor_type.as_deref() == Some("McpToken") {
-                show_unfinished_call_as_unknown(&mut metadata, row.get::<_, i64>("age_secs"));
+                show_unfinished_call_as_unknown(&mut metadata, row.age_secs);
             }
             // VEZHA-25 A3 (decision Q8): a row of an MCP token shows the TOKEN's name as its actor, never
             // the e-mail of the human the token acts as (its `actor_id` is that human's id)
             let token_actor = (actor_type.as_deref() == Some("McpToken"))
                 .then(|| mcp_token_actor_label(&metadata));
-            let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
+            let actor_id = row.actor_id.to_string();
             serde_json::json!({
-                "id": row.get::<_, String>("id"),
+                "id": row.id.to_string(),
                 "actorType": actor_type,
-                "actorId": token_actor.as_deref().or(actor_email.as_deref())
-                    .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
-                "action": row.get::<_, String>("action"),
-                "resourceType": row.get::<_, Option<String>>("resource_type"),
-                "resourceId": row.get::<_, Option<String>>("resource_id"),
+                "actorId": token_actor.as_deref().or(row.actor_email.as_deref())
+                    .unwrap_or(actor_id.as_str()),
+                "action": row.action,
+                "resourceType": Some(row.resource_type.as_str()),
+                "resourceId": row.resource_id.map(|id| id.to_string()),
                 "metadata": metadata,
-                "ip": row.get::<_, Option<String>>("ip"),
-                "createdAt": to_rfc3339(row.get::<_, Timestamp>("created_at")),
+                "ip": row.ip,
+                "createdAt": to_rfc3339(row.created_at),
             })
         })
         .collect();
@@ -167,8 +145,13 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
     }
 }
 
+/// Writes one audit row through the audit port. The write is FAIL-OPEN for the caller and never silent: a row that could not be written
+/// is counted and logged ([`record_audit_write_failure`]) and the action the user asked for is not failed by it (the policy of every
+/// caller since VEZHA-142 / VEZHA-214: the typed lines and the sessions of the platform are evidence of a past action, and losing the
+/// row must not undo or block it). The row is written ONCE: there is no retry here (a retry after an answer lost on the way back would
+/// be a second row).
 pub(crate) async fn write_audit_log(
-    db: &tokio_postgres::Client,
+    audit: &dyn AuditLog,
     cluster_id: Uuid,
     actor_id: Uuid,
     action: &str,
@@ -177,20 +160,28 @@ pub(crate) async fn write_audit_log(
     metadata_json: Option<&str>,
     ip: Option<&str>,
 ) {
-    let result = exec_audit_insert(
-        db,
+    let entry = AuditEntry {
         cluster_id,
         actor_id,
-        action,
-        resource_type,
+        action: action.to_string(),
+        resource_type: resource_type.to_string(),
         resource_id,
-        metadata_json,
-        ip,
-    )
-    .await;
-
-    if let Err(e) = result {
-        record_audit_write_failure(action, &format!("insert failed: {e}"));
+        metadata_json: metadata_json.map(str::to_string),
+        ip: ip.map(str::to_string),
+    };
+    if let Err(e) = audit.append(&entry).await {
+        // a refusal to give a connection is told apart from a statement that failed (the two causes an operator reads differently), and
+        // keeps the words and the code the logs and the alerts already name (the platform's one "no connection" code, 0x00090001);
+        // `RepoError`'s text holds the SQLSTATE and the driver's error kind, never a bound value
+        let cause = if e.is_unavailable() {
+            format!(
+                "no database connection (code 0x{:08X})",
+                crate::http::api_error::ERR_POOL_UNAVAILABLE
+            )
+        } else {
+            format!("insert failed: {e}")
+        };
+        record_audit_write_failure(action, &cause);
     }
 }
 
@@ -205,12 +196,13 @@ pub(crate) fn record_audit_write_failure(action: &str, cause: &str) {
     error!(%action, %cause, failures_total = total, "audit row NOT written");
 }
 
-/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
-/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
-/// not connect dropped them without a trace. Now that failure is recorded like a failed
-/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+/// [`write_audit_log`] under the name the callers of the pool-holding spelling have (the three terminal rows: open, close, typed
+/// command; the rows of the remote actions): they used to be written only `if let Ok(db) = pool.get().await`, so a pool that could not
+/// connect dropped them without a trace. A connection that cannot be had is recorded like a failed insert (see
+/// [`record_audit_write_failure`]); the session is never failed by either. The pool is the port's now; the name stays because the
+/// source-pin tests of VEZHA-138 / VEZHA-214 read the call sites by it.
 pub(crate) async fn write_audit_log_on_pool(
-    pool: &PgPool,
+    audit: &dyn AuditLog,
     cluster_id: Uuid,
     actor_id: Uuid,
     action: &str,
@@ -219,55 +211,15 @@ pub(crate) async fn write_audit_log_on_pool(
     metadata_json: Option<&str>,
     ip: Option<&str>,
 ) {
-    match pool.get().await {
-        Ok(db) => {
-            write_audit_log(
-                &db,
-                cluster_id,
-                actor_id,
-                action,
-                resource_type,
-                resource_id,
-                metadata_json,
-                ip,
-            )
-            .await;
-        }
-        Err(e) => record_audit_write_failure(
-            action,
-            &format!("no database connection (code 0x{:08X})", e.code),
-        ),
-    }
-}
-
-pub(crate) async fn exec_audit_insert(
-    db: &tokio_postgres::Client,
-    cluster_id: Uuid,
-    actor_id: Uuid,
-    action: &str,
-    resource_type: &str,
-    resource_id: Option<Uuid>,
-    metadata_json: Option<&str>,
-    ip: Option<&str>,
-) -> Result<u64, tokio_postgres::Error> {
-    // Convert metadata_json string to Option<String> to avoid JSONB cast issues with NULL &str
-    let metadata_str: Option<String> = metadata_json.map(|s| s.to_string());
-    let ip_str: Option<String> = ip.map(|s| s.to_string());
-    db.execute(
-        "INSERT INTO audit_log \
-             (id, cluster_id, actor_id, action, resource_type, \
-              resource_id, metadata, ip) \
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, \
-                 CASE WHEN $6::TEXT IS NOT NULL THEN $6::TEXT::JSONB ELSE NULL END, $7)",
-        &[
-            &cluster_id,
-            &actor_id,
-            &(action.to_string()),
-            &(resource_type.to_string()),
-            &resource_id,
-            &metadata_str,
-            &ip_str,
-        ],
+    write_audit_log(
+        audit,
+        cluster_id,
+        actor_id,
+        action,
+        resource_type,
+        resource_id,
+        metadata_json,
+        ip,
     )
-    .await
+    .await;
 }

@@ -16,6 +16,8 @@
 
 pub mod access;
 pub mod activity;
+pub mod audit_log;
+pub mod audit_retention;
 pub mod bounds;
 mod call;
 pub mod catalog;
@@ -39,6 +41,8 @@ pub mod tx;
 
 pub use access::PgClusterAccess;
 pub use activity::{ActivityCounts, PoolActivity};
+pub use audit_log::PgAuditLog;
+pub use audit_retention::PgAuditRetention;
 pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds};
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;

@@ -26,6 +26,7 @@ use std::sync::Arc;
 use vezha_application::{ChannelRegistry, SecretCipher};
 
 use crate::access::PgClusterAccess;
+use crate::audit_log::PgAuditLog;
 use crate::channels::PgChannels;
 use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
@@ -110,6 +111,10 @@ pub struct PgRepositories {
     /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants, on the
     /// directory pool, with the clusters; the ACCOUNT standing (`account_standing`) on the account pool.
     pub access: PgClusterAccess,
+    /// The audit log (VEZHA-29 S-RAW-13): the write of every audit row of the remote actions, the OTP mints and the terminal, and the
+    /// cluster audit read, on the FAVOURITES pool: it WRITES (an insert waits for a table lock like any write), so by the rule above it
+    /// must not share the directory pool the cluster routes read through. No connection is added to a process.
+    pub audit: PgAuditLog,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -128,6 +133,7 @@ impl PgRepositories {
             clusters: PgClusterDirectory::new(directory_pool.clone()),
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
+            audit: PgAuditLog::new(favorites_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,

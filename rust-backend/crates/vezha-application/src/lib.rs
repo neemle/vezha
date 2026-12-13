@@ -18,6 +18,8 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_directory;
+pub mod audit_log;
+pub mod audit_retention;
 pub mod cache;
 pub mod channel_catalog;
 pub mod channel_repo;
@@ -46,6 +48,10 @@ pub mod subjects;
 mod unwired;
 
 pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
+pub use audit_log::{
+    AuditEntry, AuditLog, AuditPage, AuditRecord, AuditWindow, PageError, PageStep,
+};
+pub use audit_retention::{AuditRetention, RetentionRun, RowClass, RunBounds};
 pub use cache::{CacheError, CacheStore, NonceClaim};
 pub use channel_catalog::{
     Bounds, CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog, FieldInput, FieldSpec, KindSpec,
@@ -111,6 +117,10 @@ pub mod testing;
 
 #[cfg(test)]
 mod agent_directory_tests;
+#[cfg(test)]
+mod audit_log_tests;
+#[cfg(test)]
+mod audit_retention_tests;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]

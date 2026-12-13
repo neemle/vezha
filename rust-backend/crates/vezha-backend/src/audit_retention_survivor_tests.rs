@@ -10,9 +10,12 @@ use std::time::{Duration, Instant};
 
 use uuid::Uuid;
 
-use super::audit_retention::{RunLimits, connect_for_run, count_due, run_once, start};
+// VEZHA-29 S-RAW-13: `connect_for_run`, `count_due` and `run_once` are the support module's spelling of the worker's; the worker is started
+// over the store port
+use super::audit_retention::{RunLimits, start};
+use super::audit_retention_test_support::{connect_for_run, count_due, run_once};
+use super::connect_postgres;
 use super::pg_test_harness::TestDb;
-use super::{PgPool, connect_postgres};
 
 const DAY: i64 = 86_400;
 
@@ -195,9 +198,7 @@ async fn qa_one_start_is_one_worker_and_one_run_line() {
         .with_max_level(tracing::Level::INFO)
         .finish();
     let _guard = tracing::subscriber::set_default(subscriber);
-    let pool = PgPool::new(w.db.url(), "audit-retention-qa-worker")
-        .await
-        .unwrap();
+    let pool = super::audit_retention_test_support::pool_of_url(w.db.url());
     let worker = start(
         pool,
         &|key: &str| (key == "AUDIT_DB_RETENTION_DAYS").then(|| "30".to_string()),
