@@ -22,6 +22,8 @@ use vezha_adapter_postgres::schema::audit_log;
 
 type Rounds = Vec<(f64, f64, f64, f64)>;
 
+static COUNTED_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn env_number(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -199,7 +201,11 @@ async fn qa13_the_port_over_the_pool_closed_loop() {
                 let mut taken = Vec::with_capacity(per);
                 for _ in 0..per {
                     let at = Instant::now();
-                    port.append(&e).await.expect("append");
+                    // a call that cannot get a connection within the pool's bound is a COUNTED failure (the audit path is fail-open): the
+                    // experiment counts it and goes on, it does not abort (under the load of the full database tier it happens at 2 connections)
+                    if port.append(&e).await.is_err() {
+                        COUNTED_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    }
                     taken.push(at.elapsed());
                 }
                 taken
@@ -219,8 +225,9 @@ async fn qa13_the_port_over_the_pool_closed_loop() {
         ));
     }
     let fast = std::env::var_os("QA13_FAST_RECYCLE").is_some();
+    let failed = COUNTED_FAILURES.load(std::sync::atomic::Ordering::Relaxed);
     eprintln!(
-        "QA13-LAT-PORT writers={writers} pool={size} recycle={} rounds={rounds} p50 {:.2} ms  p95 {:.2} ms  p99 {:.2} ms  thr {:.0}/s",
+        "QA13-LAT-PORT writers={writers} pool={size} recycle={} rounds={rounds} counted_failures={failed} p50 {:.2} ms  p95 {:.2} ms  p99 {:.2} ms  thr {:.0}/s",
         if fast {
             "hot-skip (scratch patch)"
         } else {

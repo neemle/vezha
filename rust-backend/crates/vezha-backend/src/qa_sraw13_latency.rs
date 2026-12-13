@@ -30,6 +30,8 @@ const OLD_INSERT: &str = "INSERT INTO audit_log \
      (id, cluster_id, actor_id, action, resource_type, resource_id, metadata, ip) \
      VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, CASE WHEN $6::TEXT IS NOT NULL THEN $6::TEXT::JSONB ELSE NULL END, $7)";
 
+static COUNTED_FAILURES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn env_number(name: &str, default: usize) -> usize {
     std::env::var(name)
         .ok()
@@ -156,7 +158,10 @@ async fn run_round(
                         ip: Some("203.0.113.7".to_string()),
                     })
                     .await
-                    .expect("append");
+                    // a call that cannot get a connection within the pool's bound is a COUNTED failure (fail-open), not an abort: it
+                    // happens at 2 connections under the load of the full database tier
+                    .is_err()
+                    .then(|| COUNTED_FAILURES.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
                 } else {
                     raw_call(&raw, path, cluster, actor).await;
                 }
@@ -250,4 +255,8 @@ async fn qa_sraw13_latency_paths_alternating() {
             median(rs.iter().map(|r| r.thr).collect()),
         );
     }
+    eprintln!(
+        "QA13-LAT counted failures of the port path, all rounds: {}",
+        COUNTED_FAILURES.load(std::sync::atomic::Ordering::Relaxed)
+    );
 }

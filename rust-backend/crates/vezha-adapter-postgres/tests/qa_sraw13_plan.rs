@@ -149,13 +149,6 @@ async fn qa13_plan_type_of_each_audit_statement_from_call_six() {
     }
 }
 
-#[derive(QueryableByName)]
-struct Line {
-    #[diesel(sql_type = Text)]
-    #[diesel(column_name = "QUERY PLAN")]
-    plan: String,
-}
-
 async fn timed(conn: &mut AsyncPgConnection, mode: &str, execute: &str) -> (f64, f64) {
     conn.batch_execute(&format!("SET plan_cache_mode = {mode}"))
         .await
@@ -277,21 +270,8 @@ async fn qa13_generic_against_custom_on_the_audit_statements() {
             &format!("EXECUTE s({args})"),
         )
         .await;
-        let plan: Vec<Line> = sql_query(&format!(
-            "EXPLAIN (GENERIC_PLAN, COSTS OFF) {}",
-            sql.replace("FOR UPDATE SKIP LOCKED", "FOR UPDATE SKIP LOCKED")
-        ))
-        .load(&mut conn)
-        .await
-        .unwrap_or_default();
-        let top: Vec<String> = plan
-            .iter()
-            .take(6)
-            .map(|l| l.plan.trim().to_string())
-            .collect();
         eprintln!(
-            "QA13-PLAN {label:<42} custom p50 {cm:>8.2} ms p95 {cp:>8.2} | generic p50 {gm:>8.2} ms p95 {gp:>8.2} | generic plan: {}",
-            top.join(" > ")
+            "QA13-PLAN {label:<42} custom p50 {cm:>8.2} ms p95 {cp:>8.2} | generic p50 {gm:>8.2} ms p95 {gp:>8.2}"
         );
         conn.batch_execute("SET plan_cache_mode = auto")
             .await
