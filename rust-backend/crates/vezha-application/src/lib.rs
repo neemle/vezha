@@ -146,6 +146,8 @@ mod notification_tests;
 #[cfg(test)]
 mod pg2c2_mutants_tests;
 #[cfg(test)]
+mod platform_admin_read_qa_tests;
+#[cfg(test)]
 mod platform_admin_read_tests;
 #[cfg(test)]
 mod policy_eval_tests;
