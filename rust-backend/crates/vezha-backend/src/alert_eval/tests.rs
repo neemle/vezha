@@ -4056,5 +4056,6 @@ mod qa_einc3;
 mod qa_einc4;
 mod qa_einc5;
 mod qa_einc6;
+mod qa_einc8;
 mod qa_einc_survivors;
 mod qa_einc_wiring;
