@@ -871,3 +871,7 @@ async fn econt10qa_an_error_that_is_not_a_timeout_does_not_mark_and_clears_the_m
         q.marked()
     );
 }
+
+/// The QA of E-CONT-11 (run8-agent-econt11-qa) on the same engine and rig.
+#[path = "streamweb_econt11_qa_sock_tests.rs"]
+mod econt11_qa;
