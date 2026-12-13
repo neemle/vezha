@@ -573,6 +573,9 @@ pub(crate) struct PgPorts {
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The facts the access rules read (VEZHA-35 PG2b), on the SAME pool as the cluster directory.
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
+    /// What the platform administrator's lists read (VEZHA-29 S-RAW-9), on the SAME pool as the cluster directory: it only reads. Concrete,
+    /// not a trait object: [`assemble_app_state_with`] gives it the pool of the metrics database when the process has one.
+    pub(crate) admin_read: vezha_adapter_postgres::PgPlatformAdminRead,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
@@ -683,8 +686,60 @@ fn open_pg_adapters_on(
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
+        admin_read: repositories.admin_read,
         channels,
     })
+}
+
+/// The most connections the pool of the online count may open on the METRICS database (VEZHA-29 S-RAW-9): the count is one statement of a
+/// few milliseconds, taken once per tick of an admin dashboard (every 3 s per open dashboard), so two connections serve it; the in-tree
+/// metrics pool (4) stays for the routes that have not moved. A replica holds two connections more on the metrics database, none on the
+/// business one.
+pub(crate) const METRICS_READ_POOL_MAX_SIZE: usize = 2;
+
+/// The adapter's configuration of the pool that reads the metrics database for the admin dashboard: the metrics string, the repositories'
+/// statement bound ([`REPOSITORY_STATEMENT_TIMEOUT`]), no lock bound (a read of `metric_samples` waits for nothing a migration holds for
+/// long), the directory's acquire bound, at most [`METRICS_READ_POOL_MAX_SIZE`] connections.
+pub(crate) fn metrics_read_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    let mut config = pool_config_with(
+        connection,
+        business_pool_size.min(METRICS_READ_POOL_MAX_SIZE),
+        REPOSITORY_STATEMENT_TIMEOUT,
+        None,
+        "metrics-read",
+    )?;
+    config.acquire_timeout = DIRECTORY_ACQUIRE_TIMEOUT;
+    Ok(config)
+}
+
+/// The platform-admin reads over the repositories' directory pool and, when the process has a metrics database, a LAZY pool of its own
+/// on it (nothing is dialled until the first online count; a configuration the adapter cannot honour is logged and leaves the count at
+/// 0, as an unreachable metrics database always did).
+pub(crate) fn platform_admin_read_port(
+    admin_read: vezha_adapter_postgres::PgPlatformAdminRead,
+    metrics_connection: Option<&str>,
+    business_pool_size: usize,
+) -> Arc<dyn vezha_application::PlatformAdminRead> {
+    let Some(connection) = metrics_connection else {
+        return Arc::new(admin_read);
+    };
+    let with_metrics =
+        metrics_read_pool_config(connection, business_pool_size).and_then(|config| {
+            admin_read
+                .clone()
+                .with_metrics_config(&config)
+                .map_err(|e| anyhow!("the metrics pool cannot be built: {e}"))
+        });
+    match with_metrics {
+        Ok(read) => Arc::new(read),
+        Err(error) => {
+            warn!(%error, "the online-server count of the admin dashboard has no metrics pool; it will read 0");
+            Arc::new(admin_read)
+        }
+    }
 }
 
 /// VEZHA-33 T-START: the pool, then the phases of `startup` (schema, legacy-user sync) in
@@ -803,12 +858,19 @@ pub(crate) async fn assemble_app_state_with(
         favorites,
         clusters,
         cluster_access,
+        admin_read,
         channels,
     } = repositories;
+    let platform_admin_read = platform_admin_read_port(
+        admin_read,
+        metrics_db_url.as_deref(),
+        business_db.stats().max_size,
+    );
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         clusters,
         cluster_access,
+        platform_admin_read,
         identity,
         cache,
         mailer,

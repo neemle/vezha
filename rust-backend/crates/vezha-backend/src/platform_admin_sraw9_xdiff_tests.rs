@@ -87,8 +87,16 @@ fn seed_sql() -> String {
         };
         let level = LEVELS[(n % 4) as usize];
         let admin = n == 0 || n == 8;
-        let blocked = if n == 10 { "'2026-05-01 00:00:00+00'" } else { "NULL" };
-        let deleted = if n == 9 { "'2026-06-01 00:00:00+00'" } else { "NULL" };
+        let blocked = if n == 10 {
+            "'2026-05-01 00:00:00+00'"
+        } else {
+            "NULL"
+        };
+        let deleted = if n == 9 {
+            "'2026-06-01 00:00:00+00'"
+        } else {
+            "NULL"
+        };
         let expires = if n % 3 == 0 {
             "'2030-01-01 00:00:00+00'"
         } else {
@@ -244,7 +252,7 @@ fn seed_sql() -> String {
                 licence_id(n, 2)
             );
         }
-        if clusters > 0 && n >= 1 && n <= 5 {
+        if clusters > 0 && (1..=5).contains(&n) {
             for i in 1..=(n % 3 + 1) {
                 let started = if i % 2 == 1 {
                     "'2026-07-01 00:00:00+00'::timestamptz + interval '1 hour'"
@@ -326,7 +334,12 @@ struct Situation {
     essential: bool,
 }
 
-const fn sit(label: &'static str, set: &'static str, metrics: Metrics, essential: bool) -> Situation {
+const fn sit(
+    label: &'static str,
+    set: &'static str,
+    metrics: Metrics,
+    essential: bool,
+) -> Situation {
     Situation {
         label,
         set,
@@ -339,7 +352,12 @@ const SITUATIONS: &[Situation] = &[
     sit("world", "", Metrics::Present, false),
     sit("empty", EMPTY_SQL, Metrics::Present, true),
     sit("no-metrics-database", "", Metrics::Absent, true),
-    sit("no-metric-samples-table", "", Metrics::WithoutTheTable, true),
+    sit(
+        "no-metric-samples-table",
+        "",
+        Metrics::WithoutTheTable,
+        true,
+    ),
     sit(
         "no-licenses-table",
         "ALTER TABLE licenses RENAME TO licenses_gone",
@@ -401,7 +419,10 @@ fn admin_requests() -> Vec<(String, String)> {
     for (label, owner) in [
         ("owner-3", uid(3)),
         ("owner-without-clusters", uid(8)),
-        ("owner-unknown", "a0000000-0000-4000-8000-0000000000ff".to_string()),
+        (
+            "owner-unknown",
+            "a0000000-0000-4000-8000-0000000000ff".to_string(),
+        ),
         ("owner-bad", "not-a-uuid".to_string()),
         ("owner-empty", String::new()),
     ] {
@@ -420,7 +441,10 @@ fn admin_requests() -> Vec<(String, String)> {
             );
             add(
                 &format!("servers owner-5 sort={sort} order={order}"),
-                format!("{base}/servers?ownerId={}&sort={sort}&order={order}", uid(5)),
+                format!(
+                    "{base}/servers?ownerId={}&sort={sort}&order={order}",
+                    uid(5)
+                ),
             );
         }
         add(
@@ -439,11 +463,19 @@ fn admin_requests() -> Vec<(String, String)> {
     );
     add(
         "servers owner-3 cluster-3",
-        format!("{base}/servers?ownerId={}&clusterId={}", uid(3), cluster_id(3, 1)),
+        format!(
+            "{base}/servers?ownerId={}&clusterId={}",
+            uid(3),
+            cluster_id(3, 1)
+        ),
     );
     add(
         "servers owner-3 cluster-5",
-        format!("{base}/servers?ownerId={}&clusterId={}", uid(3), cluster_id(5, 1)),
+        format!(
+            "{base}/servers?ownerId={}&clusterId={}",
+            uid(3),
+            cluster_id(5, 1)
+        ),
     );
     add(
         "servers owner-unknown",
@@ -477,7 +509,10 @@ fn admin_requests() -> Vec<(String, String)> {
         "pageSize=1",
         "pageSize=200&page=1",
     ] {
-        add(&format!("customers {query}"), format!("{base}/customers?{query}"));
+        add(
+            &format!("customers {query}"),
+            format!("{base}/customers?{query}"),
+        );
     }
     for field in [
         "email",
@@ -504,10 +539,15 @@ fn admin_requests() -> Vec<(String, String)> {
             format!("{base}/customers?sortField={field}"),
         );
     }
-    for order in ["ASC", "DESC", "ASCEND", "DESCEND", "Ascend", "sideways", "", "desc "] {
+    for order in [
+        "ASC", "DESC", "ASCEND", "DESCEND", "Ascend", "sideways", "", "desc ",
+    ] {
         add(
             &format!("customers email order={order}"),
-            format!("{base}/customers?sortField=email&sortOrder={}", order.replace(' ', "%20")),
+            format!(
+                "{base}/customers?sortField=email&sortOrder={}",
+                order.replace(' ', "%20")
+            ),
         );
     }
     add(
@@ -543,33 +583,60 @@ fn admin_requests() -> Vec<(String, String)> {
     for (label, query) in [
         ("from", "from=2026-02-05T00:00:00Z"),
         ("to", "to=2026-02-05T00:00:00Z"),
-        ("from-to", "from=2026-02-03T00:00:00Z&to=2026-02-08T00:00:00Z"),
-        ("to-before-from", "from=2026-02-08T00:00:00Z&to=2026-02-03T00:00:00Z"),
+        (
+            "from-to",
+            "from=2026-02-03T00:00:00Z&to=2026-02-08T00:00:00Z",
+        ),
+        (
+            "to-before-from",
+            "from=2026-02-08T00:00:00Z&to=2026-02-03T00:00:00Z",
+        ),
         ("from-offset", "from=2026-02-05T00:00:00%2B02:00"),
         ("from-fraction", "from=2026-02-05T00:00:00.5Z"),
         ("from-invalid", "from=yesterday"),
         ("to-invalid", "to=tomorrow"),
         ("from-date-only", "from=2026-02-05"),
         ("from-no-colon-offset", "from=2026-02-05T00:00:00%2B0200"),
-        ("from-unicode-minus", "from=2026-02-05T00:00:00%E2%88%9205:00"),
+        (
+            "from-unicode-minus",
+            "from=2026-02-05T00:00:00%E2%88%9205:00",
+        ),
         ("to-unicode-minus", "to=2026-02-05T00:00:00%E2%88%9205:00"),
         ("from-empty", "from="),
         ("to-empty", "to="),
         ("from-blank", "from=%20"),
-        ("from-and-search", "from=2026-02-02T00:00:00Z&search=cust&sortField=email&sortOrder=asc"),
+        (
+            "from-and-search",
+            "from=2026-02-02T00:00:00Z&search=cust&sortField=email&sortOrder=asc",
+        ),
     ] {
-        add(&format!("customers {label}"), format!("{base}/customers?{query}"));
+        add(
+            &format!("customers {label}"),
+            format!("{base}/customers?{query}"),
+        );
     }
     for (label, query) in [
         ("include-deleted", "includeDeleted=true"),
-        ("include-deleted-email", "includeDeleted=true&sortField=email&sortOrder=asc"),
-        ("include-deleted-clusters", "includeDeleted=true&sortField=clusterCount&sortOrder=desc"),
+        (
+            "include-deleted-email",
+            "includeDeleted=true&sortField=email&sortOrder=asc",
+        ),
+        (
+            "include-deleted-clusters",
+            "includeDeleted=true&sortField=clusterCount&sortOrder=desc",
+        ),
         ("include-deleted-search", "includeDeleted=true&search=ivan"),
         ("include-deleted-false", "includeDeleted=false"),
-        ("include-deleted-page", "includeDeleted=true&page=2&pageSize=4"),
+        (
+            "include-deleted-page",
+            "includeDeleted=true&page=2&pageSize=4",
+        ),
         ("include-deleted-bad", "includeDeleted=maybe"),
     ] {
-        add(&format!("customers {label}"), format!("{base}/customers?{query}"));
+        add(
+            &format!("customers {label}"),
+            format!("{base}/customers?{query}"),
+        );
     }
     // the licences of a customer
     for n in 0..=10 {
@@ -582,7 +649,10 @@ fn admin_requests() -> Vec<(String, String)> {
         "licences of unknown",
         format!("{base}/customers/a0000000-0000-4000-8000-0000000000ff/licenses"),
     );
-    add("licences of bad id", format!("{base}/customers/nope/licenses"));
+    add(
+        "licences of bad id",
+        format!("{base}/customers/nope/licenses"),
+    );
     // the assignments of a server
     for (n, k) in [
         (1, 1),
@@ -621,7 +691,10 @@ fn admin_requests() -> Vec<(String, String)> {
             format!("{base}/geo-blocks/user/{}", uid(n)),
         );
     }
-    add("geo blocks of bad id", format!("{base}/geo-blocks/user/nope"));
+    add(
+        "geo blocks of bad id",
+        format!("{base}/geo-blocks/user/nope"),
+    );
     add("global geo blocks", format!("{base}/global-geo-blocks"));
     v
 }
@@ -700,12 +773,11 @@ fn scrub_dates(text: &str, days: &HashMap<String, i32>) -> String {
             && bytes[i + 11] == b'"'
             && text.is_char_boundary(i + 1)
             && text.is_char_boundary(i + 11)
+            && let Some(k) = days.get(&text[i + 1..i + 11])
         {
-            if let Some(k) = days.get(&text[i + 1..i + 11]) {
-                let _ = write!(out, "\"D{k:+}\"");
-                i += 12;
-                continue;
-            }
+            let _ = write!(out, "\"D{k:+}\"");
+            i += 12;
+            continue;
         }
         let ch = text[i..].chars().next().expect("a char");
         out.push(ch);
@@ -778,9 +850,11 @@ impl World {
                 .await
                 .unwrap_or_else(|e| panic!("{}: {e}", situation.label));
         }
-        let admin = app
-            .stub
-            .mint(&TokenSpec::user("root@sraw9.test").sub(uid_parsed(0)).admin());
+        let admin = app.stub.mint(
+            &TokenSpec::user("root@sraw9.test")
+                .sub(uid_parsed(0))
+                .admin(),
+        );
         let user = app
             .stub
             .mint(&TokenSpec::user("cust1@sraw9.test").sub(uid_parsed(1)));
@@ -865,7 +939,11 @@ async fn situation_lines(situation: &Situation) -> (String, usize) {
             .filter(|l| l.starts_with("vezha_total_") || l.starts_with("vezha_db_up"))
             .collect();
         lines.sort_unstable();
-        let _ = writeln!(out, "{label} | gauges scrape {scrape} | {}", lines.join(" ; "));
+        let _ = writeln!(
+            out,
+            "{label} | gauges scrape {scrape} | {}",
+            lines.join(" ; ")
+        );
     }
 
     // the snapshot of the admin dashboard
@@ -889,10 +967,7 @@ async fn situation_lines(situation: &Situation) -> (String, usize) {
     }
 
     // the reconciliation with the identity provider: which accounts it asks about
-    for (mode_label, mode) in [
-        ("404", AdminMode::UsersStatus(404)),
-        ("204", AdminMode::Ok),
-    ] {
+    for (mode_label, mode) in [("404", AdminMode::UsersStatus(404)), ("204", AdminMode::Ok)] {
         world.app.stub.set_admin_mode(mode);
         world.app.stub.clear_admin_calls();
         let result = crate::sync_keycloak_users_once(&world.app.state).await;

@@ -263,29 +263,15 @@ fn the_in_memory_customer_order_is_bytewise() {
 /// only, no value). The test removes that one literal and holds the rest to the former rules, so
 /// parentheses stay forbidden everywhere else (a second call, a cast, a sub-select).
 #[test]
-fn the_six_order_by_clauses_are_identifiers_commas_and_two_keywords_only() {
-    const DISPLAYED_NAME: &str = "COALESCE(s.alias, s.name)";
+fn the_six_orders_are_typed_values_that_carry_no_text() {
+    // VEZHA-29 S-RAW-9 (701.1): this was `the_six_order_by_clauses_are_identifiers_commas_and_two_keywords_only`, which held the six constant
+    // `ORDER BY` texts to "identifiers only". The orders are no text now: a `ServerSort` is a pair of two-variant and three-variant enums
+    // (the port's own types), so "nothing in them can carry a value" is a property of the TYPE, and what is left to hold is that the six
+    // sorts are six different values (the adapter builds one typed order for each, and the contract suite of the port gives each the
+    // order `compare` gives it).
     let mut seen = std::collections::BTreeSet::new();
     for sort in every_sort() {
-        let sql = sort.order_by_sql();
-        seen.insert(sql);
-        assert!(
-            sql.matches(DISPLAYED_NAME).count() <= 1,
-            "{sql}: the displayed name appears at most once"
-        );
-        let rest = sql.replace(DISPLAYED_NAME, "s.displayed");
-        assert!(
-            rest.chars()
-                .all(|c| c.is_ascii_alphanumeric() || " ,._".contains(c)),
-            "{sql}"
-        );
-        for forbidden in [
-            "$", "'", "\"", ";", "--", "/*", "(", ")", "NULLS", "LIMIT", "COLLATE",
-        ] {
-            assert!(!rest.contains(forbidden), "{sql}: {forbidden}");
-        }
-        // the id comes last and ascending: the order is total
-        assert!(sql.ends_with("s.id ASC"), "{sql}");
+        seen.insert(format!("{:?}", crate::server_sort_port(sort)));
     }
     assert_eq!(seen.len(), 6);
 }

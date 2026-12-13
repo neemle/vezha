@@ -1,6 +1,7 @@
 # clippy baseline of backend (VEZHA-50): '<count> <lint> <file>' = warnings of cargo clippy --all-targets.
 # Toolchain: see ci/RUST_VERSION (linux). Refresh: scripts/ci/clippy-gate.sh --refresh backend (see ci/README.md).
 1 clippy::collapsible_if crates/mock-agent/src/main.rs
+1 clippy::type_complexity crates/vezha-adapter-postgres/tests/metric_samples_1m_forms.rs
 1 clippy::too_many_arguments crates/vezha-backend/src/alert_eval.rs
 1 clippy::type_complexity crates/vezha-backend/src/alert_eval/tests.rs
 1 clippy::type_complexity crates/vezha-backend/src/alert_pipeline.rs
@@ -21,7 +22,6 @@
 4 clippy::explicit_auto_deref crates/vezha-backend/src/http/metrics_routes.rs
 1 clippy::collapsible_if crates/vezha-backend/src/http/middleware.rs
 6 clippy::explicit_auto_deref crates/vezha-backend/src/http/notifications.rs
-9 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_lists.rs
 11 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_ops.rs
 1 clippy::explicit_auto_deref crates/vezha-backend/src/http/server_ops.rs
 1 clippy::redundant_locals crates/vezha-backend/src/http/server_ops.rs

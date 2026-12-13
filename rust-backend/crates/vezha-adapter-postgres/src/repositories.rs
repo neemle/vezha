@@ -31,6 +31,7 @@ use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
+use crate::platform_admin_read::PgPlatformAdminRead;
 use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
 
@@ -110,6 +111,12 @@ pub struct PgRepositories {
     /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants, on the
     /// directory pool, with the clusters; the ACCOUNT standing (`account_standing`) on the account pool.
     pub access: PgClusterAccess,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (VEZHA-29 S-RAW-9), on the DIRECTORY pool: it only READS (no writer holds a connection of this pool, and the
+    /// pool's `lock_timeout` ends a read that waits for a migration's lock), and it is the existing class of the reads the routes make. The
+    /// online count is on the METRICS database: the composition root gives it a small pool of its own
+    /// ([`PgPlatformAdminRead::with_metrics_pool`]) when the process has one.
+    pub admin_read: PgPlatformAdminRead,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -128,6 +135,7 @@ impl PgRepositories {
             clusters: PgClusterDirectory::new(directory_pool.clone()),
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
+            admin_read: PgPlatformAdminRead::new(directory_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,

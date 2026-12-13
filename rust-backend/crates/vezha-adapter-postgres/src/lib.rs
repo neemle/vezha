@@ -29,6 +29,7 @@ pub mod error;
 pub mod favorites;
 pub mod functions;
 pub mod gate;
+pub mod platform_admin_read;
 pub mod policy;
 mod policy_json;
 pub mod pool;
@@ -51,6 +52,10 @@ pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
+pub use platform_admin_read::{
+    PgPlatformAdminRead, clusters_statement, customers_count_statement, customers_page_statement,
+    owner_counts_statements, servers_statement,
+};
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};

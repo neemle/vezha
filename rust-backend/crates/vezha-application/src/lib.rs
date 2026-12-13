@@ -33,6 +33,7 @@ pub mod gateway;
 pub mod identity;
 pub mod mailer;
 pub mod notification;
+pub mod platform_admin_read;
 pub mod policy_backoff;
 pub mod policy_eval;
 pub mod policy_message;
@@ -84,6 +85,7 @@ pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
 };
+pub use platform_admin_read::PlatformAdminRead;
 pub use policy_backoff::{Backoff, Jitter, Pause};
 pub use policy_eval::{
     DECISION_RETENTION_SECS, Evaluated, MAX_ERROR_TEXT_CHARS, MAX_REPORTED_FAILURES, PolicyError,
@@ -143,6 +145,8 @@ mod mailer_tests;
 mod notification_tests;
 #[cfg(test)]
 mod pg2c2_mutants_tests;
+#[cfg(test)]
+mod platform_admin_read_tests;
 #[cfg(test)]
 mod policy_eval_tests;
 #[cfg(test)]

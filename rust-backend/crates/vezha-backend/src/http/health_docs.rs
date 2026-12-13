@@ -10,13 +10,11 @@ pub(crate) async fn healthz() -> &'static str {
 
 pub(crate) async fn health(State(state): State<Arc<AppState>>) -> (StatusCode, &'static str) {
     // VEZHA-33 F2: the answer comes from a real check of the database through the pool and from
-    // nothing else (there is no in-memory mode that could answer "ok" while nothing works)
-    let client = match state.business_db.get().await {
-        Ok(g) => g,
-        Err(_) => return (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
-    };
-    match client.execute("SELECT 1", &[]).await {
-        Ok(_) => (StatusCode::OK, "ok"),
+    // nothing else (there is no in-memory mode that could answer "ok" while nothing works).
+    // VEZHA-29 S-RAW-9: the check is the platform-admin read port's `ping` (a connection of the repositories' pool and the
+    // pool's own probe statement), no longer a statement of this file.
+    match state.ports.platform_admin_read.ping().await {
+        Ok(()) => (StatusCode::OK, "ok"),
         Err(_) => (StatusCode::SERVICE_UNAVAILABLE, "db_unavailable"),
     }
 }
@@ -256,26 +254,14 @@ pub(crate) async fn serve_metrics(
 /// existing gauges keep their names and values. The first failure after a good scrape is
 /// logged once at warn, and the recovery at info, not one line per scrape of an outage.
 pub(crate) async fn refresh_db_gauges(state: &AppState) {
-    let pool = &state.business_db;
-    let read = async {
-        let client = pool
-            .get()
-            .await
-            .map_err(|e| format!("pool: 0x{:08X}", e.code))?;
-        let row = client
-            .query_one(
-                "SELECT \
-                 (SELECT COUNT(*)::BIGINT FROM servers) AS servers, \
-                 (SELECT COUNT(*)::BIGINT FROM clusters) AS clusters, \
-                 (SELECT COUNT(*)::BIGINT FROM app_users) AS users",
-                &[],
-            )
-            .await
-            .map_err(|e| format!("query: {e}"))?;
-        Ok::<(i64, i64, i64), String>((row.get("servers"), row.get("clusters"), row.get("users")))
-    };
-    match read.await {
-        Ok((servers, clusters, users)) => {
+    // (VEZHA-29 S-RAW-9: the three counts are the platform-admin read port's `platform_totals`; the cause of a failure is the port's error,
+    // which holds the SQLSTATE and never a row)
+    match state.ports.platform_admin_read.platform_totals().await {
+        Ok(vezha_application::platform_admin_read::PlatformTotals {
+            servers,
+            clusters,
+            users,
+        }) => {
             state.metrics.total_servers.set(servers);
             state.metrics.total_clusters.set(clusters);
             state.metrics.total_users.set(users);

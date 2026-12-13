@@ -214,20 +214,15 @@ pub(crate) async fn sync_keycloak_users_loop(state: Arc<AppState>) {
 }
 
 pub(crate) async fn sync_keycloak_users_once(state: &AppState) -> Result<(), ApiError> {
-    let pool = &state.business_db;
     // VEZHA-33 S1, step (f): the connection is given back before the identity provider is asked
     // (one admin call per user, minutes in all), it is not held for the whole sweep.
-    let rows = {
-        let guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &guard;
-        client
-            .query(
-                "SELECT id, email FROM app_users WHERE deleted_at IS NULL",
-                &[],
-            )
-            .await
-            .map_err(|err| db_error("failed to list app_users for sync", err))?
-    };
+    // VEZHA-29 S-RAW-9: the read is the platform-admin read port's `live_accounts`, which takes its connection for the one call.
+    let rows = state
+        .ports
+        .platform_admin_read
+        .live_accounts()
+        .await
+        .map_err(|err| repo_read_api_error("failed to list app_users for sync", err))?;
     if rows.is_empty() {
         return Ok(());
     }
@@ -237,16 +232,15 @@ pub(crate) async fn sync_keycloak_users_once(state: &AppState) -> Result<(), Api
     let mut missing = 0usize;
     let mut errors = 0usize;
 
-    for row in &rows {
-        let id: Uuid = row.get("id");
-        let email: String = row.get("email");
+    for account in &rows {
+        let (id, email) = (account.id, &account.email);
         match keycloak_user_exists(&state.ports, &admin_token, &id.to_string()).await {
             Ok(true) => {}
             Ok(false) => {
                 missing += 1;
                 // the account's address is personal data: the id finds the user, the domain tells
                 // which tenant (VEZHA-239)
-                warn!(%id, email_domain = %mail_log_recipient(&email), "user exists in Vezha but not in Keycloak (use admin UI to delete)");
+                warn!(%id, email_domain = %mail_log_recipient(email), "user exists in Vezha but not in Keycloak (use admin UI to delete)");
             }
             Err(_) => {
                 errors += 1;

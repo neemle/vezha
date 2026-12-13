@@ -14,6 +14,7 @@ use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
+use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -48,6 +49,9 @@ pub struct Ports {
     /// What the access rules of the routes read of a cluster: its owner and the owner's standing, the member rows, the legacy
     /// grants (Postgres, VEZHA-35 PG2b).
     pub cluster_access: Arc<dyn ClusterAccess>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
+    pub platform_admin_read: Arc<dyn PlatformAdminRead>,
 }
 
 impl Ports {
@@ -72,7 +76,8 @@ impl Ports {
             telemetry_viewers: unwired.clone(),
             favorites: unwired.clone(),
             clusters: unwired.clone(),
-            cluster_access: unwired,
+            cluster_access: unwired.clone(),
+            platform_admin_read: unwired,
         }
     }
 }
