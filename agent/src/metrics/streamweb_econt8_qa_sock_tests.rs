@@ -95,7 +95,7 @@ async fn qaec8_real_collector_probe() {
                 e.status_5xx,
                 (t1 - t0).as_millis(),
                 (t2 - t1).as_millis(),
-                log_lines_oversize(),
+                log_oversize_steps(),
                 log_cycles_cut(),
                 log_lines_past_cap(),
                 log_reads_refused(),
@@ -113,7 +113,7 @@ async fn qaec8_real_collector_probe() {
                 (t1 - t0).as_millis(),
                 (t2 - t1).as_millis(),
                 state.containers.len(),
-                log_lines_oversize(),
+                log_oversize_steps(),
                 log_cycles_cut(),
                 engine_call_timeouts(),
                 cursors
@@ -207,13 +207,13 @@ fn mixed_engine(n: usize, hung: &[String]) -> Vec<Cont> {
         .collect()
 }
 
-/// REPRO (F-QA8-1, ignored: fails today): two containers whose log reads hang, FIRST in the order the poll goes through its
-/// containers (the order of the map: the same in every cycle while the set does not change), eat the whole deadline (the first
-/// 30 s, the second is cut at 45 s) and every healthy container behind them is never read, cycle after cycle: nothing of it is
-/// published and its cursor never moves. Before E-CONT-8 they were read (the cycle was 60 s + N x 30 s long, but every container
-/// had its turn). The acceptance test of a fix that rotates the start of the poll, or reads a container that timed out last.
+/// REPRO of F-QA8-1, the ACCEPTANCE test of its fix (VEZHA-208 E-CONT-9, 701.1: the `#[ignore]` is removed, nothing else of the
+/// test changed): two containers whose log reads hang, FIRST in the order the poll goes through its containers (it was the
+/// order of the map, the same in every cycle while the set does not change), ate the whole deadline (the first 30 s, the second
+/// was cut at 45 s) and every healthy container behind them was never read, cycle after cycle: nothing of it was published and its
+/// cursor never moved. Before E-CONT-8 they were read (the cycle was 60 s + N x 30 s long, but every container had its turn). Fixed
+/// by the order of `visit_order`: the containers that timed out last time go last, the turn goes round.
 #[tokio::test(start_paused = true)]
-#[ignore = "repro of F-QA8-1 (QA of E-CONT-8): healthy containers behind two hung ones are never read"]
 async fn qaec8_repro_healthy_containers_behind_two_hung_ones_are_never_read() {
     let n = 6usize;
     let fake = Fake::start(mixed_engine(n, &[]));
@@ -411,11 +411,11 @@ async fn qaec8_long_lines_in_a_row_and_as_the_first_line_of_the_log() {
 }
 
 /// The child: three long lines in a row framed, then the same TTY, each in a rig of its own; prints the value of
-/// `log_lines_oversize()` after each (the counter is process-wide, so the parent runs this in a process of its own).
+/// `log_oversize_steps()` after each (the counter is process-wide, so the parent runs this in a process of its own).
 #[tokio::test(flavor = "current_thread")]
 #[ignore = "the child of qaec8_the_oversize_steps_are_counted_exactly: run only by it"]
 async fn child_qaec8_oversize_counts() {
-    let mut seen = vec![log_lines_oversize()];
+    let mut seen = vec![log_oversize_steps()];
     for tty in [false, true] {
         let first = now_unix_seconds() - 60;
         let mut lines = vec![access_line(first, 11, 0)];
@@ -429,7 +429,7 @@ async fn child_qaec8_oversize_counts() {
         for _ in 0..3 {
             rig.poll().await;
         }
-        seen.push(log_lines_oversize());
+        seen.push(log_oversize_steps());
     }
     println!("QAEC8COUNT {seen:?}");
 }
@@ -651,15 +651,14 @@ async fn qaec8_a_socket_the_agent_may_not_use_keeps_the_entries() {
 
 // ---- F-QA7-5: an engine whose clock is far behind the agent's ----------------------------------------------------------------------
 
-/// REPRO (F-QA8-2, ignored: fails today): a container that is NEW to the collector starts its cursor one window behind the
-/// AGENT's clock (`now - 60`), which the engine compares with ITS clock. An engine more than a window behind the agent
-/// (`-60 s` and further) never returns the lines the container wrote before the first read (the first answer is empty, the
-/// cursor then starts at the engine's `Date`): the first seconds of every container's log are lost. Measured on the real
-/// engine through the QA's rewriting proxy (writer 20 lines/s, polls every 5 s): skew -10 s and up 600 of 600, -60 s 522,
-/// -300 s 524, -3600 s 541. The reconcile has the engine's clock (the `Date` of the list) at the moment it creates the entry:
-/// a fix starts the cursor at that clock less one window.
+/// REPRO of F-QA8-2, the ACCEPTANCE test of its fix (VEZHA-208 E-CONT-9, 701.1: the `#[ignore]` is removed, nothing else of the
+/// test changed): a container that is NEW to the collector started its cursor one window behind the AGENT's clock (`now - 60`),
+/// which the engine compares with ITS clock. An engine more than a window behind the agent (`-60 s` and further) never returned
+/// the lines the container wrote before the first read (the first answer is empty, the cursor then started at the engine's
+/// `Date`): the first seconds of every container's log were lost. Measured on the real engine through the QA's rewriting proxy
+/// (writer 20 lines/s, polls every 5 s): skew -10 s and up 600 of 600, -60 s 522, -300 s 524, -3600 s 541. The reconcile has the
+/// engine's clock (the `Date` of the list) at the moment it creates the entry: it starts the cursor at that clock less one window.
 #[tokio::test(flavor = "current_thread")]
-#[ignore = "repro of F-QA8-2 (QA of E-CONT-8): an engine more than a window behind loses the first lines of a new container"]
 async fn qaec8_repro_an_engine_far_behind_loses_the_first_lines_of_a_new_container() {
     let mut counted_by_skew = Vec::new();
     for skew in [0i64, -30, -90, -3600] {
@@ -690,7 +689,7 @@ async fn qaec8_repro_an_engine_far_behind_loses_the_first_lines_of_a_new_contain
 
 // ---- F-QA7-5: the HTTP date reader, the edges of the calendar ---------------------------------------------------------------------
 
-use crate::process::docker::parse_http_date;
+use crate::process::docker::{parse_http_date, parse_http_date_at};
 
 /// The edges of the calendar in all three forms: a leap day, the 32-bit boundary (2038-01-19T03:14:08Z), the first
 /// and the last second of a century's year, the end of the range.
@@ -730,7 +729,9 @@ fn qaec8_the_calendar_edges_read_the_same_in_every_form() {
     ];
     for (imf, rfc850, asc, want) in cases {
         assert_eq!(parse_http_date(imf), Some(want), "{imf}");
-        assert_eq!(parse_http_date(rfc850), Some(want), "{rfc850}");
+        // E-CONT-9, 701.1 (F-QA8-5): the two-digit year is read against a clock; read at the very instant of the date, `99` is
+        // 2099 (it was read as 20yy whatever the clock, so `parse_http_date` of 2099 held in 2026: it is 1999 now, no clock)
+        assert_eq!(parse_http_date_at(rfc850, want), Some(want), "{rfc850}");
         assert_eq!(parse_http_date(asc), Some(want), "{asc}");
     }
     assert_eq!(
@@ -741,25 +742,19 @@ fn qaec8_the_calendar_edges_read_the_same_in_every_form() {
     assert_eq!(parse_http_date("Fri, 31 Dec 1999 23:59:59 GMT"), None);
 }
 
-/// PIN of what the reader accepts beyond the RFC (a lenient reader of a header that only an engine or a proxy writes): a day
-/// the month does not have (31 Feb) is the next month's day, a `+` in front of a number is read, the weekday is not checked.
-/// The two-digit year is read as 20yy WHATEVER the year: `77` is 2077, where RFC 9110 says a year that looks more than 50
-/// years ahead is the past one (1977: "no clock" for this reader's range): an engine whose clock reads 1977 is read as one 51
-/// years ahead. None of it can happen with an engine that writes IMF-fixdate.
+/// What the reader accepted beyond the RFC, which it no longer does (VEZHA-208 E-CONT-9, 701.1 of F-QA8-5: this was a PIN of
+/// the lenient reading, its assertions are turned round and the test keeps its name): a day the month does not have (31 Feb)
+/// was the next month's day, a `+` in front of a number was read, and the two-digit year was read as 20yy WHATEVER the year (`77`
+/// was 2077, where RFC 9110 says a year that looks more than 50 years ahead is the past one). All three are "no clock" now (an
+/// engine that writes IMF-fixdate never produced any of them).
 #[test]
 fn qaec8_pin_what_the_date_reader_accepts_beyond_the_rfc() {
+    assert_eq!(parse_http_date("Sat, 31 Feb 2026 00:00:00 GMT"), None);
+    assert_eq!(parse_http_date("Sunday, 06-Nov-+5 08:49:37 GMT"), None);
+    assert_eq!(parse_http_date("Sat, 12 Dec +2026 03:05:43 GMT"), None);
     assert_eq!(
-        parse_http_date("Sat, 31 Feb 2026 00:00:00 GMT"),
-        parse_http_date("Tue, 03 Mar 2026 00:00:00 GMT")
-    );
-    assert!(
-        parse_http_date("Sunday, 06-Nov-+5 08:49:37 GMT").is_some(),
-        "`+5` is read as the year 2005"
-    );
-    assert!(parse_http_date("Sat, 12 Dec +2026 03:05:43 GMT").is_some());
-    assert_eq!(
-        parse_http_date("Monday, 01-Jan-77 00:00:00 GMT"),
-        Some(3_376_684_800),
-        "the year 77 is 2077 (RFC 9110: 1977 when the current year is 2026)"
+        parse_http_date_at("Monday, 01-Jan-77 00:00:00 GMT", 1_797_044_743),
+        None,
+        "the year 77 is 1977 (RFC 9110) when the current year is 2026: before the range of the reader"
     );
 }

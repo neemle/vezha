@@ -804,6 +804,9 @@ impl LogBuf {
 
 /// Captures this thread's log lines until the guard drops (the tests that use it run on a current-thread runtime).
 fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+    // the one global subscriber of the test process first (E-CONT-10: a call site first reached by a thread without a
+    // subscriber, while this capture is the only one alive, is cached as "nobody listens"; see docker_econt4_body_tests.rs)
+    crate::config::install_global_log_capture();
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()
@@ -1421,3 +1424,12 @@ mod econt8;
 /// QA of E-CONT-8 (run8-agent-econt8-qa): the probes of the real engine and the pins of what the QA measured.
 #[path = "streamweb_econt8_qa_sock_tests.rs"]
 mod econt8_qa;
+
+/// E-CONT-9: the order of the poll under hung containers, the start of a cursor by the engine's clock, the stale entries.
+#[path = "streamweb_econt9_sock_tests.rs"]
+mod econt9;
+
+/// QA of E-CONT-9 (run8-agent-econt9-qa): the order of the poll under churn, slow engines and flapping containers, the start of a
+/// cursor when the clocks disagree, the stale bounds at their edges; an engine of its own that can be slow.
+#[path = "streamweb_econt9_qa_sock_tests.rs"]
+mod econt9_qa;
