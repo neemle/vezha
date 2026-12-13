@@ -234,6 +234,11 @@ pub(crate) struct PoolShared {
     /// A connection with a smaller id is never reused (set by a forced reconnect: everything that was
     /// open before it is suspect).
     min_live_id: AtomicU64,
+    /// How many connections the pool has HANDED OUT to callers since it was built (VEZHA-35 PG2c-9: the in-tree pool's share of the
+    /// "what does a request cost the database" test of the channel list, which counts the statements of the repositories' pools exactly
+    /// (`vezha_adapter_postgres::PoolActivity`) and can see this pool no closer than the checkout: a `tokio_postgres::Client` has no hook
+    /// to count statements on). One relaxed increment per checkout.
+    checkouts: AtomicU64,
 }
 
 impl PoolShared {
@@ -245,6 +250,7 @@ impl PoolShared {
             state: std::sync::Mutex::new(PoolState::default()),
             waiters: AtomicUsize::new(0),
             min_live_id: AtomicU64::new(0),
+            checkouts: AtomicU64::new(0),
         })
     }
 
@@ -870,6 +876,34 @@ impl PgPool {
         label: &str,
         config: PoolConfig,
     ) -> Result<Self> {
+        Self::with_config_warning_to(
+            conn_str,
+            label,
+            config,
+            &crate::pg_bounds_warning::PROCESS_GATE,
+        )
+        .await
+    }
+
+    /// [`with_config`](Self::with_config) with the gate of the start-up WARN given (the process's own in production, a test's own in the
+    /// tests of the WARN). **The one place where an in-tree pool is started** (`new` calls `with_config`, which calls this one): a
+    /// connection string that disables the bounds the pool's connections would carry (the server's dead-client detection in `options`, the
+    /// kernel keys) is accepted, as it always was, and says so once per hour per pool kind and set of settings, BEFORE the first dial,
+    /// with the pool's label in the line (VEZHA-35 PG2c-9, F-2 of the PG2c-8 QA: the line used to be written by `open_business_pool` for
+    /// the business API's pool only; the metrics pool, the gRPC runtime's business pool and the pools of the alert-evaluator and the
+    /// notification modes stayed silent). Names and causes only, never any part of the string.
+    pub(crate) async fn with_config_warning_to(
+        conn_str: &str,
+        label: &str,
+        config: PoolConfig,
+        gate: &crate::pg_bounds_warning::BoundsGate,
+    ) -> Result<Self> {
+        crate::bootstrap::config::warn_in_tree_pool_disabled_bounds(
+            conn_str,
+            label,
+            gate,
+            Instant::now(),
+        );
         let client = connect_postgres(conn_str, label).await?;
         let health = PoolHealth::new();
         let shared = PoolShared::new(&config);
@@ -1081,6 +1115,13 @@ impl PgPool {
         }
     }
 
+    /// The connections the pool has handed out to callers since it was built (PG2c-9; see `PoolShared::checkouts`). It only grows.
+    /// TEST-ONLY: the channel list's cost test reads it.
+    #[cfg(test)]
+    pub(crate) fn checkouts(&self) -> u64 {
+        self.shared.checkouts.load(Ordering::Relaxed)
+    }
+
     /// The connections that are open now (idle and held), whatever their state.
     pub(crate) fn open_connections(&self) -> usize {
         let state = self.shared.lock();
@@ -1175,6 +1216,7 @@ impl PgPool {
     /// (`TICK_CONNECTION`).
     fn hand_out(&self, slot: Slot, permit: OwnedSemaphorePermit) -> PgConn {
         let id = slot.id;
+        self.shared.checkouts.fetch_add(1, Ordering::Relaxed);
         let _ = TICK_CONNECTION.try_with(|scope| scope.record(id));
         // (a slot that `pop_idle` took as `Idle::Fresh` is recorded already: the set takes the id once)
         self.shared.lock().checked_out.insert(id);
