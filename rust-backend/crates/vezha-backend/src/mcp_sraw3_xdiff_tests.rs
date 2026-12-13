@@ -43,11 +43,12 @@ const MATRIX_FILE: &str = concat!(
 struct Situation {
     label: &'static str,
     set: &'static str,
-    undo: &'static str,
 }
 
-const fn sit(label: &'static str, set: &'static str, undo: &'static str) -> Situation {
-    Situation { label, set, undo }
+/// `undo` says how the situation is put back; every situation has a world of its own now, so nothing runs it (it stays as the
+/// statement of what was turned over).
+const fn sit(label: &'static str, set: &'static str, _undo: &'static str) -> Situation {
+    Situation { label, set }
 }
 
 const SITUATIONS: &[Situation] = &[
@@ -262,6 +263,12 @@ fn normal(value: &Value, names: &Names) -> String {
                 } else {
                     Value::String(names.show(text))
                 }
+            }
+            // (the servers of a token are listed by server id, which a run makes up: put in the order of what is said of them)
+            Value::Array(items) if key == "servers" => {
+                let mut said: Vec<Value> = items.iter().map(|v| walk(v, key, names)).collect();
+                said.sort_by_key(|v| v.to_string());
+                Value::Array(said)
             }
             Value::Array(items) => {
                 Value::Array(items.iter().map(|v| walk(v, key, names)).collect())
