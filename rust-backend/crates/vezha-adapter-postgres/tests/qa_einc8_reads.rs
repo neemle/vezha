@@ -253,7 +253,10 @@ fn keys_of(n: u32) -> Vec<String> {
 }
 
 /// The rows and, for every server, the keys to ask of it.
-fn table() -> (Vec<Row>, Vec<(Uuid, Vec<String>)>, usize) {
+/// Every server of the table and the keys to ask of it.
+type Subjects = Vec<(Uuid, Vec<String>)>;
+
+fn table() -> (Vec<Row>, Subjects, usize) {
     let mut rows: Vec<Row> = Vec::new();
     let mut subjects: Vec<(Uuid, Vec<String>)> = Vec::new();
     let mut n = 0u32;
@@ -611,7 +614,7 @@ async fn qa_e_inc_8_the_bound_finds_the_genuine_row_at_rank_cap_and_not_at_rank_
     let reads = PgIncidentReads::new(db.pool(2));
     let cluster: Uuid = CLUSTER.parse().unwrap();
     let mut rows = Vec::new();
-    for (index, (cap, rank)) in [
+    for (index, (_, rank)) in [
         (7usize, 7usize),
         (7, 8),
         (50, 50),
