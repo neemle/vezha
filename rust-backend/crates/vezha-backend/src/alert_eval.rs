@@ -1512,11 +1512,8 @@ async fn group_repeat_notice(
 ) {
     let (stored, label) = (&notice.severity, repeat_label(notice.repeat, notice.raised));
     let server_display = server_display_name(db, server_id).await;
-    let text = format!(
-        "Server {server_display}: all conditions in '{}' still met ({stored}), {label}",
-        group.name
-    );
-    let subject = format!("Alert Group: {} ({label})", group.name);
+    // the name as a notice shows it (AUDIT-3: at most 256 characters, whatever was stored)
+    let (subject, text) = group_still_met_notice(&server_display, &group.name, stored, label);
     let body = notice_body(&text, cluster_id, notice.id);
     let to = NotifyTo::group(group, cluster_id);
     send_notification_requests(db, nats, &to, &subject, &body).await;
@@ -1530,25 +1527,16 @@ async fn announce_group_incident(
     breach: &GroupBreach<'_>,
     ((cluster_id, server_id), incident_id): ((Uuid, Uuid), Uuid),
 ) {
-    info!(%incident_id, group = %group.name, "group incident created");
+    let name = display_group_name(&group.name);
+    info!(%incident_id, group = %name, "group incident created");
     let severity = breach.worst.severity.to_string();
     let started = breach.started(group, (cluster_id, server_id), incident_id, &severity);
     publish_incident_started(nats, &started).await;
     let server_display = server_display_name(db, server_id).await;
-    let text = format!(
-        "Server {server_display}: all conditions in '{}' met ({severity})",
-        group.name
-    );
+    let (subject, text) = group_met_notice(&server_display, &group.name, &severity);
     let body = notice_body(&text, cluster_id, incident_id);
     let to = NotifyTo::group(group, cluster_id);
-    send_notification_requests(
-        db,
-        nats,
-        &to,
-        &format!("Alert Group: {}", group.name),
-        &body,
-    )
-    .await;
+    send_notification_requests(db, nats, &to, &subject, &body).await;
 }
 
 /// What the AND-condition of a group incident (VEZHA-111) is on this message, so whether it may close. The condition
@@ -1939,11 +1927,13 @@ async fn send_notification_requests(
 }
 
 mod channel_selection;
+pub(crate) mod group_name;
 mod malformed_filter;
 mod rule_cache;
 mod stored;
 
 use channel_selection::*;
+use group_name::{display_group_name, group_met_notice, group_still_met_notice};
 use malformed_filter::*;
 use stored::*;
 

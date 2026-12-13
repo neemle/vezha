@@ -1,0 +1,318 @@
+S	a@[1.2.3.4]	InvalidFrom
+R	a@[1.2.3.4]	InvalidTo
+B	a@[1.2.3.4]	InvalidFrom
+S	a@[IPv6:::1]	InvalidFrom
+R	a@[IPv6:::1]	InvalidTo
+B	a@[IPv6:::1]	InvalidFrom
+S	a@[IPv6:2001:db8::1]	InvalidFrom
+R	a@[IPv6:2001:db8::1]	InvalidTo
+B	a@[IPv6:2001:db8::1]	InvalidFrom
+S	a@[ipv6:::1]	InvalidFrom
+R	a@[ipv6:::1]	InvalidTo
+B	a@[ipv6:::1]	InvalidFrom
+S	a@[IPV6:::1]	InvalidFrom
+R	a@[IPV6:::1]	InvalidTo
+B	a@[IPV6:::1]	InvalidFrom
+S	a@[::1]	InvalidFrom
+R	a@[::1]	InvalidTo
+B	a@[::1]	InvalidFrom
+S	a@[::ffff:1.2.3.4]	InvalidFrom
+R	a@[::ffff:1.2.3.4]	InvalidTo
+B	a@[::ffff:1.2.3.4]	InvalidFrom
+S	a@[1:2:3:4:5:6:7:8]	InvalidFrom
+R	a@[1:2:3:4:5:6:7:8]	InvalidTo
+B	a@[1:2:3:4:5:6:7:8]	InvalidFrom
+S	a@[1.2.3.4]x	InvalidFrom
+R	a@[1.2.3.4]x	InvalidTo
+B	a@[1.2.3.4]x	InvalidFrom
+S	a@x[::1]	InvalidFrom
+R	a@x[::1]	InvalidTo
+B	a@x[::1]	InvalidFrom
+S	a@x[1.2.3.4]	InvalidFrom
+R	a@x[1.2.3.4]	InvalidTo
+B	a@x[1.2.3.4]	InvalidFrom
+S	a@x]	InvalidFrom
+R	a@x]	InvalidTo
+B	a@x]	InvalidFrom
+S	a@]	InvalidFrom
+R	a@]	InvalidTo
+B	a@]	InvalidFrom
+S	a@[	InvalidFrom
+R	a@[	InvalidTo
+B	a@[	InvalidFrom
+S	a@[]	InvalidFrom
+R	a@[]	InvalidTo
+B	a@[]	InvalidFrom
+S	a@::1	InvalidFrom
+R	a@::1	InvalidTo
+B	a@::1	InvalidFrom
+S	a@::	InvalidFrom
+R	a@::	InvalidTo
+B	a@::	InvalidFrom
+S	a@1::	InvalidFrom
+R	a@1::	InvalidTo
+B	a@1::	InvalidFrom
+S	a@2001:db8::1	InvalidFrom
+R	a@2001:db8::1	InvalidTo
+B	a@2001:db8::1	InvalidFrom
+S	a@::ffff:1.2.3.4	InvalidFrom
+R	a@::ffff:1.2.3.4	InvalidTo
+B	a@::ffff:1.2.3.4	InvalidFrom
+S	a@1:2:3:4:5:6:7:8	InvalidFrom
+R	a@1:2:3:4:5:6:7:8	InvalidTo
+B	a@1:2:3:4:5:6:7:8	InvalidFrom
+S	a@1:2:3:4:5:6:1.2.3.4	InvalidFrom
+R	a@1:2:3:4:5:6:1.2.3.4	InvalidTo
+B	a@1:2:3:4:5:6:1.2.3.4	InvalidFrom
+S	a@fe80::1%eth0	InvalidFrom
+R	a@fe80::1%eth0	InvalidTo
+B	a@fe80::1%eth0	InvalidFrom
+S	a@fe80::1%25eth0	InvalidFrom
+R	a@fe80::1%25eth0	InvalidTo
+B	a@fe80::1%25eth0	InvalidFrom
+S	a@1.2.3.4	Ok
+R	a@1.2.3.4	Ok
+B	a@1.2.3.4	Ok
+S	a@1.2.3.4.	InvalidFrom
+R	a@1.2.3.4.	InvalidTo
+B	a@1.2.3.4.	InvalidFrom
+S	a@256.1.1.1	Ok
+R	a@256.1.1.1	Ok
+B	a@256.1.1.1	Ok
+S	a@2130706433	Ok
+R	a@2130706433	Ok
+B	a@2130706433	Ok
+S	a@0x7f.1	Ok
+R	a@0x7f.1	Ok
+B	a@0x7f.1	Ok
+S	a@b:25	InvalidFrom
+R	a@b:25	InvalidTo
+B	a@b:25	InvalidFrom
+S	a@b:	InvalidFrom
+R	a@b:	InvalidTo
+B	a@b:	InvalidFrom
+S	a@:b	InvalidFrom
+R	a@:b	InvalidTo
+B	a@:b	InvalidFrom
+S	a@:	InvalidFrom
+R	a@:	InvalidTo
+B	a@:	InvalidFrom
+S	a@example.test:25	InvalidFrom
+R	a@example.test:25	InvalidTo
+B	a@example.test:25	InvalidFrom
+S	a@example.test:	InvalidFrom
+R	a@example.test:	InvalidTo
+B	a@example.test:	InvalidFrom
+S	a@example.test:0	InvalidFrom
+R	a@example.test:0	InvalidTo
+B	a@example.test:0	InvalidFrom
+S	a@b:c:d	InvalidFrom
+R	a@b:c:d	InvalidTo
+B	a@b:c:d	InvalidFrom
+S	a@example.test:25:	InvalidFrom
+R	a@example.test:25:	InvalidTo
+B	a@example.test:25:	InvalidFrom
+S	a@[example.test:25]	InvalidFrom
+R	a@[example.test:25]	InvalidTo
+B	a@[example.test:25]	InvalidFrom
+S	a@example.test#:25	InvalidFrom
+R	a@example.test#:25	InvalidTo
+B	a@example.test#:25	InvalidFrom
+S	a@b\u{ff1a}25	Ok
+R	a@b\u{ff1a}25	Ok
+B	a@b\u{ff1a}25	Ok
+S	a@b\u{ff1a}	InvalidFrom
+R	a@b\u{ff1a}	InvalidTo
+B	a@b\u{ff1a}	InvalidFrom
+S	a@\u{ff1a}	InvalidFrom
+R	a@\u{ff1a}	InvalidTo
+B	a@\u{ff1a}	InvalidFrom
+S	a@\u{ff1a}\u{ff1a}1	Ok
+R	a@\u{ff1a}\u{ff1a}1	Ok
+B	a@\u{ff1a}\u{ff1a}1	Ok
+S	a@\u{fe55}1	InvalidFrom
+R	a@\u{fe55}1	InvalidTo
+B	a@\u{fe55}1	InvalidFrom
+S	a@\u{2236}1	Ok
+R	a@\u{2236}1	Ok
+B	a@\u{2236}1	Ok
+S	a@b\u{2236}25	Ok
+R	a@b\u{2236}25	Ok
+B	a@b\u{2236}25	Ok
+S	a@b\u{a789}25	Ok
+R	a@b\u{a789}25	Ok
+B	a@b\u{a789}25	Ok
+S	a@x%3a1	Ok
+R	a@x%3a1	Ok
+B	a@x%3a1	Ok
+S	a@x%3A1	Ok
+R	a@x%3A1	Ok
+B	a@x%3A1	Ok
+S	a@x\u{ff3b}::1\u{ff3d}	InvalidFrom
+R	a@x\u{ff3b}::1\u{ff3d}	InvalidTo
+B	a@x\u{ff3b}::1\u{ff3d}	InvalidFrom
+S	"a:b"@example.test	Ok
+R	"a:b"@example.test	Ok
+B	"a:b"@example.test	Ok
+S	"a:b"@[1.2.3.4]	InvalidFrom
+R	"a:b"@[1.2.3.4]	InvalidTo
+B	"a:b"@[1.2.3.4]	InvalidFrom
+S	"::1"@example.test	Ok
+R	"::1"@example.test	Ok
+B	"::1"@example.test	Ok
+S	"a@::1"@example.test	Ok
+R	"a@::1"@example.test	Ok
+B	"a@::1"@example.test	Ok
+S	"a b:c"@example.test	Ok
+R	"a b:c"@example.test	Ok
+B	"a b:c"@example.test	Ok
+S	"a:b"@::1	InvalidFrom
+R	"a:b"@::1	InvalidTo
+B	"a:b"@::1	InvalidFrom
+S	a:b@example.test	InvalidFrom
+R	a:b@example.test	InvalidTo
+B	a:b@example.test	InvalidFrom
+S	:a@example.test	InvalidFrom
+R	:a@example.test	InvalidTo
+B	:a@example.test	InvalidFrom
+S	a:@example.test	InvalidFrom
+R	a:@example.test	InvalidTo
+B	a:@example.test	InvalidFrom
+S	"x:y" <a@example.test>	Ok
+R	"x:y" <a@example.test>	Ok
+B	"x:y" <a@example.test>	Ok
+S	x:y <a@example.test>	InvalidFrom
+R	x:y <a@example.test>	InvalidTo
+B	x:y <a@example.test>	InvalidFrom
+S	"x:y" <a@::1>	InvalidFrom
+R	"x:y" <a@::1>	InvalidTo
+B	"x:y" <a@::1>	InvalidFrom
+S	"x:y" <a@[1.2.3.4]>	InvalidFrom
+R	"x:y" <a@[1.2.3.4]>	InvalidTo
+B	"x:y" <a@[1.2.3.4]>	InvalidFrom
+S	x <a@b:25>	InvalidFrom
+R	x <a@b:25>	InvalidTo
+B	x <a@b:25>	InvalidFrom
+S	<a@::1>	InvalidFrom
+R	<a@::1>	InvalidTo
+B	<a@::1>	InvalidFrom
+S	<a@example.test:25>	InvalidFrom
+R	<a@example.test:25>	InvalidTo
+B	<a@example.test:25>	InvalidFrom
+S	<a@example.test>:	InvalidFrom
+R	<a@example.test>:	InvalidTo
+B	<a@example.test>:	InvalidFrom
+S	Name: a@example.test;	InvalidFrom
+R	Name: a@example.test;	InvalidTo
+B	Name: a@example.test;	InvalidFrom
+S	Name: <a@example.test>;	InvalidFrom
+R	Name: <a@example.test>;	InvalidTo
+B	Name: <a@example.test>;	InvalidFrom
+S	Name: a@example.test, b@example.test;	InvalidFrom
+R	Name: a@example.test, b@example.test;	InvalidTo
+B	Name: a@example.test, b@example.test;	InvalidFrom
+S	Group:;	InvalidFrom
+R	Group:;	InvalidTo
+B	Group:;	InvalidFrom
+S	:;	InvalidFrom
+R	:;	InvalidTo
+B	:;	InvalidFrom
+S	a@example.test (c:d)	InvalidFrom
+R	a@example.test (c:d)	InvalidTo
+B	a@example.test (c:d)	InvalidFrom
+S	(a:b) a@example.test	InvalidFrom
+R	(a:b) a@example.test	InvalidTo
+B	(a:b) a@example.test	InvalidFrom
+S	a@xn--bcher-kva.example	Ok
+R	a@xn--bcher-kva.example	Ok
+B	a@xn--bcher-kva.example	Ok
+S	a@b\u{fc}cher.example	Ok
+R	a@b\u{fc}cher.example	Ok
+B	a@b\u{fc}cher.example	Ok
+S	a@m\u{fc}nchen.de.	InvalidFrom
+R	a@m\u{fc}nchen.de.	InvalidTo
+B	a@m\u{fc}nchen.de.	InvalidFrom
+S	a@example.test.	InvalidFrom
+R	a@example.test.	InvalidTo
+B	a@example.test.	InvalidFrom
+S	a@example.test..	InvalidFrom
+R	a@example.test..	InvalidTo
+B	a@example.test..	InvalidFrom
+S	a@xn--80ak6aa92e.com	Ok
+R	a@xn--80ak6aa92e.com	Ok
+B	a@xn--80ak6aa92e.com	Ok
+S	a@xn--	InvalidFrom
+R	a@xn--	InvalidTo
+B	a@xn--	InvalidFrom
+S	a@xn--:	InvalidFrom
+R	a@xn--:	InvalidTo
+B	a@xn--:	InvalidFrom
+S	a@\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}	Ok
+R	a@\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}	Ok
+B	a@\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}	Ok
+S	a@\u{4f8b}\u{3048}:25	InvalidFrom
+R	a@\u{4f8b}\u{3048}:25	InvalidTo
+B	a@\u{4f8b}\u{3048}:25	InvalidFrom
+S	a@example.test\r\nBcc: x@y.test	InvalidFrom
+R	a@example.test\r\nBcc: x@y.test	InvalidTo
+B	a@example.test\r\nBcc: x@y.test	InvalidFrom
+S	a@::1\r\nBcc: x@y.test	InvalidFrom
+R	a@::1\r\nBcc: x@y.test	InvalidTo
+B	a@::1\r\nBcc: x@y.test	InvalidFrom
+S	a@b:\r\n	InvalidFrom
+R	a@b:\r\n	InvalidTo
+B	a@b:\r\n	InvalidFrom
+S	a@example.test\0	InvalidFrom
+R	a@example.test\0	InvalidTo
+B	a@example.test\0	InvalidFrom
+S	a@\0::1	InvalidFrom
+R	a@\0::1	InvalidTo
+B	a@\0::1	InvalidFrom
+S	a@::1\0	InvalidFrom
+R	a@::1\0	InvalidTo
+B	a@::1\0	InvalidFrom
+S	a\0@example.test	InvalidFrom
+R	a\0@example.test	InvalidTo
+B	a\0@example.test	InvalidFrom
+S	a@example.test\n	Ok
+R	a@example.test\n	Ok
+B	a@example.test\n	Ok
+S	a@exam\r\nple.test	InvalidFrom
+R	a@exam\r\nple.test	InvalidTo
+B	a@exam\r\nple.test	InvalidFrom
+S	a@[1.2.3.4\r\n]	InvalidFrom
+R	a@[1.2.3.4\r\n]	InvalidTo
+B	a@[1.2.3.4\r\n]	InvalidFrom
+S	a@::1\n	InvalidFrom
+R	a@::1\n	InvalidTo
+B	a@::1\n	InvalidFrom
+S	a@::\t1	InvalidFrom
+R	a@::\t1	InvalidTo
+B	a@::\t1	InvalidFrom
+S	\u{20}a@::1	InvalidFrom
+R	\u{20}a@::1	InvalidTo
+B	\u{20}a@::1	InvalidFrom
+S	a@::1\u{20}	InvalidFrom
+R	a@::1\u{20}	InvalidTo
+B	a@::1\u{20}	InvalidFrom
+S	\ta@::1	InvalidFrom
+R	\ta@::1	InvalidTo
+B	\ta@::1	InvalidFrom
+S	\u{20}a@example.test	Ok
+R	\u{20}a@example.test	Ok
+B	\u{20}a@example.test	Ok
+S	a@example.test\u{20}	Ok
+R	a@example.test\u{20}	Ok
+B	a@example.test\u{20}	Ok
+S	\u{a0}a@::1	InvalidFrom
+R	\u{a0}a@::1	InvalidTo
+B	\u{a0}a@::1	InvalidFrom
+S	Name <a@::1>\u{20}	InvalidFrom
+R	Name <a@::1>\u{20}	InvalidTo
+B	Name <a@::1>\u{20}	InvalidFrom
+S	Name <\u{20}a@::1\u{20}>	InvalidFrom
+R	Name <\u{20}a@::1\u{20}>	InvalidTo
+B	Name <\u{20}a@::1\u{20}>	InvalidFrom
+S	Name <a@example.test:25>	InvalidFrom
+R	Name <a@example.test:25>	InvalidTo
+B	Name <a@example.test:25>	InvalidFrom

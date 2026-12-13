@@ -324,6 +324,7 @@ To: ops@vezha.test\r\n\
 Subject: Vezha Email Verification\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
 Content-Transfer-Encoding: 7bit\r\n\
+MIME-Version: 1.0\r\n\
 Date: <date>\r\n\
 \r\n\
 Your Vezha verification code is: 123456\r\n\
@@ -362,6 +363,7 @@ To: Ops <ops@vezha.test>\r\n\
 Subject: Alert Group: =?utf-8?b?0KHQtdGA0LLQtdGA0Lgg4oCUINC/0YDQvtC0?=\r\n\
 Content-Type: text/plain; charset=utf-8\r\n\
 Content-Transfer-Encoding: 7bit\r\n\
+MIME-Version: 1.0\r\n\
 Date: <date>\r\n\
 \r\n\
 Server web-01: cpu.total avg=97.25, threshold=95\r\n\
