@@ -69,14 +69,18 @@
 //!   is the first of the next poll), so `h` hung containers that all start unknown cost `h` polls and not `ceil(h / 2)`
 //!   as in E-CONT-9: the price of not demoting a slow one. A hung container is tried at the end of every poll that has
 //!   time left (two of them: the first at its own timeout, the second until the deadline cuts it); the second group has its
-//!   own [`Rotation`], which resumes after the last container REACHED, as the first group's does (E-CONT-11, F-QA10-1:
-//!   E-CONT-10 resumed after the last one TRIED, cut or not, and with two hung containers the cut one was passed over for
-//!   ever, so a slow container that had come back and sat in its place was never read). The one the deadline cut is first in
-//!   the next poll, with the whole call timeout for itself, so a poll reaches the first hung container of its order (and any
-//!   that answers fast before the time runs out) and the others come first in turn: with `h` hung containers every one is
-//!   FIRST once in `h` polls and a container that comes back is read within `h` polls (E-CONT-10: `ceil(h / 2)` for one that
-//!   answers fast, never for one that answers slowly behind another that hangs). A poll whose healthy reads use the whole
-//!   deadline (a very slow engine) leaves no time for the second group: its containers are not retried while that lasts.
+//!   own [`Rotation`], which resumes after the last container that HAD ITS TURN: one whose read came back, or the first read
+//!   of the group when the deadline cut it (E-CONT-11, F-QA10-1: E-CONT-10 resumed after the last one TRIED, cut or not, and
+//!   with two hung containers the cut one, behind the first, was passed over for ever, so a slow container that had come back
+//!   and sat in its place was never read). A read the deadline cut BEHIND another hung read is first in the next poll, with the
+//!   whole call timeout for itself, so a poll reaches the first hung container of its order (and any that answers fast
+//!   before the time runs out) and the others come first in turn: with `h` hung containers every one is FIRST once in `h`
+//!   polls and a container that comes back is read within `h` polls (measured `h - 1`; E-CONT-10: `ceil(h / 2)` for one that
+//!   answers fast, never for one that answers slowly behind another that hangs). When the healthy reads leave less than the
+//!   call timeout (4 s reads: 5 s are left) the first hung container is cut by the deadline in every poll; being first it
+//!   has had its turn, so the second is first in the next poll and the hung ones alternate, as in E-CONT-10. A poll whose
+//!   healthy reads use the whole deadline (a very slow engine) leaves no time for the second group: its containers are not
+//!   retried while that lasts.
 //! * **The start of a container's cursor** is the engine's clock (the `Date` of the list the reconcile read) less one
 //!   window; for a container that is re-created (a new id under the key) the moment it was CREATED (the `Created` of the list,
 //!   the engine's own clock) capped at that same window (a `Created` after the engine's now is ignored: one window back,
@@ -751,24 +755,37 @@ struct Rotation {
     /// The last container of the group that is not marked hung whose first read of the poll CAME BACK (an answer, an error,
     /// or its own call timeout); one that the deadline cut in flight did not come back and is not it.
     healthy: Option<String>,
-    /// The last container of the group marked hung whose first read of the poll CAME BACK (an answer, an error, or its own call
-    /// timeout), like the group that is not marked (VEZHA-208 E-CONT-11, F-QA10-1). One that the deadline cut in flight did not
-    /// come back: it is the first of the next poll, with the whole call timeout for itself. E-CONT-10 resumed after the last one
-    /// TRIED, cut or not, and with two hung containers the cut one was passed over for ever (`[X, Y]` every poll: X takes its
-    /// timeout, Y is cut, the rotation turns round to X again), so a slow container that came back and sat in Y's place was never
-    /// read.
+    /// The last container of the group marked hung that HAD ITS TURN in the poll (VEZHA-208 E-CONT-11, F-QA10-1): its first read
+    /// CAME BACK (an answer, an error, or its own call timeout), or it was the FIRST read of the group and the deadline cut it
+    /// (it had all the time that was left). A read that the deadline cut BEHIND another hung read did not have its turn: it
+    /// is the first of the next poll, with the whole call timeout for itself. E-CONT-10 resumed after the last one TRIED, cut
+    /// or not, and with two hung containers the cut one was passed over for ever (`[X, Y]` every poll: X takes its timeout, Y
+    /// is cut, the rotation turns round to X again), so a slow container that came back and sat in Y's place was never read;
+    /// the group that is not marked has the same rule without the first-read case (it has the whole deadline). Resuming after
+    /// the last one REACHED and nothing else (the first version of the fix) left the first hung container cut by the deadline
+    /// in every poll that leaves less than the call timeout (healthy reads of 4 s: 5 s are left) first for ever, and the second
+    /// never tried.
     hung: Option<String>,
 }
 
 impl Rotation {
-    /// Takes the end of a poll: `reads` are in the order they were visited in, the last one reached of each group is where
-    /// the next poll resumes. A group with no container reached stays where it was.
+    /// Takes the end of a poll: `reads` are in the order they were visited in, the last one that had its turn of each group is
+    /// where the next poll resumes. A group with none keeps its place.
     fn advance(&mut self, reads: &[CycleRead<'_>]) {
         if let Some(last) = reads.iter().rev().find(|r| !r.marked_before && r.reached) {
             self.healthy = Some(last.entry.key.clone());
         }
-        if let Some(last) = reads.iter().rev().find(|r| r.marked_before && r.reached) {
-            self.hung = Some(last.entry.key.clone());
+        let mut first_hung_tried = true;
+        let mut place = None;
+        for read in reads.iter().filter(|r| r.marked_before) {
+            // the first hung read of the poll had all the time that was left, cut or not
+            if read.reached || (read.tried && first_hung_tried) {
+                place = Some(read.entry.key.clone());
+            }
+            first_hung_tried &= !read.tried;
+        }
+        if place.is_some() {
+            self.hung = place;
         }
     }
 }

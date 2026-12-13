@@ -229,14 +229,16 @@ async fn econt10_a_dropped_read_says_hung_only_after_the_call_timeout() {
 // ---- the order, pure ----------------------------------------------------------------------------------------------------------
 
 /// The rule behind `Rotation::advance`: the next poll resumes after the last container REACHED of the group it was in at the start (a
-/// read that came back, by an answer, an error or its own timeout), in BOTH groups; a read that the deadline cut in flight is not
-/// reached, tried or not, and is first in the next poll; a group that had none keeps its place. Built on real entries of a state, the
-/// flags set the way a poll sets them. (VEZHA-208 E-CONT-11, 701.1: until E-CONT-10 the hung group resumed after the last container
-/// TRIED, cut or not, which is what this test pinned under the name `..._by_reached_and_tried`; with two hung containers that left the
-/// cut one behind for ever, F-QA10-1, so the semantics it pinned is the defect and the hung place now follows the reached ones.)
-/// (Plants: the healthy place follows the tried ones, so a cut read counts as reached; the hung place follows the tried ones again.)
+/// read that came back, by an answer, an error or its own timeout); a read that the deadline cut in flight is not reached, tried or
+/// not, and is first in the next poll. In the group of the hung ones a cut read is also a turn when it was the FIRST read of the group
+/// (it had all the time that was left), not when it was cut behind another hung read; a group that had none keeps its place. Built on
+/// real entries of a state, the flags set the way a poll sets them. (VEZHA-208 E-CONT-11, 701.1: until E-CONT-10 the hung group
+/// resumed after the last container TRIED, cut or not, which is what this test pinned under the name `..._by_reached_and_tried`; with
+/// two hung containers that left the cut one behind for ever, F-QA10-1, so the semantics it pinned is the defect.)
+/// (Plants: the healthy place follows the tried ones, so a cut read counts as reached; the hung place follows the tried ones again;
+/// the hung place follows the reached ones only.)
 #[tokio::test(start_paused = true)]
-async fn econt10_the_rotation_advances_by_reached_in_both_groups() {
+async fn econt10_the_rotation_advances_by_the_turn_taken_in_both_groups() {
     let mut q = Q::start(answering(6));
     q.state.reconcile().await;
     // (key, in the hung group at the start, reached, tried), in the order of the visit
@@ -271,18 +273,33 @@ async fn econt10_the_rotation_advances_by_reached_in_both_groups() {
         },
         "both places are the last REACHED (web02 and web04 were cut), not the last tried"
     );
-    // a poll in which the only hung read was cut (the second of two hung ones): the place stays, and web04 is first next
+    // a poll in which the only hung read was cut and it was the FIRST of its group (the healthy reads left it 5 s): it had its turn
+    // with all the time that was left, so the place moves to it and the next hung container is first next poll
     for read in reads.iter_mut() {
         read.reached = false;
+        read.tried = false;
     }
     reads[4].tried = true;
-    let before = rotation.clone();
     rotation.advance(&reads);
-    assert_eq!(rotation, before, "a cut read moves no place");
+    assert_eq!(rotation.hung.as_deref(), Some("container:web04"));
+    // two hung reads, both cut (the first at the deadline's 5 s, the second not even started would be untried; here it was started):
+    // the first one had its turn, the second did not: the place is the first (F-QA10-1: the one behind another hung read is first next)
+    for read in reads.iter_mut() {
+        read.tried = false;
+    }
+    reads[3].tried = true;
+    reads[4].tried = true;
+    rotation.advance(&reads);
+    assert_eq!(
+        rotation.hung.as_deref(),
+        Some("container:web03"),
+        "a cut read behind another hung read has not had its turn"
+    );
     // nothing reached and nothing tried: the places stay
     for read in reads.iter_mut() {
         read.tried = false;
     }
+    let before = rotation.clone();
     rotation.advance(&reads);
     assert_eq!(rotation, before);
 }
@@ -366,7 +383,7 @@ async fn econt10_a_recreated_container_counts_the_lines_a_new_key_counts() {
 // ---- F-QA9-3: a container that comes back --------------------------------------------------------------------------------------
 
 /// `h` of 12 containers hung for good, one of them (every position in turn) answers again: how many polls until it is read. The hung
-/// group has its own rotation that resumes after the last one REACHED (E-CONT-11, F-QA10-1; 701.1: E-CONT-10 resumed after the last one
+/// group has its own rotation that resumes after the last one that had its turn (E-CONT-11, F-QA10-1; 701.1: E-CONT-10 resumed after the last one
 /// TRIED, two a poll, bound `ceil(h / 2)`, which this test pinned as `..._within_half_the_hung_ones`; the same rule left the container
 /// the deadline cut behind for ever, so the semantics it pinned is the defect). The first of the order takes its own timeout and the
 /// one the deadline cuts is first in the next poll, so a container that comes back is read within `h` polls (E-CONT-9: `h - 1`). The
@@ -607,5 +624,61 @@ async fn econt10_the_rotation_survives_containers_that_come_and_go() {
             per_poll.iter().any(|p| p.contains(&name)),
             "{name} is never read"
         );
+    }
+}
+
+// ---- E-CONT-11: the hung group when the healthy reads leave little time --------------------------------------------------------------
+
+/// Two containers hung for good, ten that answer in `L` seconds (3 s and 4 s: the healthy reads take 30 s and 40 s of the 45 s deadline,
+/// so a hung container only gets the 15 s or 5 s that are left and is cut by the deadline, before its own 30 s timeout; at 10 s the
+/// fifth healthy read takes what the four leave and no hung container is tried at all, the documented F-QA9-3 limit); then ONE of the hung
+/// ones comes back and answers at once (either of the two, in turn). It must be read within 2 polls: the two hung containers take
+/// the first place of their group in turn, as in E-CONT-10. The first version of the fix of F-QA10-1 (the hung place follows the last
+/// container REACHED and nothing else) failed this: the first hung container of the order is cut by the deadline every poll, never
+/// reaches its own timeout, so the place never moves and the second one is never even tried; the real engine showed it (4 s a read, two
+/// hung: one of them read once in 14 cycles). A cut read that was the FIRST read of its group is the container's turn (it had all the
+/// time that was left); a cut read behind another hung one is not (F-QA10-1). (Plant: the place follows the reached ones only.)
+#[tokio::test(start_paused = true)]
+async fn econt11_a_hung_container_that_comes_back_is_read_when_the_time_left_is_short() {
+    let n = 12usize;
+    let hung = [3usize, 8];
+    for l in [3u64, 4] {
+        for back in hung {
+            let mut q = Q::start(answering(n));
+            let mut modes = vec![Mode::Slow(l); n];
+            for i in hung {
+                modes[i] = Mode::Hang;
+            }
+            q.set_modes(&modes);
+            for _ in 0..6 {
+                q.cycle().await;
+                q.idle().await;
+            }
+            assert_eq!(q.marked().len(), 2, "both are told hung: {:?}", q.marked());
+            modes[back] = Mode::Answer;
+            q.set_modes(&modes);
+            let mut polls = 0usize;
+            let mut tried = BTreeSet::new();
+            loop {
+                polls += 1;
+                let cy = q.cycle().await;
+                q.idle().await;
+                tried.extend(cy.started.iter().cloned());
+                if cy.answered.contains(&names(n)[back]) {
+                    break;
+                }
+                assert!(
+                    polls <= 3,
+                    "{l} s reads: {} came back and was not read in {polls} polls (started {:?})",
+                    names(n)[back],
+                    cy.started
+                );
+            }
+            println!(
+                "ECONT11 10 at {l} s + 2 hung, {} answers again: read in poll {polls}",
+                names(n)[back]
+            );
+            assert!(polls <= 2, "{l} s, {back}: read in poll {polls}");
+        }
     }
 }
