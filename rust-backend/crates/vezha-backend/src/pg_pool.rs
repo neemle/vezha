@@ -239,6 +239,11 @@ pub(crate) struct PoolShared {
     /// (`vezha_adapter_postgres::PoolActivity`) and can see this pool no closer than the checkout: a `tokio_postgres::Client` has no hook
     /// to count statements on). One relaxed increment per checkout.
     checkouts: AtomicU64,
+    /// TEST-ONLY (PG2c-9 QA, F-5: closes the blind spot `s2b` of the channel list's cost test): how many times a caller reached the
+    /// driver's client through a [`PgConn`] (every `conn.query(..)`, `execute`, `transaction`, ... auto-derefs the connection once). A
+    /// statement per channel on ONE held connection is invisible to `checkouts` and is `N` of these.
+    #[cfg(test)]
+    client_calls: AtomicU64,
 }
 
 impl PoolShared {
@@ -251,6 +256,8 @@ impl PoolShared {
             waiters: AtomicUsize::new(0),
             min_live_id: AtomicU64::new(0),
             checkouts: AtomicU64::new(0),
+            #[cfg(test)]
+            client_calls: AtomicU64::new(0),
         })
     }
 
@@ -596,12 +603,16 @@ impl std::ops::Deref for PgConn {
     type Target = tokio_postgres::Client;
 
     fn deref(&self) -> &tokio_postgres::Client {
+        #[cfg(test)]
+        self.shared.client_calls.fetch_add(1, Ordering::Relaxed);
         &self.slot.as_ref().expect("a live connection").client
     }
 }
 
 impl std::ops::DerefMut for PgConn {
     fn deref_mut(&mut self) -> &mut tokio_postgres::Client {
+        #[cfg(test)]
+        self.shared.client_calls.fetch_add(1, Ordering::Relaxed);
         &mut self.slot.as_mut().expect("a live connection").client
     }
 }
@@ -1120,6 +1131,13 @@ impl PgPool {
     #[cfg(test)]
     pub(crate) fn checkouts(&self) -> u64 {
         self.shared.checkouts.load(Ordering::Relaxed)
+    }
+
+    /// The times a caller has reached the driver's client through a connection of this pool (PG2c-9 QA, F-5; see
+    /// `PoolShared::client_calls`): one per `conn.query(..)` / `execute` / `transaction`. It only grows. TEST-ONLY.
+    #[cfg(test)]
+    pub(crate) fn client_calls(&self) -> u64 {
+        self.shared.client_calls.load(Ordering::Relaxed)
     }
 
     /// The connections that are open now (idle and held), whatever their state.

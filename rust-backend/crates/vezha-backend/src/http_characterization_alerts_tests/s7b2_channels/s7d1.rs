@@ -302,16 +302,24 @@ async fn a_row_of_another_cluster_is_never_a_last_delivery_and_a_deleted_channel
 /// PG2c-9: F-5 of the PG2c-8 QA). `adapters` is the SUM over the four repositories' pools (the directory, account, favourites and
 /// notification pools share one [`PoolActivity`]): the statements their connections started and the top-level transactions they began,
 /// committed and rolled back. `in_tree_checkouts` is the in-tree business pool's share, counted at the checkout (a `tokio_postgres::Client`
-/// has no hook to count statements on): the connections it handed out.
+/// has no hook to count statements on): the connections it handed out; `in_tree_calls` (PG2c-9 QA, closing the blind spot `s2b`) is the
+/// number of times code reached the driver's client through one of its connections, one per `conn.query(..)` / `execute` /
+/// `transaction` (`PgPool::client_calls`: the auto-deref of the connection), so a statement per channel on ONE held connection is seen
+/// too.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Cost {
     adapters: ActivityCounts,
     in_tree_checkouts: u64,
+    in_tree_calls: u64,
 }
 
 /// The cost of one list request: the counters read before and after.
 async fn cost_of_a_list(built: &Built, activity: &PoolActivity) -> Cost {
-    let before = (activity.counts(), built.app.state.business_db.checkouts());
+    let before = (
+        activity.counts(),
+        built.app.state.business_db.checkouts(),
+        built.app.state.business_db.client_calls(),
+    );
     expect(
         &call(built, Some(Who::Manager), "GET", COLLECTION, None).await,
         200,
@@ -321,6 +329,7 @@ async fn cost_of_a_list(built: &Built, activity: &PoolActivity) -> Cost {
     Cost {
         adapters: activity.counts().since(before.0),
         in_tree_checkouts: built.app.state.business_db.checkouts() - before.1,
+        in_tree_calls: built.app.state.business_db.client_calls() - before.2,
     }
 }
 
@@ -364,8 +373,11 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     // QA's plants `s1` and `s2`, 3 of 3), where the estimator it replaced saw every pool. The same `PoolActivity` is now handed to all four
     // repositories' pools of the app and the test reads their SUM (statements, transactions), and the in-tree pool's checkouts are read
     // beside it; the assertion is the same equality, over a larger sum, and it is STRICTER than PG2c-8's (everything PG2c-8 saw is in the
-    // sum). What it still does not see: a statement per channel on a connection the in-tree pool already handed out (one checkout, many
-    // statements; the tokio-postgres client has no hook): the in-tree pool is seen at the checkout.
+    // sum). PG2c-9 left one blind spot (the dev's plant `s2b`: ONE in-tree checkout and a statement per channel on it); the QA closed it
+    // with `PgPool::client_calls`, the number of times code reaches the driver's client through a connection of the pool (the auto-deref of
+    // `PgConn`, test builds only), read beside the checkouts: `conn.query(..)` once per channel is N more calls. What is still not seen:
+    // code that derefs ONCE (`let client: &Client = &conn;`) and loops on the reference, and the in-tree METRICS pool (this world has none:
+    // `Env::Plain`).
     //
     // The first request on a pool opens its connection; every later one first runs the pool's own check of the idle connection (a
     // `SELECT 1`). One request is made to get past that difference; the three after it must read the same number (the cost is steady) and
@@ -397,7 +409,9 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     // (printed so that a run shows the counts: they are exact, there is no noise to show)
     eprintln!("s7d1 counter | a list of 2 channels: {with_two:?}; a list of 50: {with_fifty:?}");
     assert!(
-        with_two[0].adapters.statements > 0 && with_two[0].in_tree_checkouts > 0,
+        with_two[0].adapters.statements > 0
+            && with_two[0].in_tree_checkouts > 0
+            && with_two[0].in_tree_calls > 0,
         "the counters are alive: a list reads the database through the repositories' pools and the in-tree pool serves the request ({with_two:?})"
     );
     assert!(
