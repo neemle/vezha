@@ -1538,6 +1538,23 @@ setcfg s0b10c 'no_sql_waivers = true'
 a2 s0b10c
 expect_rc 1 "S-RAW-0b control: no_sql_waivers with the other waivers of the fixture is accepted (the fixture's maintenance.rs, un-waived, is a raw-sql-in-adapter finding)"
 
+# ---- 19. S-RAW-0b QA (run8-sraw0b-qa): the three checks the first 173 mutants left unjudged (the QA's mutants 175, 180 and 191 SURVIVED).
+# A file the checker cannot read is a finding or a stop, never a skip; the operator text keeps its "one space each side at most".
+fresh s0q1 ok
+printf 'pub fn pq() {} // \xff\xfe\n' >>"$work/s0q1/crates/core-domain/src/pure.rs"
+a2 s0q1
+expect_rc 2 "S-RAW-0b QA planted: a Rust file of a mapped crate that is not valid UTF-8 stops the run (never skipped)"
+plant_file s0q2 outside/bad.rs 'pub fn ( {'
+printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0q2/crates/core-domain/src/pure.rs"
+hit s0q2 outside/bad.rs parse-error "S-RAW-0b QA planted: a .rs file loaded by #[path] that does not parse is a parse-error finding, not a silent drop"
+plant_rs s0q3 crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Raw, "  ~ ");'
+setcfg s0q3 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
+hit s0q3 crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b QA planted: an operator text with TWO leading spaces is not the listed token (one space each side at most)"
+plant_rs s0q4 crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Ok1, " ~ ");'
+setcfg s0q4 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
+a2 s0q4
+expect_no_out 'diesel-raw-escape +[1-9]' "S-RAW-0b QA control: the listed token with one space each side is accepted"
+
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2
   exit 1
