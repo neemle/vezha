@@ -22,6 +22,8 @@ pub mod contract_directory;
 pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
+pub mod contract_mcp_store;
+pub mod contract_mcp_store_qa;
 pub mod contract_notification;
 pub mod contract_policy_repo;
 mod contract_policy_scenarios;
@@ -33,6 +35,7 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
+pub mod mcp_store;
 pub mod notification;
 pub mod policy_repo;
 pub mod queue;
@@ -68,6 +71,11 @@ pub use contract_gateway::{
     port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
 };
 pub use contract_kinds::port_contract_event_bus_kinds;
+pub use contract_mcp_store::{
+    AuditEntry as McpAuditEntry, Identity as McpIdentity, McpFixture, ServerSpec as McpServerSpec,
+    TokenMarks, port_contract_mcp_store,
+};
+pub use contract_mcp_store_qa::qa_contract_mcp_store_grants_are_per_token_and_per_server;
 pub use contract_notification::{
     CONTRACT_LIMITS, hostile_messages, port_contract_notification_channel,
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
@@ -89,6 +97,7 @@ pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
+pub use mcp_store::InMemoryMcpStore;
 pub use notification::{RecordingChannel, unavailable_error};
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
@@ -113,6 +122,8 @@ pub struct Doubles {
     pub favorites: Arc<InMemoryFavorites>,
     /// The clusters (Persistence): the registry the favourites double reads its clusters from.
     pub clusters: Arc<InMemoryClusters>,
+    /// The MCP store (Persistence): tokens, grants, settings and audit rows, its own small database.
+    pub mcp_store: Arc<InMemoryMcpStore>,
 }
 
 impl Doubles {
@@ -128,6 +139,7 @@ impl Doubles {
             agents: Arc::new(InMemoryAgents::new()),
             agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
+            mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
             clusters,
             clock,
         }
@@ -148,6 +160,7 @@ impl Doubles {
             favorites: self.favorites.clone(),
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),
+            mcp_store: self.mcp_store.clone(),
         }
     }
 }

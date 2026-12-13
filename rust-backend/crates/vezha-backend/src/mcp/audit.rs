@@ -39,8 +39,10 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
+use vezha_application::McpStore;
+use vezha_application::mcp_store::{AdminAuditRow, AuditRow};
+
 use super::authz::Granted;
-use super::repo::{self, Db};
 
 /// The action of an MCP tool call.
 pub(crate) const ACTION_CALL: &str = "McpCall";
@@ -315,7 +317,7 @@ impl AuditFailed {
 /// logged with the action and the cause (`record_audit_write_failure`, the pipeline's own gauge of a
 /// gap), never with the row. The `ip` is cleaned here ([`clean_ip`]), so no caller can store a text.
 async fn insert_row(
-    store: Db<'_>,
+    store: &dyn McpStore,
     record: &CallRecord<'_>,
     metadata: &str,
 ) -> Result<Uuid, AuditFailed> {
@@ -325,12 +327,14 @@ async fn insert_row(
     };
     let ip = record.ip.and_then(clean_ip);
     store
-        .insert_audit_row(&repo::AuditRow {
+        .insert_audit_row(&AuditRow {
             cluster_id: record.cluster_id,
             actor_id: record.minting_user,
             action: ACTION_CALL,
             resource_type,
             resource_id,
+            // the status the metadata carries (`metadata_json` and `intent_metadata_json` say the same word)
+            status: record.outcome.as_str(),
             metadata_json: metadata,
             ip: ip.as_deref(),
         })
@@ -339,7 +343,7 @@ async fn insert_row(
             crate::metrics::mcp_audit_rows_written().inc();
         })
         .map_err(|err| {
-            let cause = crate::error_chain(&err);
+            let cause = err.to_string();
             crate::record_audit_write_failure(ACTION_CALL, &format!("insert failed: {cause}"));
             AuditFailed { cause }
         })
@@ -348,7 +352,10 @@ async fn insert_row(
 /// Writes the FINAL row of `record` in one statement: the row of a call that performed nothing (a denied
 /// or rate-limited one, which is not a safety matter), whose status is already known. `Err` when the
 /// insert failed.
-pub(crate) async fn write(store: Db<'_>, record: &CallRecord<'_>) -> Result<(), AuditFailed> {
+pub(crate) async fn write(
+    store: &dyn McpStore,
+    record: &CallRecord<'_>,
+) -> Result<(), AuditFailed> {
     let metadata = metadata_json(record);
     insert_row(store, record, &metadata).await.map(|_| ())
 }
@@ -397,7 +404,7 @@ impl<'g> Permit<'g> {
 /// no `Permit`, so no executor can be called. The row is `INSERT ... RETURNING id`; the actor, the token
 /// and the server come from the [`Granted`].
 pub(crate) async fn begin_call<'g>(
-    store: Db<'_>,
+    store: &dyn McpStore,
     granted: &'g Granted,
     request: &CallRequest<'_>,
 ) -> Result<Permit<'g>, AuditFailed> {
@@ -433,7 +440,7 @@ pub(crate) async fn begin_call<'g>(
 /// is gone, the row was finished already) is counted and logged without content and the row stays
 /// `started` ([`Finished::Unrecorded`]). Consumes the permit.
 pub(crate) async fn finish_call(
-    store: Db<'_>,
+    store: &dyn McpStore,
     permit: Permit<'_>,
     outcome: &CallOutcome,
 ) -> Finished {
@@ -442,10 +449,13 @@ pub(crate) async fn finish_call(
         crate::record_audit_write_failure(ACTION_CALL, &format!("finish failed: {cause}"));
         Finished::Unrecorded
     };
-    match store.finish_audit_row(permit.id.row_id(), &patch).await {
+    match store
+        .finish_audit_row(permit.id.row_id(), outcome.status.as_str(), &patch)
+        .await
+    {
         Ok(1) => Finished::Recorded,
         Ok(_) => failed("the started row was not found"),
-        Err(err) => failed(&crate::error_chain(&err)),
+        Err(err) => failed(&err.to_string()),
     }
 }
 
@@ -477,7 +487,7 @@ pub(crate) async fn audited_with<'g, T>(
 /// it, best effort.
 #[cfg_attr(not(test), allow(dead_code))] // the database-tier tests of the lifecycle use it; see `audited_with`
 pub(crate) async fn audited<'g, T>(
-    store: Db<'_>,
+    store: &dyn McpStore,
     granted: &'g Granted,
     request: &CallRequest<'_>,
     perform: impl AsyncFnOnce(&Permit<'g>) -> (T, CallOutcome),
@@ -511,36 +521,33 @@ pub(crate) struct AdminRecord<'a> {
     pub(crate) ip: Option<&'a str>,
 }
 
-/// Writes the row of an administrative action on `db`, which is the transaction the action itself runs
-/// in: the row and the change commit together or not at all. FAIL CLOSED like [`write`]: `Err` when the
-/// insert failed (counted and logged by the pipeline's own gauge, never with the row).
-pub(crate) async fn write_admin(
-    db: &impl tokio_postgres::GenericClient,
-    record: &AdminRecord<'_>,
-) -> Result<(), AuditFailed> {
-    let metadata = record.metadata.to_string();
-    repo::insert_admin_audit_row(
-        db,
-        &repo::AdminAuditRow {
-            cluster_id: record.cluster_id,
-            actor_id: record.actor,
-            action: record.action,
-            resource_type: record.resource_type,
-            resource_id: record.resource_id,
-            metadata_json: &metadata,
-            ip: record.ip,
-        },
-    )
-    .await
-    .map(|_| ())
-    .map_err(|err| {
-        let cause = crate::http::support::error_chain(&err);
-        crate::http::audit::record_audit_write_failure(
-            record.action,
-            &format!("insert failed: {cause}"),
-        );
-        AuditFailed { cause }
-    })
+impl AdminRecord<'_> {
+    /// The row as the store takes it: the row of an administrative action is written by the unit of the store that makes the change
+    /// ([`McpStore::mint_token`] and the others take it), in the SAME transaction, so the row and the change commit together or not at
+    /// all. A row that cannot be written is the unit's [`vezha_application::mcp_store::Step::Audit`]: FAIL CLOSED, see
+    /// [`admin_audit_failed`].
+    pub(crate) fn to_row(&self) -> AdminAuditRow {
+        AdminAuditRow {
+            cluster_id: self.cluster_id,
+            actor_id: self.actor,
+            action: self.action.to_string(),
+            resource_type: self.resource_type.to_string(),
+            resource_id: self.resource_id,
+            metadata_json: self.metadata.to_string(),
+            ip: self.ip.map(str::to_string),
+        }
+    }
+}
+
+/// The audit row of an administrative action could not be written (`error` is the store's, which holds no row content): counted and
+/// logged by the pipeline's own gauge, never with the row, and the action is not performed (`AuditFailed::into_api_error`, 503).
+pub(crate) fn admin_audit_failed(
+    action: &str,
+    error: &vezha_application::RepoError,
+) -> AuditFailed {
+    let cause = error.to_string();
+    crate::http::audit::record_audit_write_failure(action, &format!("insert failed: {cause}"));
+    AuditFailed { cause }
 }
 
 /// One row per token per minute for DENIED calls; the rest are counted (see the module comment).

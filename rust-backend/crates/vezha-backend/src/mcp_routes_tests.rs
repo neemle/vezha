@@ -6,7 +6,7 @@
 //! * the admin routes (handlers since A4, `mcp_admin_tests`): anonymous 401 like every route under `/api`,
 //!   then 404 (off) or no 501 (on) for a signed-in user (database tier);
 //! * the credential of `/mcp` is read from the `Authorization` header only, never the cookie;
-//! * the source of `mcp/`: SQL only in `repo.rs`, no cookie reader, no `ApiError::forbidden` call.
+//! * the source of `mcp/`: no SQL and no database handle (VEZHA-29 S-RAW-3), no cookie reader, no `ApiError::forbidden` call.
 
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 
@@ -504,15 +504,18 @@ fn production_sources() -> Vec<(&'static str, &'static str)> {
         ("endpoint.rs", production(include_str!("mcp/endpoint.rs"))),
         ("limits.rs", production(include_str!("mcp/limits.rs"))),
         ("mod.rs", production(include_str!("mcp/mod.rs"))),
-        ("repo.rs", production(include_str!("mcp/repo.rs"))),
+        ("protocol.rs", production(include_str!("mcp/protocol.rs"))),
         ("token.rs", production(include_str!("mcp/token.rs"))),
+        ("tools/fs.rs", production(include_str!("mcp/tools/fs.rs"))),
+        ("tools/mod.rs", production(include_str!("mcp/tools/mod.rs"))),
     ]
 }
 
-/// Decision Q13: the SQL of the module is in `repo.rs` and nowhere else (the architecture map calls that
-/// file an adapter; the others are the backend layer and hold no statement).
+/// VEZHA-29 S-RAW-3 (was `only_repo_rs_holds_sql`, decision Q13: the SQL of the module was in `repo.rs` and nowhere else): the module
+/// holds NO statement and no database handle at all. What `repo.rs` held is the `McpStore` port of the application crate and its Postgres
+/// adapter; every file of `mcp/` talks to `state.ports.mcp_store`.
 #[test]
-fn only_repo_rs_holds_sql() {
+fn the_module_holds_no_sql_and_no_database_handle() {
     let keywords = [
         "SELECT ",
         "INSERT INTO",
@@ -528,12 +531,25 @@ fn only_repo_rs_holds_sql() {
             .filter(|line| !line.trim_start().starts_with("//"))
             .collect::<Vec<_>>()
             .join("\n");
-        let has_sql = keywords.iter().any(|k| code.contains(k));
-        assert_eq!(has_sql, file == "repo.rs", "{file}");
-        let calls_db = code.contains(".query(")
-            || code.contains(".execute(")
-            || code.contains("batch_execute");
-        assert_eq!(calls_db, file == "repo.rs", "{file} calls the database");
+        assert!(
+            !keywords.iter().any(|k| code.contains(k)),
+            "{file} holds a statement"
+        );
+        for handle in [
+            ".query(",
+            ".execute(",
+            "batch_execute",
+            "business_db",
+            "tokio_postgres",
+            "GenericClient",
+            "PgPool",
+            "sql_query",
+        ] {
+            assert!(
+                !code.contains(handle),
+                "{file} touches the database: {handle}"
+            );
+        }
     }
 }
 

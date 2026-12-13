@@ -51,9 +51,9 @@ use super::{
 use crate::AppState;
 use crate::mcp::audit::{Outcome, Permit};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted};
-use crate::mcp::repo::{Db, GrantRow};
 use crate::mcp::token::is_unsafe_char;
 use crate::proto::v1 as grpc;
+use vezha_application::mcp_store::GrantRow;
 
 /// The longest path (bytes), the cap of the proto.
 pub(crate) const PATH_MAX_BYTES: usize = 4096;
@@ -822,15 +822,7 @@ async fn prepare(
         offset: None,
         length: read_bytes,
     };
-    let guard = state.business_db.get().await.map_err(|err| {
-        tracing::warn!(
-            code = format_args!("0x{:08X}", err.code),
-            "mcp: no database connection"
-        );
-        Err(Failure::Http(Denial::Unavailable.into_api_error()))
-    })?;
-    let decision = authz::authorize(Db::new(&guard), &caller.token, server, FS_READ).await;
-    drop(guard);
+    let decision = authz::authorize(state, &caller.token, server, FS_READ).await;
     let granted = match decision {
         Ok(granted) => granted,
         Err(denial) => {
@@ -1083,21 +1075,17 @@ pub(crate) async fn list_servers(
     let state_for_task = Arc::clone(state);
     let who = caller.clone();
     listed(state, caller, plan, || async move {
-        let guard = match state_for_task.business_db.get().await {
-            Ok(guard) => guard,
-            Err(_) => return failed_unavailable(),
-        };
         // QA-15 (accepted): every grant (at most `GRANTS_CONSIDERED`, 100, with `truncated` when the token
-        // holds that many) goes through the same decision as a call, two statements each on this one
-        // connection: up to 200 sequential statements a call, which the per-token limit (120 calls a
-        // minute) and the 100 cap bound. Reading the facts of all the grants in one statement is a
+        // holds that many) goes through the same decision as a call, two statements each (one connection of
+        // the store's pool at a time, given back after each): up to 200 sequential statements a call, which the
+        // per-token limit (120 calls a minute) and the 100 cap bound. Reading the facts of all the grants in one statement is a
         // later optimisation, not a defect. The SIZE of the listing is capped here (QA-7): the servers
         // that do not fit are not listed and `truncated` says so.
         let mut servers = Vec::new();
         let mut room = RESULT_MAX_BYTES - RESULT_MARGIN;
         let mut cut = false;
         for grant in &grants {
-            match authz::authorize(Db::new(&guard), &who.token, grant.server_id, FS_READ).await {
+            match authz::authorize(&state_for_task, &who.token, grant.server_id, FS_READ).await {
                 Ok(granted) => {
                     let server = server_json(grant, &granted);
                     let cost = rendered_len(&server.to_string()) + 2;
@@ -1116,7 +1104,6 @@ pub(crate) async fn list_servers(
                 Err(_) => {}
             }
         }
-        drop(guard);
         let servers = Value::Array(servers);
         let serialised = servers.to_string();
         let sha256 = sha256_hex(serialised.as_bytes());

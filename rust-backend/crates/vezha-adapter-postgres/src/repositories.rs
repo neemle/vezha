@@ -31,6 +31,7 @@ use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
+use crate::mcp_store::PgMcpStore;
 use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
 
@@ -110,6 +111,11 @@ pub struct PgRepositories {
     /// The facts the access rules of the routes read: the owner and its standing, the member rows, the legacy grants, on the
     /// directory pool, with the clusters; the ACCOUNT standing (`account_standing`) on the account pool.
     pub access: PgClusterAccess,
+    /// The MCP store (VEZHA-29 S-RAW-3): the tokens, grants, settings and audit rows of the MCP module, on the FAVOURITES pool: it WRITES
+    /// (the mint holds an advisory lock for its unit, the audit rows of the calls are inserts, a Hello writes the capabilities), so by the
+    /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
+    /// writes may wait for a lock. No connection is added to a process.
+    pub mcp: PgMcpStore,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -128,6 +134,7 @@ impl PgRepositories {
             clusters: PgClusterDirectory::new(directory_pool.clone()),
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
+            mcp: PgMcpStore::new(favorites_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,

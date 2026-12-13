@@ -4,11 +4,11 @@
 //! (the REST administration: tokens, the per-server mode and roots, the probe); the protocol with its tools
 //! (A5) fills `endpoint` and uses what is here; the frontend is A6.
 //!
-//! The module map (decision Q13: `repo` is the only file with SQL):
+//! The module map (VEZHA-29 S-RAW-3: the module holds NO SQL and no database handle; what `repo.rs` used to hold is the `McpStore` port of the
+//! application crate, `state.ports.mcp_store`, implemented by `PgMcpStore` of the Postgres adapter):
 //!
 //! | file | what |
 //! |---|---|
-//! | `repo` | every statement on the MCP tables, the audit insert, the capabilities store |
 //! | `token` | the `vzm_` token: generation, SHA-256, name and lifetime rules, the header-only reader |
 //! | `authz` | the per-call decision (`Denial`, `decide`, `authorize`, `authorize_call`); `Granted` is built only by `decide` |
 //! | `audit` | the metadata-only audit: the two-phase row of a performed call (`begin_call` -> `Permit` -> `finish_call`), the final row of a denied one, the coalescer of denied calls |
@@ -41,7 +41,6 @@ pub(crate) mod capabilities;
 pub(crate) mod endpoint;
 pub(crate) mod limits;
 pub(crate) mod protocol;
-pub(crate) mod repo;
 pub(crate) mod token;
 pub(crate) mod tools;
 
@@ -170,7 +169,7 @@ pub(crate) struct McpRuntime {
 
 /// How old a `started` row must be to count as unfinished (the audit read shows it as `unknown` from there).
 const UNFINISHED_AFTER_SECS: i64 = audit::STARTED_UNKNOWN_AFTER_SECS;
-/// How far back the gauge looks (see `repo::count_unfinished_calls`).
+/// How far back the gauge looks (see `McpStore::count_unfinished_calls_within`).
 const UNFINISHED_WINDOW_SECS: i64 = 24 * 3600;
 /// The gauge is read from the database at most this often.
 const UNFINISHED_READ_EVERY: Duration = Duration::from_secs(60);
@@ -242,33 +241,23 @@ pub(crate) async fn refresh_unfinished_gauge(state: &crate::AppState) {
 /// once-a-minute claim), with `limit` as the ceiling of the statement. The ceiling is an argument so that a
 /// test can plant a statement that cannot finish (a lock held on the table) and wait milliseconds, not seconds.
 pub(crate) async fn read_unfinished_gauge(state: &crate::AppState, limit: Duration) {
-    let mut guard = match state.business_db.get().await {
-        Ok(guard) => guard,
-        Err(err) => {
-            state.mcp.metrics.unfinished_read_failed();
-            tracing::debug!(
-                code = format_args!("0x{:08X}", err.code),
-                "mcp: no connection to count the unfinished calls"
-            );
-            return;
-        }
-    };
-    match repo::count_unfinished_calls_within(
-        &mut guard,
-        UNFINISHED_AFTER_SECS,
-        UNFINISHED_WINDOW_SECS,
-        limit,
-    )
-    .await
+    match state
+        .ports
+        .mcp_store
+        .count_unfinished_calls_within(UNFINISHED_AFTER_SECS, UNFINISHED_WINDOW_SECS, limit)
+        .await
     {
         Ok(rows) => state.mcp.metrics.set_unfinished(rows),
+        Err(err) if err.is_unavailable() => {
+            state.mcp.metrics.unfinished_read_failed();
+            tracing::debug!(error = %err, "mcp: no connection to count the unfinished calls");
+        }
         Err(err) => {
             state.mcp.metrics.unfinished_read_failed();
-            let timed_out = err.code() == Some(&tokio_postgres::error::SqlState::QUERY_CANCELED);
             tracing::warn!(
-                timed_out,
+                timed_out = matches!(err, vezha_application::RepoError::Timeout),
                 limit_ms = limit.as_millis() as u64,
-                error = %crate::error_chain(&err),
+                error = %err,
                 "mcp: the unfinished calls could not be counted; the gauge keeps its last reading"
             );
         }

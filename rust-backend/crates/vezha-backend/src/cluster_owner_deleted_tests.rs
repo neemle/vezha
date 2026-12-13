@@ -104,15 +104,12 @@ const DECIDERS: &[&str] = &[
     "update_cluster",
     "get_cluster_my_role",
     "get_prometheus_user_metrics",
-    // VEZHA-25 A3 (`mcp/repo.rs`): the facts of an MCP call and the "may create a grant" question. Both
-    // read membership on purpose by the EXPLICIT rule of decision Q3 (no platform-admin and no legacy
-    // grant derivation) and both ask the owner's standing through the shared SQL form
-    "load_call_facts",
-    "is_explicit_owner",
-    // VEZHA-25 A4 (`mcp/repo.rs`): the EXPLICIT role of a user in a cluster (an owner, or his member row), the
-    // question "may he create access" asks; it reads membership by the explicit rule of decision Q3 and asks
-    // the owner's standing through the shared SQL form
-    "explicit_role",
+    // (VEZHA-29 S-RAW-3: `load_call_facts`, `is_explicit_owner` and `explicit_role` of VEZHA-25 A3 / A4, the three questions of the MCP
+    // module that read membership by the EXPLICIT rule of decision Q3 and ask the owner's standing, are no functions of the backend any
+    // more: they are methods of `PgMcpStore` in the adapter crate, where the standing is a typed filter (`owner_is_deleted!`), and the
+    // contract suite of the port pins the rule by behaviour on the double and on Postgres: `contract_facts_marks` (a deleted owner hides
+    // the cluster, a blocked or paused one does not) and `contract_explicit_owner_and_role` (an owner of a hidden cluster is none, a
+    // role in it is none).)
 ];
 const NOT_DECIDERS: &[(&str, &str)] = &[
     (

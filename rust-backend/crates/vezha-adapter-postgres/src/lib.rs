@@ -6,7 +6,8 @@
 //! What is here: the configuration ([`PgConfig`]), the pool with the semantics the in-tree `PgPool` pinned ([`PgPool`],
 //! [`PooledConn`], the single-flight [`ConnectGate`]), the error mapping ([`RepoError`]; the port's error is the application
 //! crate's, `From<RepoError>` maps onto it), the per-transaction timeouts ([`set_local_timeouts`]), the declared tables
-//! ([`schema`]) and the repositories: [`PgProcessFavorites`] (PG1), [`PgClusterDirectory`] (PG2a) and [`PgClusterAccess`] (PG2b), the
+//! ([`schema`]: all 40 tables of the business and the metrics schemas since VEZHA-29 S-RAW-2; [`catalog`]: the catalogue relations;
+//! [`functions`]: the typed bindings of the PostgreSQL built-ins and the regular-expression operators) and the repositories: [`PgProcessFavorites`] (PG1), [`PgClusterDirectory`] (PG2a) and [`PgClusterAccess`] (PG2b), the
 //! implementations of the application's `ProcessFavorites`, `ClusterDirectory` and `ClusterAccess` ports, built together over TWO pools (the favourites alone on one, PG2c-1)
 //! by [`PgRepositories`]. The backend builds them in its composition root and holds each as its port; no other code names this crate.
 //!
@@ -17,6 +18,7 @@ pub mod access;
 pub mod activity;
 pub mod bounds;
 mod call;
+pub mod catalog;
 mod channel_json;
 pub mod channels;
 pub mod clusters;
@@ -25,12 +27,15 @@ mod conn_url;
 mod deliveries;
 pub mod error;
 pub mod favorites;
+pub mod functions;
 pub mod gate;
+pub mod mcp_store;
 pub mod policy;
 mod policy_json;
 pub mod pool;
 pub mod repositories;
 pub mod schema;
+pub mod schema_partitioned;
 pub mod tx;
 
 pub use access::PgClusterAccess;
@@ -47,6 +52,9 @@ pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
+pub use mcp_store::{
+    PgMcpStore, call_facts_statement, token_by_hash_statement, unfinished_statement,
+};
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};
