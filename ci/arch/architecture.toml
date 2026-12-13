@@ -507,7 +507,17 @@ note = "PgRepositories: every repository of the crate on ONE pool, the only plac
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, the four notification_policy_* tables, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1, S9b)"
+note = "the table! declarations of the business and the metrics schemas, 40 tables (VEZHA-35 PG1 .. S9b declared 11 of them as the repositories needed them; VEZHA-29 S-RAW-2 the other 26 business tables and the 3 metrics ones), reflected from the baseline schema and compared with it by a database-tier test"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs"
+layer = "adapters"
+note = "the table! declarations of the catalogue relations the application reads (pg_class, pg_index, pg_indexes, pg_inherits, pg_extension, information_schema.columns), compared with the server by a database-tier test (VEZHA-29 S-RAW-2)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/functions.rs"
+layer = "adapters"
+note = "the typed function library: define_sql_function! bindings of the PostgreSQL built-ins (advisory locks, hashing, settings, to_regclass, jsonb_typeof, date_trunc, sizes, ..) and the regular-expression and text-to-jsonb operators; no string statement reaches the store (VEZHA-29 S-RAW-2)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

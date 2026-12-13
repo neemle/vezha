@@ -8,9 +8,9 @@
 //! `table!` block and compares EVERY column of EVERY table declared here with `information_schema` (name, order, type,
 //! nullability), and fails on a column the database has and this file lacks.
 //!
-//! Only the tables a repository of this crate reads or writes are declared, and each with all of its columns (a
-//! partial declaration is a drift the test would have to be taught about). The tables of the queries that move later are
-//! declared by the slice that moves them. Not declared HERE, and why (the five that exist only in test fixtures, VEZHA-35
+//! Each table is declared with all of its columns (a partial declaration is a drift the test would have to be taught
+//! about; until VEZHA-29 S-RAW-2 only the tables a repository of this crate read or wrote were declared, the others were
+//! left to the slice that moved them: see the last paragraph). Not declared HERE, and why (the five that exist only in test fixtures, VEZHA-35
 //! comment `b6a4bc6b`): `cluster_access_grants`, `users`, `customers`, `daily_license_logs` and `enrollment_otps` belong to
 //! the legacy `.NET` schema and are not in the baseline (a deployment that has them has them from the old application); a
 //! `table!` here would be compared with a baseline that has no such table. PG2b's `cluster_access_grants` is the one that moved:
@@ -20,6 +20,18 @@
 //!
 //! `process_favorites` has a UNIQUE index on `(cluster_id, md5(cmdline_pattern))` (VEZHA-135) that a `table!` cannot
 //! express; the repository relies on it through `ON CONFLICT DO NOTHING` with no conflict target.
+//!
+//! **VEZHA-29 S-RAW-2 (the typed foundation of the raw-SQL removal).** Every other table of the baseline is declared here too
+//! (the 26 business tables after the first eleven, then the 3 metrics tables), so the slice that moves a statement finds its
+//! tables ready and declares none: 40 in all, `allow_tables_to_appear_in_same_query!` for every pair. They were generated from
+//! a database the baseline built (the business baseline plus the partitioned metrics schema of VEZHA-31), read from
+//! `information_schema`, then patched by hand where a generator cannot know: the three array columns are `Array<Text>` /
+//! `Array<Timestamptz>` (the generator says `Array<Nullable<..>>`, the baseline has no NULL element), and `metric_samples`,
+//! which has NO primary key (a TimescaleDB hypertable in production), carries the key diesel insists on as a declaration only
+//! (its own comment says so). `incidents.type` is the keyword column, `type_` under `#[sql_name]`, as the generator writes it. `metric_samples_1m` is the partitioned form
+//! (its comment says what the live continuous aggregate lacks). The tables of the legacy `.NET` schema are still not here
+//! (see above: each slice that reads one declares it privately), and the catalogue relations are in [`crate::catalog`].
+//! `tests/schema_reflection.rs` compares all 40 with the database, the partitioned and the key-less ones included.
 
 diesel::table! {
     /// An account. The access repository reads the marks that say what the account of a cluster's owner may do (`deleted_at`,
@@ -202,16 +214,424 @@ diesel::table! {
     }
 }
 
+diesel::table! {
+    /// A named group of alert rules of a cluster: the cooldown and the channels the rules of the group share.
+    alert_rule_groups (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        cluster_id -> Uuid,
+        name -> Text,
+        cooldown_seconds -> Int4,
+        channels_json -> Nullable<Text>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// An alert rule of a cluster: the metric, the comparator, the warning and critical thresholds (each with its own switch), the cooldown, the channels (a JSON text) and the optional group and target user.
+    alert_rules (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        cluster_id -> Uuid,
+        metric_key -> Text,
+        comparator -> Text,
+        warn_enabled -> Bool,
+        warn_threshold -> Int4,
+        crit_enabled -> Bool,
+        crit_threshold -> Int4,
+        created_at -> Timestamptz,
+        dimension_filter_json -> Nullable<Text>,
+        cooldown_seconds -> Int4,
+        channels_json -> Nullable<Text>,
+        target_user_id -> Nullable<Uuid>,
+        group_id -> Nullable<Uuid>,
+    }
+}
+
+diesel::table! {
+    /// A one-time bootstrap token of a server: only the hash is stored, the token itself never.
+    bootstrap_tokens (token_hash) {
+        token_hash -> Bytea,
+        server_id -> Uuid,
+        expires_at -> Timestamptz,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The certificate authority of the agent channel: the certificate, its key (PEM) and the serial counter. One row, `id` 1.
+    ca_credentials (id) {
+        id -> Int4,
+        cert_pem -> Text,
+        key_pem -> Text,
+        serial_counter -> Int8,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// An invitation to join a cluster by e-mail, with the role offered.
+    cluster_invitations (id) {
+        id -> Uuid,
+        cluster_id -> Uuid,
+        email -> Text,
+        role -> Text,
+        invited_by_user_id -> Uuid,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The one-time code that lets an agent enrol into a cluster (one row per cluster) and the attempts made against it.
+    cluster_join_otps (cluster_id) {
+        cluster_id -> Uuid,
+        otp -> Text,
+        expires_at -> Timestamptz,
+        attempts -> Int4,
+        last_attempt_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// The day's total of verification mails sent (the day starts at `day_start`): the daily cap of the mail guard.
+    email_verification_daily_total (day_start) {
+        day_start -> Timestamptz,
+        sent -> Int8,
+    }
+}
+
+diesel::table! {
+    /// The verification mails sent to an address, by the hash of the address: the send instants of the window (`timestamptz[]`) and the last one.
+    email_verification_sends (address_hash) {
+        address_hash -> Text,
+        sent_at -> Array<Timestamptz>,
+        last_sent_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The verification mails sent for a user: the send instants of the window (`timestamptz[]`) and the last one.
+    email_verification_user_sends (user_id) {
+        user_id -> Uuid,
+        sent_at -> Array<Timestamptz>,
+        last_sent_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The countries or continents a customer blocks from its servers (`level` and `code`).
+    geo_blocks (id) {
+        id -> Uuid,
+        customer_id -> Uuid,
+        level -> Text,
+        code -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The platform-wide geo blocks (`level`, `code` and the kind of block).
+    global_geo_blocks (id) {
+        id -> Uuid,
+        level -> Text,
+        code -> Text,
+        block_type -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The events of an incident (opened, acknowledged, resolved, notified ...), oldest first by `created_at`.
+    incident_events (id) {
+        id -> Uuid,
+        incident_id -> Uuid,
+        event_type -> Text,
+        message -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The metric samples copied next to an incident when it opens (`id` is a bigserial; the sample's labels travel as a JSON text).
+    incident_metric_snapshots (id) {
+        id -> Int8,
+        incident_id -> Uuid,
+        server_id -> Uuid,
+        metric_key -> Text,
+        labels_json -> Nullable<Text>,
+        metric_value -> Float8,
+        recorded_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// An incident of a cluster: what fired (`type`, `severity`, the alert key), on which server (NULL for a global one), when it started and ended, and the acknowledge and notify marks. The columns an `ALTER TABLE .. ADD COLUMN` added are last, in the order the baseline adds them.
+    incidents (id) {
+        id -> Uuid,
+        cluster_id -> Uuid,
+        title -> Text,
+        created_at -> Timestamptz,
+        server_id -> Nullable<Uuid>,
+        #[sql_name = "type"]
+        type_ -> Text,
+        severity -> Text,
+        is_global -> Bool,
+        started_at -> Nullable<Timestamptz>,
+        ended_at -> Nullable<Timestamptz>,
+        metadata_json -> Nullable<Text>,
+        acknowledged_at -> Nullable<Timestamptz>,
+        acknowledged_by -> Nullable<Uuid>,
+        alert_key -> Nullable<Text>,
+        last_notified_at -> Nullable<Timestamptz>,
+        repeat_count -> Int4,
+    }
+}
+
+diesel::table! {
+    /// A licence issued to a customer: its level (free text), the first day, the duration and the last day, the pause, cancel and delete marks, and the trial flag.
+    licenses (id) {
+        id -> Uuid,
+        customer_id -> Uuid,
+        level -> Text,
+        start_date -> Date,
+        duration_months -> Int4,
+        end_date -> Date,
+        paused_at -> Nullable<Timestamptz>,
+        pause_reason -> Nullable<Text>,
+        created_by_user_id -> Uuid,
+        created_at -> Timestamptz,
+        is_active -> Bool,
+        cancelled_at -> Nullable<Timestamptz>,
+        cancel_reason -> Nullable<Text>,
+        cancel_comment -> Nullable<Text>,
+        deleted_at -> Nullable<Timestamptz>,
+        is_trial -> Bool,
+    }
+}
+
+diesel::table! {
+    /// What an MCP token may do on one server: the level and whether each call needs approval.
+    mcp_token_grants (token_id, server_id) {
+        token_id -> Uuid,
+        server_id -> Uuid,
+        level -> Text,
+        requires_approval -> Bool,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// An MCP access token of a cluster: only the prefix and the hash are stored; the expiry, the revoke marks and the last use.
+    mcp_tokens (id) {
+        id -> Uuid,
+        cluster_id -> Uuid,
+        created_by -> Uuid,
+        name -> Text,
+        token_prefix -> Text,
+        token_hash -> Bytea,
+        expires_at -> Timestamptz,
+        revoked_at -> Nullable<Timestamptz>,
+        revoked_by -> Nullable<Uuid>,
+        revoked_reason -> Nullable<Text>,
+        last_used_at -> Nullable<Timestamptz>,
+        last_used_ip -> Nullable<Text>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// A notification that was given up on: the channel and incident it was for, the kind, how many attempts and the class of the last error.
+    notification_dead_letters (id) {
+        id -> Int8,
+        channel_id -> Nullable<Uuid>,
+        incident_id -> Nullable<Uuid>,
+        kind -> Text,
+        channel_type -> Text,
+        attempts -> Int4,
+        error_class -> Text,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// A one-time code by purpose (`otp_type`) and subject: the e-mail verification codes and the like. The primary key is `(otp_type, subject_id)`.
+    otps (otp_type, subject_id) {
+        otp_type -> Text,
+        subject_id -> Uuid,
+        otp -> Text,
+        expires_at -> Timestamptz,
+        created_at -> Timestamptz,
+        attempts -> Int4,
+    }
+}
+
+diesel::table! {
+    /// A refresh token of a session: the token itself, its user and its expiry.
+    refresh_tokens (token) {
+        token -> Text,
+        user_id -> Uuid,
+        expires_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The agent certificates that were revoked, by serial (hex): the server, the reason and when.
+    revoked_agent_certs (serial_hex) {
+        serial_hex -> Text,
+        server_id -> Nullable<Uuid>,
+        reason -> Text,
+        revoked_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The licence a server holds from a day on (`activates_at`) until it is deactivated (`deactivated_at`, NULL while it holds).
+    server_license_assignments (id) {
+        id -> Uuid,
+        server_id -> Uuid,
+        license_id -> Uuid,
+        activates_at -> Date,
+        deactivated_at -> Nullable<Date>,
+        created_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The MCP mode of a server (`mode`), the instant a temporary full mode ends and the allowed roots (a JSON array).
+    server_mcp_settings (server_id) {
+        server_id -> Uuid,
+        mode -> Text,
+        full_until -> Nullable<Timestamptz>,
+        roots -> Jsonb,
+        updated_by -> Nullable<Uuid>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The one-time code that lets a known server reconnect (one row per server) and the attempts made against it.
+    server_reconnect_otps (server_id) {
+        server_id -> Uuid,
+        otp -> Text,
+        expires_at -> Timestamptz,
+        attempts -> Int4,
+        last_attempt_at -> Nullable<Timestamptz>,
+    }
+}
+
+diesel::table! {
+    /// A monitored server of a cluster: its name and alias, the agent's identity secret and the pending one of a rotation (bytes), what the agent reported (`hostname`, `os`, `arch`, `agent_version`, `has_gui`, `agent_capabilities` as a `text[]`), the address marks (`pinned_ip`, `last_ip`, `ip_stick_mode`), the pause and the ingest mode.
+    servers (id) {
+        id -> Uuid,
+        cluster_id -> Uuid,
+        name -> Text,
+        created_at -> Timestamptz,
+        identity_secret -> Nullable<Bytea>,
+        pending_identity_secret -> Nullable<Bytea>,
+        pending_identity_expires_at -> Nullable<Timestamptz>,
+        hostname -> Nullable<Text>,
+        os -> Nullable<Text>,
+        pinned_ip -> Nullable<Text>,
+        platform_paused -> Bool,
+        ingest_mode -> Text,
+        alias -> Nullable<Text>,
+        ip_stick_mode -> Bool,
+        agent_version -> Nullable<Text>,
+        arch -> Nullable<Text>,
+        last_ip -> Nullable<Text>,
+        last_seen_at -> Nullable<Timestamptz>,
+        has_gui -> Nullable<Bool>,
+        agent_capabilities -> Array<Text>,
+    }
+}
+
+diesel::table! {
+    /// A token that links a user's Telegram chat: valid until `expires_at`, spent at `used_at`.
+    telegram_link_tokens (id) {
+        id -> Uuid,
+        user_id -> Uuid,
+        token -> Text,
+        expires_at -> Timestamptz,
+        used_at -> Nullable<Timestamptz>,
+    }
+}
+
+// ---- the metrics tables (the metrics database; see the module comment) ----
+
+diesel::table! {
+    /// The watermark of each maintenance worker of the partitioned metrics stack (VEZHA-31): one row per worker `name`.
+    metric_maintenance_state (name) {
+        name -> Text,
+        watermark -> Nullable<Timestamptz>,
+        updated_at -> Timestamptz,
+    }
+}
+
+diesel::table! {
+    /// The raw metric samples of a server (the server's id as TEXT, not a uuid). **The table has no primary key and the production one is a TimescaleDB hypertable on `recorded_at` (the partitioned plain-Postgres form of VEZHA-31 is `PARTITION BY RANGE (recorded_at)`): the key below is a declaration diesel's `table!` requires, NOT a constraint of the database, and no row is unique by it.** The metrics tables live in the metrics database, a separate one in production, and never in a query with a business table.
+    metric_samples (server_id, metric_key, recorded_at, labels_json) {
+        server_id -> Text,
+        metric_key -> Text,
+        metric_value -> Float8,
+        recorded_at -> Timestamptz,
+        labels_json -> Text,
+    }
+}
+
+diesel::table! {
+    /// The one-minute aggregate of `metric_samples` (the historical charts read it). In production it is a TimescaleDB continuous aggregate with the eight columns up to `sample_count`; the plain partitioned form of VEZHA-31 (`PARTITION BY RANGE (bucket)`) adds `labels_key`, a STORED generated column (the hash of `labels_json`) that is part of its primary key. The declaration is the partitioned form and a statement on the live database must not name `labels_key`: diesel names the columns a statement selects, it never selects the table, so the live aggregate is read through the eight shared columns.
+    metric_samples_1m (server_id, bucket, metric_key, labels_key) {
+        bucket -> Timestamptz,
+        server_id -> Text,
+        metric_key -> Text,
+        labels_json -> Text,
+        avg_val -> Float8,
+        min_val -> Float8,
+        max_val -> Float8,
+        sample_count -> Int8,
+        labels_key -> Text,
+    }
+}
+
 diesel::allow_tables_to_appear_in_same_query!(
+    alert_rule_groups,
+    alert_rules,
     app_users,
     audit_log,
+    bootstrap_tokens,
+    ca_credentials,
+    cluster_invitations,
+    cluster_join_otps,
     cluster_members,
     clusters,
+    email_verification_daily_total,
+    email_verification_sends,
+    email_verification_user_sends,
+    geo_blocks,
+    global_geo_blocks,
+    incident_events,
+    incident_metric_snapshots,
+    incidents,
+    licenses,
+    mcp_token_grants,
+    mcp_tokens,
+    metric_maintenance_state,
+    metric_samples,
+    metric_samples_1m,
     notification_channels,
+    notification_dead_letters,
     notification_deliveries,
     notification_policy_clusters,
     notification_policy_log,
     notification_policy_outbox,
     notification_policy_rows,
-    process_favorites
+    otps,
+    process_favorites,
+    refresh_tokens,
+    revoked_agent_certs,
+    server_license_assignments,
+    server_mcp_settings,
+    server_reconnect_otps,
+    servers,
+    telegram_link_tokens
 );
