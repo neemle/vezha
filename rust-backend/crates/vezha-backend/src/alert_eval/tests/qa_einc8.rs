@@ -242,12 +242,13 @@ async fn qa8_no_connection_string_the_in_tree_pool_can_dial_is_refused_by_the_ev
         adapter_only.len(),
         false_refusals.len()
     );
-    // qa8 PIN (finding F-QA8-2): a URL that ends in a bare `?` (a template `?${DB_PARAMS}` with nothing in it) is dialled by the in-tree
+    // qa8 PIN (finding F-QA8-2): a URL that ends in a bare `?` or `&` (a template `?${DB_PARAMS}` with nothing in it) is dialled by the in-tree
     // pool, and the adapter's dial string for it (`..?&options=..`) is a string the driver cannot parse. The reads pool is lazy, so the
     // start does NOT refuse it: every read of the evaluator is then an error, for ever (the evaluator is up and blind). The day the
     // dial string is built from a trimmed URL this list is empty and the assertion below is the plain "no false refusal".
     let known: Vec<String> = [
         "postgres://vezha:s3cret@postgres/vezha?",
+        "postgres://vezha:s3cret@postgres/vezha?sslmode=disable&",
         "postgres://vezha:s3cret@postgres:5432/vezha?",
         "postgresql://vezha:s3cret@postgres/vezha?",
     ]
