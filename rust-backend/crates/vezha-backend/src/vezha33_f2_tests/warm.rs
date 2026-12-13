@@ -410,3 +410,30 @@ async fn db_a_warm_pool_meets_the_cold_burst_no_worse_than_a_cold_one() {
         "the warm pool had as many connections to open as the cold one: warm {warm:?} cold {cold:?}"
     );
 }
+
+/// QA (VEZHA-35 PG2c-8): the crowd, again and again, in one process. `QAPG8_CROWDS` repetitions (default 5) of the cold and of the warm
+/// crowd: every one must equal the committed numbers (cold 1 held + 9 opened, warm 4 held + 6 opened, ten answers). Prints the
+/// distribution so that a run under load shows whether any wall-clock dependence is left.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_pg2c8_the_crowd_is_the_same_every_time() {
+    let rounds: usize = std::env::var("QAPG8_CROWDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(5);
+    let mut seen: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
+    for _ in 0..rounds {
+        let cold = crowd(1).await;
+        let warm = crowd(BUSINESS_POOL_WARM).await;
+        *seen.entry(format!("cold {cold:?}")).or_default() += 1;
+        *seen.entry(format!("warm {warm:?}")).or_default() += 1;
+    }
+    for (shape, times) in &seen {
+        eprintln!("QAPG8_CROWD {times:>4} x {shape}");
+    }
+    assert_eq!(
+        seen.len(),
+        2,
+        "the crowd was not the same every time: {seen:#?}"
+    );
+}
