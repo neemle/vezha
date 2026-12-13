@@ -861,53 +861,74 @@ fn sources11() -> Vec<(String, String)> {
     out
 }
 
-/// The dev's pin (`econt11_every_capture_helper_takes_the_one_global_subscriber`) looks for the thread-scoped form `set_default(` only. A capture
-/// that runs a closure under `with_default(` is the same flake class (the call site is cached against the subscribers alive at the first hit),
-/// and three helpers use it (`grpc/client/qa23_tests.rs`, `grpc/client.rs`, and none else today). The first takes the global (E-CONT-10), the
-/// second is one of the three files the owner's export scan binds by line number (listed without it by the dev's pin, by name). A capture
-/// helper of this form that loses the call is invisible to the dev's pin (QA plant P12): this is the same rule for `with_default(`.
+/// The dev's pin (`econt11_every_capture_helper_takes_the_one_global_subscriber`) has two gaps, both found by QA plants that survived it:
+///
+/// * it looks for the thread-scoped form `set_default(` only. A capture that runs a closure under `with_default(` is the same flake class
+///   (the call site is cached against the subscribers alive at the first hit); `grpc/client/qa23_tests.rs` and `grpc/client.rs` have one
+///   (plant P12: the install removed from `qa23_tests.rs` stayed green);
+/// * it accepts the NAME of the call anywhere in the function before the site, a comment included (plant P11: the install commented out
+///   in `vnc/rdp_eview6_tests.rs` stayed green).
+///
+/// The same rule for both forms, with the whole-line comments left out of the text it looks at. The files listed without the global are the
+/// dev's (the three the owner's export scan binds, and the child process of E-CONT-9's QA); `grpc/client.rs` is the only `with_default` one.
 #[test]
-fn econt11qa_with_default_capture_helpers_take_the_one_global_subscriber() {
-    let scoped = concat!("tracing::subscriber::", "with_default(");
-    // the owner-bound file that lacks the global by name (the same list as the dev's pin)
-    let without = ["grpc/client.rs"];
+fn econt11qa_every_scoped_capture_calls_the_global_install_and_does_not_just_name_it() {
     let fn_line =
         regex::Regex::new(r"(?m)^[ \t]*(pub(\([a-z]+\))?[ \t]+)?(async[ \t]+)?fn[ \t]").unwrap();
-    let (mut sites, mut bare, mut exempt_seen) = (0usize, Vec::new(), Vec::new());
-    for (file, text) in sources11() {
-        for (at, _) in text.match_indices(scoped) {
-            sites += 1;
-            let start = fn_line
-                .find_iter(&text[..at])
-                .last()
-                .map_or(0, |m| m.start());
-            let body = &text[start..at];
-            let installed = body.contains("install_global_log_capture()")
-                || body.contains("install_global_capture()");
-            let line = text[..at].matches('\n').count() + 1;
-            if without.contains(&file.as_str()) {
-                assert!(
-                    !installed,
-                    "{file}:{line} takes the global now: take it off `without`"
-                );
-                exempt_seen.push(file.clone());
-            } else if !installed {
-                bare.push(format!("{file}:{line}"));
+    let forms: [(&str, &[&str]); 2] = [
+        (
+            concat!("tracing::subscriber::", "set_default("),
+            &[
+                "enrol.rs",
+                "enrol/run_tests.rs",
+                "grpc/client.rs",
+                "process/docker_econt9_qa_tests.rs",
+            ],
+        ),
+        (
+            concat!("tracing::subscriber::", "with_default("),
+            &["grpc/client.rs"],
+        ),
+    ];
+    let files = sources11();
+    for (scoped, without) in forms {
+        let (mut sites, mut bare, mut exempt_seen) = (0usize, Vec::new(), Vec::new());
+        for (file, text) in &files {
+            for (at, _) in text.match_indices(scoped) {
+                sites += 1;
+                let start = fn_line
+                    .find_iter(&text[..at])
+                    .last()
+                    .map_or(0, |m| m.start());
+                let code: String = text[start..at]
+                    .lines()
+                    .filter(|l| !l.trim_start().starts_with("//"))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let installed = code.contains("install_global_log_capture()")
+                    || code.contains("install_global_capture()");
+                let line = text[..at].matches('\n').count() + 1;
+                if without.contains(&file.as_str()) {
+                    assert!(
+                        !installed,
+                        "{file}:{line} takes the global now: take it off `without`"
+                    );
+                    exempt_seen.push(file.clone());
+                } else if !installed {
+                    bare.push(format!("{file}:{line}"));
+                }
             }
         }
+        println!(
+            "ECONT11QA {scoped} capture sites: {sites}, {} listed without the global",
+            exempt_seen.len()
+        );
+        assert!(sites >= 2, "{scoped}: the scan found {sites} sites");
+        assert!(
+            bare.is_empty(),
+            "{scoped} captures without a CALL of the global subscriber's install first: {bare:?}"
+        );
     }
-    println!(
-        "ECONT11QA with_default capture sites: {sites}, {} listed without the global",
-        exempt_seen.len()
-    );
-    assert!(
-        sites >= 2,
-        "the scan found {sites} sites: it looks at nothing"
-    );
-    assert!(
-        bare.is_empty(),
-        "with_default captures without the global subscriber first: {bare:?}"
-    );
 }
 
 /// The dev's second pin (`econt11_no_test_installs_a_global_subscriber_of_its_own`) looks for the literal `set_global_default(`. The other ways
@@ -936,4 +957,62 @@ fn econt11qa_no_other_form_of_global_install_in_a_test_file() {
         offenders.is_empty(),
         "a global subscriber taken by another form: {offenders:?}"
     );
+}
+
+// ---- the turn of a hung read that ran into its OWN timeout behind one that answered (QA plant P9) -----------------------------------
+
+/// The hung group is `[web01, web02, web03]` in this order (the place is cleared). web01 has come back and answers at once; web02 still
+/// hangs and runs into its own 30 s timeout (reached, and NOT the first read of the group any more: web01 was tried before it); web03 is
+/// cut by the deadline behind it. web02 has had its turn, web03 has not: the place is web02 and web03 is the first hung container of the
+/// next poll. (QA plant P9, "a read that ran into its own timeout is not a turn unless it is the first of the group", survived the dev's
+/// tests: the place stayed on web01, which had left the group, and web02 was first and hung for 30 s once more before web03 had its
+/// turn: one poll lost for the last container of the group every time one of the first answers.)
+#[tokio::test(start_paused = true)]
+async fn econt11qa_a_hung_read_that_ran_into_its_own_timeout_behind_one_that_answered_is_a_turn() {
+    let n = 5usize;
+    let mut q = Q::start(answering(n));
+    // web01, web02, web03 hang; web00 and web04 answer at once
+    let mut modes = vec![Mode::Answer; n];
+    for i in [1usize, 2, 3] {
+        modes[i] = Mode::Hang;
+    }
+    q.set_modes(&modes);
+    for _ in 0..6 {
+        let _ = q.cycle().await;
+        q.idle().await;
+    }
+    assert_eq!(
+        q.marked(),
+        BTreeSet::from([
+            "web01".to_string(),
+            "web02".to_string(),
+            "web03".to_string()
+        ]),
+        "all three are told hung"
+    );
+    // the order of the group starts at web01
+    q.state.rotation.hung = None;
+    q.set_mode("web01", Mode::Answer);
+    let cy = q.cycle().await;
+    q.idle().await;
+    let hung_order: Vec<&String> = cy
+        .started
+        .iter()
+        .filter(|s| ["web01", "web02", "web03"].contains(&s.as_str()))
+        .collect();
+    assert_eq!(hung_order, ["web01", "web02", "web03"], "{:?}", cy.started);
+    assert!(cy.answered.contains("web01"), "web01 answered");
+    assert_eq!(
+        q.state.rotation.hung.as_deref(),
+        Some("container:web02"),
+        "web02 ran into its own timeout: it had its turn, web03 (cut behind it) did not"
+    );
+    let next = q.cycle().await;
+    q.idle().await;
+    let first_hung = next
+        .started
+        .iter()
+        .find(|s| ["web02", "web03"].contains(&s.as_str()))
+        .cloned();
+    assert_eq!(first_hung.as_deref(), Some("web03"), "{:?}", next.started);
 }
