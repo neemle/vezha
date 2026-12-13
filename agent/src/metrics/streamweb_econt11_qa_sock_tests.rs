@@ -722,7 +722,9 @@ async fn econt11qa_a_persistently_cut_first_read_does_not_block_the_rotation() {
 /// logs' puts `Created` in the engine's future for the list; the re-created container still counts what the new key counts.
 #[tokio::test(start_paused = true)]
 async fn econt11qa_a_created_later_than_the_engines_now_in_every_shape() {
-    let shapes: Vec<(&str, Box<dyn Fn(i64) -> Option<serde_json::Value>>)> = vec![
+    /// What the list says for `Created`, given the engine's now (`None`: the integer the rig writes).
+    type Shape = Box<dyn Fn(i64) -> Option<serde_json::Value>>;
+    let shapes: Vec<(&str, Shape)> = vec![
         ("integer", Box::new(|_| None)),
         (
             "now + 1 s",
