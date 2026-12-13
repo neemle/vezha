@@ -114,8 +114,14 @@ where
         if metrics.age() >= self.max_lifetime {
             return Err(RecycleError::message("past its maximum lifetime"));
         }
+        // A session tick (the re-check that ends a revoked session) always verifies: it is the one caller that must not be handed a
+        // connection that stalled behind a black hole a moment ago (the checks of PG2c-3: a cancelled tick, a tick nobody answers), and
+        // it is rare. Everyone else skips the round trip for a connection handed out within the window.
+        let tick = CALL
+            .try_with(|call| call.class == CallerClass::SessionTick)
+            .unwrap_or(false);
         let recycler = match &self.fast_recycle {
-            Some((fast, within)) if metrics.last_used() < *within => fast,
+            Some((fast, within)) if !tick && metrics.last_used() < *within => fast,
             _ => &self.inner,
         };
         recycler.recycle(obj, metrics).await.map_err(|e| match e {
@@ -743,6 +749,31 @@ mod tests {
         assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 1);
         let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
         assert_eq!(fast.recycles.load(Ordering::SeqCst), 0);
+    }
+
+    /// A session tick is never handed a connection unverified, whatever the window: the re-check that ends a revoked session must not meet a
+    /// connection that stalled behind a black hole a moment ago (PG2c-3). Killed by the plant that drops the class from the choice (three
+    /// database tests of the session ticks go red with it).
+    #[tokio::test]
+    async fn a_session_tick_always_verifies_and_others_inside_the_window_do_not() {
+        let pool = split_pool(Duration::from_secs(3600));
+        drop(pool.get().await.unwrap()); // created
+        let tick = Call {
+            class: CallerClass::SessionTick,
+            deadline: TokioInstant::now() + Duration::from_secs(30),
+        };
+        for _ in 0..3 {
+            CALL.scope(tick, async { drop(pool.get().await.unwrap()) })
+                .await;
+        }
+        let manager = pool.manager();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 0);
+        // the same connection for a standard caller, at once: the local check alone
+        drop(pool.get().await.unwrap());
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
     }
 
     /// A zero window is the pool as it always was: every checkout is verified.
