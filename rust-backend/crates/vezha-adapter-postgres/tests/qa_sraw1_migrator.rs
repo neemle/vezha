@@ -62,20 +62,19 @@ async fn index_valid(conn: &mut diesel_async::AsyncPgConnection) -> String {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently_build_and_the_next_start_records_an_invalid_index() {
+async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently_build_and_the_next_start_records_an_invalid_index()
+ {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     let source = concurrently_source("2.5");
     let (url_a, source_a) = (db.url().to_string(), source.clone());
-    let first = tokio::spawn(async move {
-        migrate_up_with(&url_a, source_a, LOCK_NAME, &limits()).await
-    });
+    let first =
+        tokio::spawn(async move { migrate_up_with(&url_a, source_a, LOCK_NAME, &limits()).await });
     // the second start queues on the lock while the first is still in its first migration (the sleep)
     tokio::time::sleep(Duration::from_millis(700)).await;
     let (url_b, source_b) = (db.url().to_string(), source.clone());
-    let second = tokio::spawn(async move {
-        migrate_up_with(&url_b, source_b, LOCK_NAME, &limits()).await
-    });
+    let second =
+        tokio::spawn(async move { migrate_up_with(&url_b, source_b, LOCK_NAME, &limits()).await });
     let (a, b) = (first.await.expect("joined"), second.await.expect("joined"));
     let errors: Vec<String> = [&a, &b]
         .into_iter()
@@ -101,7 +100,9 @@ async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently
     assert!(third.applied.is_empty(), "nothing left to apply: {third:?}");
     let valid = index_valid(&mut conn).await;
     if a.is_err() {
-        let b_outcome = b.as_ref().expect("the waiting start went on after the victim");
+        let b_outcome = b
+            .as_ref()
+            .expect("the waiting start went on after the victim");
         assert_eq!(
             b_outcome.applied,
             ["00000000000002_index"],
@@ -122,7 +123,8 @@ async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_index_the_next_start_records_as_applied() {
+async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_index_the_next_start_records_as_applied()
+ {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     let source = concurrently_source("0");
@@ -135,7 +137,9 @@ async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_i
     let holder_url = db.url().to_string();
     let holder = tokio::spawn(async move {
         use diesel_async::{AsyncConnection, AsyncPgConnection};
-        let mut conn = AsyncPgConnection::establish(&holder_url).await.expect("holder");
+        let mut conn = AsyncPgConnection::establish(&holder_url)
+            .await
+            .expect("holder");
         conn.batch_execute(
             "BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM qa_t; SELECT pg_sleep(7); COMMIT;",
         )
@@ -159,7 +163,11 @@ async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_i
         "false",
         "the cancelled build left an INVALID index"
     );
-    assert_eq!(recorded_versions(&mut conn).await.len(), 1, "the failed migration is not recorded");
+    assert_eq!(
+        recorded_versions(&mut conn).await.len(),
+        1,
+        "the failed migration is not recorded"
+    );
     holder.await.expect("holder ended");
     // 3) the next start: no holder; `IF NOT EXISTS` takes the INVALID name for present, the migration is RECORDED
     let again = migrate_up_with(db.url(), source, LOCK_NAME, &limits())
@@ -273,7 +281,11 @@ async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did(
         .expect("up");
     let mut conn = db.connect().await;
     // a view over a column the down drops LAST makes the last statement fail
-    exec(&mut conn, "CREATE VIEW qa_dependent AS SELECT repeat_count FROM incidents").await;
+    exec(
+        &mut conn,
+        "CREATE VIEW qa_dependent AS SELECT repeat_count FROM incidents",
+    )
+    .await;
     let statements = psql_statements(DOWN_08);
     // as psql runs it: one statement after the other, each in its own transaction, stop at the first error
     let mut failed_at = None;
@@ -320,9 +332,15 @@ async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did(
     );
     // the same text in ONE transaction (what the old script did, and what `psql -1` does) leaves nothing
     let db2 = EmptyDb::create().await;
-    migrate_up(db2.url(), MigrationSet::Business, &limits()).await.expect("up");
+    migrate_up(db2.url(), MigrationSet::Business, &limits())
+        .await
+        .expect("up");
     let mut conn2 = db2.connect().await;
-    exec(&mut conn2, "CREATE VIEW qa_dependent AS SELECT repeat_count FROM incidents").await;
+    exec(
+        &mut conn2,
+        "CREATE VIEW qa_dependent AS SELECT repeat_count FROM incidents",
+    )
+    .await;
     let atomic = format!("BEGIN;\n{DOWN_08}\nCOMMIT;");
     assert!(conn2.batch_execute(&atomic).await.is_err());
     // the session is left in the aborted transaction block the script opened: the end of a psql session rolls it back
@@ -384,7 +402,11 @@ async fn a_database_of_an_older_release_migrates_to_what_the_old_start_up_made_o
             .filter(|l| l.contains("vezha_interval_secs"))
             .cloned()
             .collect();
-        assert_eq!(helper.len(), 1, "{release}: the helper function: {helper:?}");
+        assert_eq!(
+            helper.len(),
+            1,
+            "{release}: the helper function: {helper:?}"
+        );
         got.retain(|l| !l.contains("vezha_interval_secs"));
         assert_eq!(
             got,
@@ -401,7 +423,8 @@ async fn a_database_of_an_older_release_migrates_to_what_the_old_start_up_made_o
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_restart_does_not_repair_what_was_dropped_by_hand_but_the_first_start_of_an_old_database_does() {
+async fn a_restart_does_not_repair_what_was_dropped_by_hand_but_the_first_start_of_an_old_database_does()
+ {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     let mut conn = db.connect().await;
@@ -420,8 +443,16 @@ async fn a_restart_does_not_repair_what_was_dropped_by_hand_but_the_first_start_
         "the first start built what the older release lacked"
     );
     // a hand-made drop: the next starts leave it (the deliberate behaviour change of the facility)
-    exec(&mut conn, "DROP INDEX idx_notification_deliveries_cluster_id").await;
-    exec(&mut conn, "ALTER TABLE clusters DROP COLUMN selected_charts_json").await;
+    exec(
+        &mut conn,
+        "DROP INDEX idx_notification_deliveries_cluster_id",
+    )
+    .await;
+    exec(
+        &mut conn,
+        "ALTER TABLE clusters DROP COLUMN selected_charts_json",
+    )
+    .await;
     let again = migrate_up(db.url(), MigrationSet::Business, &limits())
         .await
         .expect("restart");
@@ -485,10 +516,11 @@ async fn vezha_interval_secs_answers_what_make_interval_secs_answers_for_every_e
         None,
     ];
     for probe in probes {
-        let builtin: Result<Option<PgInterval>, String> = diesel::select(make_interval_secs(0, 0, 0, 0, 0, 0, probe))
-            .get_result::<Option<PgInterval>>(&mut conn)
-            .await
-            .map_err(|e| e.to_string());
+        let builtin: Result<Option<PgInterval>, String> =
+            diesel::select(make_interval_secs(0, 0, 0, 0, 0, 0, probe))
+                .get_result::<Option<PgInterval>>(&mut conn)
+                .await
+                .map_err(|e| e.to_string());
         let helper: Result<Option<PgInterval>, String> = diesel::select(vezha_interval_secs(probe))
             .get_result::<Option<PgInterval>>(&mut conn)
             .await
