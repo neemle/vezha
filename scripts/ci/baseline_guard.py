@@ -40,8 +40,8 @@ What counts as weaker, per file kind (by file name):
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
   migration-hashes.txt     `<set>/<directory>/<file> <length> <hash>` = the released migration hashes of the Postgres adapter
-                           (rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt, VEZHA-29 S-RAW-1b, QF-7),
-                           handed over under this name by baseline-guard.sh. APPEND-ONLY: a line of the base that is gone or
+                           (the file `released-hashes.txt` next to the migration directories), handed over under this
+                           name by baseline-guard.sh. APPEND-ONLY: a line of the base that is gone or
                            changed is a released migration that was edited or removed (diesel records no checksum, so the edit
                            would change a new database and not a migrated one); a new line (a new migration) is the normal edit.
   every file              a `TODO(owner)` line that the base does not have (an advisory accepted
@@ -72,7 +72,7 @@ def read_lines(path):
 ARCH_NAME = "arch-baseline.txt"
 # ci/arch/architecture.toml is handed over under this name (VEZHA-39 A2 TL fix, finding 1)
 ARCH_CONFIG_NAME = "arch-config.toml"
-# the released migration hashes of the Postgres adapter are handed over under this name (VEZHA-29 S-RAW-1b, QF-7)
+# the released migration hashes of the Postgres adapter are handed over under this name
 HASHES_NAME = "migration-hashes.txt"
 
 
