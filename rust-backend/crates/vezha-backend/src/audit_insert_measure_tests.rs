@@ -24,7 +24,14 @@ type Writer = Arc<dyn Fn(Uuid, Uuid) -> Fut + Send + Sync>;
 // SHIM: the ONLY lines of this file that differ between the tree before the move and the tree after it. Here: the in-tree pool of business-api
 // (the pool `write_audit_log_on_pool` took, 10 connections in production) and the function that wrote the row.
 async fn make_writer(url: &str) -> (Writer, String) {
-    let pool = crate::PgPool::new(url, "sraw13-measure").await.expect("the in-tree pool");
+    // (a test process builds `PgPool::new` with 4 connections; business-api has 10 in production: the pool is built with the size asked)
+    let pool = crate::PgPool::with_config(
+        url,
+        "sraw13-measure",
+        crate::pg_pool::PoolConfig::new(env_number("SRAW13_POOL", 10)),
+    )
+    .await
+    .expect("the in-tree pool");
     let size = pool.stats().max_size;
     let writer: Writer = Arc::new(move |cluster, actor| {
         let pool = pool.clone();
