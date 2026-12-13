@@ -111,8 +111,8 @@ fn every_pool_of_the_composition_root_sends_the_servers_dead_client_detection() 
             "{pool}: {options}"
         );
         assert!(
-            options.ends_with(SERVER_OPTIONS),
-            "{pool}: the dead-client detection comes after the bounds, in one parameter: {options}"
+            options.ends_with(&format!("{SERVER_OPTIONS} -c plan_cache_mode=force_custom_plan")),
+            "{pool}: the dead-client detection comes after the bounds, in one parameter, and the plan cache mode (VEZHA-29 S-RAW-2c) last: {options}"
         );
     }
     // the operator's `options`: the fallback pool keeps the string as it is, with the client's half of the guard

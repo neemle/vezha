@@ -10,7 +10,10 @@
 use std::fmt;
 use std::time::Duration;
 
-use crate::config::{SocketGuard, parameter_pairs};
+use crate::config::{PlanCacheMode, SocketGuard, parameter_pairs};
+
+/// The server's name of the setting the typed statements' pools send last (VEZHA-29 S-RAW-2c).
+const PLAN_CACHE_MODE: &str = "plan_cache_mode";
 
 /// Where a bound that the operator's connection string switched off would have been set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +38,10 @@ pub enum BoundCause {
     /// reads the number and sets the key only when it is positive), so the pool's own value is not used (the operator named the key)
     /// and the kernel keeps its default.
     NotPositive,
+    /// The operator's own `options` set the name to a value OTHER than the one the pool sends (VEZHA-29 S-RAW-2c: `plan_cache_mode` set to
+    /// `auto` or `force_generic_plan`, which brings the generic plans back for the typed statements). Only `plan_cache_mode` has this cause:
+    /// the other settings are "off" at zero and the operator's other values are theirs to choose.
+    NotThePoolsValue,
 }
 
 /// One bound the pool would set that the operator's connection string disables (VEZHA-35 PG2c-8, F-4 / owner recommendation of the PG2c-7
@@ -43,7 +50,8 @@ pub enum BoundCause {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DisabledBound {
     /// The setting: `tcp_keepalives_idle`, `tcp_keepalives_interval`, `tcp_keepalives_count`, `tcp_user_timeout`, `statement_timeout`,
-    /// `lock_timeout` on the server's side; `tcp_user_timeout`, `keepalives_idle`, `keepalives_interval`, `keepalives_retries`,
+    /// `lock_timeout` and (VEZHA-29 S-RAW-2c, a setting of the same kind: the pool's own value, replaced by an operator's `options`)
+    /// `plan_cache_mode` on the server's side; `tcp_user_timeout`, `keepalives_idle`, `keepalives_interval`, `keepalives_retries`,
     /// `keepalives` on the client's.
     pub name: &'static str,
     pub side: BoundSide,
@@ -61,6 +69,9 @@ impl fmt::Display for DisabledBound {
             BoundCause::SetToZero => "the connection string sets it to 0",
             BoundCause::NotPositive => {
                 "the connection string sets it to a value the driver ignores (not above 0)"
+            }
+            BoundCause::NotThePoolsValue => {
+                "the connection string sets it to a value other than the pool's"
             }
         };
         write!(f, "{} ({side}: {cause})", self.name)
@@ -94,6 +105,21 @@ pub fn disabled_bounds(
     statement: Option<Duration>,
     lock: Option<Duration>,
 ) -> Vec<DisabledBound> {
+    disabled_bounds_for_pool(connection, guard, statement, lock, None)
+}
+
+/// [`disabled_bounds`] for a pool of this adapter's typed statements, which also sends `plan_cache_mode` (VEZHA-29 S-RAW-2c): the in-tree
+/// pool (tokio-postgres, which prepares at every call and so plans every call with its values) has no such setting and asks
+/// [`disabled_bounds`]. The setting is reported when the operator's `options` do not carry it (the cause every setting has) or carry a
+/// value other than the pool's ([`BoundCause::NotThePoolsValue`]: the value compared as the server reads an enum, ASCII case-insensitively,
+/// the last setting of the name winning). It comes after the server's other settings, as the pool sends it last.
+pub fn disabled_bounds_for_pool(
+    connection: &str,
+    guard: Option<&SocketGuard>,
+    statement: Option<Duration>,
+    lock: Option<Duration>,
+    plan: Option<PlanCacheMode>,
+) -> Vec<DisabledBound> {
     let pairs = parameter_pairs(connection);
     let mut found = Vec::new();
     // the server's half: only an operator's `options` can stand in the way (the pool adds its own parameter otherwise). The driver keeps
@@ -120,10 +146,16 @@ pub fn disabled_bounds(
                 .into_iter()
                 .map(|(name, _)| name),
         );
+        if plan.is_some() {
+            wanted.push(PLAN_CACHE_MODE);
+        }
         for name in wanted {
             // the last setting of a name wins, as on the server
             let cause = match operator.iter().rev().find(|(set, _)| set == name) {
                 None => Some(BoundCause::NotInOperatorOptions),
+                Some((_, value)) if name == PLAN_CACHE_MODE => plan
+                    .filter(|wanted| !value.trim().eq_ignore_ascii_case(wanted.setting()))
+                    .map(|_| BoundCause::NotThePoolsValue),
                 Some((_, value)) if server_reads_zero(name, value) => Some(BoundCause::SetToZero),
                 Some(_) => None,
             };
@@ -874,5 +906,119 @@ mod tests {
             all.contains("tcp_keepalives_idle") && all.contains("keepalives (client socket"),
             "{all}"
         );
+    }
+}
+
+/// VEZHA-29 S-RAW-2c: `plan_cache_mode` is a setting of the same kind as the bounds: an operator's `options` replace the pool's, and the
+/// start-up WARN names it.
+#[cfg(test)]
+mod plan_cache_mode_tests {
+    use super::*;
+    use crate::config::PgConfig;
+
+    fn pool(raw: &str) -> PgConfig {
+        PgConfig::new(raw, 1)
+            .unwrap()
+            .with_socket_guard(SocketGuard::production())
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan)
+    }
+
+    fn plan_only(raw: &str) -> Vec<(BoundSide, BoundCause)> {
+        pool(raw)
+            .disabled_bounds()
+            .into_iter()
+            .filter(|b| b.name == "plan_cache_mode")
+            .map(|b| (b.side, b.cause))
+            .collect()
+    }
+
+    fn options(text: &str) -> String {
+        format!(
+            "postgres://u:pw@h/db?options={}",
+            text.replace(' ', "%20").replace('=', "%3D")
+        )
+    }
+
+    #[test]
+    fn a_string_that_sets_no_options_loses_nothing_with_the_mode() {
+        assert!(pool("postgres://u:pw@h/db").disabled_bounds().is_empty());
+    }
+
+    #[test]
+    fn an_operators_options_without_the_mode_lose_it_and_it_is_named_last() {
+        let got = pool(&options("-c work_mem=1MB")).disabled_bounds();
+        assert_eq!(got.last().map(|b| b.name), Some("plan_cache_mode"));
+        assert_eq!(
+            plan_only(&options("-c work_mem=1MB")),
+            vec![(BoundSide::Server, BoundCause::NotInOperatorOptions)]
+        );
+        // a pool with no mode does not report it
+        let bare = PgConfig::new(&options("-c work_mem=1MB"), 1)
+            .unwrap()
+            .with_socket_guard(SocketGuard::production());
+        assert!(bare.disabled_bounds().iter().all(|b| b.name != "plan_cache_mode"));
+    }
+
+    #[test]
+    fn an_operators_own_force_custom_plan_is_not_reported_whatever_its_spelling() {
+        for text in [
+            "-c plan_cache_mode=force_custom_plan",
+            "-cplan_cache_mode=force_custom_plan",
+            "--plan-cache-mode=force_custom_plan",
+            "-c PLAN_CACHE_MODE=FORCE_CUSTOM_PLAN",
+            "-c plan_cache_mode=auto -c plan_cache_mode=force_custom_plan",
+        ] {
+            assert!(plan_only(&options(text)).is_empty(), "{text}");
+        }
+    }
+
+    #[test]
+    fn an_operators_auto_or_generic_mode_is_reported_with_its_own_cause() {
+        for text in [
+            "-c plan_cache_mode=auto",
+            "-c plan_cache_mode=force_generic_plan",
+            "-c plan_cache_mode=force_custom_plan -c plan_cache_mode=auto",
+            "-c plan_cache_mode=",
+        ] {
+            assert_eq!(
+                plan_only(&options(text)),
+                vec![(BoundSide::Server, BoundCause::NotThePoolsValue)],
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_in_tree_pool_does_not_send_the_mode_and_is_never_told_it_lost_it() {
+        let raw = options("-c work_mem=1MB");
+        let said = disabled_bounds(
+            &raw,
+            Some(&SocketGuard::production()),
+            None,
+            None,
+        );
+        assert!(said.iter().all(|b| b.name != "plan_cache_mode"));
+        assert_eq!(said.len(), 4);
+    }
+
+    #[test]
+    fn the_line_for_the_mode_holds_no_value_of_the_string() {
+        let secret = "s3cr3t-Pa55";
+        let raw = format!(
+            "postgres://app:{secret}@db.internal:5432/vezha?options=-c%20plan_cache_mode%3Dauto"
+        );
+        let bound = pool(&raw)
+            .disabled_bounds()
+            .into_iter()
+            .find(|b| b.name == "plan_cache_mode")
+            .unwrap();
+        let text = bound.to_string();
+        assert_eq!(
+            text,
+            "plan_cache_mode (server options: the connection string sets it to a value other than the pool's)"
+        );
+        for forbidden in [secret, "db.internal", "auto", "vezha"] {
+            assert!(!text.contains(forbidden), "{text}");
+        }
     }
 }

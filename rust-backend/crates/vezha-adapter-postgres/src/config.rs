@@ -21,6 +21,15 @@
 //! refuses every connection with `unrecognized configuration parameter`); and `tcp_user_timeout` on the server also ends a healthy but
 //! SLOW reader (a `pg_dump` or `COPY .. TO STDOUT` piped to a consumer that stops reading for 30 s: F-1 of the PG2c-7 QA), which is why it
 //! is a decision of the owner of the server and not a default of this crate.
+//!
+//! **`plan_cache_mode` (VEZHA-29 S-RAW-2c).** The repositories' pools also send `-c plan_cache_mode=force_custom_plan` in the same `options`
+//! ([`PlanCacheMode`]): diesel-async keeps a connection's prepared statements and PostgreSQL may plan them generically from the sixth
+//! execution, which made a read of a long id list ten times slower than the in-tree route that planned every call with its values. It is
+//! subject to the same rules as the settings above: an operator's own `options` replace the pool's (the start-up WARN names the lost
+//! setting), a pooler needs `ignore_startup_parameters = options`, the setting exists since PostgreSQL 12 (the minimum is 16), and the
+//! operator may instead set it for the role or the database (`ALTER ROLE app SET plan_cache_mode = force_custom_plan`), where a string with
+//! its own `options` still gets it. To turn it OFF (not advised: the typed statements then plan as PostgreSQL's `auto` decides) the
+//! operator puts `-c plan_cache_mode=auto` in their own `options`; the WARN names that too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -167,6 +176,44 @@ impl ServerKeepalive {
     }
 }
 
+/// The server's `plan_cache_mode` of every connection of a pool (VEZHA-29 S-RAW-2c, F-1 of the S-RAW-9 QA), sent in the startup `options`
+/// (`-c plan_cache_mode=<value>`, no SQL, no round trip).
+///
+/// **Why a pool of this adapter needs it.** diesel-async prepares every statement once per connection and keeps it (a NAMED prepared
+/// statement), so from its sixth execution on the same connection PostgreSQL may plan it GENERICALLY (`plan_cache_mode = auto`: a generic
+/// plan is adopted when its estimated cost is not above the average of the five custom plans). A generic plan cannot see the values: a
+/// `server_id = ANY($1)` read of a list of 60,000 servers is planned as if the array had ten elements and filters the table row by row
+/// (75 ms with a custom plan, 10,000 ms with the generic one, measured on the lab of the S-RAW-9 QA). The old in-tree routes (tokio-postgres)
+/// prepared at every call, and so planned every call with its values; [`PlanCacheMode::ForceCustomPlan`] restores exactly that for the
+/// typed statements, at the price of one planning per call (microseconds for the hot statements: `## VEZHA-29 S-RAW-2c` of
+/// rust-backend/TESTING.md has the table).
+///
+/// Like the other server-side settings of the pools it is skipped for a connection string that sets `options` itself (the operator's
+/// `options` replace the pool's whole set), and [`crate::bounds::disabled_bounds_for_pool`] says so; an operator who wants it in that case
+/// puts `-c plan_cache_mode=force_custom_plan` in their own `options`, or sets it for the role or the database
+/// (`ALTER ROLE .. SET plan_cache_mode = force_custom_plan`; a pooler in front of the database must ignore the startup `options`:
+/// `ignore_startup_parameters = options`, as for the other settings). The setting exists since PostgreSQL 12 (the repository's minimum is 16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanCacheMode {
+    /// The server's default: a generic plan may replace the custom ones from the sixth execution of a prepared statement.
+    Auto,
+    /// Plan every execution with its values (what the in-tree routes always did).
+    ForceCustomPlan,
+    /// Plan once without the values (never what a pool of this crate wants; here so that a test can plant it).
+    ForceGenericPlan,
+}
+
+impl PlanCacheMode {
+    /// The server's name of the value.
+    pub const fn setting(self) -> &'static str {
+        match self {
+            PlanCacheMode::Auto => "auto",
+            PlanCacheMode::ForceCustomPlan => "force_custom_plan",
+            PlanCacheMode::ForceGenericPlan => "force_generic_plan",
+        }
+    }
+}
+
 /// The kernel-level guard of a connection to the database: `tcp_user_timeout` and TCP keepalive (idle, interval, retries), sent in
 /// the connection string the driver dials (whole seconds; no SQL, no environment variable). The pools' own bounds (acquire, connect,
 /// recycle) are timers of THIS process; none of them ends a statement whose packets a network swallowed, so the guard is what gives
@@ -275,6 +322,10 @@ pub struct PgConfig {
     /// The kernel-level guard of every connection (`tcp_user_timeout`, keepalive), or `None` (the bare default of `new`: the operating
     /// system's own, which gives up on a black hole after minutes). The production pools set it ([`SocketGuard::production`]).
     pub socket_guard: Option<SocketGuard>,
+    /// The server's `plan_cache_mode` of EVERY connection of the pool, sent in the startup `options` ([`PlanCacheMode`]), or `None` (the
+    /// bare default of `new`: the server's own, `auto`). Every pool of the repositories sets [`PlanCacheMode::ForceCustomPlan`]
+    /// (VEZHA-29 S-RAW-2c).
+    pub plan_cache_mode: Option<PlanCacheMode>,
     /// The counters the pool's connections report to ([`PoolActivity`]), or `None`: the pool makes its own (`PgPool::activity`). A caller
     /// that builds the pool through another constructor (a repository set) and wants to read its counters hands them in
     /// ([`with_activity`](Self::with_activity)).
@@ -295,6 +346,7 @@ impl fmt::Debug for PgConfig {
             .field("recycle_timeout", &self.recycle_timeout)
             .field("reconnect_backoff", &self.reconnect_backoff)
             .field("socket_guard", &self.socket_guard)
+            .field("plan_cache_mode", &self.plan_cache_mode)
             .finish()
     }
 }
@@ -315,8 +367,16 @@ impl PgConfig {
             recycle_timeout: DEFAULT_RECYCLE_TIMEOUT,
             reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
             socket_guard: None,
+            plan_cache_mode: None,
             activity: None,
         })
+    }
+
+    /// The same with the server's `plan_cache_mode` on every connection (see [`PlanCacheMode`]).
+    #[must_use]
+    pub fn with_plan_cache_mode(mut self, mode: PlanCacheMode) -> Self {
+        self.plan_cache_mode = Some(mode);
+        self
     }
 
     /// The same with the counters its connections report to (see [`PoolActivity`]).
@@ -368,7 +428,11 @@ impl PgConfig {
             .and_then(|guard| guard.server)
             .map(|server| server.settings())
             .unwrap_or_default();
-        if self.statement_timeout.is_none() && self.lock_timeout.is_none() && keepalive.is_empty() {
+        if self.statement_timeout.is_none()
+            && self.lock_timeout.is_none()
+            && keepalive.is_empty()
+            && self.plan_cache_mode.is_none()
+        {
             return Ok(self.connection.clone());
         }
         with_server_settings(
@@ -376,6 +440,7 @@ impl PgConfig {
             self.statement_timeout,
             self.lock_timeout,
             &keepalive,
+            self.plan_cache_mode,
         )
     }
 
@@ -383,11 +448,12 @@ impl PgConfig {
     /// value. Empty for a string that leaves the pool's bounds alone. Not part of [`dial_url`](Self::dial_url): a string that sets `options`
     /// still builds a pool (a start that worked before the bounds existed must keep working); this is what the composition root says about it.
     pub fn disabled_bounds(&self) -> Vec<DisabledBound> {
-        crate::bounds::disabled_bounds(
+        crate::bounds::disabled_bounds_for_pool(
             &self.connection,
             self.socket_guard.as_ref(),
             self.statement_timeout,
             self.lock_timeout,
+            self.plan_cache_mode,
         )
     }
 
@@ -554,6 +620,7 @@ fn with_server_settings(
     statement: Option<Duration>,
     lock: Option<Duration>,
     keepalive: &[(&'static str, u64)],
+    plan: Option<PlanCacheMode>,
 ) -> Result<String, ConfigError> {
     let url = if conn_url::is_url(connection) {
         match conn_url::parse(connection) {
@@ -573,15 +640,20 @@ fn with_server_settings(
             "the connection string already sets `options`; the per-connection statement_timeout and lock_timeout cannot be added to it",
         ));
     }
-    let settings: Vec<(&str, u128)> = [("statement_timeout", statement), ("lock_timeout", lock)]
+    let mut settings: Vec<(&str, String)> = [("statement_timeout", statement), ("lock_timeout", lock)]
         .into_iter()
-        .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1))))
+        .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1).to_string())))
         .chain(
             keepalive
                 .iter()
-                .map(|(name, value)| (*name, u128::from(*value))),
+                .map(|(name, value)| (*name, value.to_string())),
         )
         .collect();
+    // the plan cache mode goes LAST: the strings of the bounds and of the dead-client detection are the ones PG2c-7 pinned, and a pool
+    // without the mode dials them byte for byte
+    if let Some(mode) = plan {
+        settings.push(("plan_cache_mode", mode.setting().to_string()));
+    }
     if let Some(url) = url {
         let options: Vec<String> = settings
             .iter()
@@ -1848,5 +1920,81 @@ mod tests {
             normalize_connection_string("Host=h;Database=d;Username=u;SSL Negotiation=Postgres")
                 .is_ok()
         );
+    }
+}
+
+/// VEZHA-29 S-RAW-2c: the `plan_cache_mode` of the pools' connections travels in the startup `options`, last, as every other server-side
+/// setting does (no SQL, no round trip).
+#[cfg(test)]
+mod plan_cache_mode_tests {
+    use super::*;
+
+    #[test]
+    fn the_plan_cache_mode_goes_into_the_options_of_a_url_and_of_a_key_value_string_last() {
+        let url = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan)
+            .dial_string()
+            .unwrap();
+        assert_eq!(
+            url,
+            "postgres://u@h/db?options=-c%20plan_cache_mode%3Dforce_custom_plan"
+        );
+        let kv = PgConfig::new("Host=h;Database=d;Username=u", 1)
+            .unwrap()
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan)
+            .dial_string()
+            .unwrap();
+        assert!(
+            kv.ends_with(" options='-c plan_cache_mode=force_custom_plan'"),
+            "{kv}"
+        );
+        // after the bounds and the dead-client detection, in the same `options`
+        let all = PgConfig::new("postgres://u@h/db", 1)
+            .unwrap()
+            .with_socket_guard(SocketGuard::production())
+            .with_statement_timeout(Duration::from_secs(15))
+            .with_lock_timeout(Duration::from_secs(2))
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan)
+            .dial_string()
+            .unwrap();
+        assert!(
+            all.starts_with("postgres://u@h/db?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20-c%20tcp_keepalives_idle%3D10")
+                && all.ends_with("%20-c%20tcp_user_timeout%3D30000%20-c%20plan_cache_mode%3Dforce_custom_plan"),
+            "{all}"
+        );
+        // the other two values are named as the server names them
+        assert_eq!(PlanCacheMode::Auto.setting(), "auto");
+        assert_eq!(PlanCacheMode::ForceGenericPlan.setting(), "force_generic_plan");
+    }
+
+    #[test]
+    fn a_pool_without_the_mode_dials_the_string_it_always_did() {
+        for raw in ["postgres://u@h/db", "Host=h;Database=d;Username=u"] {
+            let config = PgConfig::new(raw, 1).unwrap();
+            assert!(config.plan_cache_mode.is_none());
+            assert_eq!(config.dial_string().unwrap(), config.connection);
+            assert!(!config.dial_url().unwrap().contains("plan_cache_mode"));
+        }
+    }
+
+    #[test]
+    fn an_operators_options_keep_the_pool_from_sending_the_mode_and_do_not_stop_the_start() {
+        let raw = "postgres://u@h/db?options=-c%20work_mem%3D1MB";
+        let config = PgConfig::new(raw, 1)
+            .unwrap()
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan);
+        assert_eq!(config.dial_string().unwrap(), raw, "the operator's string as it is");
+        // ... while a statement bound still cannot be added to it (as before)
+        assert!(config.with_statement_timeout(Duration::from_secs(1)).dial_string().is_err());
+    }
+
+    #[test]
+    fn the_debug_form_shows_the_mode_and_never_the_string() {
+        let config = PgConfig::new("postgres://u:pw@h/db", 1)
+            .unwrap()
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan);
+        let text = format!("{config:?}");
+        assert!(text.contains("ForceCustomPlan") && !text.contains("pw@h"), "{text}");
     }
 }

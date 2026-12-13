@@ -440,6 +440,14 @@ pub(crate) fn notification_pool_config_with(
 pub(crate) const REPOSITORY_STATEMENT_TIMEOUT: std::time::Duration =
     std::time::Duration::from_secs(15);
 
+/// The server's `plan_cache_mode` of EVERY connection of EVERY adapter pool (VEZHA-29 S-RAW-2c, F-1 of the S-RAW-9 QA): diesel-async keeps
+/// the prepared statements of a connection and PostgreSQL plans a statement GENERICALLY from its sixth execution on the same connection
+/// (`auto`), which a `server_id = ANY($1)` read of 60,000 ids pays with 10 s instead of 75 ms. The in-tree routes prepared at every call
+/// (a custom plan each time); `force_custom_plan` gives the typed statements the same planning. Sent in the startup `options` with the
+/// other bounds (no SQL, no round trip), by the ONE function every class goes through ([`pool_config_with`]).
+pub(crate) const ADAPTER_PLAN_CACHE_MODE: vezha_adapter_postgres::PlanCacheMode =
+    vezha_adapter_postgres::PlanCacheMode::ForceCustomPlan;
+
 /// [`repository_pool_config`] with the statement bound given: the seam of the tests that cannot sleep for 15 s.
 ///
 /// A connection string that already sets `options` (the driver's way to pass a server setting) cannot take the bound too: the adapter
@@ -493,7 +501,8 @@ fn pool_config_with(
     // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
     let config = vezha_adapter_postgres::PgConfig::new(connection, size)
         .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production());
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE);
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
     if let Some(lock_timeout) = lock_timeout {
         bounded = bounded.with_lock_timeout(lock_timeout);
@@ -519,6 +528,7 @@ pub(crate) fn repositories_disabled_bounds(
         .map(|config| {
             config
                 .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+                .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE)
                 .with_statement_timeout(REPOSITORY_STATEMENT_TIMEOUT)
                 .with_lock_timeout(DIRECTORY_LOCK_TIMEOUT)
                 .disabled_bounds()

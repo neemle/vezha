@@ -381,6 +381,8 @@ mod pg2c9_db_tests;
 #[cfg(test)]
 mod pg2c9_tests;
 #[cfg(test)]
+mod sraw2c_tests;
+#[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
 mod pg_pool_tests;

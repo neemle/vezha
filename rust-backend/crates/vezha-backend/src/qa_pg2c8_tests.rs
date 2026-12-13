@@ -154,6 +154,10 @@ fn truth_of(operator: &str, config: &PgConfig) -> (Names, Names) {
         "tcp_keepalives_count",
         "tcp_user_timeout",
     ]);
+    // VEZHA-29 S-RAW-2c: the pool's last server-side setting, lost when the operator's `options` carry another value or none
+    if config.plan_cache_mode.is_some() {
+        wanted.push("plan_cache_mode");
+    }
     let operator_has_options = Config::from_str(operator)
         .ok()
         .is_some_and(|c| c.get_options().is_some());
@@ -169,6 +173,9 @@ fn truth_of(operator: &str, config: &PgConfig) -> (Names, Names) {
         for name in wanted {
             let gone = match settings.iter().rev().find(|(n, _)| n == name) {
                 None => true,
+                Some((_, v)) if name == "plan_cache_mode" => !config
+                    .plan_cache_mode
+                    .is_some_and(|mode| v.trim().eq_ignore_ascii_case(mode.setting())),
                 Some((_, v)) => server_value_is_zero(name, v).unwrap_or(false),
             };
             if gone {

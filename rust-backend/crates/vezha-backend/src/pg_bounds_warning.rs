@@ -61,6 +61,16 @@ pub(crate) fn warn_disabled_bounds(
     let Some(held_back) = gate.due((pool.to_string(), described.clone()), now) else {
         return false;
     };
+    // VEZHA-29 S-RAW-2c: the plan cache mode is a setting of the same kind with another consequence, which the line says in its own words
+    // (the line of every other set of settings is the one it always was)
+    let plan_note = if bounds.iter().any(|b| b.name == "plan_cache_mode") {
+        ". plan_cache_mode: without `force_custom_plan` PostgreSQL may plan a prepared statement GENERICALLY from its sixth execution on a \
+         connection, and a read of a large table with a list of ids can then take seconds instead of milliseconds; put \
+         `-c plan_cache_mode=force_custom_plan` in the `options` of the connection string, or set it for the role or the database \
+         (`ALTER ROLE .. SET plan_cache_mode = force_custom_plan`) (rust-backend/TESTING.md, `VEZHA-29 S-RAW-2c`)."
+    } else {
+        ""
+    };
     warn!(
         pool,
         held_back,
@@ -68,7 +78,7 @@ pub(crate) fn warn_disabled_bounds(
         "the database connection string disables {} connection bound(s) the {pool} would set on every connection: {described}. The pool \
          starts and runs WITHOUT them (a black hole in the network can leave connections or backends hanging for much longer); set the \
          dead-client detection in the server's own configuration, or remove the `options` parameter / the zero values from the connection \
-         string (rust-backend/TESTING.md, `VEZHA-35 PG2c-8`)",
+         string (rust-backend/TESTING.md, `VEZHA-35 PG2c-8`){plan_note}",
         bounds.len(),
     );
     true

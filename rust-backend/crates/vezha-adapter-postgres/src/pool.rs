@@ -253,6 +253,17 @@ impl PgPool {
         })
     }
 
+    /// The value of the server setting `name` as a connection of THIS pool sees it (`current_setting(name)`, typed, read-only): what the
+    /// pool's startup `options` really produced. The tests use it to hold every pool class to `plan_cache_mode = force_custom_plan`
+    /// (VEZHA-29 S-RAW-2c); an unknown name is the server's error, mapped like any other.
+    pub async fn setting(&self, name: &str) -> Result<String, RepoError> {
+        let mut conn = self.get().await?;
+        diesel::select(crate::functions::current_setting(name))
+            .get_result::<String>(&mut *conn)
+            .await
+            .map_err(RepoError::from)
+    }
+
     /// What the pool holds and who waits for it.
     pub fn stats(&self) -> PoolStats {
         let status = self.pool.status();
