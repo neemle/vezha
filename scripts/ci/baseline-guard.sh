@@ -87,6 +87,19 @@ if git cat-file -e "${base}:ci/arch/architecture.toml" 2>/dev/null; then
   git show "${base}:ci/arch/architecture.toml" >"$work/base/$config_name"
 fi
 
+# the raw-SQL guard of the compiler (S-RAW-0c): ci/sql-lint/* is handed over under reserved names (kinds sql-config, sql-list,
+# sql-inventory in baseline_guard.py: a path that stops being disallowed, a new allow-list line, an entry point declared safe are weaker).
+# The pin ci/baselines/sql-lint.txt travels with the other baselines (kind arch: no new group, no higher count).
+sql_files="clippy.toml:sql-lint-config.toml uncompiled-allow.txt:sql-lint-uncompiled.txt compiled-data-allow.txt:sql-lint-data.txt inventory.txt:sql-lint-inventory.txt"
+for pair in $sql_files; do
+  src=${pair%%:*}
+  dst=${pair##*:}
+  if [ -e "$work/base/$dst" ]; then cannot "ci/baselines/$dst exists on the base: the name is reserved for ci/sql-lint/$src"; fi
+  if git cat-file -e "${base}:ci/sql-lint/$src" 2>/dev/null; then
+    git show "${base}:ci/sql-lint/$src" >"$work/base/$dst"
+  fi
+done
+
 # the head side: the working tree, so an uncommitted refresh is checked as well
 if [ -d ci/baselines ]; then
   for f in ci/baselines/*; do
@@ -96,6 +109,12 @@ if [ -d ci/baselines ]; then
     cp "$f" "$work/head/$(basename "$f")"
   done
 fi
+for pair in $sql_files; do
+  src=${pair%%:*}
+  dst=${pair##*:}
+  if [ -e "$work/head/$dst" ]; then cannot "ci/baselines/$dst exists: the name is reserved for ci/sql-lint/$src"; fi
+  if [ -f "ci/sql-lint/$src" ]; then cp "ci/sql-lint/$src" "$work/head/$dst"; fi
+done
 if [ -f ci/arch/baseline.txt ]; then
   cp ci/arch/baseline.txt "$work/head/$arch_name"
 fi

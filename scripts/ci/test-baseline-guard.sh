@@ -43,6 +43,8 @@ nfiles=$((nfiles + 1))
 # ... and so is the architecture config ci/arch/architecture.toml (VEZHA-39 A2 TL fix; handed over as arch-config.toml)
 [ -f "$root/ci/arch/architecture.toml" ] || { echo "test-baseline-guard: ci/arch/architecture.toml is missing (the cases for the architecture config need it)" >&2; exit 2; }
 nfiles=$((nfiles + 1))
+# ... and the four files of ci/sql-lint (S-RAW-0c; ci/baselines/sql-lint.txt is already one of the files counted above)
+nfiles=$((nfiles + 4))
 # the group the arch cases plant on: the first raw-sql-call group of the real baseline (count A, file AF)
 AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
 A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
@@ -85,6 +87,12 @@ cp "$root/scripts/ci/baseline-guard.sh" "$root/scripts/ci/baseline_guard.py" "$t
 cp -R "$root/ci/baselines" "$tmp/pristine/ci/baselines"
 cp "$root/ci/arch/baseline.txt" "$tmp/pristine/ci/arch/baseline.txt"
 cp "$root/ci/arch/architecture.toml" "$tmp/pristine/ci/arch/architecture.toml"
+# S-RAW-0c: the files of the compiler-resolved raw-SQL guard are baseline files of the guard too (handed over as sql-lint-*.{toml,txt})
+mkdir -p "$tmp/pristine/ci/sql-lint"
+for f in clippy.toml uncompiled-allow.txt compiled-data-allow.txt inventory.txt; do
+  [ -f "$root/ci/sql-lint/$f" ] || { echo "test-baseline-guard: ci/sql-lint/$f is missing (the S-RAW-0c cases need it)" >&2; exit 2; }
+  cp "$root/ci/sql-lint/$f" "$tmp/pristine/ci/sql-lint/$f"
+done
 (
   cd "$tmp/pristine"
   git init -q -b main
@@ -1210,6 +1218,126 @@ rm "$tmp/r/scripts/ci/check-conformance-changes.sh"
 printf '000000000208010b\n' >"$(cf a.frame.hex)"
 guard
 check "PASS conformance: no check-conformance-changes.sh in the guard's own tree (the bootstrap): nothing is run" 0 'baseline-guard: OK'
+
+# ---------------------------------------------------------------- S-RAW-0c: the compiler-resolved raw-SQL guard
+sl() { echo "$tmp/r/ci/sql-lint/$1"; }
+sledit() { # sledit FILE-OF-ci/sql-lint SED-EXPRESSION: must change the file
+  local before after
+  before=$(cat "$(sl "$1")")
+  sed -i -E "$2" "$(sl "$1")"
+  after=$(cat "$(sl "$1")")
+  if [ "$before" = "$after" ]; then
+    echo "FAIL: the test edit '$2' changed nothing in ci/sql-lint/$1"
+    exit 2
+  fi
+}
+SF=$(awk '$1 ~ /^[0-9]+$/ && $1 > 1 { print $3; exit }' "$root/ci/baselines/sql-lint.txt")
+SP=$(awk '$1 ~ /^[0-9]+$/ && $1 > 1 { print $2; exit }' "$root/ci/baselines/sql-lint.txt")
+SC=$(awk '$1 ~ /^[0-9]+$/ && $1 > 1 { print $1; exit }' "$root/ci/baselines/sql-lint.txt")
+[ -n "$SF" ] && [ "$SC" -gt 1 ] || { echo "test-baseline-guard: ci/baselines/sql-lint.txt has no group with a count above 1: fix the test" >&2; exit 2; }
+
+fresh
+edit sql-lint.txt "s#^${SC} ${SP} ${SF}\$#$((SC + 1)) ${SP} ${SF}#"
+commit
+guard
+check "PLANTED sql-lint.txt: a higher count of a pinned (path, file) group (S-RAW-0c)" 1 "sql-lint.txt: ${SP} ${SF} rose ${SC} -> $((SC + 1))"
+
+fresh
+echo "1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/new_module.rs" >>"$(b sql-lint.txt)"
+commit
+guard
+check "PLANTED sql-lint.txt: a NEW group (a raw call that moved to another file)" 1 "sql-lint.txt: new group 'tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/new_module.rs'"
+
+fresh
+edit sql-lint.txt "s#^${SC} ${SP} ${SF}\$#$((SC - 1)) ${SP} ${SF}#"
+commit
+guard
+check "PASS sql-lint.txt: a lower count (the debt shrinks)" 0 'OK:'
+
+fresh
+sledit clippy.toml '/path = "tokio_postgres::Client::query_one_scalar"/d'
+commit
+guard
+check "PLANTED ci/sql-lint/clippy.toml loses a disallowed path (the compiler stops reporting it)" 1 "sql-lint-config.toml: disallowed-methods no longer disallows tokio_postgres::Client::query_one_scalar"
+
+fresh
+sledit clippy.toml '/path = "diesel::query_builder::SqlQuery"/d'
+commit
+guard
+check "PLANTED ci/sql-lint/clippy.toml loses a disallowed TYPE" 1 "sql-lint-config.toml: disallowed-types no longer disallows diesel::query_builder::SqlQuery"
+
+fresh
+sledit clippy.toml '/path = "diesel::infix_operator"/d'
+commit
+guard
+check "PLANTED ci/sql-lint/clippy.toml loses a disallowed MACRO" 1 "sql-lint-config.toml: disallowed-macros no longer disallows diesel::infix_operator"
+
+fresh
+printf 'avoid-breaking-exported-api = false\nmsrv = "1.0.0"\n' >>"$(sl clippy.toml)"
+commit
+guard
+check "PLANTED ci/sql-lint/clippy.toml gains a key the guard does not know" 1 "sql-lint-config.toml: a new key 'avoid-breaking-exported-api'"
+
+fresh
+sledit clippy.toml 's#^(disallowed-macros = \[)$#\1\n    { path = "diesel::an_extra_macro", allow-invalid = true, reason = "x" },#'
+commit
+guard
+check "PASS ci/sql-lint/clippy.toml gains a disallowed path (tightening)" 0 'OK:'
+
+fresh
+printf 'rust-backend/crates/vezha-backend/src/dead.rs\n' >>"$(sl uncompiled-allow.txt)"
+commit
+guard
+check "PLANTED uncompiled-allow.txt gains a file (a Rust file the compiler never reads)" 1 "sql-lint-uncompiled.txt: new entry 'rust-backend/crates/vezha-backend/src/dead.rs'"
+
+fresh
+printf 'rust-backend/crates/vezha-backend/src/queries.sql\n' >>"$(sl compiled-data-allow.txt)"
+commit
+guard
+check "PLANTED compiled-data-allow.txt gains a file (a SQL text compiled into production)" 1 "sql-lint-data.txt: new entry 'rust-backend/crates/vezha-backend/src/queries.sql'"
+
+fresh
+sledit inventory.txt 's#^(tokio-postgres execute_typed) listed$#\1 safe:no_sql#'
+commit
+guard
+check "PLANTED inventory.txt: a listed entry point is declared safe" 1 "sql-lint-inventory.txt: tokio-postgres execute_typed was .listed. and is .safe:no_sql. now"
+
+fresh
+printf 'tokio-postgres a_new_verb listed\n' >>"$(sl inventory.txt)"
+commit
+guard
+check "PASS inventory.txt gains a line (a new entry point is reviewed in the PR)" 0 'OK:'
+
+fresh
+cedit_sql() { # a sed edit of the architecture config that must change it
+  local before after
+  before=$(cat "$(cb)")
+  sed -i -E "$1" "$(cb)"
+  after=$(cat "$(cb)")
+  [ "$before" != "$after" ] || { echo "FAIL: the test edit '$1' changed nothing in ci/arch/architecture.toml"; exit 2; }
+}
+cedit_sql 's#"dblink\*", ##'
+commit
+guard
+check "PLANTED sql_dangerous_functions loses dblink* (a binding of dblink_exec is no longer refused)" 1 "settings.sql_dangerous_functions loses 'dblink\*'"
+
+fresh
+cedit_sql 's#^db_graph_manifests = \["rust-backend/Cargo.toml", #db_graph_manifests = [#'
+commit
+guard
+check "PLANTED db_graph_manifests loses the backend workspace (its resolved graph is no longer judged)" 1 "settings.db_graph_manifests loses 'rust-backend/Cargo.toml'"
+
+fresh
+cedit_sql 's#^packages = \["postgres-protocol", "postgres-types"\]#packages = ["postgres-protocol", "postgres-types", "rusqlite"]#'
+commit
+guard
+check "PLANTED [[db_graph_allow]] gains the database package rusqlite for the domain-side members" 1 "gains the database package 'rusqlite'"
+
+fresh
+cedit_sql 's#^members = \["vezha-adapter-postgres", "vezha-backend"\]#members = ["vezha-adapter-postgres", "vezha-backend", "vezha-domain"]#'
+commit
+guard
+check "PLANTED [[db_graph_allow]] widens the adapter entry to another member (the domain crate may now hold diesel)" 1 "vezha-domain gains the database package 'diesel'"
 
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"

@@ -56,7 +56,7 @@
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/agent_stream.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/agent_stream.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
-8 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
+9 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 10 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 6 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
@@ -173,7 +173,7 @@
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/owner_standing.rs
 3 sql-interpolated rust-backend/crates/vezha-backend/src/owner_standing.rs
 22 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/pg_pool.rs
-3 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
+4 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/pg_pool.rs

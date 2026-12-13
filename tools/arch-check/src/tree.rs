@@ -447,7 +447,18 @@ impl Skeletons {
         }
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t.replace("\r\n", "\n"),
-            Err(_) => {
+            Err(e) => {
+                // S-RAW-0c: a path-loaded file that cannot be read is reported when it is a `.rs` file (a fragment of another
+                // extension is rustc's business: it would refuse it as well)
+                if path.extension().is_some_and(|x| x == "rs") {
+                    self.parse_errors.push((
+                        path.to_path_buf(),
+                        0,
+                        format!(
+                            "the file cannot be read as UTF-8 Rust source ({e}): nothing in it was checked"
+                        ),
+                    ));
+                }
                 self.failed.insert(path.to_path_buf());
                 return None;
             }

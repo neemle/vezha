@@ -421,8 +421,8 @@ add 119 "<AstPass<Pg>>::push_sql (a qualified self type) is not seen" tool/src/v
   '            if node.qself.is_some()' \
   '            if false && node.qself.is_some()'
 add 120 "push_identifier is not a text method of the path form" tool/src/visit.rs \
-  'const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier"];' \
-  'const AST_PASS_METHODS: &[&str] = &["push_sql"];'
+  'const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier", "begin_transaction_sql"];' \
+  'const AST_PASS_METHODS: &[&str] = &["push_sql", "begin_transaction_sql"];'
 # hole 3
 add 121 "a typed-binding macro may be declared in any module (the place list is not checked)" tool/src/visit.rs \
   '        if !self.cx.binding_ok {' \
@@ -520,8 +520,8 @@ add 149 "[workspace.dependencies] is not read" tool/src/main.rs \
     {
         tables.push(("workspace.dependencies".to_string(), table));'
 add 150 "a renamed dependency (package = \"..\") is judged by its key, not by the crate it is" tool/src/main.rs \
-  $'            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);\n            out.push(RawDep {' \
-  $'            let name = key.as_str();\n            out.push(RawDep {'
+  $'            let mut name = dep\n                .get("package")\n                .and_then(|p| p.as_str())\n                .unwrap_or(key)\n                .to_string();' \
+  $'            let mut name = key.to_string();'
 add 151 "the name check of a database crate is a no-op when the lists are empty only (an empty db_crate_allow is an error)" tool/src/dbdeps.rs \
   '    if config.settings.db_crate_names.is_empty() && config.settings.db_crate_name_parts.is_empty() {' \
   '    if true {'
@@ -570,7 +570,7 @@ add 165 "the PR guard does not notice no_sql_waivers going from true to false" b
   '    if bs.get("no_sql_waivers") is True and hs.get("no_sql_waivers") is not True:' \
   '    if False:'
 add 166 "the PR guard does not notice a database crate name or part going from the lists" bg \
-  '    for key in ("db_crate_names", "db_crate_name_parts"):' \
+  '    for key in ("db_crate_names", "db_crate_name_parts", "db_graph_manifests", "db_links", "db_description_parts", "sql_dangerous_functions"):' \
   '    for key in ():'
 add 167 "the PR guard does not notice a crate added to an existing [[db_crate_allow]]" bg \
   '                for crate in sorted(set(now[key]["crates"]) - set(was[key]["crates"])):' \
@@ -606,21 +606,25 @@ add 177 "QA: unreachable-rust-file may be waived by an [[ignore]] (it leaves NO_
   '    rules::UNKNOWN_DB_SINK,
     rules::UNREACHABLE_RUST,
     rules::DB_DEPENDENCY,
+    rules::EXPORTED_MACRO,
 ];' \
   '    rules::UNKNOWN_DB_SINK,
     rules::DB_DEPENDENCY,
+    rules::EXPORTED_MACRO,
 ];'
 add 178 "QA: the database-crate rule judges a renamed dependency by its key, not by its package" tool/src/main.rs \
-  '            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
-            out.push(RawDep {' \
-  '            let name = key.as_str();
-            out.push(RawDep {'
+  '            let mut name = dep
+                .get("package")
+                .and_then(|p| p.as_str())
+                .unwrap_or(key)
+                .to_string();' \
+  '            let mut name = key.to_string();'
 add 179 "QA: [workspace.dependencies] is not read by the database-crate rule" tool/src/main.rs \
   '.get("workspace")' \
   '.get("workspace_")'
-add 180 "QA: a Rust file that is not valid UTF-8 is skipped instead of stopping the run" tool/src/main.rs \
-  'Err(e) => die(&format!("{rel}: {e}")),' \
-  'Err(_) => continue,'
+add 180 "QA, S-RAW-0c: an unreadable Rust file is not set aside in the per-file loop (the later index panics instead of the finding standing alone)" tool/src/main.rs \
+  'if !sk.texts.contains_key(path) {' \
+  'if false && !sk.texts.contains_key(path) {'
 add 181 "QA: an include! whose file cannot be located is not reported" tool/src/tree.rs \
   'if !include_test {' \
   'if false && !include_test {'
@@ -662,6 +666,67 @@ add 191 "QA: a file loaded on demand that does not parse as Rust is not reported
 add 192 "QA: a path whose alias target is a single segment is never an escape (single-segment aliases of glob imports)" tool/src/visit.rs \
   '.find_map(|t| escape_path(t).map(|_| t.join("::")));' \
   '.find_map(|t| (t.len() > 9).then(|| t.join("::")));'
+
+# ---- S-RAW-0c: one mutant per new check (the compiler guard's own mutants are in test-check-sql-lint-mutants.sh)
+add 193 "S-RAW-0c: --require-git is ignored (a root without .git is judged by the walk)" tool/src/files.rs \
+  'if REQUIRE_GIT.load(std::sync::atomic::Ordering::Relaxed) {' \
+  'if false && REQUIRE_GIT.load(std::sync::atomic::Ordering::Relaxed) {'
+add 194 "S-RAW-0c: a failing git ls-files is not fatal (the walk of the tree is used again)" tool/src/files.rs \
+  '        Ok(o) => crate::die(&format!(' \
+  '        Ok(_) => None,
+        Ok(o) => crate::die(&format!('
+add 195 "S-RAW-0c: a cargo target directory is recognised by nothing but its name (CACHEDIR.TAG is ignored)" tool/src/files.rs \
+  'b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55")' \
+  'false && b.starts_with(b"x")'
+add 196 "S-RAW-0c: only the DIRECT dependencies of a member are judged against the database lists (a transitive driver passes)" tool/src/dbgraph.rs \
+  'let Some(why) = db_reason(config, &graph.pkgs[p]) else {' \
+  'let Some(why) = db_reason(config, &graph.pkgs[p]).filter(|_| graph.pkgs[m].deps.contains(&p)) else {'
+add 197 "S-RAW-0c: every database package of the graph is allowed (the allow-list is not consulted)" tool/src/dbgraph.rs \
+  'if allowed.contains(&pname) {' \
+  'if true || allowed.contains(&pname) {'
+add 198 "S-RAW-0c: an allowance for a package that is gone from the graph is tolerated" tool/src/dbgraph.rs \
+  'if !found_in_entry.contains(&(*idx, normalise(pkg))) {' \
+  'if false && !found_in_entry.contains(&(*idx, normalise(pkg))) {'
+add 199 "S-RAW-0c: a dependency graph that cannot be read is skipped instead of stopping the run" tool/src/dbgraph.rs \
+  'Err(lock) => crate::die(&format!(' \
+  'Err(_lock) => continue,
+                Err(lock) => crate::die(&format!('
+add 200 "S-RAW-0c: #[macro_export] is not recognised" tool/src/visit.rs \
+  'a.path().is_ident("macro_export") || {' \
+  'false && a.path().is_ident("macro_export") || {'
+add 201 "S-RAW-0c: [lib] proc-macro = true is read as false" tool/src/dbdeps.rs \
+  '== Some(true)' \
+  '== Some(false)'
+add 202 "S-RAW-0c: an impl QueryFragment is not recognised" tool/src/visit.rs \
+  's.ident == "QueryFragment")' \
+  's.ident == "QueryFragmentX")'
+add 203 "S-RAW-0c: the schema qualifier of a dangerous function name is not stripped (pg_catalog.pg_ls_dir passes)" tool/src/visit.rs \
+  'let last = name.rsplit('\''.'\'').next().unwrap_or(name).to_ascii_lowercase();' \
+  'let last = name.to_ascii_lowercase();'
+add 204 "S-RAW-0c: a dangerous-name entry with a trailing * matches only the exact prefix text (lo_import passes lo_*)" tool/src/visit.rs \
+  'Some(prefix) => last.starts_with(&prefix.to_ascii_lowercase()),' \
+  'Some(prefix) => last == prefix.to_ascii_lowercase(),'
+add 205 "S-RAW-0c: a place list that names no file is accepted (pre-authorisation of a file that does not exist)" tool/src/main.rs \
+  'if !universe.iter().any(|f| glob::matches(g, f)) {' \
+  'if false && !universe.iter().any(|f| glob::matches(g, f)) {'
+add 206 "S-RAW-0c: the PR guard does not notice sql_dangerous_functions losing an entry" bg \
+  '"db_links", "db_description_parts", "sql_dangerous_functions"):' \
+  '"db_links", "db_description_parts"):'
+add 207 "S-RAW-0c: the PR guard does not read ci/sql-lint/clippy.toml (a path that goes is not weaker)" bg \
+  '    if name == SQL_CONFIG_NAME:' \
+  '    if False and name == SQL_CONFIG_NAME:'
+add 208 "S-RAW-0c: the PR guard accepts a listed inventory entry that becomes safe" bg \
+  'if status == "listed" and (pkg, fn) in head and head[(pkg, fn)] != "listed"]' \
+  'if False]'
+add 209 "S-RAW-0c: the PR guard accepts a new line in an allow-list of the compiled-set check" bg \
+  'for line in sorted(plain_lines(head_lines) - plain_lines(base_lines))]' \
+  'for line in sorted(plain_lines(head_lines) & set())]'
+add 210 "S-RAW-0c: baseline-guard.sh does not hand ci/sql-lint over to the guard" bgsh \
+  'if [ -f "ci/sql-lint/$src" ]; then cp "ci/sql-lint/$src" "$work/head/$dst"; fi' \
+  'if false; then cp "ci/sql-lint/$src" "$work/head/$dst"; fi'
+add 211 "S-RAW-0c: a path-loaded .rs that cannot be read is not reported" tool/src/tree.rs \
+  'if path.extension().is_some_and(|x| x == "rs") {' \
+  'if false && path.extension().is_some_and(|x| x == "rs") {'
 
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0

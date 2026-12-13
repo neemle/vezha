@@ -1,0 +1,108 @@
+// GENERATED INTO crates/vezha-backend/tests/zz_sql_lint_canary.rs by scripts/ci/check-sql-lint.sh (S-RAW-0c) and removed again.
+//
+// The canary of the tokio-postgres half of ci/sql-lint/clippy.toml: ONE call (at least) of EVERY listed tokio-postgres /
+// postgres-protocol path, written the way real code writes it (a method on a `Client`, on a `Transaction`, the trait form
+// through `GenericClient::`, the wire functions). The script compiles it under `--force-warn clippy::disallowed_methods` and
+// requires that the report names every path of the list (the diesel half is canary-adapter.rs.in). A path deleted from the
+// list, a path that clippy no longer resolves (a renamed method, an upgrade) and a config clippy does not read each leave
+// a path unreported, and the script fails. The file is never run: it is only compiled by clippy.
+#![allow(unused, clippy::all)]
+
+use tokio_postgres::types::{ToSql, Type};
+use tokio_postgres::{Client, GenericClient, Transaction};
+
+type P<'a> = &'a [&'a (dyn ToSql + Sync)];
+
+async fn client_methods(c: &mut Client) {
+    let none: P = &[];
+    let _ = c.prepare("x");
+    let _ = c.prepare_typed("x", &[]);
+    let _ = c.query("x", none);
+    let _ = c.query_scalar::<i32, _>("x", none);
+    let _ = c.query_one("x", none);
+    let _ = c.query_one_scalar::<i32, _>("x", none);
+    let _ = c.query_opt("x", none);
+    let _ = c.query_opt_scalar::<i32, _>("x", none);
+    let _ = c.query_raw("x", none.iter().copied());
+    let _ = c.query_typed("x", &[]);
+    let _ = c.query_typed_one("x", &[]);
+    let _ = c.query_typed_opt("x", &[]);
+    let _ = c.query_typed_raw("x", Vec::<(&(dyn ToSql + Sync), Type)>::new());
+    let _ = c.execute("x", none);
+    let _ = c.execute_typed("x", &[]);
+    let _ = c.execute_raw("x", none.iter().copied());
+    let _ = c.copy_in::<str, &'static [u8]>("x");
+    let _ = c.copy_out("x");
+    let _ = c.simple_query("x");
+    let _ = c.simple_query_raw("x");
+    let _ = c.batch_execute("x");
+}
+
+async fn transaction_methods(t: &mut Transaction<'_>) {
+    let none: P = &[];
+    let _ = t.prepare("x");
+    let _ = t.prepare_typed("x", &[]);
+    let _ = t.query("x", none);
+    let _ = t.query_one("x", none);
+    let _ = t.query_opt("x", none);
+    let _ = t.query_raw("x", none.iter().copied());
+    let _ = t.query_typed("x", &[]);
+    let _ = t.query_typed_one("x", &[]);
+    let _ = t.query_typed_opt("x", &[]);
+    let _ = t.query_typed_raw("x", Vec::<(&(dyn ToSql + Sync), Type)>::new());
+    let _ = t.execute("x", none);
+    let _ = t.execute_typed("x", &[]);
+    let _ = t.execute_raw("x", none.iter().copied());
+    let _ = t.bind("x", none);
+    let _ = t.bind_raw("x", none.iter().copied());
+    let _ = t.copy_in::<str, &'static [u8]>("x");
+    let _ = t.copy_out("x");
+    let _ = t.simple_query("x");
+    let _ = t.batch_execute("x");
+    let _ = t.savepoint("x");
+}
+
+async fn generic_client_methods(c: &Client) {
+    let none: P = &[];
+    let _ = GenericClient::execute(c, "x", none);
+    let _ = GenericClient::execute_raw(c, "x", none.iter().copied());
+    let _ = GenericClient::execute_typed(c, "x", &[]);
+    let _ = GenericClient::query(c, "x", none);
+    let _ = GenericClient::query_one(c, "x", none);
+    let _ = GenericClient::query_opt(c, "x", none);
+    let _ = GenericClient::query_raw(c, "x", none.iter().copied());
+    let _ = GenericClient::query_typed(c, "x", &[]);
+    let _ = GenericClient::query_typed_one(c, "x", &[]);
+    let _ = GenericClient::query_typed_opt(c, "x", &[]);
+    let _ = GenericClient::query_typed_raw(c, "x", Vec::<(&(dyn ToSql + Sync), Type)>::new());
+    let _ = GenericClient::prepare(c, "x");
+    let _ = GenericClient::prepare_typed(c, "x", &[]);
+    let _ = GenericClient::batch_execute(c, "x");
+    let _ = GenericClient::simple_query(c, "x");
+}
+
+async fn generic_client_in_a_generic_fn<G: GenericClient>(g: &G) {
+    // a call through a bound, not through the concrete type
+    let _ = g.batch_execute("x");
+}
+
+// the process and FFI sinks (S-RAW-0c): a program the application spawns can run SQL without any SQL text in the code, and a foreign
+// function (libpq, dlopen) needs `unsafe`, which `--force-warn unsafe_code` reports in any spelling, macro bodies included
+fn process_sinks() {
+    use std::os::unix::process::CommandExt;
+    let _ = std::process::Command::new("x");
+    let _ = std::process::Command::new("x").exec();
+}
+
+fn an_unsafe_block() {
+    unsafe {}
+}
+
+macro_rules! extern_in_a_macro {
+    () => {
+        unsafe extern "C" {
+            fn PQexec(c: *mut u8) -> *mut u8;
+        }
+    };
+}
+extern_in_a_macro!();

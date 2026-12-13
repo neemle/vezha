@@ -17,6 +17,7 @@
 mod alias;
 mod config;
 mod dbdeps;
+mod dbgraph;
 mod files;
 mod glob;
 mod sqlfiles;
@@ -70,6 +71,10 @@ pub mod rules {
     /// S-RAW-0b: a Rust file of the repository that no module tree reaches (dead, or hidden), or an `include!` whose file the
     /// checker cannot locate.
     pub const UNREACHABLE_RUST: &str = "unreachable-rust-file";
+    /// S-RAW-0c: a macro that crosses a crate border (`#[macro_export]`, a proc-macro crate). clippy does not lint the expansion of a
+    /// macro defined in ANOTHER crate (external macro), so a raw call inside one is invisible to the compiler-resolved guard
+    /// (scripts/ci/check-sql-lint.sh); no macro of the workspace may leave its crate.
+    pub const EXPORTED_MACRO: &str = "exported-macro";
     /// S-RAW-0b: a dependency on a database driver / ORM crate that no `[[db_crate_allow]]` entry of the manifest allows.
     pub const DB_DEPENDENCY: &str = "db-dependency-not-allowed";
 }
@@ -94,6 +99,7 @@ pub const NO_WAIVER_RULES: &[&str] = &[
     rules::UNKNOWN_DB_SINK,
     rules::UNREACHABLE_RUST,
     rules::DB_DEPENDENCY,
+    rules::EXPORTED_MACRO,
 ];
 
 /// Every rule id with its one-line meaning (the report prints this order).
@@ -191,6 +197,10 @@ pub const RULES: &[(&str, &str)] = &[
         "dependency on a database driver / ORM crate that no [[db_crate_allow]] entry of the manifest allows",
     ),
     (
+        rules::EXPORTED_MACRO,
+        "a macro that leaves its crate (#[macro_export], a proc-macro crate or function): clippy does not lint its expansion in the crate that uses it, so the compiler-resolved raw-SQL guard cannot see inside",
+    ),
+    (
         rules::INFRA_NATS,
         "NATS subject literal (\"vezha.\") outside an integration adapter",
     ),
@@ -284,6 +294,9 @@ fn parse_args() -> Args {
                 }
             }
             "--verbose" => verbose = true,
+            "--require-git" => {
+                files::REQUIRE_GIT.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             other => die(&format!(
                 "unknown argument '{other}'; see the header of tools/arch-check/src/main.rs"
             )),
@@ -342,6 +355,7 @@ fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
             if name != ".git"
                 && !(name == "target" && has_cargo)
                 && !(name == "node_modules" && has_package_json)
+                && !files::is_cargo_target_dir(&path)
                 && !path.join(".git").exists()
             {
                 collect_rs(&path, out);
@@ -449,14 +463,53 @@ pub fn manifest_deps_all(path: &Path) -> Vec<RawDep> {
     let mut out = Vec::new();
     for (section, table) in tables {
         for (key, dep) in table {
-            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+            let mut name = dep
+                .get("package")
+                .and_then(|p| p.as_str())
+                .unwrap_or(key)
+                .to_string();
+            // S-RAW-0c (QA finding 7a of S-RAW-0b): `neutral = { workspace = true }` INHERITS the entry of the workspace table, whose
+            // `package = ".."` may rename a database crate; the key says nothing
+            if dep.get("package").is_none()
+                && dep.get("workspace").and_then(|w| w.as_bool()) == Some(true)
+                && let Some(real) = workspace_package_of(path, key)
+            {
+                name = real;
+            }
             out.push(RawDep {
-                name: name.to_string(),
+                name,
                 section: section.clone(),
             });
         }
     }
     out
+}
+
+/// The package a `workspace = true` dependency `key` of the manifest at `path` resolves to: the `package` of the entry of the nearest
+/// enclosing `[workspace.dependencies]` table (the manifest itself excluded), or `key` when the entry names none.
+fn workspace_package_of(path: &Path, key: &str) -> Option<String> {
+    let mut dir = path.parent()?.parent();
+    while let Some(d) = dir {
+        let manifest = d.join("Cargo.toml");
+        if let Ok(text) = std::fs::read_to_string(&manifest)
+            && let Ok(value) = text.parse::<toml::Value>()
+            && let Some(table) = value
+                .get("workspace")
+                .and_then(|w| w.get("dependencies"))
+                .and_then(|t| t.as_table())
+        {
+            let entry = table.get(key)?;
+            return Some(
+                entry
+                    .get("package")
+                    .and_then(|p| p.as_str())
+                    .unwrap_or(key)
+                    .to_string(),
+            );
+        }
+        dir = d.parent();
+    }
+    None
 }
 
 /// Directories below `dir` that hold a Cargo.toml (relative to `root`, `/` separated).
@@ -763,8 +816,25 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     let universe = files::list(root, &skip_dirs);
     // S-RAW-0: SQL files outside the migrations directory (a walk of the tree, not of the Rust sources)
     findings.extend(sqlfiles::scan(config, &universe));
+    // S-RAW-0c (QA finding 5 of S-RAW-0b): a place list that names a file the tree does not hold pre-authorises that file for whoever
+    // creates it later (`functions.rs`, `catalog.rs`, `channels.rs` of the plan were listed before they existed). The run stops.
+    for (what, globs) in [
+        ("sql_binding_globs", &config.settings.sql_binding_globs),
+        ("process_spawn_globs", &config.settings.process_spawn_globs),
+        ("ffi_extern_globs", &config.settings.ffi_extern_globs),
+    ] {
+        for g in globs {
+            if !universe.iter().any(|f| glob::matches(g, f)) {
+                die(&format!(
+                    "settings.{what} '{g}' matches no file of the tree: a place that does not exist yet is not authorised in advance; add it in the change that creates the file"
+                ));
+            }
+        }
+    }
     // S-RAW-0b: database-capable dependencies of every manifest
     dbdeps::check(root, config, &universe, &mut findings);
+    // S-RAW-0c: the same rule over the RESOLVED dependency graph (renames, `workspace = true`, transitive drivers)
+    dbgraph::check(root, config, &mut findings);
 
     let forbidden_for = |layer: &str| -> HashSet<String> {
         config
@@ -919,7 +989,18 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
             let rel = rel_of(root, path);
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t.replace("\r\n", "\n"),
-                Err(e) => die(&format!("{rel}: {e}")),
+                Err(e) => {
+                    // S-RAW-0c: a Rust file the checker cannot read (invalid UTF-8, no permission) is a FINDING, never a skip and
+                    // never a quiet pass: nothing in it was checked, and rustc refuses such a file too
+                    findings.push(Finding {
+                        rule: rules::PARSE_ERROR,
+                        file: rel,
+                        line: 0,
+                        message: format!("the file cannot be read as UTF-8 Rust source ({e}): nothing in it was checked"),
+                    });
+                    owner.entry(path.clone()).or_insert(idx);
+                    continue;
+                }
             };
             if let Err((line, message)) = sk.add(path.clone(), text) {
                 findings.push(Finding {
@@ -1085,6 +1166,10 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
         sorted.sort();
         sorted.dedup();
         for path in sorted {
+            // S-RAW-0c: a file that could not be read was reported as a `parse-error` finding above; there is no text to judge
+            if !sk.texts.contains_key(path) {
+                continue;
+            }
             let rel = rel_of(root, path);
             for (hits, a) in allow_hits.iter_mut().zip(&allow_sql) {
                 if glob::matches(&a.file, &rel) {
@@ -1193,6 +1278,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 operator_tokens: &config.settings.sql_operator_tokens,
                 process_ok: any_glob(&config.settings.process_spawn_globs),
                 ffi_ok: any_glob(&config.settings.ffi_extern_globs),
+                dangerous: &config.settings.sql_dangerous_functions,
             };
             let mut visitor = Visitor::new(&cx, &ci, &world);
             syn::visit::Visit::visit_file(&mut visitor, &ast);

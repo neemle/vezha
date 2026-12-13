@@ -1542,8 +1542,7 @@ expect_rc 1 "S-RAW-0b control: no_sql_waivers with the other waivers of the fixt
 # A file the checker cannot read is a finding or a stop, never a skip; the operator text keeps its "one space each side at most".
 fresh s0q1 ok
 printf 'pub fn pq() {} // \xff\xfe\n' >>"$work/s0q1/crates/core-domain/src/pure.rs"
-a2 s0q1
-expect_rc 2 "S-RAW-0b QA planted: a Rust file of a mapped crate that is not valid UTF-8 stops the run (never skipped)"
+hit s0q1 crates/core-domain/src/pure.rs parse-error "S-RAW-0c (flipped from S-RAW-0b QA, 701.1): a Rust file of a mapped crate that is not valid UTF-8 is a parse-error FINDING (never skipped, no longer a stop)"
 plant_file s0q2 outside/bad.rs 'pub fn ( {'
 printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0q2/crates/core-domain/src/pure.rs"
 hit s0q2 outside/bad.rs parse-error "S-RAW-0b QA planted: a .rs file loaded by #[path] that does not parse is a parse-error finding, not a silent drop"
@@ -1554,6 +1553,167 @@ plant_rs s0q4 crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Ok1, " ~ "
 setcfg s0q4 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
 a2 s0q4
 expect_no_out 'diesel-raw-escape +[1-9]' "S-RAW-0b QA control: the listed token with one space each side is accepted"
+
+# ---- 20. S-RAW-0c (the compiler-resolved guard is the primary one; the scan keeps the cheap holes the compiler does not cover):
+# (a) a repository whose file list cannot be read is a failure, never a walk-only pass; (b) a cargo target directory under any name is
+# build output; (c) the RESOLVED dependency graph (a driver that is only transitive); (d) a macro that leaves its crate; (e) a hand-written
+# QueryFragment; (f) the closed deny-list of dangerous SQL function names; (g) a place list that names a file that does not exist.
+fresh s0c1 ok
+mkdir "$work/s0c1/.git"
+tool "$work/s0c1" --mode report
+expect_rc 2 "S-RAW-0c planted (QA finding 8): a root with a .git whose file list cannot be read stops the run (not a walk-only pass)"
+expect_out 'git ls-files. failed|git cannot be run' "S-RAW-0c: the refusal names git"
+fresh s0c2 ok
+tool "$work/s0c2" --mode report --require-git
+expect_rc 2 "S-RAW-0c planted: --require-git on a root with no .git stops the run (the real run of arch-gate.sh passes it)"
+tool "$work/s0c2" --mode report
+expect_rc 0 "S-RAW-0c control: without --require-git a fixture tree without .git is judged by its walk (the self-tests, the export)"
+plant_file s0c3 qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' >"$work/s0c3/qa-build/CACHEDIR.TAG"
+quiet s0c3 "S-RAW-0c planted (QA finding 8): a CARGO_TARGET_DIR inside the tree under another name (it carries CACHEDIR.TAG) is build output, not an unreachable source"
+plant_file s0c4 qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+hit s0c4 qa-build/release/build/serde-1/out/private.rs unreachable-rust-file "S-RAW-0c control: the same directory WITHOUT the cache tag is an unreachable Rust file"
+plant_file s0c4b qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+printf 'not the signature\n' >"$work/s0c4b/qa-build/CACHEDIR.TAG"
+hit s0c4b qa-build/release/build/serde-1/out/private.rs unreachable-rust-file "S-RAW-0c control: a CACHEDIR.TAG with a wrong signature hides nothing"
+
+# (c) the resolved graph: a neutral-named crate pulls rusqlite in. The fixture has no registry, so the graph is read from Cargo.lock.
+graph_lock() { # graph_lock <name>: a Cargo.lock in which core-domain reaches rusqlite through `neutral-store`
+  cat >"$work/$1/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "core-adapter"
+version = "0.1.0"
+
+[[package]]
+name = "core-app"
+version = "0.1.0"
+
+[[package]]
+name = "core-domain"
+version = "0.1.0"
+dependencies = [
+ "neutral-store",
+]
+
+[[package]]
+name = "neutral-store"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+LOCK
+}
+GRAPH='db_graph_manifests = ["Cargo.toml"]\ndb_crate_names = ["rusqlite"]'
+fresh s0c5 ok
+graph_lock s0c5
+setcfg s0c5 "$GRAPH"
+hit s0c5 crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0c planted (QA finding 7): a driver that is only TRANSITIVE (core-domain -> neutral-store -> rusqlite), named by no manifest, is a finding of the resolved graph"
+tool "$work/s0c5" --mode report --verbose
+expect_out 'core-domain 0.1.0 -> neutral-store 1.0.0 -> rusqlite 0.31.0' "S-RAW-0c: the finding shows the chain"
+expect_out 'read from Cargo.lock' "S-RAW-0c: the report says the graph came from Cargo.lock (cargo metadata could not resolve it)"
+fresh s0c5b ok
+graph_lock s0c5b
+setcfg s0c5b "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite"]\nreason = "planted: the fixture domain reaches its driver through a neutral crate"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5b/architecture.toml"
+quiet s0c5b "S-RAW-0c control: the same package named in a [[db_graph_allow]] entry of that member is accepted"
+fresh s0c5c ok
+graph_lock s0c5c
+setcfg s0c5c "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite", "ghost-driver"]\nreason = "planted: an allowance for a package that is gone"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5c/architecture.toml"
+tool "$work/s0c5c" --mode report
+expect_rc 2 "S-RAW-0c planted: an allowance for a package that is not in the member's resolved graph stops the run (the list shrinks with the graph)"
+fresh s0c5d ok
+graph_lock s0c5d
+setcfg s0c5d "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["no-such-member"]\npackages = ["rusqlite"]\nreason = "planted: an allowance for a member that does not exist"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5d/architecture.toml"
+tool "$work/s0c5d" --mode report
+expect_rc 2 "S-RAW-0c planted: an allowance for a member that is not in the graph stops the run"
+fresh s0c5e ok
+setcfg s0c5e "$GRAPH"
+tool "$work/s0c5e" --mode report
+expect_rc 2 "S-RAW-0c planted (fail closed): no cargo metadata and no Cargo.lock: the graph cannot be read, which is not a pass"
+
+# (d) a macro that leaves its crate is invisible to the compiler guard (clippy does not lint external macro expansions)
+plant_rs s0c6 crates/core-domain/src/pure.rs '#[macro_export] macro_rules! qa_raw { ($c:expr) => { $c.batch_execute("x") }; }'
+hit s0c6 crates/core-domain/src/pure.rs exported-macro "S-RAW-0c planted: #[macro_export] in production code is a finding (a raw call inside would be invisible to the clippy guard)"
+fresh s0c7 ok
+dbcfg s0c7
+printf '\n[lib]\nproc-macro = true\n' >>"$work/s0c7/crates/core-domain/Cargo.toml"
+hit s0c7 crates/core-domain/Cargo.toml exported-macro "S-RAW-0c planted: a proc-macro crate is a finding"
+plant_rs s0c6b crates/core-domain/src/pure.rs '#[cfg(test)] mod t { #[macro_export] macro_rules! in_test { () => { 1 } } }'
+quiet s0c6b "S-RAW-0c control: a macro_export in test code is not production"
+plant_rs s0c6c crates/core-domain/src/pure.rs 'macro_rules! local_only { () => { 1 } }'
+quiet s0c6c "S-RAW-0c control: a macro that stays in its crate is fine"
+
+# (e) a hand-written QueryFragment writes SQL text
+FRAG='impl QueryFragment<Pg> for Raw { fn walk_ast<'"'"'b>(&'"'"'b self, pass: AstPass<'"'"'_, '"'"'b, Pg>) -> QueryResult<()> { Ok(()) } }'
+plant_rs s0c8 crates/core-domain/src/pure.rs "$FRAG"
+hit s0c8 crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0c planted: an impl QueryFragment outside the binding modules"
+plant_rs s0c8b crates/core-adapter/src/lib.rs "$FRAG"
+setcfg s0c8b 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]'
+quiet s0c8b "S-RAW-0c control: the same impl in a listed binding module"
+
+# (f) the closed deny-list of dangerous SQL function names, checked in the pinned module too
+for n in pg_sleep lo_import; do
+  plant_rs "s0c9$n" crates/core-adapter/src/lib.rs "diesel::define_sql_function! { fn $n(x: Text) -> Text; }"
+  setcfg "s0c9$n" 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+  hit "s0c9$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted (QA finding 5): a binding of $n in a pinned module is refused by the deny-list (the shape check alone said identifier)"
+done
+plant_rs s0c9s crates/core-adapter/src/lib.rs 'diesel::define_sql_function! { #[sql_name = "pg_catalog.DBLINK_exec"] fn f(x: Text) -> Text; }'
+setcfg s0c9s 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["dblink*"]'
+hit s0c9s crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted: a schema-qualified, upper-cased sql_name is matched too"
+plant_rs s0c9ok crates/core-adapter/src/lib.rs 'diesel::define_sql_function! { fn lower(x: Text) -> Text; }'
+setcfg s0c9ok 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+quiet s0c9ok "S-RAW-0c control: a plain function in the pinned module with the deny-list on"
+
+# (g) a place list entry that names no file pre-authorises whoever creates it
+fresh s0c10 ok
+setcfg s0c10 'sql_binding_globs = ["crates/core-adapter/src/functions.rs"]'
+tool "$work/s0c10" --mode report
+expect_rc 2 "S-RAW-0c planted (QA finding 5): sql_binding_globs naming a file that does not exist stops the run"
+expect_out 'matches no file of the tree' "S-RAW-0c: the refusal says why"
+fresh s0c10b ok
+setcfg s0c10b 'process_spawn_globs = ["crates/core-adapter/src/spawn.rs"]'
+tool "$work/s0c10b" --mode report
+expect_rc 2 "S-RAW-0c planted: process_spawn_globs naming a file that does not exist stops the run"
+
+# (h) `workspace = true` inheritance of a renamed driver (QA finding 7a of S-RAW-0b): the member names a neutral key, the workspace table renames it
+fresh s0c11 ok
+setcfg s0c11 'db_crate_names = ["rusqlite"]'
+printf '\n[workspace.dependencies]\nneutral = { package = "rusqlite", version = "0.31" }\n' >>"$work/s0c11/Cargo.toml"
+printf 'neutral = { workspace = true }\n' >>"$work/s0c11/crates/core-domain/Cargo.toml"
+hit s0c11 crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0c planted (QA finding 7a): a member that inherits a renamed driver with workspace = true (the key says nothing, the workspace table says rusqlite)"
+fresh s0c11b ok
+setcfg s0c11b 'db_crate_names = ["rusqlite"]'
+printf '\n[workspace.dependencies]\nneutral = { version = "1" }\n' >>"$work/s0c11b/Cargo.toml"
+printf 'neutral = { workspace = true }\n' >>"$work/s0c11b/crates/core-domain/Cargo.toml"
+quiet s0c11b "S-RAW-0c control: the same inheritance of a crate that is not a database crate"
+
+# (i) the verbs of tokio-postgres 0.7.18 that the call list did not name, and begin_transaction_sql (QA finding 3 of S-RAW-0b)
+n=0
+for call in 'c.execute_typed(stmt, &[])' 'c.query_scalar(stmt, &[])' 'c.query_one_scalar(stmt, &[])' 'c.query_opt_scalar(stmt, &[])' \
+  'c.query_typed_one(stmt, &[])' 'c.query_typed_opt(stmt, &[])' 'c.simple_query_raw(stmt)' 'tx.savepoint(name)'; do
+  n=$((n + 1))
+  plant_rs "s0c12v$n" crates/core-adapter/src/lib.rs "pub async fn v$n(c: &C, tx: &mut T, conn: &mut X, stmt: &str, name: &str) { let _ = $call; }"
+  hit "s0c12v$n" crates/core-adapter/src/lib.rs raw-sql-in-adapter "S-RAW-0c planted (QA finding 3): $call is a database call"
+done
+plant_rs s0c12b crates/core-adapter/src/lib.rs 'pub fn b(conn: &mut X, stmt: &str) { let _ = AnsiTransactionManager::begin_transaction_sql(conn, stmt); }'
+hit s0c12b crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted (QA finding 3): AnsiTransactionManager::begin_transaction_sql(conn, stmt) is an escape hatch of diesel (flipped KNOWN-GAP e_qb_begin_tx_sql)"
+# a C-string literal is a literal (QA finding 12)
+plant_rs s0c13 crates/core-domain/src/pure.rs 'pub fn cs() { let _q = c"SELECT id, name FROM users WHERE id = 1"; }'
+hit s0c13 crates/core-domain/src/pure.rs raw-sql-literal "S-RAW-0c planted (QA finding 12): a C-string literal with a statement is a raw-SQL literal"
+# (j) a Rust file that cannot be read, loaded by #[path]
+plant_file s0c14 outside/bad.rs "$(printf 'pub fn f() {} // \xff\xfe')"
+printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0c14/crates/core-domain/src/pure.rs"
+hit s0c14 outside/bad.rs parse-error "S-RAW-0c planted: a #[path]-loaded .rs file that is not valid UTF-8 is a parse-error finding"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

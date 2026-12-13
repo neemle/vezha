@@ -101,6 +101,9 @@ fi
 [ -x "$bin" ] || { echo "arch-gate FAIL: $bin was not produced" >&2; exit 1; }
 
 args=(--root "$root" --config "$config" --emit "$work/current.txt")
+# S-RAW-0c: the real repository is judged from a git checkout whose file list CAN be read; without a .git (or with a git that fails)
+# the checker stops with exit 2 instead of judging the walk of the working tree only. The test hooks point at fixture trees.
+[ -n "${ARCH_GATE_ROOT:-}" ] || args+=(--require-git)
 if [ "$refresh" -eq 1 ]; then
   "$bin" "${args[@]}" --mode report >"$work/report.txt"
   tail -n 3 "$work/report.txt"

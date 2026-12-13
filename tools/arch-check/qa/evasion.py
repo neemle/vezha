@@ -23,7 +23,9 @@ workspace_manifests = ["Cargo.toml"]
 # S-RAW-0b: the places of typed bindings, the closed operator list, and the database-crate lists (the repository's own)
 sql_binding_globs = ["crates/adp/src/c_h_bind_ok*.rs"]
 sql_operator_tokens = ["~", "!~", "~*", "!~*", "||"]
-db_crate_names = ["diesel", "diesel_async", "rusqlite", "postgres", "tokio_postgres", "libpq", "pq_sys", "mysql", "tiberius", "bb8_postgres", "odbc_api", "scylla", "sqlx", "sea_orm"]
+db_crate_names = ["diesel", "diesel_async", "rusqlite", "postgres", "tokio_postgres", "libpq", "pq_sys", "mysql", "tiberius", "bb8_postgres", "odbc_api", "scylla", "sqlx", "sea_orm", "quaint", "ormlite", "welds", "toasty", "datafusion", "pgwire", "pg_query", "pgrx", "rbdc"]
+# S-RAW-0c: the closed deny-list of SQL function names a typed binding may not declare (the repository's own list, abridged)
+sql_dangerous_functions = ["query_to_xml*", "cursor_to_xml", "table_to_xml*", "dblink*", "lo_*", "pg_read_*", "pg_ls_*", "pg_stat_file", "pg_file_*", "pg_terminate_*", "pg_cancel_*", "pg_sleep*", "pg_reload_conf", "pg_logical_*", "pg_create_*", "pg_drop_*", "copy"]
 db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "diesel", "sea_orm", "deadpool"]
 
 [[layer]]

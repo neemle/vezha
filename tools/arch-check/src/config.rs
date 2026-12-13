@@ -36,6 +36,10 @@ pub struct Config {
     /// workspace (a separate Cargo workspace, the checker's own fixtures), each with the decision that carries it.
     #[serde(default)]
     pub rust_out_of_scope: Vec<RustOutOfScope>,
+    /// S-RAW-0c (rule `db-dependency-not-allowed`): the database-capable packages of the RESOLVED dependency graph of each workspace
+    /// member (`dbgraph.rs`), per member: an allow-list of the whole closure, not only the direct edges.
+    #[serde(default)]
+    pub db_graph_allow: Vec<DbGraphAllow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -97,6 +101,23 @@ pub struct Settings {
     /// waiver mechanism itself); the repository's map turns it on, and the PR guard refuses to turn it off.
     #[serde(default)]
     pub no_sql_waivers: bool,
+    /// S-RAW-0c: the Cargo manifests (a workspace manifest or a package) whose RESOLVED dependency graph is judged
+    /// (`cargo metadata --offline --locked`, or `Cargo.lock` when cargo cannot run). Empty: no graph is judged (the fixtures).
+    #[serde(default)]
+    pub db_graph_manifests: Vec<String>,
+    /// S-RAW-0c (QA finding 5 of S-RAW-0b): the closed deny-list of SQL FUNCTION NAMES that a typed binding may not declare, even in a
+    /// pinned module: the names that run SQL given as a value (`query_to_xml`), reach other servers (`dblink*`), read or write files
+    /// (`lo_import`, `pg_read_file`, `pg_ls_dir`), end sessions (`pg_terminate_backend`), sleep or reconfigure (`pg_sleep`, `set_config`).
+    /// An entry is an exact name or a prefix with a trailing `*`. The PR guard refuses an entry that goes.
+    #[serde(default)]
+    pub sql_dangerous_functions: Vec<String>,
+    /// S-RAW-0c: `links` values of native libraries that are database client libraries (`pq`, `sqlite3`, `mysqlclient`, ..): a package
+    /// of the graph that links one is database-capable whatever it is called.
+    #[serde(default)]
+    pub db_links: Vec<String>,
+    /// S-RAW-0c: words whose presence in the `description` of a package of the graph (case-insensitive) make it database-capable.
+    #[serde(default)]
+    pub db_description_parts: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -201,6 +222,22 @@ pub struct DbCrateAllow {
     /// The manifest, an exact repository-relative path ending in `Cargo.toml`.
     pub manifest: String,
     pub crates: Vec<String>,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+}
+
+/// The database-capable packages one workspace member's RESOLVED closure may hold (S-RAW-0c), an allow-list of package names
+/// (normalised: `-` and `_` alike). A database package in the closure that is not listed fails the gate; an entry for a package that
+/// is not in the closure, or for a member that does not exist, stops the run.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbGraphAllow {
+    /// An entry of `settings.db_graph_manifests`.
+    pub manifest: String,
+    /// The package names of the workspace members (the roots) the entry applies to. A member is in at most one entry.
+    pub members: Vec<String>,
+    pub packages: Vec<String>,
     pub reason: String,
     pub approval: String,
     pub owner: String,
@@ -650,6 +687,49 @@ impl Config {
                     .any(|c| c.trim().is_empty() || c != c.trim())
             {
                 return bad("`crates` is a non-empty list of crate names");
+            }
+            if !approval_is_reference(&a.approval) {
+                return bad(
+                    "`approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision",
+                );
+            }
+            if a.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return bad("`reason` needs at least 20 characters");
+            }
+            if a.owner.trim().is_empty() {
+                return bad("`owner` is required");
+            }
+        }
+        let mut seen_members = BTreeSet::new();
+        for a in &self.db_graph_allow {
+            let bad = |why: &str| {
+                Err(format!(
+                    "[[db_graph_allow]] {} / {}: {why}",
+                    a.manifest,
+                    a.members.join(",")
+                ))
+            };
+            if !self.settings.db_graph_manifests.contains(&a.manifest) {
+                return bad("`manifest` is not in settings.db_graph_manifests");
+            }
+            if a.members.is_empty()
+                || a.members
+                    .iter()
+                    .any(|m| m.trim().is_empty() || m != m.trim())
+            {
+                return bad("`members` is a non-empty list of package names");
+            }
+            for m in &a.members {
+                if !seen_members.insert((a.manifest.as_str(), m.as_str())) {
+                    return bad("a member is listed in two entries (one entry per member)");
+                }
+            }
+            if a.packages.is_empty()
+                || a.packages
+                    .iter()
+                    .any(|c| c.trim().is_empty() || c != c.trim())
+            {
+                return bad("`packages` is a non-empty list of package names");
             }
             if !approval_is_reference(&a.approval) {
                 return bad(

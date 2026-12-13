@@ -42,6 +42,15 @@ What counts as weaker, per file kind (by file name):
                            another layer. A new `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
+  sql-lint.txt             `<count> <disallowed path> <file>` = ci/baselines/sql-lint.txt, the PIN of the places that may still hold a raw-SQL
+                           call that clippy resolves (S-RAW-0c, scripts/ci/check-sql-lint.sh). The rule of the architecture baseline: per
+                           (path, file) group no new group and no higher count (a call moved to another file is a new group).
+  sql-lint-config.toml     ci/sql-lint/clippy.toml (S-RAW-0c): the disallowed paths. A path of `disallowed-methods` / `-types` / `-macros` that
+                           the base has and the head lacks is weaker (the compiler stops reporting it).
+  sql-lint-uncompiled.txt, sql-lint-data.txt   ci/sql-lint/uncompiled-allow.txt and compiled-data-allow.txt: the files that the compiled-set
+                           check lets through. A line the base does not have is weaker.
+  sql-lint-inventory.txt   ci/sql-lint/inventory.txt: an entry that is `listed` on the base and not `listed` on the head is weaker (an entry
+                           point of a SQL crate that was disallowed is declared safe); new lines are reviewed in the PR.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
   every file               a `TODO(owner)` line that the base does not have (an advisory accepted
                            without a reason); a deleted file; a file of an unknown kind.
@@ -71,6 +80,9 @@ def read_lines(path):
 ARCH_NAME = "arch-baseline.txt"
 # ci/arch/architecture.toml is handed over under this name (VEZHA-39 A2 TL fix, finding 1)
 ARCH_CONFIG_NAME = "arch-config.toml"
+SQL_CONFIG_NAME = "sql-lint-config.toml"
+SQL_LIST_NAMES = ("sql-lint-uncompiled.txt", "sql-lint-data.txt")
+SQL_INVENTORY_NAME = "sql-lint-inventory.txt"
 
 
 def kind_of(name):
@@ -82,8 +94,14 @@ def kind_of(name):
         return "banned"
     if name == "test-floor.txt":
         return "floor"
-    if name == ARCH_NAME:
+    if name == ARCH_NAME or name == "sql-lint.txt":
         return "arch"
+    if name == SQL_CONFIG_NAME:
+        return "sql-config"
+    if name in SQL_LIST_NAMES:
+        return "sql-list"
+    if name == SQL_INVENTORY_NAME:
+        return "sql-inventory"
     if name == ARCH_CONFIG_NAME:
         return "arch-config"
     return None
@@ -280,7 +298,8 @@ def check_arch_config(name, base_path, head_path):
         for entry in sorted(set(str_list(head_path, hs, key)) - set(str_list(base_path, bs, key))):
             findings.append(f"{name}: settings.{key} gains '{entry}' (an entry that is not on the base may be wider: it needs the owner)")
     # S-RAW-0b: the lists that decide what a database crate IS shrink the gate when an entry goes; the waiver switch may not be turned off
-    for key in ("db_crate_names", "db_crate_name_parts"):
+    # S-RAW-0c: the lists of the resolved-graph check and the deny-list of SQL function names shrink the gate when an entry goes
+    for key in ("db_crate_names", "db_crate_name_parts", "db_graph_manifests", "db_links", "db_description_parts", "sql_dangerous_functions"):
         for entry in sorted(set(str_list(base_path, bs, key)) - set(str_list(head_path, hs, key))):
             findings.append(f"{name}: settings.{key} loses '{entry}' (a crate of that name is no longer a database crate)")
     if bs.get("no_sql_waivers") is True and hs.get("no_sql_waivers") is not True:
@@ -301,6 +320,19 @@ def check_arch_config(name, base_path, head_path):
     for layer, crate in sorted(arch_forbidden(base_path, base) - arch_forbidden(head_path, head)):
         findings.append(f"{name}: [[forbid]] no longer forbids crate '{crate}' in layer '{layer}' (removed or narrowed)")
 
+    # S-RAW-0c: `[[db_graph_allow]]` is keyed by manifest + its first member; any member or package that is new on the head is weaker
+    base_graph = [(e.get("manifest"), tuple(e.get("members", [])), tuple(e.get("packages", []))) for e in table_list(base_path, base, "db_graph_allow")]
+    base_members = {(m, mem): set(pk) for m, members, pk in base_graph for mem in members}
+    for entry in table_list(head_path, head, "db_graph_allow"):
+        shape(head_path, isinstance(entry.get("manifest"), str) and isinstance(entry.get("members"), list) and isinstance(entry.get("packages"), list),
+              "a [[db_graph_allow]] needs a string 'manifest' and 'members' / 'packages' arrays")
+        for member in entry["members"]:
+            was = base_members.get((entry["manifest"], member))
+            if was is None:
+                findings.append(f"{name}: [[db_graph_allow]] {entry['manifest']} / {member} is a member that the base does not allow any database package (it needs the owner)")
+                continue
+            for package in sorted(set(entry["packages"]) - was):
+                findings.append(f"{name}: [[db_graph_allow]] {entry['manifest']} / {member} gains the database package '{package}' (it needs the owner)")
     for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",)),
                          ("sql_file_allow", ("file",)), ("rust_out_of_scope", ("dir",)), ("db_crate_allow", ("manifest",))):
         was, now = arch_keyed(base_path, base, kind, fields), arch_keyed(head_path, head, kind, fields)
@@ -325,6 +357,54 @@ def check_arch_config(name, base_path, head_path):
             if key in was and was[key].get("layer") != now[key].get("layer"):
                 findings.append(f"{name}: [[{kind}]] {key[0]} is mapped to layer '{now[key].get('layer')}' instead of '{was[key].get('layer')}'")
     return findings
+
+
+def sql_paths(path, config):
+    out = set()
+    for kind in ("disallowed-methods", "disallowed-types", "disallowed-macros"):
+        entries = config.get(kind, [])
+        shape(path, isinstance(entries, list), f"'{kind}' must be an array")
+        for entry in entries:
+            shape(path, isinstance(entry, dict) and isinstance(entry.get("path"), str), f"a {kind} entry needs a string 'path'")
+            out.add((kind, entry["path"]))
+    return out
+
+
+def check_sql_config(name, base_path, head_path):
+    base, head = read_toml(base_path), read_toml(head_path)
+    findings = [f"{name}: {kind} no longer disallows {path} (the compiler stops reporting it)"
+                for kind, path in sorted(sql_paths(base_path, base) - sql_paths(head_path, head))]
+    for key in sorted(set(head) - {"disallowed-methods", "disallowed-types", "disallowed-macros"}):
+        findings.append(f"{name}: a new key '{key}' (a clippy setting that can change what the guard reports: it needs the owner)")
+    return findings
+
+
+def plain_lines(lines):
+    return {line.split("#", 1)[0].strip() for line in lines or [] if line.split("#", 1)[0].strip()}
+
+
+def check_sql_list(name, base_lines, head_lines):
+    return [f"{name}: new entry '{line}' (a file the compiled-set check no longer looks at: it needs the owner)"
+            for line in sorted(plain_lines(head_lines) - plain_lines(base_lines))]
+
+
+def inventory_entries(path, lines):
+    out = {}
+    for number, raw in enumerate(lines or [], 1):
+        text = raw.split("#", 1)[0].strip()
+        if not text:
+            continue
+        parts = text.split(None, 2)
+        if len(parts) != 3:
+            die(f"baseline-guard: {path}:{number}: expected '<package> <fn> <listed|safe:..>', got: {text}")
+        out[(parts[0], parts[1])] = parts[2]
+    return out
+
+
+def check_sql_inventory(name, base_path, base_lines, head_path, head_lines):
+    base, head = inventory_entries(base_path, base_lines), inventory_entries(head_path, head_lines)
+    return [f"{name}: {pkg} {fn} was `listed` and is `{head[(pkg, fn)]}` now (an entry point that the compiler reported is declared safe: it needs the owner)"
+            for (pkg, fn), status in sorted(base.items()) if status == "listed" and (pkg, fn) in head and head[(pkg, fn)] != "listed"]
 
 
 def check_pairs(name, base, head, what):
@@ -367,7 +447,7 @@ def guard(base_dir, head_dir, accepted):
     for directory in (base_dir, head_dir):
         if os.path.isdir(directory):
             names.update(n for n in os.listdir(directory) if os.path.isfile(os.path.join(directory, n)))
-    if not names - {ARCH_NAME, ARCH_CONFIG_NAME}:
+    if not names - {ARCH_NAME, ARCH_CONFIG_NAME, SQL_CONFIG_NAME, SQL_INVENTORY_NAME, *SQL_LIST_NAMES}:
         die(f"baseline-guard: no baseline file in {base_dir} or {head_dir}: nothing was compared (refusing to read that as 'nothing weaker')")
     findings, notes = [], []
     for name in sorted(names):
@@ -391,6 +471,15 @@ def guard(base_dir, head_dir, accepted):
                 notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
             else:
                 findings += check_arch(name, parse_counted(base_path, base_lines), head_entries)
+        elif kind in ("sql-config", "sql-list", "sql-inventory"):
+            if base_lines is None:
+                notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
+            elif kind == "sql-config":
+                findings += check_sql_config(name, base_path, head_path)
+            elif kind == "sql-list":
+                findings += check_sql_list(name, base_lines, head_lines)
+            else:
+                findings += check_sql_inventory(name, base_path, base_lines, head_path, head_lines)
         elif kind == "arch-config":
             if base_lines is None:
                 read_toml(head_path)  # the new file still has to parse

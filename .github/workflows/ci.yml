@@ -286,6 +286,12 @@ jobs:
         timeout-minutes: 3
         run: bash scripts/ci/test-check-agent-thread-lint.sh
 
+      # VEZHA-29 S-RAW-0c: the self-test of the compiler-resolved raw-SQL guard (a fake cargo and fabricated clippy output, no compile;
+      # item 15 of check-ci-guards.sh holds the step, item 17 holds the step that runs the guard itself, below, in this job).
+      - name: Raw-SQL guard self-test (fake cargo)
+        timeout-minutes: 5
+        run: bash scripts/ci/test-check-sql-lint.sh
+
       # VEZHA-224: the audit gate (scripts/ci/audit-gate.sh, job audit-rust) against a fake cargo: a planted
       # new advisory, an expired waiver, an incomplete waiver record and a missing report fail it. No network.
       # The same step runs the independent QA cases (test-audit-gate-qa.sh) and the self-test of the waiver scope
@@ -340,6 +346,15 @@ jobs:
         if: ${{ !cancelled() && steps.setup-rust.outcome == 'success' }}
         timeout-minutes: 20
         run: bash scripts/ci/clippy-gate.sh agent
+
+      # VEZHA-29 S-RAW-0c: the PRIMARY raw-SQL guard, resolved by the compiler (clippy disallowed-methods / -types / -macros of
+      # ci/sql-lint/clippy.toml under --force-warn, against the pin ci/baselines/sql-lint.txt; a canary proves every listed path is
+      # still reported; every tracked .rs file must be compiled). The arch gate stays as the text backstop. Its own step so that a red
+      # run names it; item 17 of check-ci-guards.sh pins the step (unconditional, fatal). It adds a full clippy run of the workspace
+      # (measured in rust-backend/TESTING.md, `## VEZHA-29 S-RAW-0c`).
+      - name: raw-SQL guard (clippy, compiler-resolved, baseline)
+        timeout-minutes: 40
+        run: bash scripts/ci/check-sql-lint.sh
 
   # ── Agent tests (Rust, native on the runner) ────────────────────────
   # VEZHA-223: no job ran the agent's `cargo test` (only its fmt, clippy and build), so the

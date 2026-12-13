@@ -60,6 +60,25 @@ pub fn check(root: &Path, config: &Config, universe: &[String], findings: &mut V
             ));
         }
     }
+    // S-RAW-0c: a proc-macro crate is a macro that leaves its crate (rule `exported-macro`)
+    for manifest in &manifests {
+        let text = std::fs::read_to_string(root.join(manifest)).unwrap_or_default();
+        if let Ok(doc) = text.parse::<toml::Table>()
+            && let Some(lib) = doc.get("lib").and_then(|l| l.as_table())
+            && lib
+                .get("proc-macro")
+                .or_else(|| lib.get("proc_macro"))
+                .and_then(|v| v.as_bool())
+                == Some(true)
+        {
+            findings.push(Finding {
+                rule: rules::EXPORTED_MACRO,
+                file: (*manifest).to_string(),
+                line: 0,
+                message: "`[lib] proc-macro = true`: a proc-macro crate expands inside other crates, where clippy does not lint it (invisible to the compiler-resolved raw-SQL guard)".into(),
+            });
+        }
+    }
     for manifest in &manifests {
         let deps = crate::manifest_deps_all(&root.join(manifest));
         let deps: Vec<&crate::RawDep> = deps.iter().collect();

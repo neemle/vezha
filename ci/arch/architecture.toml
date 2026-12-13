@@ -50,13 +50,26 @@ no_sql_waivers = true
 # string of `infix_operator!` / `prefix_operator!` / `postfix_operator!` are spliced into the statement verbatim (measured on diesel
 # 2.4.0: `#[sql_name = "1) OR (true"]` gives `WHERE 1) OR (true($1)`). These declarations may appear ONLY in the modules below, every
 # `sql_name` anywhere must be a (schema-qualified) lower-case identifier and an operator text one of the tokens below. The list is
-# the tree today (`channels.rs`: `now`; `tx.rs`: the advisory-lock functions) plus the two modules the raw-SQL plan names for the
-# function library (S-RAW-2) and the catalogue reads, which do not exist yet. Another module or operator is a change of THIS file.
+# the tree today (`channels.rs`: `now`; `tx.rs`: the advisory-lock functions). S-RAW-0c: ONLY files that exist are listed (the checker
+# stops when a place names no file: the plan's `functions.rs` / `catalog.rs` of S-RAW-2 and the incident reads of E-INC-8 were listed
+# before they existed, which pre-authorised whoever created them); the change that creates a binding module adds it here, with the
+# owner's label on the PR guard. Another module or operator is a change of THIS file.
 sql_binding_globs = [
   "rust-backend/crates/vezha-adapter-postgres/src/channels.rs",
   "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",
-  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
-  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
+]
+# S-RAW-0c (QA finding 5): a typed binding of one of these SQL functions is refused EVERYWHERE, the pinned modules included (the shape
+# check only said "an identifier"): functions that run SQL given as a VALUE (query_to_xml, cursor_to_xml, table_to_xml: a typed
+# shell around raw SQL), reach another server (dblink*), read and write files and large objects (lo_*, pg_read_*, pg_ls_*,
+# pg_stat_file, pg_file_*), end or cancel sessions (pg_terminate_*, pg_cancel_*), sleep, reconfigure or rotate (pg_sleep*,
+# pg_reload_conf, pg_rotate_*), manage WAL and slots (pg_switch_*, pg_promote, pg_logical_*, pg_create_*,
+# pg_drop_*, pg_replication_*) or COPY. `set_config` is NOT listed: tx.rs binds it for the per-transaction timeouts (typed, with bound
+# arguments, `set_config(name, value, true)`); it can change any setting of the session, which is why that one binding is reviewed in
+# rust-backend/TESTING.md `S-RAW-0c` and stays in the pinned module. An entry is an exact name or a prefix ending in `*`; the PR guard refuses to remove one.
+sql_dangerous_functions = [
+  "query_to_xml*", "cursor_to_xml", "table_to_xml*", "schema_to_xml*", "database_to_xml*", "dblink*", "lo_*", "pg_read_*", "pg_ls_*",
+  "pg_stat_file", "pg_file_*", "pg_terminate_*", "pg_cancel_*", "pg_sleep*", "pg_reload_conf", "pg_rotate_*", "pg_switch_*", "pg_promote",
+  "pg_logical_*", "pg_create_*", "pg_drop_*", "pg_replication_*", "pg_execute_*", "pg_import_*", "copy",
 ]
 sql_operator_tokens = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||"]
 # `Command::new` (a `psql`, `pg_dump`, `sh -c "psql .."` run by the application is a database access that no SQL rule reads) and
@@ -71,9 +84,24 @@ db_crate_names = [
   "mysql_common", "tiberius", "odbc", "odbc_api", "scylla", "cassandra_cpp", "sqlx", "sea_orm", "sea_query", "sea_orm_migration",
   "sqlite", "libsqlite3_sys", "limbo", "turso", "duckdb", "clickhouse", "mongodb", "surrealdb", "cdrs_tokio", "oracle", "rbatis",
   "ormx", "cornucopia", "tokio_pg_mapper", "refinery", "barrel", "sql_builder", "sqlparser",
+  # S-RAW-0c (the QA of S-RAW-0b listed several of these as passing): query builders, ORMs, SQL engines, pools and wire-protocol
+  # crates that the part heuristic below does not catch, and the embedded stores
+  "quaint", "ormlite", "welds", "toasty", "datafusion", "pgwire", "pg_query", "pgrx", "rbdc", "rbs", "libpq_sys", "postgres_openssl",
+  "postgres_native_tls", "bb8_postgres", "deadpool_postgres", "mobc_postgres", "pg_embed", "elephantry", "gluesql", "sqllogictest",
+  "diesel_dynamic_schema", "diesel_full_text_search", "cdrs", "cassandra_protocol", "redb", "sled", "rocksdb", "heed", "lmdb", "fjall",
+  "indradb", "cozo", "oxigraph", "polars_sql", "sea_schema", "sea_streamer", "ormx", "geekorm", "butane", "cdrs_tokio",
 ]
 db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "mariadb", "oracle", "clickhouse", "cassandra", "scylla", "mongo",
   "tiberius", "surreal", "libsql", "duckdb", "diesel", "sea_orm", "sea_query", "deadpool", "cockroach", "couchbase", "dynamodb"]
+# S-RAW-0c (QA of S-RAW-0b, findings 7a-7c): the manifest text rule above cannot see `workspace = true` inheriting a renamed driver, a driver that is
+# only TRANSITIVE, or a database crate the name heuristic does not know. These manifests are judged on the RESOLVED dependency graph (`cargo
+# metadata --offline --locked`, `Cargo.lock` when cargo cannot run): every workspace member is a root, every database-capable package of its
+# closure needs a `[[db_graph_allow]]` entry (below). A package is database-capable by the names above, by the `links` value of the native
+# library it builds (`db_links`), or by a word of its description (`db_description_parts`).
+db_graph_manifests = ["rust-backend/Cargo.toml", "agent/Cargo.toml", "tools/arch-check/Cargo.toml"]
+db_links = ["pq", "sqlite3", "sqlite", "mysqlclient", "mariadb", "odbc", "libsql", "duckdb", "oracle", "clntsh"]
+db_description_parts = ["postgres", "postgresql", "mysql", "mariadb", "sqlite", "sql server", "database driver", "database connection",
+  "database client", "odbc", "orm", "query builder"]
 # NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
 infra_allowed_layers = ["adapters"]
 # Every member of these Cargo workspaces must be a [[crate]] below (rule `unmapped-crate`, fail closed): a crate
@@ -969,6 +997,30 @@ manifest = "rust-backend/Cargo.toml"
 crates = ["tokio-postgres", "postgres-types"]
 reason = "the workspace-wide version pins of the two crates above ([workspace.dependencies]); they leave with S-RAW-18 and E1"
 approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[db_graph_allow]] (S-RAW-0c, rule `db-dependency-not-allowed` on the RESOLVED graph, `dbgraph.rs`): the database-capable packages of the
+# whole CLOSURE of each workspace member, today. One entry per set of members; a database package of a member's closure that its entry does
+# not name fails the gate (a transitive driver, a renamed one inherited by `workspace = true`, a version bump that adds one); an entry for a
+# package that is no longer in the closure stops the run, so the list shrinks with the graph. `vezha-domain`'s optional `postgres` feature
+# (exception E1 of VEZHA-34) is unified on for the whole workspace by the backend, which is why every crate that depends on the domain
+# crate has `postgres-types` and `postgres-protocol` in its closure: they leave with E1.
+[[db_graph_allow]]
+manifest = "rust-backend/Cargo.toml"
+members = ["vezha-adapter-postgres", "vezha-backend"]
+packages = ["deadpool", "deadpool-runtime", "diesel", "diesel-async", "diesel_attribute_parser", "diesel_derives", "diesel_table_macro_syntax",
+  "postgres-protocol", "postgres-types", "sqlstate", "tokio-postgres"]
+reason = "the Postgres adapter is the ONE crate that names the ORM and its pool; the backend reaches them through the adapter and still holds tokio-postgres itself (debt of S-RAW-18)"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[db_graph_allow]]
+manifest = "rust-backend/Cargo.toml"
+members = ["vezha-domain", "vezha-application", "vezha-adapter-crypto", "vezha-adapter-keycloak", "vezha-adapter-nats", "vezha-adapter-notify-http",
+  "vezha-adapter-redis", "vezha-adapter-smtp"]
+packages = ["postgres-protocol", "postgres-types"]
+reason = "exception E1 of VEZHA-34 D1: the optional `postgres` feature of vezha-domain (ToSql / FromSql of its two timestamp types) is unified on by the backend; goes with E1"
+approval = "VEZHA-34"
 owner = "platform owner"
 
 # VEZHA-36 O1a: the typed registry of the NATS subjects. `infra-literal-nats` (a "vezha." literal) is allowed in the adapters layer only and the

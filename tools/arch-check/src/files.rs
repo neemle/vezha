@@ -29,6 +29,16 @@ fn under_skip(rel: &str, skip: &BTreeSet<&str>) -> bool {
     false
 }
 
+/// S-RAW-0c: is `dir` a cargo target directory, WHATEVER it is called? cargo writes `CACHEDIR.TAG` (the cache directory tagging
+/// specification, signature `8a477f597d28d172789f06886806bc55`) at the top of every target directory it creates, so a
+/// `CARGO_TARGET_DIR` inside the tree under any name (`qa-build`, `out`, `.t`) is build output and not source: its generated
+/// `OUT_DIR` sources (`serde*/out/private.rs`) are not files of the repository. A TRACKED file below it is still listed (the
+/// `git ls-files` half of `list`): only the walk skips the directory, so a planted tag cannot hide a tracked file.
+pub fn is_cargo_target_dir(dir: &Path) -> bool {
+    std::fs::read(dir.join("CACHEDIR.TAG"))
+        .is_ok_and(|b| b.starts_with(b"Signature: 8a477f597d28d172789f06886806bc55"))
+}
+
 fn walk(dir: &Path, rel: &str, skip: &BTreeSet<&str>, out: &mut BTreeSet<String>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
@@ -54,6 +64,7 @@ fn walk(dir: &Path, rel: &str, skip: &BTreeSet<&str>, out: &mut BTreeSet<String>
                 || (name == "target" && has_cargo)
                 || (name == "node_modules" && has_package_json)
                 || skip.contains(child.as_str())
+                || is_cargo_target_dir(&path)
                 || path.join(".git").exists()
             {
                 continue;
@@ -65,9 +76,19 @@ fn walk(dir: &Path, rel: &str, skip: &BTreeSet<&str>, out: &mut BTreeSet<String>
     }
 }
 
-/// The tracked files of a git checkout, `/` separated. `None` when `root` is not a checkout or git cannot be run.
+/// S-RAW-0c: `--require-git` (the real run of `scripts/ci/arch-gate.sh`): a root without a `.git` is an ERROR, not a walk-only run.
+/// A throw-away fixture tree or a source archive (the self-tests, the export) runs without it.
+pub static REQUIRE_GIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The tracked files of a git checkout, `/` separated. `None` when `root` has no `.git` (a fixture tree, a source archive) and git
+/// is not required; a directory that HAS a `.git` and whose file list cannot be read is a fatal error.
 fn tracked(root: &Path) -> Option<Vec<String>> {
     if !root.join(".git").exists() {
+        if REQUIRE_GIT.load(std::sync::atomic::Ordering::Relaxed) {
+            crate::die(
+                "--require-git: the root has no .git, so the list of tracked files cannot be read and the gate would judge the walk of the working tree only (a tracked file under a skipped directory would be invisible)",
+            );
+        }
         return None;
     }
     let out = std::process::Command::new("git")
@@ -87,19 +108,16 @@ fn tracked(root: &Path) -> Option<Vec<String>> {
                 .map(str::to_string)
                 .collect(),
         ),
-        Ok(o) => {
-            eprintln!(
-                "arch-check: warning: `git ls-files` failed ({}); the file list is the walk of the tree only",
-                String::from_utf8_lossy(&o.stderr).trim()
-            );
-            None
-        }
-        Err(e) => {
-            eprintln!(
-                "arch-check: warning: git cannot be run ({e}); the file list is the walk of the tree only"
-            );
-            None
-        }
+        // S-RAW-0c (QA finding 8 of S-RAW-0b): a repository whose file list cannot be read is a FAILURE, not a warning and a run
+        // on the walk alone. `git add -f crates/x/target/evil.rs` is a tracked file the walk skips; with git broken (no git on the
+        // PATH, `fatal: detected dubious ownership`, a shallow or damaged repository) the gate used to say `OK: nothing new`.
+        Ok(o) => crate::die(&format!(
+            "`git ls-files` failed in a directory that has a .git ({}): the list of tracked files cannot be read, so the gate cannot tell what the repository holds. Fix git (safe.directory, a readable .git) and run again",
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
+        Err(e) => crate::die(&format!(
+            "git cannot be run in a directory that has a .git ({e}): the list of tracked files cannot be read, so the gate cannot tell what the repository holds. Put git on the PATH and run again"
+        )),
     }
 }
 

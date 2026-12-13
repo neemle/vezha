@@ -1,0 +1,9 @@
+# Files that are NOT `.rs` and that a PRODUCTION target compiles in (S-RAW-0c, scripts/ci/check-sql-lint.sh step 3): `include_str!`,
+# `include_bytes!`, `include!` of a fragment, `#[path]`. The dep-info of the production run lists them; a SQL text, a Rust fragment that
+# no source scan reads or a file that was not reviewed is a finding. One repository-relative path per line; the line above says why it
+# is not SQL and not code. The PR guard (kind sql-allow) refuses a new line.
+#
+# the workspace manifest: read by a production target (the dep-info of every member lists it: cargo tracks the manifest of the workspace)
+rust-backend/Cargo.toml
+# the OpenAPI document served by the backend (a JSON text, `include_str!` in the HTTP layer)
+rust-backend/crates/vezha-backend/src/swagger.json

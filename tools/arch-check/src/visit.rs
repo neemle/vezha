@@ -73,6 +73,8 @@ pub struct FileCtx<'a> {
     pub process_ok: bool,
     /// The file is one of `settings.ffi_extern_globs`.
     pub ffi_ok: bool,
+    /// `settings.sql_dangerous_functions`: SQL function names no typed binding may declare (exact, or a prefix ending in `*`).
+    pub dangerous: &'a [String],
 }
 
 pub fn norm(name: &str) -> String {
@@ -91,7 +93,11 @@ fn call_min_args(name: &str) -> Option<usize> {
         // `exec_drop` / `exec_batch` / `exec_first` / `exec_iter`, odbc `exec_direct`): none of those crates may be a
         // dependency (rule `db-dependency-not-allowed`), the names are the second line of defence
         | "query_row" | "query_map" | "exec_drop" | "exec_batch" | "exec_first" | "exec_iter"
-        | "exec_direct" => 2,
+        | "exec_direct"
+        // S-RAW-0c: the verbs of tokio-postgres 0.7.18 that the list did not name (read from the pinned source by the inventory of
+        // check-sql-lint.sh): the scalar and typed variants
+        | "execute_typed" | "query_scalar" | "query_one_scalar" | "query_opt_scalar" | "query_typed_one"
+        | "query_typed_opt" => 2,
         "execute"
         | "query_one"
         | "query_all"
@@ -102,6 +108,10 @@ fn call_min_args(name: &str) -> Option<usize> {
         | "prepare_cached"
         | "copy_in"
         | "copy_out"
+        // S-RAW-0c: `simple_query_raw(sql)`, `Transaction::savepoint(name)` (splices `SAVEPOINT {name}`: two production calls the
+        // scan never counted), `AnsiTransactionManager::begin_transaction_sql(conn, sql)` (one argument besides the receiver)
+        | "simple_query_raw"
+        | "savepoint"
         | "execute_batch"
         | "query_drop"
         | "query_iter" => 1,
@@ -198,7 +208,9 @@ const MIGRATION_TYPES: &[&str] = &[
 /// The methods of diesel's `AstPass` / `QueryBuilder` that put text into the statement: as a path (`AstPass::push_sql(&mut p, ..)`,
 /// `<AstPass<Pg>>::push_sql(..)`, `<B as QueryBuilder<Pg>>::push_identifier`) or as a function value, the `.push_sql(..)` method
 /// rule does not see them (S-RAW-0b, QA finding 2).
-const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier"];
+/// S-RAW-0c: `AnsiTransactionManager::begin_transaction_sql(conn, sql)` (diesel 2.4.0 and diesel-async 0.10.0, public: "begin a transaction
+/// with custom SQL") hands the string to the server as it is, so it is an escape hatch of diesel too (QA finding 3 of S-RAW-0b).
+const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier", "begin_transaction_sql"];
 
 /// The `define_sql_function!` family and the operator macros: each splices a STRING of its declaration into the statement
 /// (`#[sql_name = ".."]`, `infix_operator!(Name, " op ")`). A typed binding is not raw SQL only while that string is a plain
@@ -643,6 +655,17 @@ impl<'a> Visitor<'a> {
                 line,
             );
         }
+        if matches!(name, "define_sql_function" | "sql_function") {
+            // the Rust name of a declared function is its SQL name unless `#[sql_name]` says otherwise: `fn NAME`
+            let list: Vec<TokenTree> = tokens.clone().into_iter().collect();
+            for pair in list.windows(2) {
+                if let (TokenTree::Ident(kw), TokenTree::Ident(fname)) = (&pair[0], &pair[1])
+                    && kw == "fn"
+                {
+                    self.check_dangerous(&idstr(fname), fname.span().start().line);
+                }
+            }
+        }
         if OPERATOR_MACROS.contains(&name) {
             // `infix_operator!(Name, " op ", ReturnType)`: the string literal after the first comma
             let mut commas = 0;
@@ -697,7 +720,35 @@ impl<'a> Visitor<'a> {
         }
     }
 
+    /// S-RAW-0c: is this SQL function name on the closed deny-list (`settings.sql_dangerous_functions`)? The schema qualifier is
+    /// dropped (`pg_catalog.pg_ls_dir`), and the comparison is case-insensitive.
+    fn dangerous_function(&self, name: &str) -> Option<&'a str> {
+        let last = name.rsplit('.').next().unwrap_or(name).to_ascii_lowercase();
+        self.cx
+            .dangerous
+            .iter()
+            .map(String::as_str)
+            .find(|d| match d.strip_suffix('*') {
+                Some(prefix) => last.starts_with(&prefix.to_ascii_lowercase()),
+                None => last == d.to_ascii_lowercase(),
+            })
+    }
+
+    fn check_dangerous(&mut self, name: &str, line: usize) {
+        if let Some(entry) = self.dangerous_function(name) {
+            self.escape(
+                &format!(
+                    "typed binding of the SQL function `{name}`, which is on settings.sql_dangerous_functions (`{entry}`): it runs SQL given as a value, reaches another server, touches files or the session"
+                ),
+                line,
+            );
+        }
+    }
+
     fn sql_name(&mut self, value: Option<&str>, line: usize) {
+        if let Some(v) = value {
+            self.check_dangerous(v, line);
+        }
         match value {
             Some(v) if valid_sql_name(v) => {}
             Some(v) => self.escape(
@@ -1242,8 +1293,6 @@ macro_rules! scoped {
 
 impl<'ast> Visit<'ast> for Visitor<'_> {
     scoped! {
-        visit_item_fn syn::ItemFn => visit::visit_item_fn,
-        visit_item_impl syn::ItemImpl => visit::visit_item_impl,
         visit_item_struct syn::ItemStruct => visit::visit_item_struct,
         visit_item_enum syn::ItemEnum => visit::visit_item_enum,
         visit_item_const syn::ItemConst => visit::visit_item_const,
@@ -1252,6 +1301,89 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit_impl_item_fn syn::ImplItemFn => visit::visit_impl_item_fn,
         visit_impl_item_const syn::ImplItemConst => visit::visit_impl_item_const,
         visit_trait_item_fn syn::TraitItemFn => visit::visit_trait_item_fn,
+    }
+
+    /// S-RAW-0c: `#[macro_export]` (also under `cfg_attr`) makes a macro usable from another crate, where clippy does not lint its
+    /// expansion (an external macro): the compiler guard would not see a raw call inside it.
+    fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
+        if !self.in_test()
+            && !is_test_attrs(&node.attrs)
+            && node.attrs.iter().any(|a| {
+                a.path().is_ident("macro_export") || {
+                    let mut text = String::new();
+                    if let Meta::List(l) = &a.meta
+                        && a.path().is_ident("cfg_attr")
+                    {
+                        text = l.tokens.to_string();
+                    }
+                    text.split(|c: char| !c.is_alphanumeric() && c != '_')
+                        .any(|w| w == "macro_export")
+                }
+            })
+        {
+            let line = node
+                .mac
+                .path
+                .segments
+                .first()
+                .map_or(0, |s| s.ident.span().start().line);
+            self.push(
+                rules::EXPORTED_MACRO,
+                line,
+                "`#[macro_export]`: a macro that another crate can expand is invisible to the compiler-resolved raw-SQL guard (clippy does not lint external macro expansions)".into(),
+            );
+        }
+        visit::visit_item_macro(self, node);
+    }
+
+    /// S-RAW-0c: `#[proc_macro]` / `#[proc_macro_derive]` / `#[proc_macro_attribute]` functions (the manifest rule reads `proc-macro = true`).
+    fn visit_item_fn(&mut self, node: &'ast syn::ItemFn) {
+        let test = is_test_attrs(&node.attrs);
+        if test {
+            self.test_depth += 1;
+        }
+        if !self.in_test()
+            && node.attrs.iter().any(|a| {
+                a.path().is_ident("proc_macro")
+                    || a.path().is_ident("proc_macro_derive")
+                    || a.path().is_ident("proc_macro_attribute")
+            })
+        {
+            self.push(
+                rules::EXPORTED_MACRO,
+                node.sig.ident.span().start().line,
+                "a proc-macro function: its expansion is invisible to the compiler-resolved raw-SQL guard".into(),
+            );
+        }
+        visit::visit_item_fn(self, node);
+        if test {
+            self.test_depth -= 1;
+        }
+    }
+
+    /// S-RAW-0c: a hand-written `QueryFragment` writes SQL text through `AstPass::push_sql` (the compiler guard sees the call; this is
+    /// the scan's second line). Only the modules of `settings.sql_binding_globs` may implement it.
+    fn visit_item_impl(&mut self, node: &'ast syn::ItemImpl) {
+        let test = is_test_attrs(&node.attrs);
+        if test {
+            self.test_depth += 1;
+        }
+        if let Some((_, path, _)) = &node.trait_
+            && path
+                .segments
+                .last()
+                .is_some_and(|s| s.ident == "QueryFragment")
+            && !self.cx.binding_ok
+        {
+            self.escape(
+                "`impl QueryFragment` outside the modules of settings.sql_binding_globs: a hand-written query fragment writes SQL text",
+                node.impl_token.span.start().line,
+            );
+        }
+        visit::visit_item_impl(self, node);
+        if test {
+            self.test_depth -= 1;
+        }
     }
 
     fn visit_item_mod(&mut self, node: &'ast ItemMod) {
@@ -1312,6 +1444,11 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         let line = node.abi.extern_token.span.start().line;
         let abi = node.abi.name.as_ref().map(LitStr::value);
         if abi.as_deref() == Some("SQL") {
+            for item in &node.items {
+                if let syn::ForeignItem::Fn(f) = item {
+                    self.check_dangerous(&idstr(&f.sig.ident), f.sig.ident.span().start().line);
+                }
+            }
             if node.attrs.iter().any(|a| {
                 a.path()
                     .segments
@@ -1402,6 +1539,11 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 self.scan_tokens_in(tokens, true);
             }
         }
+    }
+
+    fn visit_lit_cstr(&mut self, node: &'ast syn::LitCStr) {
+        // S-RAW-0c (QA finding 12): `c"SELECT .."` is a literal like the others
+        self.literal(&node.value().to_string_lossy(), node.span().start().line);
     }
 
     fn visit_lit_byte_str(&mut self, node: &'ast syn::LitByteStr) {
@@ -1718,6 +1860,19 @@ mod s_raw0_tests {
             .collect();
         let (forbidden, banned) = (HashSet::new(), HashSet::new());
         let migrations = vec!["crates/a/migrations/**".to_string()];
+        let dangerous: Vec<String> = [
+            "query_to_xml*",
+            "dblink*",
+            "lo_*",
+            "pg_read_*",
+            "pg_ls_*",
+            "pg_sleep*",
+            "pg_terminate_backend",
+            "copy",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
         let cx = FileCtx {
             rel: "crates/a/src/lib.rs",
             layer: None,
@@ -1737,6 +1892,7 @@ mod s_raw0_tests {
             operator_tokens: &operators,
             process_ok: false,
             ffi_ok: false,
+            dangerous: &dangerous,
         };
         let ci = CrateInfo {
             name_norm: "a".into(),
@@ -1763,6 +1919,7 @@ mod s_raw0_tests {
                     | rules::EMBED_MIGRATIONS_TEST
                     | rules::UNKNOWN_DB_SINK
                     | rules::UNKNOWN_DB_SINK_TEST
+                    | rules::EXPORTED_MACRO
                     | rules::RAW_SQL_CALL
                     | rules::RAW_SQL_CALL_TEST
             ) {
@@ -2076,7 +2233,8 @@ mod s_raw0b_tests {
             let src = format!("diesel::table! {{ {bad} evil (id) {{ id -> Int4, }} }}");
             assert!(escapes(&in_list(&src)) >= 1, "table!: {bad}");
         }
-        for good in ["now", "type", "pg_sleep", "_x1", "pg_catalog.now"] {
+        // S-RAW-0c: `pg_sleep` was a "good" name of the S-RAW-0b shape check; it is on the closed deny-list now (the 701.1 flip)
+        for good in ["now", "type", "lower", "_x1", "pg_catalog.now"] {
             let src = format!(
                 "diesel::define_sql_function! {{ #[sql_name = \"{good}\"] fn f(x: Text) -> Text; }}"
             );
@@ -2118,6 +2276,96 @@ mod s_raw0b_tests {
             run_test_file("diesel::define_sql_function! { #[sql_name = \"1) OR (true\"] fn evil(x: Text) -> Text; }")
                 .get(rules::DIESEL_RAW_ESCAPE_TEST),
             Some(&2)
+        );
+    }
+
+    /// S-RAW-0c (QA finding 5 of S-RAW-0b): a binding of a dangerous SQL function is refused in EVERY module, the pinned ones too,
+    /// by its Rust name, by `#[sql_name]` (also schema-qualified, any case) and as an `extern "SQL"` fn; the exact names are not
+    /// prefixes of other names (`copy` is not `copyright`).
+    #[test]
+    fn dangerous_sql_function_names_are_refused_even_in_a_pinned_module() {
+        let in_list = |src: &str| super::s_raw0_tests::run_with_pub(src, false, false, &[], true);
+        for name in [
+            "query_to_xml",
+            "query_to_xml_and_xmlschema",
+            "dblink_exec",
+            "lo_import",
+            "pg_read_file",
+            "pg_ls_dir",
+            "pg_terminate_backend",
+            "pg_sleep",
+            "pg_sleep_for",
+            "copy",
+        ] {
+            for src in [
+                format!("diesel::define_sql_function! {{ fn {name}(x: Text) -> Text; }}"),
+                format!(
+                    "diesel::define_sql_function! {{ #[sql_name = \"{name}\"] fn f(x: Text) -> Text; }}"
+                ),
+                format!(
+                    "diesel::define_sql_function! {{ #[sql_name = \"pg_catalog.{}\"] fn f(x: Text) -> Text; }}",
+                    name.to_uppercase().to_lowercase()
+                ),
+                format!(
+                    "#[diesel::declare_sql_function] extern \"SQL\" {{ fn {name}(x: Text) -> Text; }}"
+                ),
+                format!("diesel::table! {{ #[sql_name = \"{name}\"] t (id) {{ id -> Int4, }} }}"),
+            ] {
+                assert!(escapes(&in_list(&src)) >= 1, "{name}: {src}");
+            }
+        }
+        for fine in [
+            "now",
+            "lower",
+            "copyright",
+            "pg_advisory_xact_lock",
+            "coalesce",
+        ] {
+            let src = format!("diesel::define_sql_function! {{ fn {fine}(x: Text) -> Text; }}");
+            assert_eq!(escapes(&in_list(&src)), 0, "{fine}");
+        }
+    }
+
+    /// S-RAW-0c: a macro that leaves its crate hides its expansion from the compiler guard; a hand-written `QueryFragment` writes SQL.
+    #[test]
+    fn exported_macros_proc_macros_and_query_fragments_are_findings() {
+        let count = |src: &str, rule: &str, binding_ok: bool| {
+            super::s_raw0_tests::run_with_pub(src, false, false, &[], binding_ok)
+                .get(rule)
+                .copied()
+                .unwrap_or(0)
+        };
+        for src in [
+            "#[macro_export] macro_rules! m { () => { 1 } }",
+            "#[cfg_attr(not(test), macro_export)] macro_rules! m { () => { 1 } }",
+            "#[proc_macro] pub fn m(i: TokenStream) -> TokenStream { i }",
+            "#[proc_macro_derive(X)] pub fn m(i: TokenStream) -> TokenStream { i }",
+            "#[proc_macro_attribute] pub fn m(a: TokenStream, i: TokenStream) -> TokenStream { i }",
+        ] {
+            assert_eq!(count(src, rules::EXPORTED_MACRO, false), 1, "{src}");
+        }
+        for src in [
+            "macro_rules! m { () => { 1 } }",
+            "#[cfg(test)] #[macro_export] macro_rules! m { () => { 1 } }",
+            "pub(crate) use m;",
+        ] {
+            assert_eq!(count(src, rules::EXPORTED_MACRO, false), 0, "{src}");
+        }
+        let fragment = "impl QueryFragment<Pg> for X { fn walk_ast<'b>(&'b self, p: AstPass<'_, 'b, Pg>) -> QueryResult<()> { Ok(()) } }";
+        assert_eq!(count(fragment, rules::DIESEL_RAW_ESCAPE, false), 1);
+        assert_eq!(count(fragment, rules::DIESEL_RAW_ESCAPE, true), 0);
+        assert_eq!(
+            count(
+                &format!("#[cfg(test)] {fragment}"),
+                rules::DIESEL_RAW_ESCAPE,
+                false
+            ),
+            0,
+            "test code is the informational twin"
+        );
+        assert_eq!(
+            count("impl Other for X {}", rules::DIESEL_RAW_ESCAPE, false),
+            0
         );
     }
 

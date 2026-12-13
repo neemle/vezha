@@ -1205,6 +1205,64 @@ Calls: `query`, `execute`, `batch_execute`, `prepare` and the `*_cached`, `*_typ
 `Client::execute(&c, ..)`, and a one-argument `execute(stmt)` only when an identifier of the argument says statement (`stmt`,
 `statement`, `sql`, `query`): `client.execute(request)` of an HTTP client stays quiet.
 
+**The compiler-resolved guard (S-RAW-0c, `scripts/ci/check-sql-lint.sh`, job `lint-rust`).** Two adversarial QA rounds got raw SQL past the
+scan above (aliases, globs, `mod` in function bodies, macros, renamed binding macros, a verb of the driver the list did not name): a text
+scan can be a backstop, it cannot be the PROOF of zero. The primary guard is therefore resolved by the compiler, the way the thread guard
+of the agent is (`check-agent-thread-lint.sh`): clippy's `disallowed-methods`, `disallowed-types` and `disallowed-macros` over the
+paths of `ci/sql-lint/clippy.toml`. clippy resolves the PATH of every call through the type system, so a renamed import, a glob, UFCS, a
+trait-qualified call, a method on a generic `G: GenericClient`, a function used as a value, a type alias and a local macro all end at the
+listed definition (measured on the worker with 13 spellings, `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-0c`). The list was derived from
+the sources of the versions in `rust-backend/Cargo.lock` (tokio-postgres 0.7.18, diesel 2.4.0, diesel-async 0.10.0, postgres-protocol
+0.6.12): every function that takes text which reaches the server as SQL, the two `AstPass` / `QueryBuilder` methods that splice text, the
+carriers of a raw fragment (types), the typed-binding macros, and the process and foreign-function sinks (`unsafe_code` is forced to
+`warn` too: a foreign function cannot be called without `unsafe`, in a macro or not). What the script runs, in order:
+
+1. preconditions read as data: no `.cargo/config` entry and no environment variable that can lower, redirect or swallow a lint; the config
+   is EXACTLY the lists of `scripts/ci/sql_lint.py` (a path removed from the toml is red); the pinned inventory of the public entry points
+   of the four SQL crates that take SQL-like text (`ci/sql-lint/inventory.txt`) equals what their pinned sources hold (a version bump that
+   adds an entry point, as `execute_typed` was for the scan, fails until someone lists it or records why it is safe);
+2. the CANARY: `ci/sql-lint/canary-*.rs.in` are copied to `crates/*/tests/zz_sql_lint_canary.rs` (and removed again) and compiled; every
+   path of the config must be REPORTED from them. A path that no longer resolves, a config clippy does not read, a path deleted from the
+   file each leaves a path unreported. Twelve paths cannot be named from a workspace crate (`NOT_CANARIED`, with the reason each);
+3. the PRODUCTION run, `--workspace --lib --bins`, with `--force-warn` of the three lints and `unsafe_code`. `--force-warn` is the one
+   level no attribute can lower, so `#[allow(clippy::disallowed_methods)]`, `#![allow(clippy::all)]` and a `cfg_attr` of one hide
+   nothing. The reports are reduced to `<count> <path> <file>` and compared with the PIN `ci/baselines/sql-lint.txt` (same rules as the
+   arch baseline: no new group, no higher count, and no slack). The pin IS the list of the places that may still hold a raw call: the
+   production sources carry no `#[allow]` for it, each line is debt of the S-RAW slice that owns the file, and the PR guard
+   (`baseline_guard.py`, kinds `arch`, `sql-config`, `sql-list`, `sql-inventory`) refuses a rise, a path leaving the config, a new line
+   in an allow-list and a `listed` entry point turning `safe`. A report inside the expansion of diesel's OWN macros (`table!`) is not
+   a call of the code and is ignored; a macro of the repository's own is not;
+4. the ALL-TARGETS run, `--workspace --all-targets`: the dep-info of every target lists every source rustc read. Every tracked `.rs` file of
+   `rust-backend` must be compiled by some target (or be named in `ci/sql-lint/uncompiled-allow.txt`: empty today), a `.rs` file compiled
+   in from outside the workspace is a finding, a non-`.rs` file that a production target compiles in (`include_str!`, `include!`,
+   `#[path]`) must be named in `ci/sql-lint/compiled-data-allow.txt`, and the dep-info of the production run must list
+   `ci/sql-lint/clippy.toml` (the compiler's own record that the configuration was read). This replaces the reachability reasoning of the
+   scan for compiled code; the scan keeps `unreachable-rust-file` for files no target compiles.
+
+It FAILS CLOSED on a run that did not finish, output that is not JSON, a build that compiled nothing, a report that is not a use of a
+listed item (a config problem) and a missing source or dep-info. The ordinary clippy gate is untouched: it reads `rust-backend/clippy.toml`
+(the `tonic::Status` list of VEZHA-253), the SQL lists live in `ci/sql-lint/` and are reached by `CLIPPY_CONF_DIR`.
+
+What it does NOT cover: code that a Linux build does not compile (`cfg(windows)`, `cfg(not(unix))`: the scan reads it); a macro defined in
+ANOTHER crate (clippy does not lint the expansion of an external macro: measured; so the scan refuses `#[macro_export]`, a proc-macro crate
+and a proc-macro function, rule `exported-macro`, none exist); a driver whose paths are not in the list (the dependency graph is the control
+for that: `db-dependency-not-allowed` judges the RESOLVED graph of every manifest of `settings.db_graph_manifests` with
+`cargo metadata --offline --locked` or, when cargo cannot resolve, `Cargo.lock`; a database package in the closure of a workspace member needs
+a `[[db_graph_allow]]` entry; a stale entry stops the run; it cannot see a database over HTTP or a queue, or a vendored driver whose name,
+`links` and description say nothing); the agent (no database access; its lock is judged by the graph check); test code (informational: the
+script prints the count of the sites in test code, the owner's question D2). The `[[allow_sql]]` / `[[ignore]]` mechanism of the scan does
+not apply to it: there is nothing to waive, a line of the pin is the only exemption. Typed bindings: the names of SQL functions are
+reviewed against the closed deny-list `settings.sql_dangerous_functions` (`query_to_xml*`, `dblink*`, `lo_*`, `pg_read_*`, `pg_ls_*`,
+`pg_terminate_*`, `pg_sleep*`, `copy`, ...) in EVERY module, the pinned ones too; `sql_binding_globs` names only files that exist (the checker
+stops otherwise: the plan's `functions.rs` / `catalog.rs` were listed before they existed). The one reviewed exception is `set_config`,
+bound in `tx.rs` for the per-transaction timeouts (typed, bound arguments): it can change any setting of the session, which is why it is
+reviewed in `rust-backend/TESTING.md` and not on the deny-list.
+
+`bash scripts/ci/test-check-sql-lint.sh` (52 cases against a fake cargo and fabricated clippy output, no compile, about 45 s),
+`bash scripts/ci/test-check-sql-lint-mutants.sh` (31 mutants of the guard, each must turn the self-test red) and
+`bash scripts/ci/test-evasion-acceptance.sh` (the 456 evasion shapes of `tools/arch-check/qa`, each judged by the compiler guard, the scan or a
+documented limit; by hand, it compiles two generated crates) run it down.
+
 **What the gate still does NOT catch** (S-RAW-0 and S-RAW-0b; named, so that "zero findings" is read for what it is, and each item
 is the reason a reviewer still reads the diff of a database slice):
 
@@ -1246,9 +1304,10 @@ is the reason a reviewer still reads the diff of a database slice):
 - **Another driver than diesel / diesel-async / tokio-postgres / sea-orm** in the source: the call rule knows the verbs of `postgres`,
   `rusqlite` (`execute_batch`, `query_row`, `query_map`), `mysql` (`query_drop`, `exec_*`) and `odbc` (`exec_direct`) by NAME; any
   other verb (`libpq`'s `exec`, a driver's `run`) passes. The control is the dependency: a database crate in a manifest needs an
-  allow-list entry. **Not caught**: a driver pulled in only TRANSITIVELY by a crate whose own name has none of the parts of
-  `settings.db_crate_name_parts` (`Cargo.lock` is not read), a database reached through an HTTP interface or a message queue, a
-  vendored copy of a driver under a path dependency with a neutral name.
+  allow-list entry. A driver pulled in only TRANSITIVELY, or renamed by `workspace = true` inheritance, is judged since S-RAW-0c by the
+  resolved dependency graph (`settings.db_graph_manifests`, `[[db_graph_allow]]`, above). **Not caught**: a database reached through an
+  HTTP interface or a message queue, a vendored copy of a driver under a path dependency whose name, `links` value and description say
+  nothing.
 - **A process that runs SQL through another spawning crate or an indirect way**: `Command::new` is judged by its path (also renamed by
   a `use`); `duct`, `xshell`, `subprocess`, `cmd_lib` and `std::os::..::CommandExt` are not names the rule knows, a program name held in
   a constant is a plain `Command::new(PROGRAM)` (a finding: not a literal, not allowed), and the database clients are matched by file
@@ -1271,7 +1330,11 @@ is the reason a reviewer still reads the diff of a database slice):
 bash scripts/ci/arch-gate.sh                       # the CI check
 bash scripts/ci/arch-gate.sh --refresh             # after a migration: lock the improvement in, then review git diff ci/arch
 bash scripts/ci/test-arch-gate.sh                  # the self-test: planted violations, modes, no slack, waivers
-bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 173 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed (the unit tests of the tool count)
+bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 211 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed (the unit tests of the tool count)
+bash scripts/ci/check-sql-lint.sh                  # S-RAW-0c, the compiler-resolved guard (a full clippy run of rust-backend, three times); --refresh after a removal
+bash scripts/ci/test-check-sql-lint.sh             # its self-test (a fake cargo, no compile)
+bash scripts/ci/test-check-sql-lint-mutants.sh     # by hand: 31 mutants of the guard, each must turn that self-test red
+bash scripts/ci/test-evasion-acceptance.sh         # by hand: the 456 evasion shapes, each flagged by the compiler guard, the scan or a named limit
 ```
 
 The self-test plants each failure in a copy of a mini workspace (`tools/arch-check/fixtures/ok`, clean) and runs the gate as CI
