@@ -13,8 +13,9 @@
 use super::einc3::{old_incident, old_metadata};
 use super::*;
 use crate::bootstrap::config::{
-    FAVORITES_POOL_MAX_SIZE, INCIDENT_READS_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
-    REPOSITORY_STATEMENT_TIMEOUT, incident_reads_pool_config, normalize_pg_connection_string,
+    ACCOUNT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, INCIDENT_READS_POOL_MAX_SIZE,
+    REPOSITORY_POOL_MAX_SIZE, REPOSITORY_STATEMENT_TIMEOUT, incident_reads_pool_config,
+    normalize_pg_connection_string,
 };
 use std::str::FromStr;
 use tokio_postgres::config::SslMode;
@@ -242,21 +243,13 @@ async fn qa8_no_connection_string_the_in_tree_pool_can_dial_is_refused_by_the_ev
         adapter_only.len(),
         false_refusals.len()
     );
-    // qa8 PIN (finding F-QA8-2): a URL that ends in a bare `?` or `&` (a template `?${DB_PARAMS}` with nothing in it) is dialled by the in-tree
-    // pool, and the adapter's dial string for it (`..?&options=..`) is a string the driver cannot parse. The reads pool is lazy, so the
-    // start does NOT refuse it: every read of the evaluator is then an error, for ever (the evaluator is up and blind). The day the
-    // dial string is built from a trimmed URL this list is empty and the assertion below is the plain "no false refusal".
-    let known: Vec<String> = [
-        "postgres://vezha:s3cret@postgres/vezha?",
-        "postgres://vezha:s3cret@postgres/vezha?sslmode=disable&",
-        "postgres://vezha:s3cret@postgres:5432/vezha?",
-        "postgresql://vezha:s3cret@postgres/vezha?",
-    ]
-    .iter()
-    .map(|raw| {
-        format!("{raw:?}: the driver cannot parse the dial string: invalid connection string")
-    })
-    .collect();
+    // qa8 PIN (finding F-QA8-2), FLIPPED (VEZHA-29 S-RAW-1b, 701.1): a URL that ends in a bare `?` or `&` (a template `?${DB_PARAMS}` with
+    // nothing in it) was dialled by the in-tree pool, and the adapter's dial string for it (`..?&options=..`) was a string the driver
+    // cannot parse: four strings were false refusals. On the merged tree (batch 14: PG2c-6 / PG2c-7 / PG2c-8 rebuilt how the in-tree pool
+    // reads a string) the in-tree pool refuses those four too, so they are "refused by both" and the list the pin named is EMPTY, which is
+    // the plain "no false refusal" this comment promised for that day. Not caused by the migrator: the corpus asks the pools, not the schema
+    // step, and the two normalisers of the schema step agree on 26 shapes (`startup_sraw1_qa_tests`).
+    let known: Vec<String> = Vec::new();
     assert_eq!(
         false_refusals, known,
         "a string the in-tree pool dials is refused (or cannot be dialled) by the evaluator's reads pool: an outage at start-up or a blind evaluator"
@@ -343,8 +336,12 @@ fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_contain
     .map(PoolConfig::default_max_size)
     .sum();
     let business_api = PoolConfig::default_max_size(BusinessApi);
-    let repositories =
-        business_api.min(REPOSITORY_POOL_MAX_SIZE) + business_api.min(FAVORITES_POOL_MAX_SIZE);
+    // (S-RAW-1b: since PG2c-4 the directory pool is `REPOSITORY_POOL_MAX_SIZE` = 6 and the account standing's two connections are their own
+    // pool, `ACCOUNT_POOL_MAX_SIZE`: 6 + 2 are the 8 this line counted as one constant at E-INC-8. The accounting is the same 41; the test
+    // omitted the constant that was carved out of the eight, which is what made it read 39 on the merged tree.)
+    let repositories = business_api.min(REPOSITORY_POOL_MAX_SIZE)
+        + business_api.min(ACCOUNT_POOL_MAX_SIZE)
+        + business_api.min(FAVORITES_POOL_MAX_SIZE);
     assert_eq!(defaults + repositories, 41);
     assert_eq!(
         defaults + repositories + reads,

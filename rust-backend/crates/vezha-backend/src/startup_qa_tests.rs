@@ -92,13 +92,17 @@ impl Qa {
         .await
     }
 
-    /// Sessions of this database that wait for the start-up lock right now.
+    /// Sessions of this database that wait for the start-up lock right now. VEZHA-29 S-RAW-1b (QF-1): a start of the facility does not sit
+    /// inside a lock statement any more, it POLLS `pg_try_advisory_lock` (nothing open between two polls), so the waiting start is the session
+    /// whose last statement is the poll and which does not hold the lock itself; an old start-up still waits inside `pg_advisory_xact_lock`.
     async fn parked_on_the_lock(&self) -> i64 {
         self.admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
-                   AND wait_event_type = 'Lock' \n                   AND (query LIKE 'SELECT pg_advisory_xact_lock%' OR query LIKE 'SELECT pg_advisory_lock(%')",
+                "SELECT count(*) FROM pg_stat_activity a \
+                 WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() \
+                   AND ((a.wait_event_type = 'Lock' AND a.query LIKE 'SELECT pg_advisory_xact_lock%') \
+                     OR (a.query LIKE 'SELECT pg_try_advisory_lock(%' \
+                         AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted)))",
                 &[],
             )
             .await

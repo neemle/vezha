@@ -47,7 +47,8 @@ use crate::{
 /// The advisory lock of the LEGACY-USER SYNC (`sync_legacy_users`): transaction-scoped, one key for the whole database. The key is a name
 /// hashed by Postgres, like the other advisory locks of the code base (`pg_advisory_xact_lock(hashtextextended(name, 0))`). Since VEZHA-29
 /// S-RAW-1 the SCHEMA step no longer takes it here: the migrator of the Postgres adapter takes the SAME key as a session lock
-/// (`pg_advisory_lock(hashtextextended('vezha:startup:business-database', 0))`, typed, on its own connection), and a session lock and a
+/// (`pg_try_advisory_lock(hashtextextended('vezha:startup:business-database', 0))`, typed, polled on its own connection so that a waiting start
+/// holds no snapshot: S-RAW-1b, QF-1), and a session lock and a
 /// transaction lock on one key exclude each other, so a release before the facility and one with it still serialise. This constant is the
 /// legacy sync's, and goes with it (S-RAW-15).
 pub(crate) const STARTUP_LOCK_SQL: &str =

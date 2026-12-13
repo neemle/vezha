@@ -515,6 +515,10 @@ fn qa_pg2c8_every_place_that_connects_from_a_string_is_known_and_behind_the_gate
         }
     }
     let expected: BTreeSet<String> = [
+        // VEZHA-29 S-RAW-1b: the migrator of the Postgres adapter dials from a string too. Decision: its string is `normalize_connection_string`
+        // (the same function that is the gate of `PgConfig::new`: `refuse_tls_in_url`, `sslnegotiation` included), applied BEFORE the dial
+        // (`migrator::tests::the_migrator_dials_behind_the_gate_of_the_string...` pins it)
+        "vezha-adapter-postgres/src/migrator.rs :: ::establish(",
         "vezha-adapter-postgres/src/pool.rs :: ::establish(",
         "vezha-backend/src/pg_pool.rs :: .connect(NoTls)",
         "vezha-backend/src/pg_pool.rs :: : tokio_postgres::Config = ",

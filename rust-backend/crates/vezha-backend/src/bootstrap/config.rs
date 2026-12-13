@@ -715,9 +715,19 @@ fn open_pg_adapters_on(
 /// transactions behind one advisory lock and bounded; a database that is not there ends the start
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
+///
+/// ORDER (VEZHA-29 S-RAW-1b): 1. the PG2c-8 warning of a connection string that disables the pool's bounds (accepted, as before, and now
+/// said once per start): it is written BEFORE the first dial of the process
+/// (`qa_pg2c8_the_warn_is_written_before_the_first_dial_of_either_pool`), and since S-RAW-1 the first dial is the migrator's; 2. the schema
+/// step, the migrator of the Postgres adapter, once per start, on a connection of its own, BEFORE the pool opens (a pool connection never
+/// sees a half-migrated database of this start); 3. the pool. (The S-RAW-1 QA's merge note put 2 before 1; that test caught it, and
+/// `qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_it_warns` wants the warning within 500 characters of the dial.)
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
-    // VEZHA-29 S-RAW-1: the schema step is the migrator of the Postgres adapter, once per start, on a connection of its own and BEFORE
-    // the pool opens (a pool connection never sees a half-migrated database of this start)
+    warn_in_tree_disabled_bounds(
+        connection,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
     let limits = startup::StartupLimits::production();
     startup::migrate_database(
         connection,
@@ -726,12 +736,6 @@ pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
         &limits,
     )
     .await?;
-    // VEZHA-35 PG2c-8: a connection string that disables the pool's bounds is accepted, as before, and now says so (once per start)
-    warn_in_tree_disabled_bounds(
-        connection,
-        &crate::pg_bounds_warning::PROCESS_GATE,
-        std::time::Instant::now(),
-    );
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;
