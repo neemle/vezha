@@ -210,3 +210,83 @@ async fn the_server_reads_back_the_value_the_pool_sent() {
         pool.close();
     }
 }
+
+diesel::define_sql_function! { fn pg_terminate_backend(pid: diesel::sql_types::Integer) -> diesel::sql_types::Bool; }
+
+/// VEZHA-29 S-RAW-2c, the per-checkout health check. The statements the pool's connections were asked to run are counted
+/// (`PoolActivity`): a checkout of a connection handed out a moment ago sends NO verifying `SELECT 1` when the pool has a window, and one
+/// per checkout when it has none (the bare default, the pool as it always was). Counts, no clock.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_hot_connection_is_not_verified_by_a_statement_when_the_pool_has_a_window() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let statements_of_five_checkouts = |window: std::time::Duration| {
+        let config = db.config(1).with_verify_idle_after(window);
+        async move {
+            let pool = PgPool::build(&config).expect("a pool");
+            drop(pool.get().await.expect("the first connection"));
+            let before = pool.activity().counts();
+            for _ in 0..5 {
+                drop(pool.get().await.expect("a checkout"));
+            }
+            let sent = pool.activity().counts().since(before).statements;
+            pool.close();
+            sent
+        }
+    };
+    assert_eq!(
+        statements_of_five_checkouts(std::time::Duration::from_secs(3600)).await,
+        0,
+        "inside the window a checkout sends nothing"
+    );
+    assert_eq!(
+        statements_of_five_checkouts(std::time::Duration::ZERO).await,
+        5,
+        "with no window every checkout is verified by a statement (the `SELECT 1` of the recycle)"
+    );
+}
+
+/// The window is NOT a licence to hand out a dead connection silently: a backend killed under a pool with a window is met either by the
+/// local check (the driver has seen the socket close: the connection is replaced and the answer is right) or by the statement failing as a
+/// connection failure, never by a wrong answer, and the pool serves again from the next checkout. Killed by a plant that makes the
+/// fast recycle hand out a connection whose task has ended and swallow the failure (an `Ok` with a wrong value).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_backend_killed_under_a_pool_with_a_window_is_an_error_or_a_replacement_never_a_wrong_answer()
+ {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let config = db
+        .config(1)
+        .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan)
+        .with_verify_idle_after(std::time::Duration::from_secs(3600));
+    let pool = PgPool::build(&config).expect("a pool");
+    for round in 0..5 {
+        let victim = {
+            let mut conn = pool.get().await.expect("a connection");
+            common::pid(&mut conn).await
+        };
+        let mut admin = db.connection().await;
+        let killed = diesel::select(pg_terminate_backend(victim))
+            .get_result::<bool>(&mut admin)
+            .await
+            .expect("the kill");
+        assert!(killed, "round {round}: the backend was there");
+        let mut failures = 0;
+        let mut answered = false;
+        for _ in 0..20 {
+            match pool.setting("plan_cache_mode").await {
+                Ok(value) => {
+                    assert_eq!(value, "force_custom_plan", "never a wrong answer");
+                    answered = true;
+                    break;
+                }
+                // a connection failure: the retryable refusal of the port, whatever its text
+                Err(_) => failures += 1,
+            }
+        }
+        assert!(answered, "round {round}: the pool serves again");
+        assert!(failures <= 2, "round {round}: {failures} failed checkouts");
+    }
+}

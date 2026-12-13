@@ -78,7 +78,9 @@ fn pool_of(db: &FavoritesDb, arm: Arm, size: usize) -> PgPool {
         ),
         _ => db.url().to_string(),
     };
-    PgPool::build(&common::config(&url, size)).expect("a pool")
+    // `SRAW2C_VERIFY=5`: the connection is verified by a round trip only when it was handed out more than 5 s ago (0: every checkout)
+    let verify = Duration::from_secs(env_usize("SRAW2C_VERIFY", 0) as u64);
+    PgPool::build(&common::config(&url, size).with_verify_idle_after(verify)).expect("a pool")
 }
 
 /// A checkout of the arm: what each arm does at every checkout.
@@ -544,5 +546,87 @@ async fn sraw2c_lab_mcp_series() {
                 row.generic, row.custom, row.head
             );
         }
+    }
+}
+
+/// A BOXED query (`into_boxed`, the shape of the audit page and its count with an optional window): diesel-async caches it by its SQL text
+/// like any other, so every window shape is a statement that can go generic from the sixth call. 300,000 audit rows over 40 clusters, a
+/// deep page (offset 5,000) and the count, the same calls on one connection per arm; `generic` and `custom` are the session's executions
+/// of the statements that read `audit_log`, the milliseconds are each call of the series.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn sraw2c_lab_boxed_page_series() {
+    let _ = NEEDS_DATABASE;
+    let calls = env_usize("SRAW2C_CALLS", 12);
+    let rows = env_usize("SRAW2C_AUDIT_ROWS", 300_000);
+    let db = FavoritesDb::create().await;
+    seed(&db, 3_000).await;
+    {
+        let mut admin = db.connection().await;
+        admin
+            .batch_execute(&format!(
+                "INSERT INTO audit_log (id, cluster_id, actor_type, actor_id, action, resource_type, created_at) \
+                 SELECT gen_random_uuid(), md5('c' || (1 + g % 40))::uuid, 'User', 'a0000000-0000-4000-8000-000000000001', \
+                        CASE WHEN g % 9 = 0 THEN 'mcp.call' ELSE 'cluster.update' END, 'cluster', now() - (g || ' seconds')::interval \
+                 FROM generate_series(1, {rows}) g; ANALYZE audit_log;"
+            ))
+            .await
+            .expect("the audit rows");
+    }
+    let cluster: Uuid = {
+        let mut admin = db.connection().await;
+        clusters::table
+            .select(clusters::id)
+            .first(&mut admin)
+            .await
+            .expect("a cluster")
+    };
+    for arm in arms() {
+        let pool = pool_of(&db, arm, 1);
+        let mut conn = checkout(&pool, arm).await;
+        let started = Instant::now();
+        let mut page_ms = Vec::new();
+        let mut count_ms = Vec::new();
+        for call in 0..calls {
+            let since = OffsetDateTime::now_utc() - time::Duration::days(1 + (call % 2) as i64);
+            let t = Instant::now();
+            let page = audit_log::table
+                .filter(audit_log::cluster_id.eq(cluster))
+                .into_boxed()
+                .filter(audit_log::created_at.ge(since))
+                .order((audit_log::created_at.desc(), audit_log::id.asc()))
+                .limit(50)
+                .offset(5_000)
+                .select(audit_log::id)
+                .load::<Uuid>(&mut conn)
+                .await
+                .expect("the page");
+            page_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            let t = Instant::now();
+            let counted: i64 = audit_log::table
+                .filter(audit_log::cluster_id.eq(cluster))
+                .into_boxed()
+                .filter(audit_log::created_at.ge(since))
+                .count()
+                .get_result(&mut conn)
+                .await
+                .expect("the count");
+            count_ms.push(t.elapsed().as_secs_f64() * 1000.0);
+            assert!(counted >= page.len() as i64);
+        }
+        let total = started.elapsed().as_secs_f64() * 1000.0;
+        let (generic, custom) = plans_of_session(&mut conn, "FROM \"audit_log\"").await;
+        let fmt = |v: &[f64]| {
+            v.iter()
+                .map(|m| format!("{m:.0}"))
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        eprintln!(
+            "ARM {:<9} audit page+count generic {generic:>2} custom {custom:>2} total {total:.0} ms\n    page ms:  {}\n    count ms: {}",
+            arm.name(),
+            fmt(&page_ms),
+            fmt(&count_ms)
+        );
     }
 }

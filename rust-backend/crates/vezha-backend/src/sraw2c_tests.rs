@@ -58,6 +58,12 @@ fn every_class_of_pool_carries_the_mode_and_dials_it_in_the_startup_options() {
             Some(PlanCacheMode::ForceCustomPlan),
             "{class}"
         );
+        // (the per-checkout health check: a connection handed out within the last 5 s is not verified by a round trip)
+        assert_eq!(
+            config.verify_idle_after,
+            vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER,
+            "{class}"
+        );
         let dialled = config.dial_url().expect(class);
         assert!(
             dialled.contains("%20-c%20plan_cache_mode%3Dforce_custom_plan"),
@@ -257,6 +263,16 @@ async fn a_connection_of_every_class_of_pool_runs_with_force_custom_plan() {
             pool.setting("tcp_user_timeout").await.expect(class),
             "30000",
             "{class}"
+        );
+        // and a connection handed out again is not verified by a statement (counted on the pool's own counters, no clock)
+        let before = pool.activity().counts();
+        for _ in 0..4 {
+            drop(pool.get().await.expect(class));
+        }
+        assert_eq!(
+            pool.activity().counts().since(before).statements,
+            0,
+            "{class}: a hot connection is handed out without a verifying round trip"
         );
         pool.close();
     }

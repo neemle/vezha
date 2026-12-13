@@ -502,7 +502,9 @@ fn pool_config_with(
     let config = vezha_adapter_postgres::PgConfig::new(connection, size)
         .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
         .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
-        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE);
+        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE)
+        // (VEZHA-29 S-RAW-2c: no verifying round trip for a connection handed out within the last 5 s, the in-tree pool's own rule)
+        .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER);
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
     if let Some(lock_timeout) = lock_timeout {
         bounded = bounded.with_lock_timeout(lock_timeout);
