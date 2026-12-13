@@ -193,6 +193,29 @@ then the only red step.
   the agent), or delete `agent/clippy.toml` and `agent/tests/clippy_threshold_canary.rs` and fall back to
   the default 128 (then also set `require_agent_canary=0` in `check-ci-guards.sh`; the case count of the
   self-test changes with it).
+- Agent thread guard (VEZHA-26 E-VIEW-7): `agent/clippy.toml` lists `disallowed-methods` (every raw
+  `std::thread` spawn and every tokio runtime builder) and `agent/Cargo.toml` denies the lint
+  (`[lints.clippy] disallowed_methods = "deny"`): a thread or a runtime of the agent must be started through
+  `agent/src/thread_heap.rs`, which hands the thread's heap back on the windows-gnu build. `clippy-gate.sh agent`
+  runs it for Linux (a hit is an error, not a baseline entry); `scripts/ci/check-agent-thread-lint.sh` runs the
+  one lint on the code that only exists on Windows (the step of the `Agent tests (Windows)` job; locally
+  `bash scripts/ci/check-agent-thread-lint.sh --target x86_64-pc-windows-gnu` in a container with mingw). Since
+  E-VIEW-8 it runs clippy twice: with `-D` (an error), and with `--force-warn`, a level no attribute in the source
+  can lower (a group allow, `#[allow(clippy::disallowed_methods)]` or `#[expect]` over a raw spawn hides it from
+  the `-D` run, not from this one): every report of the second run must be in `src/thread_heap.rs`, and a run that
+  reports nothing is a failure. Its preconditions require every path of the list (the script, `clippy.toml` and
+  the canary hold the same 11; the self-test compares the three). The list also holds `on_thread_stop` (it
+  REPLACES the heap hook of a helper's runtime builder) and two raw OS thread starters (`libc::pthread_create`,
+  `winapi::um::processthreadsapi::CreateThread`: foreign functions, `allow-invalid = true`); the text scan knows
+  the names of those two and of `_beginthread[ex]` (no crate of the lockfile declares the CRT ones).
+  `agent/tests/clippy_disallowed_canary.rs` has one `#[expect(clippy::disallowed_methods)]` per listed path: a
+  path deleted from the list makes an unfulfilled expectation, a new warning the clippy gate rejects. A text scan
+  in `thread_heap_tests.rs` backs it up for code of another `cfg`. Do not add `#[allow(clippy::disallowed_methods)]`
+  outside `thread_heap.rs` (a test pins the list of allowances), and no `allow(clippy::all)` / `allow(clippy::style)`
+  anywhere: a group allow hides `disallowed_methods` too (`no_clippy_group_is_allowed_anywhere_in_the_agent`).
+  `check-ci-guards.sh` item 16 holds the Windows step (exactly one `bash scripts/ci/check-agent-thread-lint.sh` in
+  job `test-agent-windows`, no `continue-on-error`, no step-level `if`, no `|| true`) and item 15 the self-test of
+  the script (`scripts/ci/test-check-agent-thread-lint.sh`, a fake `cargo`, in `lint-rust`).
 - `rust-backend/crates/vezha-backend/src/swagger.json` is CRLF in git. Its pin does NOT need that: `snapshot.rs` hashes the
   LF-normalised body, so an LF file gives the same digest. Left untouched; normalising it to LF (and
   adding it to `.gitattributes`) would stop a Windows `git add --renormalize` from restaging about 3,400

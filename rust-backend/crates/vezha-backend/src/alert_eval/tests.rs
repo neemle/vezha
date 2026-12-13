@@ -4038,3 +4038,7 @@ mod qa_einc2;
 mod qa_einc3;
 mod qa_einc_survivors;
 mod qa_einc_wiring;
+
+mod audit3;
+mod qa_audit3;
+mod qa_audit4;

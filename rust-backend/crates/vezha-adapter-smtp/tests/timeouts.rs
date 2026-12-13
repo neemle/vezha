@@ -4,7 +4,6 @@
 
 mod support;
 
-use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use support::server::Ev;
@@ -366,31 +365,9 @@ async fn a_send_dropped_after_the_data_was_sent_may_have_been_delivered_and_says
     );
 }
 
-#[tokio::test]
-#[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
-async fn sends_aborted_at_random_points_leave_no_state_behind() {
-    let server = Arc::new(Server::start(Script::open()).await);
-    let m = Arc::new(mailer(plain_settings(&server)));
-    let mut handles = Vec::new();
-    for i in 0..60u64 {
-        let m = m.clone();
-        let body = "x".repeat(200_000);
-        let h =
-            tokio::spawn(async move { m.send(&mail("a@example.test", "s", &body), LIMITS).await });
-        // abort after 0..12 ms
-        tokio::time::sleep(Duration::from_millis(i % 13)).await;
-        h.abort();
-        handles.push(h);
-    }
-    for h in handles {
-        let _ = h.await; // cancelled or finished: neither panics
-    }
-    // afterwards the mailer is fine and delivers exactly what it is asked to
-    let before = server.received().len();
-    m.send(&mail("a@example.test", "after", "b"), LIMITS)
-        .await
-        .unwrap();
-    assert_eq!(server.received().len(), before + 1);
-    let last = support::delivered(&server).pop().unwrap();
-    assert_eq!(last.subject, "after");
-}
+// RETIRED (AUDIT-3, rust-backend/TESTING.md `## AUDIT-3`, a recorded 701.1 change): `sends_aborted_at_random_points_leave_no_state_behind`
+// compared the relay's message COUNT right after sixty aborted sends (`received().len() == before + 1`), and a message whose data the relay
+// had read before its client was aborted is stored a moment LATER, so on lettre 0.11.26 (it builds faster: more aborted sends get their data
+// out) the count was one too high in about 1 run in 20: the test's race, not the adapter's (28 of 300 solo runs failed, 0 of 300 on 0.11.24).
+// Its property is judged on the SET of what the relay holds, after every connection ended, by
+// `qa_audit2.rs::sends_aborted_at_random_points_leave_only_whole_messages_and_a_usable_mailer` (the mapping of every assertion is in the record).
