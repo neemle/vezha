@@ -264,14 +264,55 @@ mod shapes;
 
 #[test]
 fn the_five_shapes_print_the_sql_the_plan_asks_for() {
-    let filtered = filtered_aggregate!();
-    eprintln!("FILTERED {}", sql(&filtered));
-    let distinct = distinct_on_query!();
-    eprintln!("DISTINCT {}", sql(&distinct));
-    let batch = skip_locked_delete!(5);
-    eprintln!("BATCH {}", sql(&batch));
-    let record = record_read!(serde_json::json!({"a": 1}));
-    eprintln!("RECORD {}", sql(&record));
-    let nested = nested_lock_query!();
-    eprintln!("NESTED {}", sql(&nested));
+    // the aggregate filters: `count(..) FILTER (WHERE ..)` and `min(..) FILTER (WHERE ..)`, one GROUP BY
+    let text = sql(&filtered_aggregate!());
+    assert!(
+        text.contains(
+            r#"count("incidents"."id") FILTER ( WHERE ("incidents"."ended_at" IS NULL))"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.contains(
+            r#"min("incidents"."started_at") FILTER ( WHERE ("incidents"."ended_at" IS NULL))"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with(r#"GROUP BY "incidents"."cluster_id""#),
+        "{text}"
+    );
+    // DISTINCT ON (col) with the ORDER BY that starts with the same column (a server error otherwise)
+    let text = sql(&distinct_on_query!());
+    assert!(
+        text.contains(
+            r#"SELECT DISTINCT ON ("servers"."cluster_id") "servers"."cluster_id", "servers"."id" FROM "servers" ORDER BY "servers"."cluster_id", "servers"."created_at" DESC"#
+        ),
+        "{text}"
+    );
+    // the retention batch: a DELETE whose sub-select is the ALIASED table, locked and skipped, LIMIT before the lock clause
+    let text = sql(&skip_locked_delete!(5));
+    assert!(
+        text.starts_with(
+            r#"DELETE FROM "audit_log" WHERE ("audit_log"."id" = ANY(SELECT "doomed_log"."id" FROM "audit_log" AS "doomed_log" WHERE (left("doomed_log"."action", $1) != $2)"#
+        ),
+        "{text}"
+    );
+    assert!(
+        text.ends_with("LIMIT $3 FOR UPDATE SKIP LOCKED))"),
+        "{text}"
+    );
+    // a set-returning function read as a record: one parameter
+    assert_eq!(
+        sql(&record_read!(serde_json::json!({"a": 1}))),
+        "SELECT jsonb_each($1)"
+    );
+    // the sweeper: the nested selects carry their own lock clause, the outer one SKIP LOCKED
+    let text = sql(&nested_lock_query!());
+    assert!(
+        text.contains("LIMIT $1 FOR KEY SHARE SKIP LOCKED) IS NOT NULL"),
+        "{text}"
+    );
+    assert!(text.contains("LIMIT $2 FOR UPDATE) IS NOT NULL"), "{text}");
+    assert!(text.ends_with("LIMIT $3 FOR UPDATE SKIP LOCKED"), "{text}");
 }
