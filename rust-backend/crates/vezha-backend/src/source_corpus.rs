@@ -295,6 +295,8 @@ mod corpus_guard_tests {
             "notify",
             "owner_standing",
             "path_rejection",
+            // VEZHA-35 PG2c-8: the start-up WARN for the connection bounds an operator's string disables (names and causes only)
+            "pg_bounds_warning",
             "pg_pool",
             "prom_text",
             "proto",

@@ -29,9 +29,10 @@ use diesel::sql_types::Integer;
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod,
 };
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use tokio::time::Instant as TokioInstant;
 
+use crate::activity::PoolActivity;
 use crate::config::PgConfig;
 use crate::error::{RepoError, Unavailable};
 use crate::gate::{CallerClass, ConnectGate, GateError, GateLimits};
@@ -135,6 +136,9 @@ pub struct PgPool {
     gate: std::sync::Arc<ConnectGate>,
     limits: GateLimits,
     recycle: Duration,
+    /// What this pool's connections were asked to do (VEZHA-35 PG2c-8): the pool's own counters, `PgConfig::activity` if the caller
+    /// brought some.
+    activity: std::sync::Arc<PoolActivity>,
 }
 
 impl fmt::Debug for PgPool {
@@ -162,8 +166,20 @@ impl PgPool {
         let url = config
             .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
+        let activity = config.activity.clone().unwrap_or_default();
         let mut manager_config = ManagerConfig::<Conn>::default();
         manager_config.recycling_method = RecyclingMethod::Verified;
+        // every connection of the pool counts what it is asked to do on the pool's own counters (VEZHA-35 PG2c-8): the default setup, plus
+        // the instrumentation
+        let counters = activity.clone();
+        manager_config.custom_setup = Box::new(move |url| {
+            let counters = counters.clone();
+            Box::pin(async move {
+                let mut connection = Conn::establish(url).await?;
+                connection.set_instrumentation(counters.instrumentation());
+                Ok(connection)
+            })
+        });
         let inner = InnerManager::new_with_config(url, manager_config);
         let limits = GateLimits {
             connect: config.connect_timeout,
@@ -188,7 +204,14 @@ impl PgPool {
             gate,
             limits,
             recycle: config.recycle_timeout,
+            activity,
         })
+    }
+
+    /// The counters of this pool's connections (statements started, top-level transactions begun, committed, rolled back): the pool's
+    /// OWN, shared by nothing else (see [`PoolActivity`]). A test reads them before and after a request and compares exact numbers.
+    pub fn activity(&self) -> std::sync::Arc<PoolActivity> {
+        self.activity.clone()
     }
 
     /// A connection for a standard caller.
