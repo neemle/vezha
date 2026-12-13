@@ -71,6 +71,11 @@ judge "sql file outside the migrations directory (crates/qa/sql/stray.sql)" "sql
 judge "sql file inside the migrations directory (crates/qa/migrations/0001.sql)" "" "$(actual_of crates/qa/migrations/0001.sql)" 0
 judge "sql file with a mixed-case extension (crates/qa/docs/Notes.PsqL)" "sql-file-outside-migrations=1" "$(actual_of crates/qa/docs/Notes.PsqL)" 0
 judge "a .sqlite file is not a SQL file (crates/qa/docs/data.sqlite)" "" "$(actual_of crates/qa/docs/data.sqlite)" 0
+# S-RAW-0 independent QA (run8-sraw0-qa): production Rust the checker never reads, or reads as test code. Each is a hole of the
+# gate for "NO RAW SQL" (the code compiles into production); the KNOWN-GAP flag turns into a FAIL the day the hole is closed.
+judge "Rust reached by include! that a #[cfg(test)] mod also names is production code (crates/qa/src/e_qa_incl/hid_inner.rs)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qa_incl/hid_inner.rs)" 1
+judge "Rust under a dot-directory reached by #[path] (crates/qa/src/.e_qa_hid/x.rs)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/.e_qa_hid/x.rs)" 1
+judge "Rust outside every crate directory reached by #[path] (outside/x.rs)" "diesel-raw-escape=1" "$(actual_of outside/x.rs)" 1
 
 echo "test-arch-gate-qa: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]

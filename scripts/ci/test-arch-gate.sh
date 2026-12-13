@@ -1037,6 +1037,93 @@ a2 s0et
 expect_rc 0 "S-RAW-0 control: the migration facility in test code never fails the gate"
 expect_out '^embed-migrations-outside-adapter-test +1 +1 ' "S-RAW-0 control: it is counted as the informational twin"
 
+# ---- 17. S-RAW-0 independent QA (run8-sraw0-qa, rust-backend/TESTING.md "VEZHA-29 S-RAW-0 QA"): forms of the three rules that the
+# mutation run of the QA found NO check for (mutants 83 to 85, 89, 90, 92 and the ones it added later survived the checks above)
+# (a) more spellings of an escape hatch, in a domain file AND in the adapter
+n=0
+for spelling in \
+  'let _: Option<UncheckedBind<A, B>> = None;' \
+  'let _ = diesel::expression::sql_literal::sql::<Bool>("x");' \
+  'let _ = Statement::from_sql_and_values(b, "x", v);' \
+  'let _ = Expr::cust_with_expr("x", v);' \
+  'let _ = Func::cust(f);' \
+  'let _ = sql("x");' \
+  'let _ = alias::sql::<Bool>("x");' \
+  'let _ = sea_query::Query::select();'; do
+  n=$((n + 1))
+  plant_rs "s0q$n" crates/core-domain/src/pure.rs "pub fn planted_q$n(l: L, p: P) { $spelling }"
+  a2 "s0q$n"
+  expect_rc 1 "S-RAW-0 QA planted (domain): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-domain/src/pure.rs' "S-RAW-0 QA (domain $n): the escape hatch is named"
+  plant_rs "s0qa$n" crates/core-adapter/src/lib.rs "pub fn planted_q$n(l: L, p: P) { $spelling }"
+  a2 "s0qa$n"
+  expect_rc 1 "S-RAW-0 QA planted (ADAPTER): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0 QA (adapter $n): the escape hatch is named"
+done
+# (b) the names of the migration facility that no check listed
+n=0
+for use in \
+  'pub fn m(_h: HarnessWithOutput<A, B>) {}' \
+  'pub fn m(_h: &mut impl AsyncMigrationHarness<Pg>) {}' \
+  'pub fn m(_e: EmbeddedMigrations) {}'; do
+  n=$((n + 1))
+  plant_rs "s0qm$n" crates/core-domain/src/pure.rs "$use"
+  a2 "s0qm$n"
+  expect_rc 1 "S-RAW-0 QA planted (domain): $use"
+  expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/src/pure.rs' "S-RAW-0 QA (migrations $n): the facility is named"
+done
+# (c) an include that climbs out of the migrations directory again resolves OUTSIDE it; one that stays in is inside
+plant_rs s0qi1 crates/core-adapter/src/lib.rs 'pub const INC: &str = include_str!("../migrations/../sql/q.sql");'
+a2 s0qi1
+expect_rc 1 "S-RAW-0 QA planted (adapter): include_str! through migrations/.. resolves outside"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/src/lib.rs' "S-RAW-0 QA: the including file is named"
+plant_rs s0qi2 crates/core-adapter/src/lib.rs 'pub const INC: &str = include_str!("../migrations/0001_init/../0001_init/up.sql");'
+a2 s0qi2
+expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 QA control: a .. that stays inside the migrations directory is inside"
+# (d) a file whose path merely ENDS WITH a listed operator script is not that script (the allowance is by exact path)
+plant_file s0qe1 crates/core-domain/scripts/ops/report.sql '-- planted
+SELECT 1;'
+a2 s0qe1
+expect_rc 1 "S-RAW-0 QA planted: a SQL file whose path ends with the listed operator script is not the listed script"
+expect_out '\+1  sql-file-outside-migrations  crates/core-domain/scripts/ops/report.sql' "S-RAW-0 QA: the lookalike is named"
+# (e) the refusals of [[sql_file_allow]] above only check the exit code, and the plants name files that do not exist, so the
+# "names no SQL file of the tree" refusal fires first and hides whether the validation behind it works (the QA mutants 102 and
+# 104 survived for that reason). The same plants, now checked for the TEXT of the refusal that must come first:
+sqlallow sq_glob "file = \"scripts/ops/*.sql\"\n$good_allow"
+expect_out 'no wildcard' "S-RAW-0 QA: a glob is refused because it is a glob (not as a dead allowance)"
+sqlallow sq_ext "file = \"scripts/ops/run.sh\"\n$good_allow"
+expect_out 'it is not a SQL file' "S-RAW-0 QA: a non-SQL file is refused because of its extension"
+sqlallow sq_root "file = \"report.sql\"\n$good_allow"
+expect_out 'name the directory too' "S-RAW-0 QA: a file at the repository root is refused because it has no directory"
+sqlallow sq_up "file = \"scripts/../scripts/ops/report.sql\"\n$good_allow"
+expect_out 'no empty, `.` or `..` segment' "S-RAW-0 QA: a .. segment is refused as such"
+sqlallow sq_text 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "owner said so"\nowner = "fixture-owner"\n'
+expect_out 'must be a work item key' "S-RAW-0 QA: a free-text approval is refused because of the approval"
+sqlallow sq_short 'file = "scripts/ops/other.sql"\nreason = "psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+expect_out 'needs at least' "S-RAW-0 QA: a short reason is refused because of the reason"
+# a migrations glob of two literal directories is too broad (the loop of section 16 has one segment, wildcards and a missing /**)
+fresh s0bg2 ok
+sed -i 's#^sql_migration_globs = .*#sql_migration_globs = ["crates/migrations/**"]#' "$work/s0bg2/architecture.toml"
+tool "$work/s0bg2" --mode report
+expect_rc 2 "S-RAW-0 QA planted: settings.sql_migration_globs 'crates/migrations/**' (two directories) is too broad"
+expect_out 'at least three literal directories' "S-RAW-0 QA: the refusal names the rule"
+# a skip directory is a relative path without a trailing slash and without wildcards (the glob case is checked above)
+n=0
+for skip in '/etc' 'tools/' 'tools/../x' ' tools'; do
+  n=$((n + 1))
+  fresh "s0bs$n" ok
+  sed -i "s#^workspace_manifests = .*#&\nsql_file_skip_dirs = [\"$skip\"]#" "$work/s0bs$n/architecture.toml"
+  tool "$work/s0bs$n" --mode report
+  expect_rc 2 "S-RAW-0 QA planted: settings.sql_file_skip_dirs '$skip' is not a relative directory path"
+  expect_out 'a directory path relative to the root' "S-RAW-0 QA: the refusal names the rule ($n)"
+done
+# the migration facility in a BUILD dependency of a crate that is not the adapter is as much a finding as in [dependencies]
+fresh s0qb ok
+printf '\n[build-dependencies]\ndiesel_migrations = "2"\n' >>"$work/s0qb/crates/core-domain/Cargo.toml"
+a2 s0qb
+expect_rc 1 "S-RAW-0 QA planted: a build-dependency on diesel_migrations in a crate that is not the adapter"
+expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/Cargo.toml' "S-RAW-0 QA: the manifest is named"
+
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2
   exit 1

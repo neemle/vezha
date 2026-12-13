@@ -171,8 +171,8 @@ add 41 "baseline_guard.py does not flag a raised size_limit_lines (TL finding 1)
   '    if new > old:' \
   '    if new > old + 100000:'
 add 42 "baseline_guard.py does not flag a wider sql_adapter_globs (TL finding 1)" bg \
-  '    for key in ("sql_adapter_globs", "infra_allowed_layers"):' \
-  '    for key in ("infra_allowed_layers",):'
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
+  '    for key in ("infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):'
 add 43 "baseline_guard.py does not flag a new [[edge]] (TL finding 1)" bg \
   'for source, target in sorted(arch_pairs(head_path, head, "edge", "from", "to") - arch_pairs(base_path, base, "edge", "from", "to")):' \
   'for source, target in []:'
@@ -183,7 +183,7 @@ add 45 "baseline_guard.py does not flag a new [[allow_sql]] / [[ignore]] / [[tes
   '            if key not in was:' \
   '            if False:'
 add 46 "baseline_guard.py does not flag a later expires of an existing waiver (TL finding 1)" bg \
-  'elif kind != "test_glob" and date_later(' \
+  'elif kind not in ("test_glob", "sql_file_allow") and date_later(' \
   'elif False and date_later('
 add 47 "baseline_guard.py flags every change of informational_rules, a removed entry too (over-strict; TL finding 1)" bg \
   'str_list(head_path, hs, "informational_rules")) - set(' \
@@ -294,6 +294,118 @@ add 80 "baseline_guard.py no longer compares settings.sql_migration_globs" bg \
 add 81 "baseline_guard.py no longer compares settings.sql_file_skip_dirs" bg \
   '"infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
   '"infra_allowed_layers", "sql_migration_globs"):'
+# (the dry pass `check_targets` below runs before the first build: a mutant whose old text has gone stale, as 42 did when S-RAW-0
+# extended the tuple it targets, stops the run in seconds instead of after the mutants before it)
+# Mutants 82 to 109 (S-RAW-0 independent QA, run8-sraw0-qa): one change each to the code of the three new rules, chosen
+# AFTER reading the code and NOT the dev's own list above (the dev's mutants 64 to 81 were each re-planted in another form
+# first: 82, 84, 86, 88, 90, 92, 96, 99, 106 are different cuts of the same rules; the rest are code the dev's list never touches).
+add 82 "diesel-raw-escape forgets SimpleAsyncConnection (the batch_execute trait of diesel-async)" tool/src/visit.rs \
+  $'    "SimpleAsyncConnection",\n];' \
+  '];'
+add 83 "diesel-raw-escape forgets UncheckedBind" tool/src/visit.rs \
+  $'    "UncheckedBind",\n' \
+  ''
+add 84 "diesel-raw-escape forgets the sql_literal module path (diesel::expression::sql_literal::sql)" tool/src/visit.rs \
+  'matches!(segs[n - 2].as_str(), "dsl" | "sql_literal" | "diesel")' \
+  'matches!(segs[n - 2].as_str(), "dsl" | "diesel")'
+add 85 "diesel-raw-escape forgets Statement::from_sql_and_values" tool/src/visit.rs \
+  '("Statement", "from_string" | "from_sql_and_values")' \
+  '("Statement", "from_string")'
+add 86 "diesel-raw-escape forgets the push_sql method (AstPass)" tool/src/visit.rs \
+  'matches!(name, "sql" | "push_sql") && arity == 1' \
+  'matches!(name, "sql") && arity == 1'
+add 87 "diesel-raw-escape flags a .sql(..) method with any number of arguments (look-alikes)" tool/src/visit.rs \
+  'matches!(name, "sql" | "push_sql") && arity == 1' \
+  'matches!(name, "sql" | "push_sql") && arity >= 1'
+add 88 "the macro-body scanner needs two arguments for the bare sql_query(..)" tool/src/visit.rs \
+  'id == "sql_query" && group.is_some_and(|a| a >= 1)' \
+  'id == "sql_query" && group.is_some_and(|a| a >= 2)'
+add 89 "the call-site check of a bare sql(..) wants the turbofish (the one-argument form of a glob import is missed)" tool/src/visit.rs \
+  'n == 1 && name == "sql" && (turbofish || node.args.len() == 1)' \
+  'n == 1 && name == "sql" && turbofish'
+add 90 "the call-site check of alias::sql::<T>(..) is dropped" tool/src/visit.rs \
+  '|| n >= 2 && name == "sql" && turbofish && !named_dsl' \
+  '|| n >= 2 && name == "sql" && turbofish && !named_dsl && false'
+add 91 "the migration facility check forgets diesel::migration::*" tool/src/visit.rs \
+  '|| (first == "diesel" && segs.get(1).is_some_and(|s| s == "migration"))' \
+  '|| false'
+add 92 "the migration facility check forgets HarnessWithOutput" tool/src/visit.rs \
+  $'    "HarnessWithOutput",\n];' \
+  '];'
+add 93 "an include_str! of a SQL file in TEST code is a production finding" tool/src/visit.rs \
+  $'            if !self.in_test()\n                && let Some(file) = lits.iter()' \
+  $'            if true\n                && let Some(file) = lits.iter()'
+add 94 "include path resolution does not collapse .. (a path through migrations/.. reads as inside)" tool/src/sqlfiles.rs \
+  $'            ".." => {\n                parts.pop()?;\n            }' \
+  $'            ".." => {\n                parts.push("..");\n            }'
+add 95 "env!(CARGO_MANIFEST_DIR) paths resolve against the including file, not the crate" tool/src/sqlfiles.rs \
+  $'    let base = if manifest_dir {\n        crate_dir.to_string()' \
+  $'    let base = if manifest_dir {\n        file_rel.rsplit_once(\x27/\x27).map_or(String::new(), |(dir, _)| dir.to_string())'
+add 96 "the SQL extension list forgets .ddl" tool/src/sqlfiles.rs \
+  '&["sql", "psql", "pgsql", "plpgsql", "ddl"]' \
+  '&["sql", "psql", "pgsql", "plpgsql"]'
+add 97 "the SQL extension list forgets .plpgsql" tool/src/sqlfiles.rs \
+  '&["sql", "psql", "pgsql", "plpgsql", "ddl"]' \
+  '&["sql", "psql", "pgsql", "ddl"]'
+add 98 "the SQL extension is compared case-sensitively (.SQL escapes)" tool/src/sqlfiles.rs \
+  'SQL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())' \
+  'SQL_EXTENSIONS.contains(&ext)'
+add 99 "the SQL file walk skips node_modules but no longer target" tool/src/sqlfiles.rs \
+  'if matches!(name.as_str(), ".git" | "target" | "node_modules")' \
+  'if matches!(name.as_str(), ".git" | "node_modules")'
+add 100 "a listed operator script also admits a file whose path merely ENDS with the listed path" tool/src/sqlfiles.rs \
+  '!allowed.contains(f.as_str()) &&' \
+  '!allowed.iter().any(|a| f.ends_with(*a)) &&'
+add 101 "the migrations glob check does not read the glob (the rule never finds a file outside)" tool/src/sqlfiles.rs \
+  'globs.iter().any(|g| glob::matches(g, rel))' \
+  'globs.iter().any(|g| !g.is_empty())'
+add 102 "[[sql_file_allow]] paths are not checked (a glob or a non-SQL file is accepted)" tool/src/config.rs \
+  '            check_sql_file_path(&a.file)?;' \
+  '            let _ = check_sql_file_path(&a.file);'
+add 103 "a migrations glob of two segments is accepted" tool/src/config.rs \
+  'if parts.len() < 3 {' \
+  'if parts.len() < 2 {'
+add 104 "[[sql_file_allow]] approval is not checked" tool/src/config.rs \
+  $'            if !approval_is_reference(&a.approval) {\n                return Err(format!(\n                    "[[sql_file_allow]]' \
+  $'            if false && !approval_is_reference(&a.approval) {\n                return Err(format!(\n                    "[[sql_file_allow]]'
+add 105 "sql_file_skip_dirs accepts an absolute path or a trailing slash" tool/src/config.rs \
+  $'                || d.starts_with(\x27/\x27)\n                || d.ends_with(\x27/\x27)' \
+  $'                || false\n                || false'
+add 106 "the embed-migrations twin is counted (only the diesel-raw-escape twin stays informational)" tool/src/main.rs \
+  '&[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];' \
+  '&[rules::DIESEL_RAW_ESCAPE_TEST];'
+add 107 "diesel-raw-escape decides test code by the file only (an inline #[cfg(test)] module is production)" tool/src/visit.rs \
+  $'    fn escape(&mut self, what: &str, line: usize) {\n        let rule = if self.in_test() {' \
+  $'    fn escape(&mut self, what: &str, line: usize) {\n        let rule = if self.cx.file_is_test {'
+add 108 "a diesel_migrations build-dependency is not counted (only the normal table)" tool/src/main.rs \
+  'if dep == "diesel_migrations"' \
+  $'if dep == "diesel_migrations" \x26\x26 section != "build-dependencies"'
+add 109 "the PR guard no longer compares settings.sql_adapter_globs" bg \
+  'for key in ("sql_adapter_globs", "infra_allowed_layers",' \
+  'for key in ("infra_allowed_layers",'
+
+check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
+  local i src content stale=0
+  for i in "${!ids[@]}"; do
+    case " ${ARCH_MUTANTS:-${ids[$i]}} " in *" ${ids[$i]} "*) ;; *) continue ;; esac
+    case "${files[$i]}" in
+      gate) src="$root/scripts/ci/arch-gate.sh" ;;
+      bg) src="$root/scripts/ci/baseline_guard.py" ;;
+      bgsh) src="$root/scripts/ci/baseline-guard.sh" ;;
+      cg) src="$root/scripts/ci/check-ci-guards.sh" ;;
+      tool/*) src="$tool_dir/${files[$i]#tool/}" ;;
+      *) echo "mutant ${ids[$i]}: unknown target kind ${files[$i]}" >&2; exit 2 ;;
+    esac
+    content=$(cat "$src"; echo x)
+    content=${content%x}
+    case "$content" in
+      *"${olds[$i]}"*) ;;
+      *) echo "mutant ${ids[$i]}: its old text is not in $src any more (stale mutant): ${olds[$i]}" >&2; stale=1 ;;
+    esac
+  done
+  [ "$stale" -eq 0 ] || exit 2
+}
+check_targets
 
 copy_tree() { # copy_tree <dir>: a throwaway copy of the tool sources and the gate scripts
   local d=$1
@@ -392,6 +504,20 @@ for i in "${!ids[@]}"; do
         build "$d" || { echo "FAIL: mutant $id does not compile" >&2; exit 2; }
       fi
       if selftest "$d/scripts/ci/arch-gate.sh"; then green=1; else green=0; fi
+      # The CI job runs test-arch-gate.sh WITHOUT ARCH_CHECK_BIN, i.e. with `cargo test --locked` of the checker first, but the
+      # self-test above runs with it (the mutants are judged on the fixtures). ARCH_MUTANTS_UNIT=1 gives a mutant of the
+      # checker's source the unit tests too, so that a survivor of the shell checks is not reported when CI would kill it
+      # (S-RAW-0 QA: 89 and 90 were such survivors; the mutated source is rebuilt as a test binary, about a minute each).
+      if [ "$green" -eq 1 ] && [ "${ARCH_MUTANTS_UNIT:-0}" = 1 ]; then
+        case "$kind" in
+          tool/*)
+            if ! (cd "$d/tool" && cargo test --locked >"$work/unit.log" 2>&1); then
+              green=0
+              echo "  (the shell self-test stayed green; the unit tests of tools/arch-check, which CI also runs, are red)"
+            fi
+            ;;
+        esac
+      fi
       ;;
   esac
   if [ "$green" -eq 1 ]; then

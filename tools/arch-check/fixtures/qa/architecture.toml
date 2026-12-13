@@ -84,3 +84,12 @@ layer = "domain"
 [[module]]
 glob = "crates/qa/src/e_*.rs"
 layer = "domain"
+
+# S-RAW-0 QA: module files below the case files (what a fixed checker would have to judge as production code)
+[[module]]
+glob = "crates/qa/src/e_qa_incl/*.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/qa/src/.e_qa_hid/*.rs"
+layer = "domain"
