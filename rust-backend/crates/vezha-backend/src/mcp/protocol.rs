@@ -46,10 +46,10 @@ use serde_json::{Map, Value, json};
 use uuid::Uuid;
 
 use super::authz::{self, Denial, FS_READ};
-use super::repo::{self, TokenRow};
 use super::token;
 use super::tools::{self, Caller, Failure};
-use crate::{ApiError, AppState, error_chain};
+use crate::{ApiError, AppState};
+use vezha_application::mcp_store::TokenRow;
 
 /// The largest request body: 64 KiB (a tool call is a few hundred bytes).
 pub(crate) const MAX_BODY_BYTES: usize = 64 * 1024;
@@ -502,17 +502,13 @@ async fn authenticate(
     // (`authorize_call` marked the token seen-valid when its lookup found it; it is marked here again at
     // the second lookup, so that the mark does not depend on which of the two steps found the row)
     let hash = token::hash(plain);
-    let guard = state.business_db.get().await.map_err(|err| {
-        tracing::warn!(
-            code = format_args!("0x{:08X}", err.code),
-            "mcp: no database connection"
-        );
-        Denial::Unavailable.into_api_error()
-    })?;
-    let row: Option<TokenRow> = repo::find_token_by_hash(&guard, &hash)
+    let row: Option<TokenRow> = state
+        .ports
+        .mcp_store
+        .find_token_by_hash(&hash)
         .await
         .map_err(|err| {
-            tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
+            tracing::warn!(error = %err, "mcp: the token lookup failed");
             Denial::Unavailable.into_api_error()
         })?;
     // (gone between the two reads: it is no token any more)

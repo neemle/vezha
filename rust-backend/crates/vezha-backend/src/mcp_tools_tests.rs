@@ -19,7 +19,6 @@ use crate::fake_agent::{
     AgentScript, FakeAgent, FsScript, Ingress, Received, default_hello, sign_hello,
 };
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
-use crate::mcp::repo;
 use crate::mcp_store_tests::World;
 use crate::proto::v1 as grpc;
 
@@ -1498,9 +1497,7 @@ async fn every_authorisation_fact_is_read_again_at_every_call_and_a_revoked_toke
         .await;
     assert_eq!(served.status, StatusCode::OK, "{}", served.text());
     sent += 1;
-    repo::revoke_token(&world.client, world.cluster, doomed_id, None, "test")
-        .await
-        .unwrap();
+    world.revoke(world.cluster, doomed_id, "test").await;
     for (label, answer) in [
         (
             "tools/call",
@@ -1895,18 +1892,15 @@ async fn an_agent_that_is_not_connected_is_its_own_word_and_the_call_still_leave
 async fn a_token_of_one_cluster_against_a_server_of_another_answers_like_an_unknown_server() {
     let rig = Rig::new().await;
     let world = &rig.world;
-    // a grant row on the other cluster's server cannot be written, whoever asks (the insert refuses it)
-    let (_, other_token) = world.mint(&world.admin, &[]).await;
-    let written = repo::insert_grant(
-        &world.client,
-        other_token,
-        world.other_server,
-        "read",
-        false,
-    )
-    .await
-    .unwrap();
-    assert_eq!(written, 0);
+    // a grant row on the other cluster's server cannot be written, whoever asks (the mint is refused whole, and the fixture's own
+    // statement, `World::mint_in`, writes no row for it)
+    let (_, other_token) = world.mint(&world.admin, &[world.other_server]).await;
+    let written = world
+        .scalar(&format!(
+            "SELECT count(*)::TEXT FROM mcp_token_grants WHERE token_id = '{other_token}'"
+        ))
+        .await;
+    assert_eq!(written, "0");
     // and a row put there by hand (an old bug, a script), if the database lets it in, grants nothing
     let _ = world
         .client
@@ -2240,9 +2234,7 @@ async fn a_token_revoked_or_a_server_switched_off_during_the_agent_wait_gets_no_
     rig.agent.stop_reading();
     let revoke_midway = async {
         rig.wait_for_started_row(doomed_id).await;
-        repo::revoke_token(&world.client, world.cluster, doomed_id, None, "chaos")
-            .await
-            .unwrap();
+        world.revoke(world.cluster, doomed_id, "chaos").await;
         rig.agent.start_reading();
     };
     let (answer, ()) = tokio::join!(rig.send(slow_read(doomed.expose())), revoke_midway);

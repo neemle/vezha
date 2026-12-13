@@ -32,6 +32,7 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod mailer;
+pub mod mcp_store;
 pub mod notification;
 pub mod policy_backoff;
 pub mod policy_eval;
@@ -80,6 +81,7 @@ pub use identity::{
     UserProfile,
 };
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
+pub use mcp_store::McpStore;
 pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
@@ -139,6 +141,8 @@ mod gateway_tests;
 mod identity_tests;
 #[cfg(test)]
 mod mailer_tests;
+#[cfg(test)]
+mod mcp_store_tests;
 #[cfg(test)]
 mod notification_tests;
 #[cfg(test)]

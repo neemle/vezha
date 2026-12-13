@@ -34,6 +34,12 @@ use crate::identity::{
     UserProfile,
 };
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
+use crate::mcp_store::{
+    AuditRow as McpAuditRow, CallFacts as McpCallFacts, Grant as McpGrant, GrantRow as McpGrantRow,
+    McpStore, MintOutcome, MintToken, RevokeAllAudit, RevokeAudit, RevokeOutcome,
+    ServerMcp as McpServer, SettingsDecide, SettingsOutcome, Step, StepError,
+    TokenListItem as McpTokenListItem, TokenRow as McpTokenRow,
+};
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
 use vezha_domain::access::OwnerStanding;
@@ -345,5 +351,144 @@ impl TelemetryViewers for Unwired {
 
     async fn viewer_left(&self, _server: Uuid, _feature: OnDemandFeature) {
         loud("telemetry_viewers", "viewer_left")
+    }
+}
+
+#[async_trait]
+impl McpStore for Unwired {
+    async fn find_token_by_hash(&self, _hash: &[u8]) -> Result<Option<McpTokenRow>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "find_token_by_hash")))
+    }
+
+    async fn load_call_facts(
+        &self,
+        _token: Uuid,
+        _server: Uuid,
+    ) -> Result<Option<McpCallFacts>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "load_call_facts")))
+    }
+
+    async fn touch_token(&self, _token: Uuid, _ip: Option<&str>) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "touch_token")))
+    }
+
+    async fn list_grant_rows(
+        &self,
+        _token: Uuid,
+        _limit: i64,
+    ) -> Result<Vec<McpGrantRow>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "list_grant_rows")))
+    }
+
+    async fn is_explicit_owner(&self, _cluster: Uuid, _user: Uuid) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "is_explicit_owner")))
+    }
+
+    async fn explicit_role(
+        &self,
+        _cluster: Uuid,
+        _user: Uuid,
+    ) -> Result<Option<String>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "explicit_role")))
+    }
+
+    async fn set_agent_capabilities(
+        &self,
+        _server: Uuid,
+        _capabilities: &[String],
+    ) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "mcp_store",
+            "set_agent_capabilities",
+        )))
+    }
+
+    async fn insert_audit_row(&self, _row: &McpAuditRow<'_>) -> Result<Uuid, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "insert_audit_row")))
+    }
+
+    async fn finish_audit_row(
+        &self,
+        _id: Uuid,
+        _status: &str,
+        _patch_json: &str,
+    ) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "finish_audit_row")))
+    }
+
+    async fn count_unfinished_calls_within(
+        &self,
+        _older_than_secs: i64,
+        _window_secs: i64,
+        _limit: std::time::Duration,
+    ) -> Result<i64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "mcp_store",
+            "count_unfinished_calls_within",
+        )))
+    }
+
+    async fn list_tokens(&self, _cluster: Uuid) -> Result<Vec<McpTokenListItem>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "list_tokens")))
+    }
+
+    async fn list_grants(&self, _cluster: Uuid) -> Result<Vec<McpGrant>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "list_grants")))
+    }
+
+    async fn server_mcp(
+        &self,
+        _cluster: Uuid,
+        _server: Uuid,
+        _capability: &str,
+    ) -> Result<Option<McpServer>, RepoError> {
+        Err(RepoError::NotWired(nw("mcp_store", "server_mcp")))
+    }
+
+    async fn mint_token(&self, _mint: MintToken<'_>) -> Result<MintOutcome, StepError> {
+        Err(StepError {
+            step: Step::Begin,
+            error: RepoError::NotWired(nw("mcp_store", "mint_token")),
+        })
+    }
+
+    async fn revoke_token(
+        &self,
+        _cluster: Uuid,
+        _token: Uuid,
+        _revoked_by: Uuid,
+        _reason: &str,
+        _audit: RevokeAudit<'_>,
+    ) -> Result<RevokeOutcome, StepError> {
+        Err(StepError {
+            step: Step::Begin,
+            error: RepoError::NotWired(nw("mcp_store", "revoke_token")),
+        })
+    }
+
+    async fn revoke_all_tokens(
+        &self,
+        _cluster: Uuid,
+        _revoked_by: Uuid,
+        _reason: &str,
+        _audit: RevokeAllAudit<'_>,
+    ) -> Result<Vec<Uuid>, StepError> {
+        Err(StepError {
+            step: Step::Begin,
+            error: RepoError::NotWired(nw("mcp_store", "revoke_all_tokens")),
+        })
+    }
+
+    async fn change_server_settings(
+        &self,
+        _cluster: Uuid,
+        _server: Uuid,
+        _capability: &str,
+        _decide: SettingsDecide<'_>,
+    ) -> Result<SettingsOutcome, StepError> {
+        Err(StepError {
+            step: Step::Begin,
+            error: RepoError::NotWired(nw("mcp_store", "change_server_settings")),
+        })
     }
 }

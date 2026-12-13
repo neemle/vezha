@@ -517,11 +517,30 @@ pub(crate) struct PgPorts {
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The facts the access rules read (VEZHA-35 PG2b), on the SAME pool as the cluster directory.
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
+    /// The MCP module's store (VEZHA-29 S-RAW-3), on the FAVOURITES pool (it writes: see `PgRepositories::mcp`).
+    pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
     /// the one call, from the settings read at start.
     pub(crate) channels: Arc<vezha_application::ChannelService>,
+}
+
+/// The MCP store of a process that has no repositories of its own (the standalone `MODE=ingress`, whose Hello admission records the
+/// capabilities of an agent): the store of the repositories of [`open_pg_adapters`] on their lazy pools (the pools are built by
+/// `PgRepositories` and nowhere else; none dials until it is used, and the store is on the FAVOURITES class, at most
+/// [`FAVORITES_POOL_MAX_SIZE`] connections).
+pub(crate) fn open_mcp_store(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<Arc<dyn vezha_application::McpStore>> {
+    let repositories = vezha_adapter_postgres::PgRepositories::lazy(
+        &repository_pool_config(connection, business_pool_size)?,
+        &favorites_pool_config(connection, business_pool_size)?,
+        &account_pool_config(connection, business_pool_size)?,
+    )
+    .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
+    Ok(Arc::new(repositories.mcp))
 }
 
 /// The Postgres repositories on TWO pools (PG2c-1, the bulkhead of the PG2b QA's F-1: `PgRepositories` builds both and gives every
@@ -611,6 +630,7 @@ fn open_pg_adapters_on(
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
+        mcp_store: Arc::new(repositories.mcp),
         channels,
     })
 }
@@ -725,12 +745,14 @@ pub(crate) async fn assemble_app_state_with(
         favorites,
         clusters,
         cluster_access,
+        mcp_store,
         channels,
     } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
         favorites,
         clusters,
         cluster_access,
+        mcp_store,
         identity,
         cache,
         mailer,
