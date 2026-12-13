@@ -39,7 +39,12 @@ What counts as weaker, per file kind (by file name):
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
   test-floor.txt           `<tier> <n>`. A lower or removed floor is weaker (raising is the normal edit).
-  every file               a `TODO(owner)` line that the base does not have (an advisory accepted
+  migration-hashes.txt     `<set>/<directory>/<file> <length> <hash>` = the released migration hashes of the Postgres adapter
+                           (rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt, VEZHA-29 S-RAW-1b, QF-7),
+                           handed over under this name by baseline-guard.sh. APPEND-ONLY: a line of the base that is gone or
+                           changed is a released migration that was edited or removed (diesel records no checksum, so the edit
+                           would change a new database and not a migrated one); a new line (a new migration) is the normal edit.
+  every file              a `TODO(owner)` line that the base does not have (an advisory accepted
                            without a reason); a deleted file; a file of an unknown kind.
 """
 import collections
@@ -67,6 +72,8 @@ def read_lines(path):
 ARCH_NAME = "arch-baseline.txt"
 # ci/arch/architecture.toml is handed over under this name (VEZHA-39 A2 TL fix, finding 1)
 ARCH_CONFIG_NAME = "arch-config.toml"
+# the released migration hashes of the Postgres adapter are handed over under this name (VEZHA-29 S-RAW-1b, QF-7)
+HASHES_NAME = "migration-hashes.txt"
 
 
 def kind_of(name):
@@ -82,6 +89,8 @@ def kind_of(name):
         return "arch"
     if name == ARCH_CONFIG_NAME:
         return "arch-config"
+    if name == HASHES_NAME:
+        return "migration-hashes"
     return None
 
 
@@ -315,6 +324,33 @@ def check_pairs(name, base, head, what):
     return findings
 
 
+def parse_hashes(path, lines):
+    """migration-hashes: `<file> <length> <hash>` -> {file: (length, hash)}."""
+    entries = {}
+    for number, line in enumerate(lines or [], 1):
+        text = line.strip()
+        if not text or text.startswith("#"):
+            continue
+        parts = text.split()
+        if len(parts) != 3 or not parts[1].isdigit():
+            die(f"baseline-guard: {path}:{number}: expected '<file> <length> <hash>', got: {text}")
+        if parts[0] in entries:
+            die(f"baseline-guard: {path}:{number}: duplicate entry for '{parts[0]}'")
+        entries[parts[0]] = (parts[1], parts[2])
+    return entries
+
+
+def check_hashes(name, base, head):
+    """Append-only: every released line stays as it was; a new file's line is free."""
+    findings = []
+    for file in sorted(base):
+        if file not in head:
+            findings.append(f"{name}: released migration file {file} is no longer listed (a released migration is never removed)")
+        elif head[file] != base[file]:
+            findings.append(f"{name}: released migration file {file} changed ({base[file][0]} bytes, {base[file][1]} -> {head[file][0]} bytes, {head[file][1]}): a released migration is never edited, a fix is a new migration")
+    return findings
+
+
 def check_floor(name, base, head):
     findings = []
     for tier in sorted(base):
@@ -344,7 +380,7 @@ def guard(base_dir, head_dir, accepted):
     for directory in (base_dir, head_dir):
         if os.path.isdir(directory):
             names.update(n for n in os.listdir(directory) if os.path.isfile(os.path.join(directory, n)))
-    if not names - {ARCH_NAME, ARCH_CONFIG_NAME}:
+    if not names - {ARCH_NAME, ARCH_CONFIG_NAME, HASHES_NAME}:
         die(f"baseline-guard: no baseline file in {base_dir} or {head_dir}: nothing was compared (refusing to read that as 'nothing weaker')")
     findings, notes = [], []
     for name in sorted(names):
@@ -374,6 +410,12 @@ def guard(base_dir, head_dir, accepted):
                 notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
             else:
                 findings += check_arch_config(name, base_path, head_path)
+        elif kind == "migration-hashes":
+            head_entries = parse_hashes(head_path, head_lines)
+            if base_lines is None:
+                notes.append(f"{name}: not on the base branch yet (the change that introduces it): nothing to compare with")
+            else:
+                findings += check_hashes(name, parse_hashes(base_path, base_lines), head_entries)
         elif kind in ("audit", "banned"):
             findings += check_pairs(name, parse_pairs(base_path, base_lines, kind), parse_pairs(head_path, head_lines, kind), kind)
         else:
