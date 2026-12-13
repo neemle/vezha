@@ -603,15 +603,38 @@ pub(crate) struct PgPorts {
 /// capabilities of an agent): the store of the repositories of [`open_pg_adapters`] on their lazy pools (the pools are built by
 /// `PgRepositories` and nowhere else; none dials until it is used, and the store is on the FAVOURITES class, at most
 /// [`FAVORITES_POOL_MAX_SIZE`] connections).
+///
+/// VEZHA-35 PG2c-9 x VEZHA-29 S-RAW-3 (batch 15 integration, QF-6 of the S-RAW-3 QA): this start writes the same start-up WARN for the
+/// bounds an operator's connection string disables as [`open_pg_adapters`] does (through the process's own gate): the store's pool is
+/// one of the repositories' pools, and a standalone `MODE=ingress` process used to hold it with its bounds unreported. The line is the one
+/// of the repositories' pools (it names the lock bound of the directory and account pools, which this store does not use, as well:
+/// the three lazy pools are built by `PgRepositories` together and nothing is dialled but the favourites pool).
 pub(crate) fn open_mcp_store(
     connection: &str,
     business_pool_size: usize,
 ) -> Result<Arc<dyn vezha_application::McpStore>> {
-    let repositories = lazy_repositories(
-        &repository_pool_config(connection, business_pool_size)?,
-        &favorites_pool_config(connection, business_pool_size)?,
-        &account_pool_config(connection, business_pool_size)?,
-    )?;
+    open_mcp_store_warning_to(
+        connection,
+        business_pool_size,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+    )
+}
+
+/// [`open_mcp_store`] with the gate of the start-up WARN given (the seam of the tests, as [`open_pg_adapters_warning_to`]): the
+/// configuration of the pools is checked first (a string the adapter refuses is refused before anything is written), the WARN comes next,
+/// the lazy pools are built last.
+pub(crate) fn open_mcp_store_warning_to(
+    connection: &str,
+    business_pool_size: usize,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+) -> Result<Arc<dyn vezha_application::McpStore>> {
+    let configs = (
+        repository_pool_config(connection, business_pool_size)?,
+        favorites_pool_config(connection, business_pool_size)?,
+        account_pool_config(connection, business_pool_size)?,
+    );
+    warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
+    let repositories = lazy_repositories(&configs.0, &configs.1, &configs.2)?;
     Ok(Arc::new(repositories.mcp))
 }
 
