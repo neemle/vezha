@@ -1,0 +1,8 @@
+mint x30 statuses {201: 20, 409: 10}
+mint x30 db: tokens=20 active=20 named-same=20 create-rows=20 grants=20
+revoke x10 answers {"204 ": 10}
+revoke x10 db: revoked=1 revoke-rows=1
+revoke of the token in use: 204
+calls allowed after the revoke returned: 0
+put x12 statuses {200: 12}
+put x12 db: audit rows >= 1: true

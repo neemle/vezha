@@ -23,6 +23,7 @@ pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
 pub mod contract_mcp_store;
+pub mod contract_mcp_store_qa;
 pub mod contract_notification;
 pub mod contract_policy_repo;
 mod contract_policy_scenarios;
@@ -74,6 +75,7 @@ pub use contract_mcp_store::{
     AuditEntry as McpAuditEntry, Identity as McpIdentity, McpFixture, ServerSpec as McpServerSpec,
     TokenMarks, port_contract_mcp_store,
 };
+pub use contract_mcp_store_qa::qa_contract_mcp_store_grants_are_per_token_and_per_server;
 pub use contract_notification::{
     CONTRACT_LIMITS, hostile_messages, port_contract_notification_channel,
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,

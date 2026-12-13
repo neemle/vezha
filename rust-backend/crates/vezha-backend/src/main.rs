@@ -248,6 +248,8 @@ mod mcp_hard_qa_tests;
 #[cfg(test)]
 mod mcp_qa_tests;
 #[cfg(test)]
+mod mcp_qasraw3_xdiff2_tests;
+#[cfg(test)]
 mod mcp_routes_tests;
 #[cfg(test)]
 mod mcp_sraw3_xdiff_tests;

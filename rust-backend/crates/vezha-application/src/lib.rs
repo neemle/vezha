@@ -142,6 +142,8 @@ mod identity_tests;
 #[cfg(test)]
 mod mailer_tests;
 #[cfg(test)]
+mod mcp_store_qa_tests;
+#[cfg(test)]
 mod mcp_store_tests;
 #[cfg(test)]
 mod notification_tests;
