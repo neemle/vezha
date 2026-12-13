@@ -41,6 +41,39 @@ sql_migration_globs = ["rust-backend/crates/vezha-adapter-postgres/migrations/**
 # Directories (exact paths, no glob) the SQL file scan does not enter: only trees that hold planted violations by design.
 # `.git`, `target`, `node_modules` and a nested git checkout (a directory with its own `.git`) are never entered.
 sql_file_skip_dirs = ["tools/arch-check/fixtures"]
+# S-RAW-0b (VEZHA-29, QA of S-RAW-0: holes 1 to 5). The waiver switch: `[[allow_sql]]` is EMPTY and stays empty (the plan, section 1),
+# and no `[[ignore]]` may silence a rule of the no-raw-SQL program (raw-sql-in-adapter, diesel-raw-escape,
+# sql-file-outside-migrations, embed-migrations-outside-adapter, unknown-db-sink, unreachable-rust-file, db-dependency-not-allowed):
+# with the switch on the checker REFUSES such a config (exit 2); the PR guard refuses turning it off.
+no_sql_waivers = true
+# Typed bindings carry text: `#[sql_name = ".."]` of `define_sql_function!` / `sql_function!` / `#[declare_sql_function]` and the
+# string of `infix_operator!` / `prefix_operator!` / `postfix_operator!` are spliced into the statement verbatim (measured on diesel
+# 2.4.0: `#[sql_name = "1) OR (true"]` gives `WHERE 1) OR (true($1)`). These declarations may appear ONLY in the modules below, every
+# `sql_name` anywhere must be a (schema-qualified) lower-case identifier and an operator text one of the tokens below. The list is
+# the tree today (`channels.rs`: `now`; `tx.rs`: the advisory-lock functions) plus the two modules the raw-SQL plan names for the
+# function library (S-RAW-2) and the catalogue reads, which do not exist yet. Another module or operator is a change of THIS file.
+sql_binding_globs = [
+  "rust-backend/crates/vezha-adapter-postgres/src/channels.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
+]
+sql_operator_tokens = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||"]
+# `Command::new` (a `psql`, `pg_dump`, `sh -c "psql .."` run by the application is a database access that no SQL rule reads) and
+# foreign-function `extern` blocks (libpq without a crate) may appear in production code only in the modules listed here: none today.
+process_spawn_globs = []
+ffi_extern_globs = []
+# Database-capable crates: a dependency whose normalised name is on the list or CONTAINS one of the parts is judged against the
+# `[[db_crate_allow]]` entries of its manifest (an allow-list per manifest; the `[[forbid]]` entries below stay as the layer rules).
+db_crate_names = [
+  "diesel", "diesel_async", "diesel_migrations", "diesel_derives", "deadpool", "deadpool_runtime", "bb8", "mobc", "r2d2",
+  "rusqlite", "postgres", "tokio_postgres", "postgres_types", "postgres_protocol", "libpq", "pq_sys", "mysql", "mysql_async",
+  "mysql_common", "tiberius", "odbc", "odbc_api", "scylla", "cassandra_cpp", "sqlx", "sea_orm", "sea_query", "sea_orm_migration",
+  "sqlite", "libsqlite3_sys", "limbo", "turso", "duckdb", "clickhouse", "mongodb", "surrealdb", "cdrs_tokio", "oracle", "rbatis",
+  "ormx", "cornucopia", "tokio_pg_mapper", "refinery", "barrel", "sql_builder", "sqlparser",
+]
+db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "mariadb", "oracle", "clickhouse", "cassandra", "scylla", "mongo",
+  "tiberius", "surreal", "libsql", "duckdb", "diesel", "sea_orm", "sea_query", "deadpool", "cockroach", "couchbase", "dynamodb"]
 # NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
 infra_allowed_layers = ["adapters"]
 # Every member of these Cargo workspaces must be a [[crate]] below (rule `unmapped-crate`, fail closed): a crate
@@ -888,6 +921,53 @@ owner = "platform owner"
 [[sql_file_allow]]
 file = "scripts/audit/detect-terminal-secrets.sql"
 reason = "VEZHA-138 operator script: read-only detection run by hand with psql as a user that may read audit_log, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[rust_out_of_scope]] (S-RAW-0b, rule `unreachable-rust-file`): the Rust sources the module-tree walk deliberately does not reach.
+# Every other tracked `*.rs` file that no `mod` / `#[path]` / `include!` of a [[crate]] reaches is a finding (dead, or hidden).
+# The manifests of these directories are still judged by `db-dependency-not-allowed`; their SOURCES are not read by any rule.
+[[rust_out_of_scope]]
+dir = "agent"
+reason = "the host agent: a separate Cargo workspace with its own lock, no database; only its manifest is judged (db-dependency-not-allowed)"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[rust_out_of_scope]]
+dir = "tools/arch-check"
+reason = "this checker and its fixtures (planted violations by design): not application code, a separate Cargo workspace"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[db_crate_allow]] (S-RAW-0b, rule `db-dependency-not-allowed`): the database-capable crates each manifest may name, an ALLOW-list (the
+# `[[forbid]]` entries above are a deny-list of the names someone thought of). A dependency whose name is on `settings.db_crate_names` or
+# contains a part of `settings.db_crate_name_parts` and is not listed for ITS manifest fails the gate; an entry for a crate the manifest
+# does not name stops the run, so the list shrinks with the dependency. This is the tree today, nothing more:
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-adapter-postgres/Cargo.toml"
+crates = ["diesel", "diesel-async", "deadpool"]
+reason = "the Postgres adapter: the ONE crate that names the ORM (diesel, diesel-async) and its pool (deadpool); decision of 2026-11-29, VEZHA-35 PG0b"
+approval = "VEZHA-35"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-backend/Cargo.toml"
+crates = ["tokio-postgres", "vezha-adapter-postgres"]
+reason = "tokio-postgres is the backend's in-tree pool, DEBT removed by S-RAW-18 (remove the dependency and this crate in the same change); vezha-adapter-postgres is the composition root's adapter"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-domain/Cargo.toml"
+crates = ["postgres-types"]
+reason = "exception E1 of VEZHA-34 D1 (the `postgres` feature maps the timestamp types), already the one baselined forbidden-crate group; goes with PG2+"
+approval = "VEZHA-34"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/Cargo.toml"
+crates = ["tokio-postgres", "postgres-types"]
+reason = "the workspace-wide version pins of the two crates above ([workspace.dependencies]); they leave with S-RAW-18 and E1"
 approval = "VEZHA-29"
 owner = "platform owner"
 

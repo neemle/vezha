@@ -1148,14 +1148,27 @@ close the gaps; the counted ones start at the baseline of the day and only go do
 
 | rule | flags | test code |
 |------|-------|-----------|
-| `diesel-raw-escape` | in production code of **every** crate, the Postgres adapter included: `diesel::sql_query` (also as a `use`, and the bare `sql_query(..)` of a glob import), `diesel::dsl::sql` / `dsl::sql::<T>(..)` / a bare `sql::<T>(..)` or one-argument `sql(..)`, the method `.sql(..)` of `SqlLiteral` and `.push_sql(..)` of `AstPass` (one argument), the type and trait names that exist only for raw strings (`SqlLiteral`, `SqlQuery`, `BoxedSqlQuery`, `UncheckedBind`, `SimpleConnection`, `SimpleAsyncConnection`: importing the last two is what makes `conn.batch_execute(sql)` compile) and the sea-orm raw constructors of the older `orm-escape-hatch` (`Statement::from_string`, `Expr::cust*`, `sea_query::*`) which that rule only reports outside the adapter. Also inside macro bodies the token scanner reads. `[[allow_sql]]` does NOT silence it (nothing allows an escape hatch); a time-boxed `[[ignore]]` is the only waiver. Typed bindings (`define_sql_function!`, `into_sql::<T>()`, `.bind(..)`) are not flagged (decision D7) | `diesel-raw-escape-test`, informational |
-| `sql-file-outside-migrations` | (1) every `*.sql` / `*.psql` (also `.pgsql`, `.plpgsql`, `.ddl`, any case) file of the tree that is neither under `settings.sql_migration_globs` (the migrations directory of the adapter) nor listed BY EXACT PATH in a `[[sql_file_allow]]` entry (the four operator scripts run by hand with `psql`, decision D6; each with `reason`, `approval` = work item key or URL, `owner`; no expiry, it is a decision; the checker stops with exit 2 on a glob, a duplicate, a non-SQL path or an entry that names no file of the tree, so the list cannot hold a dead allowance). (2) `include_str!` / `include_bytes!` of a SQL file in production code whose path RESOLVES outside the migrations globs (relative to the including file, or to the crate with `env!("CARGO_MANIFEST_DIR")`; an absolute or unresolvable path counts as outside). The walk is of the working tree (an untracked file in a checkout is found as early as a tracked one) and does not enter `.git`, `target`, `node_modules`, a nested git checkout (a directory with its own `.git`) or `settings.sql_file_skip_dirs` (today: the checker's own fixtures, which plant violations by design). The eight scripts of `vezha-adapter-postgres/sql/` are findings of this rule until slice S-RAW-1 moves them into migrations | an include in test code stays the informational `raw-sql-literal-test`; a file is a finding wherever it is |
+| `diesel-raw-escape` | in production code of **every** crate, the Postgres adapter included: `diesel::sql_query` (also as a `use`, and the bare `sql_query(..)` of a glob import), `diesel::dsl::sql` / `dsl::sql::<T>(..)` / a bare `sql::<T>(..)` or one-argument `sql(..)`, the method `.sql(..)` of `SqlLiteral` and `.push_sql(..)` of `AstPass` (one argument), the type and trait names that exist only for raw strings (`SqlLiteral`, `SqlQuery`, `BoxedSqlQuery`, `UncheckedBind`, `SimpleConnection`, `SimpleAsyncConnection`: importing the last two is what makes `conn.batch_execute(sql)` compile) and the sea-orm raw constructors of the older `orm-escape-hatch` (`Statement::from_string`, `Expr::cust*`, `sea_query::*`) which that rule only reports outside the adapter. Also inside macro bodies the token scanner reads. `[[allow_sql]]` does NOT silence it (nothing allows an escape hatch). **S-RAW-0b closes the holes the QA of S-RAW-0 found:** (1) a path is judged with the ALIASES of the whole workspace resolved: `use diesel::dsl as d;` makes `d::sql::<Bool>(..)`, `d::sql(..)`, the function value `Some(x).map(d::sql::<Bool>)` and the same inside a macro body findings where the name is USED (renames, `use ..::{self as d}`, `extern crate diesel as dz`, a `pub use` re-export in ANOTHER file or crate of the workspace, a module brought in by a glob, a call of `use diesel::dsl::sql as raw;`); `r#sql_query` is `sql_query`; and, fail closed, a free-form macro body that the parser cannot read, in a file that mentions diesel, is read lexically: it is a finding when it names `sql_query`, `push_sql`, `push_identifier`, an escape type or `sql` as a path segment or a call and the token walk found nothing (false-positive risk: a helper of the file's own called `sql(..)`, `sql_query` or `push_sql` inside such a macro; `fn sql(..)` definitions are exempt; an `[[ignore]]` is refused by `no_sql_waivers`, so the helper is renamed). (2) `AstPass::push_sql(&mut p, ..)`, `<AstPass<Pg>>::push_sql(..)`, `<B as QueryBuilder<Pg>>::push_identifier(..)` and the same as function values, and the methods `.push_sql(x)` / `.push_identifier(x)`. (3) **Typed bindings carry text** (decision D7 is not "no string": `#[sql_name = "1) OR (true"]` gave `WHERE 1) OR (true($1)` on diesel 2.4.0): `define_sql_function!`, `sql_function!`, `#[declare_sql_function]`, `infix_operator!`, `prefix_operator!` and `postfix_operator!` may be declared ONLY in the modules of `settings.sql_binding_globs`; every `sql_name = ".."` anywhere (`table!` too) must match `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$`; the text of an operator macro must be one of `settings.sql_operator_tokens` (one space each side at most); an unreadable value is a finding. Adding a module or an operator is a change of the config that `baseline-guard` refuses. `into_sql::<T>()` and `.bind(..)` are not flagged | `diesel-raw-escape-test`, informational |
+| `unknown-db-sink` | production code of any crate: `Command::new(..)` (`std` or `tokio`, also renamed by a `use`, also in a macro body) whose program is a database client (`psql`, `pg_dump`, `pg_restore`, `createdb`, `sqlite3`, `mysql`, `sqlcmd`, ... by the file name, `.exe` stripped) or any other `Command::new` outside `settings.process_spawn_globs` (the checker cannot tell what a program does with its arguments, so the list is the control and it is empty today); a foreign-function `extern "C" { .. }` block (also `unsafe extern`, `extern { .. }`) outside `settings.ffi_extern_globs` (empty today), a function of a database client library in one (`PQ*`, `sqlite3_*`, `mysql_*`, ..) and a `#[link(name = "pq")]` wherever they stand; a string literal that names the shared library of a database client (`libpq`, `libsqlite3`, `libmysqlclient`, ..: what `libloading` loads). `extern "SQL"` (diesel's own) is not one | `unknown-db-sink-test`, informational |
+| `unreachable-rust-file` | every `*.rs` file of the repository (the walk of the tree united with `git ls-files`: a tracked file under a skipped `target/` is listed too) that no module tree of a `[[crate]]` reaches: no `mod`, `#[path]` (also inside `cfg_attr`) or `include!` names it. Dead, or hidden from the scan. Exempt: a `[[test_glob]]` file that holds nothing but tests, and the directories of `[[rust_out_of_scope]]` (today `agent`, a separate Cargo workspace without a database, and `tools/arch-check`). Also an `include!` of production code whose argument is not a literal path (`OUT_DIR`, a constant): the file it pulls in cannot be located. `include!` is FOLLOWED: a file that any production declaration or include reaches is production, also when a `#[cfg(test)] mod` names it too; `#[path]` / `include!` may point into a dot-directory or outside the crate directory (the file is read as the including crate's code) | none |
+| `db-dependency-not-allowed` | a dependency, in any table of ANY `Cargo.toml` of the repository (`[dependencies]`, `[dev-dependencies]`, `[build-dependencies]`, `[target.*]`, `[workspace.dependencies]`; the `package = ".."` of a renamed one), whose normalised name is on `settings.db_crate_names` or CONTAINS one of `settings.db_crate_name_parts` (`postgres`, `sql`, `pq`, `odbc`, `mysql`, ..) and is not listed in the `[[db_crate_allow]]` entry of THAT manifest. An allow-list per manifest: `rusqlite`, `postgres`, `libpq`, `pq-sys`, `mysql`, `tiberius`, `bb8-postgres`, `odbc-api`, `scylla` in the backend were green under the deny-list `[[forbid]]`. An entry for a crate the manifest does not name (or a manifest that does not exist) stops the run: the list shrinks with the dependency (`tokio-postgres` of the backend leaves with S-RAW-18) | none |
+| `sql-file-outside-migrations` | (1) every `*.sql` / `*.psql` (also `.pgsql`, `.plpgsql`, `.ddl`, any case) file of the tree that is neither under `settings.sql_migration_globs` (the migrations directory of the adapter) nor listed BY EXACT PATH in a `[[sql_file_allow]]` entry (the four operator scripts run by hand with `psql`, decision D6; each with `reason`, `approval` = work item key or URL, `owner`; no expiry, it is a decision; the checker stops with exit 2 on a glob, a duplicate, a non-SQL path or an entry that names no file of the tree, so the list cannot hold a dead allowance). (2) `include_str!` / `include_bytes!` of a SQL file in production code whose path RESOLVES outside the migrations globs (relative to the including file, or to the crate with `env!("CARGO_MANIFEST_DIR")`; an absolute or unresolvable path counts as outside; since S-RAW-0b also inside a free-form macro body). (3) S-RAW-0b: a string literal in production code whose LAST component is a SQL file name (`std::fs::read_to_string("migrations/seed.sql")`, `"sql/incident-one-open-up-concurrently.sql"`): a SQL file read at run time (the include macros are judged by (2), prose and host names with spaces or other last components are not paths). The file list is the one of `unreachable-rust-file` (the walk united with `git ls-files`): an untracked file in a checkout is found as early as a tracked one, a dot-directory IS entered, `target` is skipped only beside a `Cargo.toml` and `node_modules` only beside a `package.json` (so `src/target/q.sql` is found), and it does not enter `.git`, a nested git checkout (a directory with its own `.git`) or `settings.sql_file_skip_dirs` (today: the checker's own fixtures, which plant violations by design; a `.sql` below such a directory is invisible, and that is the reason it holds nothing but the fixtures). Every dot-separated component after the stem is tried (`x.sql.txt`, `x.sql.j2`) and the extensions are `sql psql pgsql plpgsql ddl dml sqlx sqlt pls pks pkb plsql`. The eight scripts of `vezha-adapter-postgres/sql/` are findings of this rule until slice S-RAW-1 moves them into migrations, and so is the one production literal that names one of them (`bootstrap/utility.rs`, `ONE_OPEN_OWNER_SCRIPT`) | an include in test code stays the informational `raw-sql-literal-test`; a file is a finding wherever it is |
 | `embed-migrations-outside-adapter` | `embed_migrations!`, a path of `diesel_migrations` (also `extern crate`), `diesel::migration::*` and the names `MigrationHarness`, `AsyncMigrationHarness`, `EmbeddedMigrations`, `FileBasedMigrations`, `HarnessWithOutput` outside `sql_adapter_globs`; a normal or build dependency on `diesel_migrations` in the `Cargo.toml` of any crate that is not the adapter | `embed-migrations-outside-adapter-test`, informational; a dev-dependency is not counted |
 
 The two test-code twins are informational **by construction** (`ALWAYS_INFORMATIONAL` in `tools/arch-check/src/main.rs`), not through
 `settings.informational_rules`: an entry there is a loosening of the config that `baseline-guard` refuses, and a rule that never had a
 counted state needs none. They are printed in the report and never fail a mode. The PR guard also reads the new config entries:
 `sql_migration_globs` and `sql_file_skip_dirs` may not gain an entry and a `[[sql_file_allow]]` may not be new without the owner.
+S-RAW-0b adds to that list: `sql_binding_globs`, `sql_operator_tokens`, `process_spawn_globs` and `ffi_extern_globs` may not gain an
+entry, `db_crate_names` / `db_crate_name_parts` may not lose one, a `[[db_crate_allow]]` entry (or a crate in one) and a
+`[[rust_out_of_scope]]` directory may not be new, and `no_sql_waivers` may not stop being `true`.
+
+**The waiver switch (`settings.no_sql_waivers = true`, S-RAW-0b).** The plan says `[[allow_sql]]` "is empty and stays empty" and that
+no waiver may cover the program's rules; until now only the PR guard enforced it (with an entry the adapter could hold a statement
+literal under `raw-sql-in-adapter`). With the switch on, the CHECKER refuses (exit 2) a non-empty `[[allow_sql]]` and an `[[ignore]]` of
+`raw-sql-in-adapter`, `diesel-raw-escape`, `sql-file-outside-migrations`, `embed-migrations-outside-adapter`, `unknown-db-sink`,
+`unreachable-rust-file` or `db-dependency-not-allowed`. The repository's map has it on; the fixtures leave it off because they
+test the waiver mechanism itself (the paragraph below). `[[allow_sql]]` never silenced `diesel-raw-escape`.
 
 **The allowlist** (`[[allow_sql]]` in `ci/arch/architecture.toml`) is the one place where hand-written SQL is allowed: the
 maintenance statements of the Postgres adapter (VACUUM, ANALYZE, partition DDL, COPY), each file with a `reason` (at least 20
@@ -1165,8 +1178,9 @@ most 180 days ahead; after it the waiver stops applying and the rule `waiver-exp
 an entry without an approval or with a free-text one, a glob wider than one file or one directory level, a glob that matches
 **more than 3 files** (`MAX_ALLOW_SQL_FILES`, counted on the scanned tree), a `**` directly below `crates/` and a file called
 `main.rs`, `lib.rs` or `mod.rs`; `[[ignore]]` (a documented false positive) has the same required fields (and none of the
-approval and width rules). **The allowlist is empty today**; slice A3 adds the adapter's maintenance file with its approval. A new
-entry is a change to a file the owner reviews. Not required: that the file lies inside `sql_adapter_globs` (review decides).
+approval and width rules). **The allowlist is empty today and, with `no_sql_waivers`, stays empty (the checker refuses an entry)**; the
+mechanism is kept for the fixtures and for any other map. A new entry is a change to a file the owner reviews. Not required: that
+the file lies inside `sql_adapter_globs` (review decides).
 
 **How CI keeps it running.** `check-ci-guards.sh` (run by `setup-rust.sh` in every Rust job and as a step of `lint-rust`) requires
 the job `arch-gate` to call `bash scripts/ci/arch-gate.sh` and `bash scripts/ci/test-arch-gate.sh` as plain one-line steps (no
@@ -1191,30 +1205,65 @@ Calls: `query`, `execute`, `batch_execute`, `prepare` and the `*_cached`, `*_typ
 `Client::execute(&c, ..)`, and a one-argument `execute(stmt)` only when an identifier of the argument says statement (`stmt`,
 `statement`, `sql`, `query`): `client.execute(request)` of an HTTP client stays quiet.
 
-**What S-RAW-0 still does NOT catch** (named, so that "zero findings" is read for what it is):
+**What the gate still does NOT catch** (S-RAW-0 and S-RAW-0b; named, so that "zero findings" is read for what it is, and each item
+is the reason a reviewer still reads the diff of a database slice):
 
 - **Caught now** that the old rules missed: statement-less raw strings of diesel (`sql_query(..)`, `sql::<Bool>("x ~ 'y'")`, `.sql(..)`,
-  `.push_sql(..)`, `SqlLiteral`) in any crate and the adapter; a `.sql` file anywhere in the tree outside the migrations and the four
-  listed scripts; an `include_str!` of a SQL file by where it resolves; `embed_migrations!` / `diesel_migrations` outside the adapter.
-- **A file that is not read as SQL by its name**: a SQL text in a `.txt`, `.json` or an extension-less file pulled in with
-  `include_str!` (the include is not judged: only a path with a SQL extension is), or a SQL file inside `target`, `node_modules`,
-  a nested git checkout or `settings.sql_file_skip_dirs`.
+  `.push_sql(..)`, `SqlLiteral`) in any crate and the adapter, also through an alias, a rename, a re-export, a function value, a
+  macro body or the UFCS form (S-RAW-0b); typed bindings that carry text, by place and shape; a `.sql` file anywhere in the tree
+  outside the migrations and the four listed scripts (any extension component, any directory but cargo's `target` and a
+  `package.json`'s `node_modules`), an `include_str!` of one by where it resolves (also in a free-form macro body) and a path literal
+  that names one; `embed_migrations!` / `diesel_migrations` outside the adapter; a database client process, a foreign-function
+  `extern` block and the name of a database client library; every Rust file no module tree reaches (an `include!` and a `#[path]`
+  are followed, into dot-directories and out of the crate directory); a database-capable dependency in any manifest that its
+  `[[db_crate_allow]]` entry does not list.
+- **SQL kept in a file whose name does not say SQL**, or in a file that is not Rust: a SQL text in a `.txt`, `.json`, `.tpl` or an
+  extension-less file pulled in with `include_str!` (the include is not judged: only a path with a SQL extension is), a heredoc in a
+  shell script, a `command:` of a compose file, a `RUN psql` of a Dockerfile, a query catalogue in YAML. Nothing outside Rust and the SQL
+  extensions is read, and a `.sql` below `settings.sql_file_skip_dirs` or a nested git checkout is invisible. A SQL file under the
+  migrations directory is accepted whatever its name or shape (it need not be `up.sql` / `down.sql`): whether it is a migration is the
+  migrator's matter, and a stricter shape would reject the `0001.sql` control of the QA fixture.
 - **SQL assembled at run time from pieces the literal rule does not join**: `String::push_str` / `format!` over variables, a `const`
-  split over several `const` items, SQL read from a file by `std::fs::read_to_string(path)` (the FILE is still found by its extension, the
-  read is not), from an environment variable, the network or a database column; `concat!` / `format!` text IS joined and judged.
-- **A proc macro or a build script** that generates SQL or a Rust file holding it: the checker sees the source tokens only
-  (`build.rs` is scanned like any production file, its generated output in `target/` is not). A `.sql` handed to `diesel_migrations`
-  by a path computed in `build.rs` or by `diesel.toml` is only seen as the file.
-- **`include_str!` forms the parser cannot read**: inside a macro whose body is not a comma list of expressions (the token scanner
-  judges the escape hatches and `embed_migrations!` there but not an `include_str!`), or whose path is assembled by anything other
-  than `concat!` / `env!("CARGO_MANIFEST_DIR")` (it resolves to an unresolvable path and is reported as outside, which errs on the red side).
-- **An alias is not followed**: `use diesel::dsl::sql as raw;` is a finding at the `use` (what makes the alias possible), the calls of
-  `raw::<T>(..)` are not found one by one. A `sql` function or method of the code's own that takes exactly one argument is a false
-  positive (an `[[ignore]]` with a reason waives it; none exists today).
+  split over several `const` items, `String + &str` over variables, bytes turned into text, SQL read from a file by
+  `std::fs::read_to_string(path)` when the path is not a literal (a literal SQL path IS a finding since S-RAW-0b), from an environment
+  variable, the network or a database column; `concat!` / `format!` text IS joined and judged. Whatever reaches a sink the other rules
+  know still passes through that rule: the point of the sink rules.
+- **A proc macro or a build script** that generates SQL or a Rust file holding it: the checker sees the source tokens only. `build.rs`
+  is scanned like any production file; its generated output in `target/` is not, and an `include!(concat!(env!("OUT_DIR"), ..))`
+  is a finding (`unreachable-rust-file`: the file cannot be located) instead of a silent hole. A `.sql` handed to `diesel_migrations`
+  by a path computed in `build.rs` or by `diesel.toml` is only seen as the file. `include_str!` with a path assembled by anything
+  other than `concat!` / `env!("CARGO_MANIFEST_DIR")` resolves to an unresolvable path and is reported as outside (the red side).
+- **Aliases are a flat workspace-wide table** (names, not scopes): it can only find MORE than the compiler would. The cost is a false
+  positive when an unrelated module shares a name with an alias of a diesel path and the rest of the path is an escape hatch
+  (`d::sql(..)` of a local module `d` while some file says `use diesel::dsl as d;`); there is none in the tree and `no_sql_waivers`
+  means the answer is a rename. A single-segment alias used as a function VALUE (`Some(x).map(raw)` after
+  `use diesel::dsl::sql as raw;`) is not found (a variable named `raw` cannot be told from it): the `use` of the alias, and every CALL
+  `raw::<T>(..)` / `raw(..)`, are. A name that is not a diesel path (a wrapper function of the code's own that calls
+  `diesel::sql_query` is found at its call of `sql_query`, not at the wrapper's callers) is judged where the escape hatch is spelled.
+- **The lexical (fail-closed) reading of unreadable macro bodies** applies to files that mention the text `diesel` only, and finds one
+  name per body: a body that spells an escape hatch in a way that neither the token walk nor the lexical list knows (a
+  `$name:ident` that a `macro_rules!` expansion splices into `sql_query`, `stringify!`/`concat_idents!` tricks) is not found.
+- **Another driver than diesel / diesel-async / tokio-postgres / sea-orm** in the source: the call rule knows the verbs of `postgres`,
+  `rusqlite` (`execute_batch`, `query_row`, `query_map`), `mysql` (`query_drop`, `exec_*`) and `odbc` (`exec_direct`) by NAME; any
+  other verb (`libpq`'s `exec`, a driver's `run`) passes. The control is the dependency: a database crate in a manifest needs an
+  allow-list entry. **Not caught**: a driver pulled in only TRANSITIVELY by a crate whose own name has none of the parts of
+  `settings.db_crate_name_parts` (`Cargo.lock` is not read), a database reached through an HTTP interface or a message queue, a
+  vendored copy of a driver under a path dependency with a neutral name.
+- **A process that runs SQL through another spawning crate or an indirect way**: `Command::new` is judged by its path (also renamed by
+  a `use`); `duct`, `xshell`, `subprocess`, `cmd_lib` and `std::os::..::CommandExt` are not names the rule knows, a program name held in
+  a constant is a plain `Command::new(PROGRAM)` (a finding: not a literal, not allowed), and the database clients are matched by file
+  name only (a `psql` renamed on disk is not).
+- **`agent/`**: the Rust sources of the host agent (a separate Cargo workspace, no database) are in `[[rust_out_of_scope]]`; no source
+  rule reads them. Its manifest and every other `Cargo.toml` of the repository are judged by `db-dependency-not-allowed`. Making the
+  agent a `[[crate]]` of the map is the way to scan it; the owner has not asked for it.
+- **Test code is informational** (the twins): the gate counts it and never fails on it; raw SQL in tests is the owner's decision D2.
 - **tokio-postgres** is covered by the call rules in every crate (`raw-sql-call`, and `raw-sql-in-adapter` inside the adapter), not by
-  `diesel-raw-escape`: a string handed to `client.query` / `batch_execute` is found by its CALL, a statement-shaped literal by its text.
-- **A new dependency that brings an escape hatch under another name** (a driver or ORM other than diesel / diesel-async / tokio-postgres /
-  sea-orm) is not known to the rule; the `[[forbid]]` / `banned-crates` lists and `check-adapter-postgres-deps.sh` keep such crates out.
+  `diesel-raw-escape`: a string handed to `client.query` / `batch_execute` is found by its CALL (also as a function VALUE since
+  S-RAW-0b), a statement-shaped literal by its text.
+- **Where the gate was run**: Linux. The walk uses `/` paths and does not follow symlinked directories (their target is found where it
+  lives); a Windows-native run was not made. On a checkout WITH `stack/` (owner-only, never copied to the workers) the gate lists its
+  names (the walk, `git ls-files`) and reads no file of it unless a name there is a Rust, SQL or manifest file (the QA of S-RAW-0
+  found no SQL-extension name in `git ls-files stack`).
 
 **Run it locally** (needs the pinned Rust toolchain; `tools/arch-check` is built into its own `target/`):
 

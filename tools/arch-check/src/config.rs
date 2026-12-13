@@ -29,6 +29,13 @@ pub struct Config {
     /// directory, by EXACT path (no glob), each with the owner decision that carries it.
     #[serde(default)]
     pub sql_file_allow: Vec<SqlFileAllow>,
+    /// S-RAW-0b (rule `db-dependency-not-allowed`): the database-capable crates a manifest may depend on, per manifest.
+    #[serde(default)]
+    pub db_crate_allow: Vec<DbCrateAllow>,
+    /// S-RAW-0b (rule `unreachable-rust-file`): directories of Rust sources that are deliberately not part of the scanned
+    /// workspace (a separate Cargo workspace, the checker's own fixtures), each with the decision that carries it.
+    #[serde(default)]
+    pub rust_out_of_scope: Vec<RustOutOfScope>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -62,6 +69,34 @@ pub struct Settings {
     /// never entered, and neither is a nested git checkout (a directory with its own `.git`: another tree).
     #[serde(default)]
     pub sql_file_skip_dirs: Vec<String>,
+    /// S-RAW-0b: the ONLY modules (file globs) that may declare a typed binding whose declaration carries text that diesel
+    /// splices into the statement: `define_sql_function!` / `sql_function!` / `#[declare_sql_function]` and the operator
+    /// macros. A declaration anywhere else is `diesel-raw-escape`; the `sql_name` of one anywhere is validated.
+    #[serde(default)]
+    pub sql_binding_globs: Vec<String>,
+    /// S-RAW-0b: the operator strings an `infix_operator!` / `prefix_operator!` / `postfix_operator!` may declare (one space on
+    /// each side is allowed). A closed list: another operator needs a change of this file, which the PR guard refuses.
+    #[serde(default)]
+    pub sql_operator_tokens: Vec<String>,
+    /// S-RAW-0b: the modules (file globs) that may spawn a process with `Command::new`. Empty: none may.
+    #[serde(default)]
+    pub process_spawn_globs: Vec<String>,
+    /// S-RAW-0b: the modules (file globs) that may hold a foreign-function `extern` block. Empty: none may.
+    #[serde(default)]
+    pub ffi_extern_globs: Vec<String>,
+    /// S-RAW-0b: names of crates that are database drivers, ORMs, query builders or pools (exact, `-` and `_` alike).
+    #[serde(default)]
+    pub db_crate_names: Vec<String>,
+    /// S-RAW-0b: a crate whose normalised name CONTAINS one of these is a database crate too (`postgres`, `sql`, `pq`, ..): the
+    /// curated list cannot know the crate that is published tomorrow. A false positive is allowed by a `[[db_crate_allow]]`.
+    #[serde(default)]
+    pub db_crate_name_parts: Vec<String>,
+    /// S-RAW-0b (QA finding 10): the program's plan says `[[allow_sql]]` "is empty and stays empty" and that no waiver may cover a
+    /// rule of the no-raw-SQL program; only the PR guard enforced it. With this switch on, a non-empty `[[allow_sql]]` and an
+    /// `[[ignore]]` of one of [`crate::NO_WAIVER_RULES`] are configuration errors (exit 2). The fixtures leave it off (they test the
+    /// waiver mechanism itself); the repository's map turns it on, and the PR guard refuses to turn it off.
+    #[serde(default)]
+    pub no_sql_waivers: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -157,6 +192,30 @@ pub struct SqlFileAllow {
     pub owner: String,
 }
 
+/// The database-capable crates one manifest may name (S-RAW-0b). An allow-list, not a deny-list: a database crate that is not
+/// listed for the manifest fails the gate, whatever its name. An entry that names a crate the manifest does not declare stops the
+/// run (the list is kept equal to reality: removing the dependency removes the entry).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbCrateAllow {
+    /// The manifest, an exact repository-relative path ending in `Cargo.toml`.
+    pub manifest: String,
+    pub crates: Vec<String>,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+}
+
+/// A directory of Rust sources the scan does not read (an exact path).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RustOutOfScope {
+    pub dir: String,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+}
+
 /// An `[[allow_sql]]` glob may match at most this many scanned files (checked by the scan, which knows the files).
 pub const MAX_ALLOW_SQL_FILES: usize = 3;
 
@@ -164,7 +223,9 @@ pub const MAX_ALLOW_SQL_FILES: usize = 3;
 pub fn approval_is_reference(approval: &str) -> bool {
     let text = approval.trim();
     if let Some(number) = text.strip_prefix("VEZHA-") {
-        return !number.is_empty() && number.len() <= 6 && number.bytes().all(|b| b.is_ascii_digit());
+        return !number.is_empty()
+            && number.len() <= 6
+            && number.bytes().all(|b| b.is_ascii_digit());
     }
     (text.starts_with("https://") || text.starts_with("http://"))
         && text.len() > 10
@@ -181,7 +242,9 @@ pub fn check_allow_sql_glob(glob: &str) -> Result<(), String> {
         return bad("`**` directly below `crates/` spans every crate");
     }
     if matches!(parts.last().copied(), Some("main.rs" | "lib.rs" | "mod.rs")) {
-        return bad("a crate root or `mod.rs` file may not be waived (name the module file that holds the SQL)");
+        return bad(
+            "a crate root or `mod.rs` file may not be waived (name the module file that holds the SQL)",
+        );
     }
     Ok(())
 }
@@ -512,6 +575,125 @@ impl Config {
         for g in &self.settings.sql_migration_globs {
             check_migration_glob(g)?;
         }
+        // S-RAW-0b
+        if self.settings.no_sql_waivers {
+            if let Some(a) = self.allow_sql.first() {
+                return Err(format!(
+                    "[[allow_sql]] {}: settings.no_sql_waivers is on (the plan: the list is empty and stays empty); no waiver of raw SQL is accepted",
+                    a.file
+                ));
+            }
+            if let Some(i) = self
+                .ignore
+                .iter()
+                .find(|i| crate::NO_WAIVER_RULES.contains(&i.rule.as_str()))
+            {
+                return Err(format!(
+                    "[[ignore]] {} {}: settings.no_sql_waivers is on and '{}' is a rule of the no-raw-SQL program, which no waiver may silence",
+                    i.rule, i.file, i.rule
+                ));
+            }
+        }
+        for (what, globs) in [
+            ("sql_binding_globs", &self.settings.sql_binding_globs),
+            ("process_spawn_globs", &self.settings.process_spawn_globs),
+            ("ffi_extern_globs", &self.settings.ffi_extern_globs),
+        ] {
+            for g in globs {
+                // a concrete file of a directory is always allowed (`.../src/tx.rs`); a wildcard must stay narrow
+                if g.contains(['*', '?'])
+                    || g.split('/').count() < 2
+                    || g.split('/').any(str::is_empty)
+                {
+                    check_waiver_glob(&format!("settings.{what}"), g)?;
+                }
+            }
+        }
+        for t in &self.settings.sql_operator_tokens {
+            let ok = !t.is_empty() && t.chars().all(|c| "~!?#@<>|&-+*/%=^".contains(c));
+            if !ok {
+                return Err(format!(
+                    "settings.sql_operator_tokens '{t}': an operator is one or more of the characters ~ ! ? # @ < > | & - + * / % = ^, no letter, no space"
+                ));
+            }
+        }
+        for n in self
+            .settings
+            .db_crate_names
+            .iter()
+            .chain(&self.settings.db_crate_name_parts)
+        {
+            if n.trim().is_empty() || n != n.trim() {
+                return Err(
+                    "settings.db_crate_names / db_crate_name_parts: an empty or padded name".into(),
+                );
+            }
+        }
+        let mut seen_manifests = BTreeSet::new();
+        for a in &self.db_crate_allow {
+            let bad = |why: &str| Err(format!("[[db_crate_allow]] {}: {why}", a.manifest));
+            if !a.manifest.ends_with("Cargo.toml")
+                || a.manifest.contains(['*', '?', '\\'])
+                || a.manifest.starts_with('/')
+                || a.manifest
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return bad("`manifest` is a concrete relative path ending in Cargo.toml");
+            }
+            if !seen_manifests.insert(a.manifest.as_str()) {
+                return bad("listed twice (one entry per manifest)");
+            }
+            if a.crates.is_empty()
+                || a.crates
+                    .iter()
+                    .any(|c| c.trim().is_empty() || c != c.trim())
+            {
+                return bad("`crates` is a non-empty list of crate names");
+            }
+            if !approval_is_reference(&a.approval) {
+                return bad(
+                    "`approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision",
+                );
+            }
+            if a.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return bad("`reason` needs at least 20 characters");
+            }
+            if a.owner.trim().is_empty() {
+                return bad("`owner` is required");
+            }
+        }
+        let mut seen_dirs = BTreeSet::new();
+        for r in &self.rust_out_of_scope {
+            let bad = |why: &str| Err(format!("[[rust_out_of_scope]] {}: {why}", r.dir));
+            if r.dir.trim().is_empty()
+                || r.dir != r.dir.trim()
+                || r.dir.contains(['*', '?', '\\'])
+                || r.dir.starts_with('/')
+                || r.dir.ends_with('/')
+                || r.dir
+                    .split('/')
+                    .any(|p| p.is_empty() || p == "." || p == "..")
+            {
+                return bad(
+                    "`dir` is a directory path relative to the root, no wildcard, no `..`, no trailing `/`",
+                );
+            }
+            if !seen_dirs.insert(r.dir.as_str()) {
+                return bad("listed twice");
+            }
+            if !approval_is_reference(&r.approval) {
+                return bad(
+                    "`approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision",
+                );
+            }
+            if r.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return bad("`reason` needs at least 20 characters");
+            }
+            if r.owner.trim().is_empty() {
+                return bad("`owner` is required");
+            }
+        }
         for d in &self.settings.sql_file_skip_dirs {
             let bad = d.trim().is_empty()
                 || d != d.trim()
@@ -595,7 +777,12 @@ mod tests {
 
     #[test]
     fn approvals_are_references() {
-        for ok in ["VEZHA-29", " VEZHA-4 ", "https://leasevibe.dev/t/VEZHA-29", "http://x.example/y"] {
+        for ok in [
+            "VEZHA-29",
+            " VEZHA-4 ",
+            "https://leasevibe.dev/t/VEZHA-29",
+            "http://x.example/y",
+        ] {
             assert!(approval_is_reference(ok), "{ok}");
         }
         for bad in [
@@ -680,6 +867,117 @@ mod tests {
             "",
         ] {
             assert!(check_migration_glob(bad).is_err(), "{bad}");
+        }
+    }
+
+    /// S-RAW-0b: the new settings and tables are validated; the waiver switch refuses what the plan says stays empty.
+    #[test]
+    fn s_raw0b_settings_and_tables_are_validated() {
+        let today = parse_date("2026-06-01").expect("a date");
+        let parse = |extra_settings: &str, tables: &str| {
+            Config::parse(
+                &format!(
+                    "[settings]\nsize_limit_lines = 100\nworkspace_manifests = [\"Cargo.toml\"]\n{extra_settings}\n{tables}\n"
+                ),
+                today,
+            )
+        };
+        let allow_sql = "[[allow_sql]]\nfile = \"crates/a/src/maintenance.rs\"\nreason = \"VACUUM has no ORM form at all\"\napproval = \"VEZHA-29\"\nowner = \"o\"\nexpires = \"2026-08-01\"\n";
+        let ignore = |rule: &str| {
+            format!(
+                "[[ignore]]\nfile = \"crates/a/src/legacy.rs\"\nrule = \"{rule}\"\nreason = \"a documented false positive here\"\nowner = \"o\"\nexpires = \"2026-08-01\"\n"
+            )
+        };
+        assert!(parse("", allow_sql).is_ok());
+        assert!(parse("no_sql_waivers = false", allow_sql).is_ok());
+        let err = parse("no_sql_waivers = true", allow_sql).unwrap_err();
+        assert!(err.contains("no_sql_waivers is on"), "{err}");
+        for rule in [
+            "raw-sql-in-adapter",
+            "diesel-raw-escape",
+            "sql-file-outside-migrations",
+            "embed-migrations-outside-adapter",
+            "unknown-db-sink",
+            "unreachable-rust-file",
+            "db-dependency-not-allowed",
+        ] {
+            assert!(
+                parse("no_sql_waivers = true", &ignore(rule)).is_err(),
+                "{rule}"
+            );
+            assert!(
+                parse("", &ignore(rule)).is_ok(),
+                "{rule}: without the switch an [[ignore]] is a plain waiver"
+            );
+        }
+        assert!(parse("no_sql_waivers = true", &ignore("infra-literal-url")).is_ok());
+
+        // the lists of modules and operators
+        assert!(
+            parse(
+                "sql_binding_globs = [\"crates/a/src/tx.rs\", \"crates/a/src/functions.rs\"]",
+                ""
+            )
+            .is_ok()
+        );
+        assert!(parse("sql_binding_globs = [\"crates/*\"]", "").is_err());
+        assert!(parse("process_spawn_globs = [\"**\"]", "").is_err());
+        assert!(
+            parse(
+                "sql_operator_tokens = [\"~\", \"!~*\", \"#>>\", \"||\"]",
+                ""
+            )
+            .is_ok()
+        );
+        for bad in ["\"LIKE\"", "\" ~ \"", "\"\"", "\"a~\""] {
+            assert!(
+                parse(&format!("sql_operator_tokens = [{bad}]"), "").is_err(),
+                "{bad}"
+            );
+        }
+
+        // [[db_crate_allow]]
+        let allow = |manifest: &str, crates: &str, approval: &str| {
+            format!(
+                "[[db_crate_allow]]\nmanifest = \"{manifest}\"\ncrates = {crates}\nreason = \"the one driver of this crate\"\napproval = \"{approval}\"\nowner = \"o\"\n"
+            )
+        };
+        assert!(
+            parse(
+                "",
+                &allow("crates/a/Cargo.toml", "[\"diesel\"]", "VEZHA-29")
+            )
+            .is_ok()
+        );
+        for (manifest, crates, approval) in [
+            ("crates/a/src/lib.rs", "[\"diesel\"]", "VEZHA-29"),
+            ("crates/*/Cargo.toml", "[\"diesel\"]", "VEZHA-29"),
+            ("../Cargo.toml", "[\"diesel\"]", "VEZHA-29"),
+            ("crates/a/Cargo.toml", "[]", "VEZHA-29"),
+            ("crates/a/Cargo.toml", "[\"diesel\"]", "the owner said so"),
+        ] {
+            assert!(
+                parse("", &allow(manifest, crates, approval)).is_err(),
+                "{manifest} {crates} {approval}"
+            );
+        }
+        let twice = format!(
+            "{}{}",
+            allow("crates/a/Cargo.toml", "[\"diesel\"]", "VEZHA-29"),
+            allow("crates/a/Cargo.toml", "[\"rusqlite\"]", "VEZHA-29")
+        );
+        assert!(parse("", &twice).is_err());
+
+        // [[rust_out_of_scope]]
+        let scope = |dir: &str| {
+            format!(
+                "[[rust_out_of_scope]]\ndir = \"{dir}\"\nreason = \"a separate Cargo workspace\"\napproval = \"VEZHA-29\"\nowner = \"o\"\n"
+            )
+        };
+        assert!(parse("", &scope("agent")).is_ok());
+        assert!(parse("", &scope("tools/arch-check")).is_ok());
+        for bad in ["agent/*", "/agent", "agent/", "../agent", ""] {
+            assert!(parse("", &scope(bad)).is_err(), "{bad}");
         }
     }
 

@@ -35,7 +35,10 @@ What counts as weaker, per file kind (by file name):
                            goes from deny to allow, an `[[edge]]` is new, a (layer, crate) pair of `[[forbid]]` is gone
                            (removed or narrowed), an `[[allow_sql]]` / `[[ignore]]` / `[[test_glob]]` entry is new or its
                            `expires` is later, `sql_migration_globs` / `sql_file_skip_dirs` (S-RAW-0) gain an entry, a
-                           `[[sql_file_allow]]` operator script is new, a `[[module]]` glob or a `[[crate]]` is mapped to
+                           `[[sql_file_allow]]` operator script is new, S-RAW-0b: `no_sql_waivers` goes from true to anything
+                           else, `sql_binding_globs` / `sql_operator_tokens` / `process_spawn_globs` / `ffi_extern_globs` gain an
+                           entry, `db_crate_names` / `db_crate_name_parts` lose one, a `[[db_crate_allow]]` entry or a crate in
+                           one is new, a `[[rust_out_of_scope]]` directory is new, a `[[module]]` glob or a `[[crate]]` is mapped to
                            another layer. A new `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
@@ -271,9 +274,17 @@ def check_arch_config(name, base_path, head_path):
         findings.append(f"{name}: settings.size_limit_lines raised {old} -> {new}")
     # sql_migration_globs / sql_file_skip_dirs (S-RAW-0): a new migrations glob or a new skipped directory is a place where SQL
     # files stop being findings
-    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):
+    # S-RAW-0b: the places a typed binding, a process spawn or a foreign-function block may be declared, and the operators a binding may splice
+    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs",
+                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):
         for entry in sorted(set(str_list(head_path, hs, key)) - set(str_list(base_path, bs, key))):
             findings.append(f"{name}: settings.{key} gains '{entry}' (an entry that is not on the base may be wider: it needs the owner)")
+    # S-RAW-0b: the lists that decide what a database crate IS shrink the gate when an entry goes; the waiver switch may not be turned off
+    for key in ("db_crate_names", "db_crate_name_parts"):
+        for entry in sorted(set(str_list(base_path, bs, key)) - set(str_list(head_path, hs, key))):
+            findings.append(f"{name}: settings.{key} loses '{entry}' (a crate of that name is no longer a database crate)")
+    if bs.get("no_sql_waivers") is True and hs.get("no_sql_waivers") is not True:
+        findings.append(f"{name}: settings.no_sql_waivers is no longer true (an [[allow_sql]] or an [[ignore]] of a no-raw-SQL rule is accepted again)")
     for entry in sorted(set(str_list(base_path, bs, "workspace_manifests")) - set(str_list(head_path, hs, "workspace_manifests"))):
         findings.append(f"{name}: settings.workspace_manifests loses '{entry}' (its workspace members are no longer checked)")
     if bs.get("banned_crates_file") != hs.get("banned_crates_file"):
@@ -291,14 +302,22 @@ def check_arch_config(name, base_path, head_path):
         findings.append(f"{name}: [[forbid]] no longer forbids crate '{crate}' in layer '{layer}' (removed or narrowed)")
 
     for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",)),
-                         ("sql_file_allow", ("file",))):
+                         ("sql_file_allow", ("file",)), ("rust_out_of_scope", ("dir",)), ("db_crate_allow", ("manifest",))):
         was, now = arch_keyed(base_path, base, kind, fields), arch_keyed(head_path, head, kind, fields)
         for key in sorted(now):
             label = " ".join(key)
             if key not in was:
                 findings.append(f"{name}: new [[{kind}]] {label} (a new or reshaped entry may allow more files: it needs the owner)")
-            elif kind not in ("test_glob", "sql_file_allow") and date_later(now[key].get("expires"), was[key].get("expires")):
+            elif kind in ("allow_sql", "ignore") and date_later(now[key].get("expires"), was[key].get("expires")):
                 findings.append(f"{name}: [[{kind}]] {label}: expires {was[key].get('expires')} -> {now[key].get('expires')} (a longer waiver)")
+            elif kind == "db_crate_allow":
+                # a crate added to an existing manifest's allowance is as new as a new entry
+                shape(head_path, isinstance(now[key].get("crates"), list) and all(isinstance(c, str) for c in now[key]["crates"]),
+                      "a [[db_crate_allow]] needs a 'crates' array of strings")
+                shape(base_path, isinstance(was[key].get("crates"), list) and all(isinstance(c, str) for c in was[key]["crates"]),
+                      "a [[db_crate_allow]] needs a 'crates' array of strings")
+                for crate in sorted(set(now[key]["crates"]) - set(was[key]["crates"])):
+                    findings.append(f"{name}: [[db_crate_allow]] {label} gains '{crate}' (a database crate the manifest may now name: it needs the owner)")
 
     for kind, field in (("module", "glob"), ("crate", "name")):
         was, now = arch_keyed(base_path, base, kind, (field,)), arch_keyed(head_path, head, kind, (field,))

@@ -57,8 +57,8 @@ add 5 "ratchet tolerates one more finding per group" tool/src/main.rs \
   'if *now > was {' \
   'if *now > was + 1 {'
 add 6 "skip a directory (deep/) while collecting sources" tool/src/main.rs \
-  "if name != \"target\" && !name.starts_with('.') {" \
-  "if name != \"target\" && name != \"deep\" && !name.starts_with('.') {"
+  'if name != ".git"' \
+  'if name != ".git" && name != "deep"'
 add 7 "no directory recursion" tool/src/main.rs \
   'collect_rs(&path, out);' \
   'let _ = &path;'
@@ -66,8 +66,8 @@ add 8 "file-size limit doubled" tool/src/main.rs \
   'if lines > config.settings.size_limit_lines {' \
   'if lines > config.settings.size_limit_lines * 2 {'
 add 9 "a *_test file name exempts a production module (QA finding 1)" tool/src/main.rs \
-  'Some(i) => i.test,' \
-  'Some(i) => i.test || in_crate.contains("_test"),'
+  '!production.contains(path)' \
+  '!production.contains(path) || in_crate.contains("_test")'
 add 10 "cfg(any(test, feature)) counts as test code" tool/src/tree.rs \
   '!args.is_empty() && args.iter().all(implies_test)' \
   'args.iter().any(implies_test)'
@@ -171,8 +171,8 @@ add 41 "baseline_guard.py does not flag a raised size_limit_lines (TL finding 1)
   '    if new > old:' \
   '    if new > old + 100000:'
 add 42 "baseline_guard.py does not flag a wider sql_adapter_globs (TL finding 1)" bg \
-  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
-  '    for key in ("infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):'
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs",' \
+  '    for key in ("infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs",'
 add 43 "baseline_guard.py does not flag a new [[edge]] (TL finding 1)" bg \
   'for source, target in sorted(arch_pairs(head_path, head, "edge", "from", "to") - arch_pairs(base_path, base, "edge", "from", "to")):' \
   'for source, target in []:'
@@ -183,7 +183,7 @@ add 45 "baseline_guard.py does not flag a new [[allow_sql]] / [[ignore]] / [[tes
   '            if key not in was:' \
   '            if False:'
 add 46 "baseline_guard.py does not flag a later expires of an existing waiver (TL finding 1)" bg \
-  'elif kind not in ("test_glob", "sql_file_allow") and date_later(' \
+  'elif kind in ("allow_sql", "ignore") and date_later(' \
   'elif False and date_later('
 add 47 "baseline_guard.py flags every change of informational_rules, a removed entry too (over-strict; TL finding 1)" bg \
   'str_list(head_path, hs, "informational_rules")) - set(' \
@@ -247,14 +247,14 @@ add 65 "diesel-raw-escape no longer sees the path form diesel::sql_query / use d
   '|| (n >= 2 && last == "sql_query")' \
   '|| (n >= 3 && last == "sql_query")'
 add 66 "diesel-raw-escape no longer sees the .sql(..) method of SqlLiteral" tool/src/visit.rs \
-  'matches!(name, "sql" | "push_sql") && arity == 1' \
-  'matches!(name, "push_sql") && arity == 1'
+  'matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 1' \
+  'matches!(name, "push_sql" | "push_identifier") && arity == 1'
 add 67 "an escape hatch in test code is counted as production (the twin is not informational)" tool/src/visit.rs \
   $'        let rule = if self.in_test() {\n            rules::DIESEL_RAW_ESCAPE_TEST\n        } else {\n            rules::DIESEL_RAW_ESCAPE\n        };' \
   '        let rule = rules::DIESEL_RAW_ESCAPE;'
-add 68 "the SQL file walk skips hidden directories" tool/src/sqlfiles.rs \
-  'if matches!(name.as_str(), ".git" | "target" | "node_modules")' \
-  $'if name.starts_with(\x27.\x27) || matches!(name.as_str(), "target" | "node_modules")'
+add 68 "the file walk skips hidden directories" tool/src/files.rs \
+  'if name == ".git"' \
+  $'if name.starts_with(\x27.\x27)'
 add 69 "a SQL file in ANY directory called migrations is allowed (the glob is not the rule)" tool/src/sqlfiles.rs \
   'globs.iter().any(|g| glob::matches(g, rel))' \
   'globs.iter().any(|g| glob::matches(g, rel)) || rel.contains("/migrations/")'
@@ -277,23 +277,23 @@ add 75 "the test-code twins of the new rules are counted (they fail the gate)" t
   '.chain(ALWAYS_INFORMATIONAL.iter().copied())' \
   '.chain(ALWAYS_INFORMATIONAL.iter().copied().take(0))'
 add 76 "diesel-raw-escape becomes informational (the gate stops counting it)" tool/src/main.rs \
-  '&[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];' \
-  '&[rules::DIESEL_RAW_ESCAPE, rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];'
+  $'    rules::UNKNOWN_DB_SINK_TEST,\n];' \
+  $'    rules::UNKNOWN_DB_SINK_TEST,\n    rules::DIESEL_RAW_ESCAPE,\n];'
 add 77 "an allow entry for a SQL file that is gone is tolerated (a dead allowance)" tool/src/sqlfiles.rs \
   'if !found.contains(allow.file.as_str()) {' \
   'if false && !found.contains(allow.file.as_str()) {'
-add 78 "the SQL file walk enters a nested git checkout" tool/src/sqlfiles.rs \
+add 78 "the file walk enters a nested git checkout" tool/src/files.rs \
   '|| path.join(".git").exists()' \
   '|| false'
 add 79 "baseline_guard.py no longer reads [[sql_file_allow]] (a new operator script goes through)" bg \
-  '("sql_file_allow", ("file",))):' \
-  '("sql_file_allow_off", ("file",))):'
+  '("sql_file_allow", ("file",)),' \
+  '("sql_file_allow_off", ("file",)),'
 add 80 "baseline_guard.py no longer compares settings.sql_migration_globs" bg \
-  '"infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
-  '"infra_allowed_layers", "sql_file_skip_dirs"):'
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs",' \
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_file_skip_dirs",'
 add 81 "baseline_guard.py no longer compares settings.sql_file_skip_dirs" bg \
-  '"infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs"):' \
-  '"infra_allowed_layers", "sql_migration_globs"):'
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs", "sql_file_skip_dirs",' \
+  '    for key in ("sql_adapter_globs", "infra_allowed_layers", "sql_migration_globs",'
 # (the dry pass `check_targets` below runs before the first build: a mutant whose old text has gone stale, as 42 did when S-RAW-0
 # extended the tuple it targets, stops the run in seconds instead of after the mutants before it)
 # Mutants 82 to 109 (S-RAW-0 independent QA, run8-sraw0-qa): one change each to the code of the three new rules, chosen
@@ -312,14 +312,14 @@ add 85 "diesel-raw-escape forgets Statement::from_sql_and_values" tool/src/visit
   '("Statement", "from_string" | "from_sql_and_values")' \
   '("Statement", "from_string")'
 add 86 "diesel-raw-escape forgets the push_sql method (AstPass)" tool/src/visit.rs \
-  'matches!(name, "sql" | "push_sql") && arity == 1' \
-  'matches!(name, "sql") && arity == 1'
+  'matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 1' \
+  'matches!(name, "sql" | "push_identifier") && arity == 1'
 add 87 "diesel-raw-escape flags a .sql(..) method with any number of arguments (look-alikes)" tool/src/visit.rs \
-  'matches!(name, "sql" | "push_sql") && arity == 1' \
-  'matches!(name, "sql" | "push_sql") && arity >= 1'
+  'matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 1' \
+  'matches!(name, "sql" | "push_sql" | "push_identifier") && arity >= 1'
 add 88 "the macro-body scanner needs two arguments for the bare sql_query(..)" tool/src/visit.rs \
-  'id == "sql_query" && group.is_some_and(|a| a >= 1)' \
-  'id == "sql_query" && group.is_some_and(|a| a >= 2)'
+  'id_s == "sql_query" && group.is_some_and(|a| a >= 1)' \
+  'id_s == "sql_query" && group.is_some_and(|a| a >= 2)'
 add 89 "the call-site check of a bare sql(..) wants the turbofish (the one-argument form of a glob import is missed)" tool/src/visit.rs \
   'n == 1 && name == "sql" && (turbofish || node.args.len() == 1)' \
   'n == 1 && name == "sql" && turbofish'
@@ -333,8 +333,8 @@ add 92 "the migration facility check forgets HarnessWithOutput" tool/src/visit.r
   $'    "HarnessWithOutput",\n];' \
   '];'
 add 93 "an include_str! of a SQL file in TEST code is a production finding" tool/src/visit.rs \
-  $'            if !self.in_test()\n                && let Some(file) = lits.iter()' \
-  $'            if true\n                && let Some(file) = lits.iter()'
+  $'        if !self.in_test()\n            && let Some(file) = lits.iter()' \
+  $'        if true\n            && let Some(file) = lits.iter()'
 add 94 "include path resolution does not collapse .. (a path through migrations/.. reads as inside)" tool/src/sqlfiles.rs \
   $'            ".." => {\n                parts.pop()?;\n            }' \
   $'            ".." => {\n                parts.push("..");\n            }'
@@ -342,17 +342,17 @@ add 95 "env!(CARGO_MANIFEST_DIR) paths resolve against the including file, not t
   $'    let base = if manifest_dir {\n        crate_dir.to_string()' \
   $'    let base = if manifest_dir {\n        file_rel.rsplit_once(\x27/\x27).map_or(String::new(), |(dir, _)| dir.to_string())'
 add 96 "the SQL extension list forgets .ddl" tool/src/sqlfiles.rs \
-  '&["sql", "psql", "pgsql", "plpgsql", "ddl"]' \
-  '&["sql", "psql", "pgsql", "plpgsql"]'
+  '"sql", "psql", "pgsql", "plpgsql", "ddl", "dml",' \
+  '"sql", "psql", "pgsql", "plpgsql", "dml",'
 add 97 "the SQL extension list forgets .plpgsql" tool/src/sqlfiles.rs \
-  '&["sql", "psql", "pgsql", "plpgsql", "ddl"]' \
-  '&["sql", "psql", "pgsql", "ddl"]'
+  '"sql", "psql", "pgsql", "plpgsql", "ddl", "dml",' \
+  '"sql", "psql", "pgsql", "ddl", "dml",'
 add 98 "the SQL extension is compared case-sensitively (.SQL escapes)" tool/src/sqlfiles.rs \
   'SQL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())' \
   'SQL_EXTENSIONS.contains(&ext)'
-add 99 "the SQL file walk skips node_modules but no longer target" tool/src/sqlfiles.rs \
-  'if matches!(name.as_str(), ".git" | "target" | "node_modules")' \
-  'if matches!(name.as_str(), ".git" | "node_modules")'
+add 99 "the file walk skips node_modules but no longer target" tool/src/files.rs \
+  '|| (name == "target" && has_cargo)' \
+  '|| false'
 add 100 "a listed operator script also admits a file whose path merely ENDS with the listed path" tool/src/sqlfiles.rs \
   '!allowed.contains(f.as_str()) &&' \
   '!allowed.iter().any(|a| f.ends_with(*a)) &&'
@@ -372,8 +372,8 @@ add 105 "sql_file_skip_dirs accepts an absolute path or a trailing slash" tool/s
   $'                || d.starts_with(\x27/\x27)\n                || d.ends_with(\x27/\x27)' \
   $'                || false\n                || false'
 add 106 "the embed-migrations twin is counted (only the diesel-raw-escape twin stays informational)" tool/src/main.rs \
-  '&[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];' \
-  '&[rules::DIESEL_RAW_ESCAPE_TEST];'
+  $'    rules::EMBED_MIGRATIONS_TEST,\n    rules::UNKNOWN_DB_SINK_TEST,\n];' \
+  $'    rules::UNKNOWN_DB_SINK_TEST,\n];'
 add 107 "diesel-raw-escape decides test code by the file only (an inline #[cfg(test)] module is production)" tool/src/visit.rs \
   $'    fn escape(&mut self, what: &str, line: usize) {\n        let rule = if self.in_test() {' \
   $'    fn escape(&mut self, what: &str, line: usize) {\n        let rule = if self.cx.file_is_test {'
@@ -383,6 +383,210 @@ add 108 "a diesel_migrations build-dependency is not counted (only the normal ta
 add 109 "the PR guard no longer compares settings.sql_adapter_globs" bg \
   'for key in ("sql_adapter_globs", "infra_allowed_layers",' \
   'for key in ("infra_allowed_layers",'
+
+# ---- S-RAW-0b (VEZHA-29, the holes of the QA of S-RAW-0): one mutant per new check, 110 on
+# hole 1: aliases and renames
+add 110 "a path that resolves (through an alias) to an escape hatch is no longer flagged where it is used" tool/src/visit.rs \
+  'if let Some(what) = self.resolved_escape(segs) {' \
+  'if let Some(what) = None::<String> {'
+add 111 "the alias table forgets renames (use .. as ..)" tool/src/alias.rs \
+  '            if name != "_" && !target.is_empty() {' \
+  '            if false && name != "_" && !target.is_empty() {'
+add 112 "the alias table forgets extern crate renames" tool/src/alias.rs \
+  '                if alias != "_" {' \
+  '                if false && alias != "_" {'
+add 113 "the alias resolution drops the rest of the path (d::sql resolves to diesel::dsl)" tool/src/alias.rs \
+  'next.extend_from_slice(&current[i + 1..]);' \
+  'next.extend_from_slice(&current[current.len()..]);'
+add 114 "the alias collector does not read the use items inside macro bodies" tool/src/alias.rs \
+  '        self.tokens(node.tokens.clone());' \
+  '        let _ = &node.tokens;'
+add 115 "the fail-closed lexical reading of unreadable macro bodies is off" tool/src/visit.rs \
+  '&& let Some((name, line)) = lexical_escape(&tokens)' \
+  '&& let Some((name, line)) = None::<(String, usize)>'
+add 116 "no file counts as one that mentions diesel (the lexical reading never applies)" tool/src/main.rs \
+  'diesel_file: text.contains("diesel"),' \
+  'diesel_file: false,'
+add 117 "the calling of an alias of an escape hatch (use diesel::dsl::sql as raw; raw::<T>(..)) is not judged" tool/src/visit.rs \
+  '        if let Some(target) = hit {' \
+  '        if let Some(target) = None::<String> {'
+# hole 2
+add 118 "AstPass::push_sql / QueryBuilder::push_identifier are not seen in path form" tool/src/visit.rs \
+  '        || (n >= 2 && AST_PASS_METHODS.contains(&last))' \
+  '        || false'
+add 119 "<AstPass<Pg>>::push_sql (a qualified self type) is not seen" tool/src/visit.rs \
+  '            if node.qself.is_some()' \
+  '            if false && node.qself.is_some()'
+add 120 "push_identifier is not a text method of the path form" tool/src/visit.rs \
+  'const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier"];' \
+  'const AST_PASS_METHODS: &[&str] = &["push_sql"];'
+# hole 3
+add 121 "a typed-binding macro may be declared in any module (the place list is not checked)" tool/src/visit.rs \
+  '        if !self.cx.binding_ok {' \
+  '        if false && !self.cx.binding_ok {'
+add 122 "a sql_name may be any text (the shape is not checked)" tool/src/visit.rs \
+  '            Some(v) if valid_sql_name(v) => {}' \
+  '            Some(_) => {}'
+add 123 "an operator macro may splice any text (the operator list is not checked)" tool/src/visit.rs \
+  '                Some(t) if valid_operator(&t, self.cx.operator_tokens) => {}' \
+  '                Some(_) => {}'
+add 124 "an operator may be padded with any number of spaces" tool/src/visit.rs \
+  $'    let inner = inner.strip_suffix(\x27 \x27).unwrap_or(inner);' \
+  '    let inner = inner.trim();'
+add 125 "the #[sql_name = ..] attribute form is not read" tool/src/visit.rs \
+  '        if path.is_ident("sql_name")' \
+  '        if false && path.is_ident("sql_name")'
+add 126 "the sql_name of a macro body (define_sql_function!, table!) is not read" tool/src/visit.rs \
+  '            self.sql_names(&node.tokens);' \
+  '            let _ = &node.tokens;'
+add 127 "#[declare_sql_function] is not a typed-binding declaration" tool/src/visit.rs \
+  '.is_some_and(|s| s.ident == "declare_sql_function")' \
+  '.is_some_and(|_| false)'
+# hole 4
+add 128 "include! is not followed (an included file is read as test code when a #[cfg(test)] mod names it)" tool/src/tree.rs \
+  '                    self.file(&target, modpath, include_test, primary, false, Some(&base));' \
+  '                    let _ = (&target, include_test);'
+add 129 "a file reached through a test path first stays test code when production reaches it later" tool/src/tree.rs \
+  '            Some(info) if info.test && !test => info.test = false,' \
+  '            Some(info) if false && info.test && !test => info.test = false,'
+add 130 "a file outside the crate directory (#[path], include!) is never loaded" tool/src/tree.rs \
+  '        if self.failed.contains(path) || !inside || !path.is_file() {' \
+  '        if true {'
+add 131 "the crate walk skips dot-directories again" tool/src/main.rs \
+  '            if name != ".git"' \
+  $'            if name != ".git" \x26\x26 !name.starts_with(\x27.\x27)'
+add 132 "the crate walk skips every directory called target (src/target/mod.rs is never read)" tool/src/main.rs \
+  '                && !(name == "target" && has_cargo)' \
+  '                && name != "target"'
+add 133 "the unreachable-rust-file rule is off" tool/src/main.rs \
+  '        if reached.contains(&abs) || exempt(rel) {' \
+  '        if true {'
+add 134 "a [[rust_out_of_scope]] directory exempts nothing" tool/src/main.rs \
+  '        if reached.contains(&abs) || exempt(rel) {' \
+  '        if reached.contains(&abs) {'
+add 135 "an include! the checker cannot locate is not a finding" tool/src/tree.rs \
+  '                    if !include_test {' \
+  '                    if false && !include_test {'
+add 136 "the file universe ignores git ls-files (a tracked file under a skipped directory is invisible)" tool/src/files.rs \
+  '    if let Some(tracked) = tracked(root) {' \
+  '    if let Some(tracked) = None::<Vec<String>> {'
+add 137 "a path in cfg_attr(.., path = \"..\") is not read" tool/src/tree.rs \
+  '                .find_map(from_meta),' \
+  '                .find_map(|_| None),'
+add 138 "every directory called target is skipped by the file walk (not only cargo's)" tool/src/files.rs \
+  '|| (name == "target" && has_cargo)' \
+  '|| name == "target"'
+add 139 "every directory called node_modules is skipped by the file walk" tool/src/files.rs \
+  '|| (name == "node_modules" && has_package_json)' \
+  '|| name == "node_modules"'
+# hole 5
+add 140 "Command::new is not judged" tool/src/visit.rs \
+  '            if self.is_command_new(&segs) {' \
+  '            if false && self.is_command_new(&segs) {'
+add 141 "Command::new in a free-form macro body is not judged" tool/src/visit.rs \
+  '                        && self.is_command_new(&segs)' \
+  '                        && false'
+add 142 "a foreign-function block is not a sink" tool/src/visit.rs \
+  '            if !self.cx.ffi_ok {' \
+  '            if false && !self.cx.ffi_ok {'
+add 143 "the functions of the database client libraries are not recognised" tool/src/visit.rs \
+  '                    && DB_FFI_PREFIXES.iter().any(|p| name.starts_with(p))' \
+  '                    && false'
+add 144 "the name of a database client library is not a sink" tool/src/visit.rs \
+  '            && DB_LIBRARIES.iter().any(|l| lower.starts_with(l))' \
+  '            && false'
+add 145 "#[link(name = \"pq\")] is not a sink" tool/src/visit.rs \
+  '                    if DB_LINK_NAMES.iter().any(|n| lower.contains(n)) {' \
+  '                    if false {'
+add 146 "a crate is a database crate only by its exact name (the name parts are ignored)" tool/src/dbdeps.rs \
+  '        .find(|p| n.contains(&normalise(p)))' \
+  '        .find(|_| false)'
+add 147 "the allow list of a manifest allows nothing (every database dependency fails)" tool/src/dbdeps.rs \
+  '            if allow.contains(&name) {' \
+  '            if false && allow.contains(&name) {'
+add 148 "an allowance for a dependency that is gone is tolerated" tool/src/dbdeps.rs \
+  '            if !declared.contains(name) {' \
+  '            if false && !declared.contains(name) {'
+add 149 "[workspace.dependencies] is not read" tool/src/main.rs \
+  '        .and_then(|w| w.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        tables.push(("workspace.dependencies".to_string(), table));' \
+  '        .and_then(|w| w.get("dependencies_off"))
+        .and_then(|v| v.as_table())
+    {
+        tables.push(("workspace.dependencies".to_string(), table));'
+add 150 "a renamed dependency (package = \"..\") is judged by its key, not by the crate it is" tool/src/main.rs \
+  $'            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);\n            out.push(RawDep {' \
+  $'            let name = key.as_str();\n            out.push(RawDep {'
+add 151 "the name check of a database crate is a no-op when the lists are empty only (an empty db_crate_allow is an error)" tool/src/dbdeps.rs \
+  '    if config.settings.db_crate_names.is_empty() && config.settings.db_crate_name_parts.is_empty() {' \
+  '    if true {'
+# findings 6 to 10
+add 152 "a driver method path used as a function value is not a call" tool/src/visit.rs \
+  '            if !is_callee && n >= 2 && call_min_args(&name).is_some() {' \
+  '            if false && !is_callee && n >= 2 && call_min_args(&name).is_some() {'
+add 153 "a call through a method path is judged twice (the callee is not told from a value)" tool/src/visit.rs \
+  '        let is_callee = std::ptr::from_ref(node) as usize == self.callee;' \
+  '        let is_callee = false;'
+add 154 "a raw identifier (r#sql_query) is not the same name" tool/src/visit.rs \
+  '    match text.strip_prefix("r#") {' \
+  '    match None::<&str> {'
+add 155 "any attribute path that ends in ::test makes the item test code" tool/src/tree.rs \
+  '        .any(|p| p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| a == b))' \
+  '        .any(|p| p.len() == segs.len() && p.iter().zip(&segs).all(|(a, b)| a == b) || segs.last().is_some_and(|s| s == "test"))'
+add 156 "a SQL extension is looked for in the last component only (x.sql.txt is not a SQL file)" tool/src/sqlfiles.rs \
+  '    exts.iter().any(|e| SQL_EXTENSIONS.contains(&e.as_str()))' \
+  '    exts.last().is_some_and(|e| SQL_EXTENSIONS.contains(&e.as_str()))'
+add 157 "the SQL extension list forgets .dml" tool/src/sqlfiles.rs \
+  '"ddl", "dml", "sqlx", "sqlt",' \
+  '"ddl", "sqlx", "sqlt",'
+add 158 "the SQL extension list forgets .sqlx, .sqlt and .pls" tool/src/sqlfiles.rs \
+  '"ddl", "dml", "sqlx", "sqlt", "pls",' \
+  '"ddl", "dml", "pks",'
+add 159 "a SQL file named by a path literal in production code is not a finding" tool/src/visit.rs \
+  '            && crate::sqlfiles::ends_with_sql_ext(value)' \
+  '            && false'
+add 160 "include_str! of a SQL file inside a free-form macro body is not judged" tool/src/visit.rs \
+  '                                self.include_check(&macro_name, &g.stream(), line);' \
+  '                                let _ = line;'
+add 161 "settings.no_sql_waivers does nothing" tool/src/config.rs \
+  '        if self.settings.no_sql_waivers {' \
+  '        if false && self.settings.no_sql_waivers {'
+add 162 "no_sql_waivers refuses [[allow_sql]] but lets an [[ignore]] of a no-raw-SQL rule through" tool/src/config.rs \
+  '                .find(|i| crate::NO_WAIVER_RULES.contains(&i.rule.as_str()))' \
+  '                .find(|_| false)'
+add 163 "a free-text approval of a [[db_crate_allow]] is accepted" tool/src/config.rs \
+  $'            if !approval_is_reference(&a.approval) {\n                return bad(' \
+  $'            if false {\n                return bad('
+add 164 "a wildcard in a [[rust_out_of_scope]] directory is accepted" tool/src/config.rs \
+  "                || r.dir.contains(['*', '?', '\\\\'])" \
+  '                || false'
+# the PR guard of the new settings
+add 165 "the PR guard does not notice no_sql_waivers going from true to false" bg \
+  '    if bs.get("no_sql_waivers") is True and hs.get("no_sql_waivers") is not True:' \
+  '    if False:'
+add 166 "the PR guard does not notice a database crate name or part going from the lists" bg \
+  '    for key in ("db_crate_names", "db_crate_name_parts"):' \
+  '    for key in ():'
+add 167 "the PR guard does not notice a crate added to an existing [[db_crate_allow]]" bg \
+  '                for crate in sorted(set(now[key]["crates"]) - set(was[key]["crates"])):' \
+  '                for crate in []:'
+add 168 "the PR guard does not read [[rust_out_of_scope]]" bg \
+  '("rust_out_of_scope", ("dir",)),' \
+  '("rust_out_of_scope_off", ("dir",)),'
+add 169 "the PR guard does not compare settings.sql_binding_globs" bg \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
+  '                "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):'
+add 170 "the PR guard does not compare settings.sql_operator_tokens" bg \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
+  '                "sql_binding_globs", "process_spawn_globs", "ffi_extern_globs"):'
+add 171 "the PR guard does not compare settings.process_spawn_globs" bg \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
+  '                "sql_binding_globs", "sql_operator_tokens", "ffi_extern_globs"):'
+add 172 "the PR guard does not compare settings.ffi_extern_globs" bg \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs"):'
 
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0
@@ -508,7 +712,8 @@ for i in "${!ids[@]}"; do
       # self-test above runs with it (the mutants are judged on the fixtures). ARCH_MUTANTS_UNIT=1 gives a mutant of the
       # checker's source the unit tests too, so that a survivor of the shell checks is not reported when CI would kill it
       # (S-RAW-0 QA: 89 and 90 were such survivors; the mutated source is rebuilt as a test binary, about a minute each).
-      if [ "$green" -eq 1 ] && [ "${ARCH_MUTANTS_UNIT:-0}" = 1 ]; then
+      # (S-RAW-0b: the default, as the QA of S-RAW-0 asked, finding 13; ARCH_MUTANTS_UNIT=0 turns it off for a quick pass)
+      if [ "$green" -eq 1 ] && [ "${ARCH_MUTANTS_UNIT:-1}" = 1 ]; then
         case "$kind" in
           tool/*)
             if ! (cd "$d/tool" && cargo test --locked >"$work/unit.log" 2>&1); then

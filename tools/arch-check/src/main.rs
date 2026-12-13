@@ -14,7 +14,10 @@
 //!
 //! Exit codes: 0 ok, 1 findings fail the mode, 2 usage / configuration / I/O error.
 
+mod alias;
 mod config;
+mod dbdeps;
+mod files;
 mod glob;
 mod sqlfiles;
 mod sqlshape;
@@ -61,14 +64,37 @@ pub mod rules {
     /// Test-code twins of the S-RAW-0 code rules: always informational (see `ALWAYS_INFORMATIONAL`).
     pub const DIESEL_RAW_ESCAPE_TEST: &str = "diesel-raw-escape-test";
     pub const EMBED_MIGRATIONS_TEST: &str = "embed-migrations-outside-adapter-test";
+    /// S-RAW-0b: a database sink no other rule knows (a database client process, a foreign-function block, a client library).
+    pub const UNKNOWN_DB_SINK: &str = "unknown-db-sink";
+    pub const UNKNOWN_DB_SINK_TEST: &str = "unknown-db-sink-test";
+    /// S-RAW-0b: a Rust file of the repository that no module tree reaches (dead, or hidden), or an `include!` whose file the
+    /// checker cannot locate.
+    pub const UNREACHABLE_RUST: &str = "unreachable-rust-file";
+    /// S-RAW-0b: a dependency on a database driver / ORM crate that no `[[db_crate_allow]]` entry of the manifest allows.
+    pub const DB_DEPENDENCY: &str = "db-dependency-not-allowed";
 }
 
 /// The test-code twins of the S-RAW-0 rules are informational BY CONSTRUCTION, not by `settings.informational_rules`:
 /// an entry there is a loosening of the config that the PR guard (`baseline-guard`) refuses, and the twins are new rules
 /// that never had a counted state. They are counted and printed like `raw-sql-literal-test`, never fail a mode and are not
 /// part of the baseline.
-pub const ALWAYS_INFORMATIONAL: &[&str] =
-    &[rules::DIESEL_RAW_ESCAPE_TEST, rules::EMBED_MIGRATIONS_TEST];
+pub const ALWAYS_INFORMATIONAL: &[&str] = &[
+    rules::DIESEL_RAW_ESCAPE_TEST,
+    rules::EMBED_MIGRATIONS_TEST,
+    rules::UNKNOWN_DB_SINK_TEST,
+];
+
+/// The rules of the "no raw SQL" program: an `[[ignore]]` may not waive them (a waiver of one is a hole of the gate, not a
+/// time-boxed exception; QA finding 10 of S-RAW-0). `[[allow_sql]]` may not cover the Postgres adapter either.
+pub const NO_WAIVER_RULES: &[&str] = &[
+    rules::RAW_SQL_IN_ADAPTER,
+    rules::DIESEL_RAW_ESCAPE,
+    rules::SQL_FILE_OUTSIDE_MIGRATIONS,
+    rules::EMBED_MIGRATIONS,
+    rules::UNKNOWN_DB_SINK,
+    rules::UNREACHABLE_RUST,
+    rules::DB_DEPENDENCY,
+];
 
 /// Every rule id with its one-line meaning (the report prints this order).
 pub const RULES: &[(&str, &str)] = &[
@@ -153,6 +179,18 @@ pub const RULES: &[(&str, &str)] = &[
         "embed_migrations! / diesel_migrations outside the Postgres adapter",
     ),
     (
+        rules::UNKNOWN_DB_SINK,
+        "database sink no SQL rule reads: a database client process (psql, ..), any Command::new outside the allow list, a foreign-function extern block, a database client library",
+    ),
+    (
+        rules::UNREACHABLE_RUST,
+        "tracked Rust file that no module tree reaches (dead or hidden), or an include! whose file cannot be located",
+    ),
+    (
+        rules::DB_DEPENDENCY,
+        "dependency on a database driver / ORM crate that no [[db_crate_allow]] entry of the manifest allows",
+    ),
+    (
         rules::INFRA_NATS,
         "NATS subject literal (\"vezha.\") outside an integration adapter",
     ),
@@ -187,6 +225,10 @@ pub const RULES: &[(&str, &str)] = &[
     (
         rules::EMBED_MIGRATIONS_TEST,
         "embed_migrations! / diesel_migrations outside the adapter in test code (always informational)",
+    ),
+    (
+        rules::UNKNOWN_DB_SINK_TEST,
+        "database sink no SQL rule reads, in test code (always informational)",
     ),
 ];
 
@@ -282,17 +324,26 @@ fn rel_of(root: &Path, path: &Path) -> String {
         .replace('\\', "/")
 }
 
+/// The Rust files below a crate directory. S-RAW-0b (QA finding 4c): a dot-directory is entered (`#[path = ".h/x.rs"] mod h;` is
+/// a module like any other); `target` is skipped only where it is cargo's build directory (its parent holds a `Cargo.toml`),
+/// so `src/target/mod.rs` is read; `.git`, a `node_modules` next to a `package.json` and a nested git checkout are not entered.
 fn collect_rs(dir: &Path, out: &mut Vec<PathBuf>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let has_cargo = dir.join("Cargo.toml").is_file();
+    let has_package_json = dir.join("package.json").is_file();
     let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
     entries.sort_by_key(|e| e.file_name());
     for entry in entries {
         let path = entry.path();
         let name = entry.file_name().to_string_lossy().to_string();
         if path.is_dir() {
-            if name != "target" && !name.starts_with('.') {
+            if name != ".git"
+                && !(name == "target" && has_cargo)
+                && !(name == "node_modules" && has_package_json)
+                && !path.join(".git").exists()
+            {
                 collect_rs(&path, out);
             }
         } else if name.ends_with(".rs") {
@@ -347,6 +398,60 @@ fn manifest_deps(path: &Path) -> Vec<ManifestDep> {
             out.push(ManifestDep {
                 name: norm(name),
                 dev: section.contains("dev"),
+                section: section.clone(),
+            });
+        }
+    }
+    out
+}
+
+/// One dependency as the manifest spells it (`package = ".."` resolved, not normalised): for the database-crate rule.
+pub struct RawDep {
+    pub name: String,
+    pub section: String,
+}
+
+/// Every dependency of a manifest, any table: `[dependencies]`, `[build-dependencies]`, `[dev-dependencies]` (also under
+/// `[target.*]`) and `[workspace.dependencies]`. A manifest that cannot be read or parsed stops the run (exit 2).
+pub fn manifest_deps_all(path: &Path) -> Vec<RawDep> {
+    let text =
+        std::fs::read_to_string(path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    let value: toml::Value = text
+        .parse()
+        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    const KINDS: [&str; 5] = [
+        "dependencies",
+        "build-dependencies",
+        "dev-dependencies",
+        "build_dependencies",
+        "dev_dependencies",
+    ];
+    let mut tables: Vec<(String, &toml::value::Table)> = Vec::new();
+    for kind in KINDS {
+        if let Some(table) = value.get(kind).and_then(|v| v.as_table()) {
+            tables.push((kind.to_string(), table));
+        }
+        if let Some(targets) = value.get("target").and_then(|v| v.as_table()) {
+            for (cfg, target) in targets {
+                if let Some(table) = target.get(kind).and_then(|v| v.as_table()) {
+                    tables.push((format!("target.{cfg}.{kind}"), table));
+                }
+            }
+        }
+    }
+    if let Some(table) = value
+        .get("workspace")
+        .and_then(|w| w.get("dependencies"))
+        .and_then(|v| v.as_table())
+    {
+        tables.push(("workspace.dependencies".to_string(), table));
+    }
+    let mut out = Vec::new();
+    for (section, table) in tables {
+        for (key, dep) in table {
+            let name = dep.get("package").and_then(|p| p.as_str()).unwrap_or(key);
+            out.push(RawDep {
+                name: name.to_string(),
                 section: section.clone(),
             });
         }
@@ -414,8 +519,8 @@ fn manifest_path_deps(root: &Path, dir: &str) -> Vec<String> {
     } else {
         root.join(dir).join("Cargo.toml")
     };
-    let text = std::fs::read_to_string(&path)
-        .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    let text =
+        std::fs::read_to_string(&path).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
     let value: toml::Value = text
         .parse()
         .unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
@@ -557,7 +662,11 @@ fn workspace_check(root: &Path, config: &Config, findings: &mut Vec<Finding>) {
         }
         let mut reached: Vec<(String, Option<String>)> =
             member_keys.iter().map(|m| (m.clone(), None)).collect();
-        reached.extend(via.into_iter().filter(|(t, _)| !member_keys.contains(t)).map(|(t, d)| (t, Some(d))));
+        reached.extend(
+            via.into_iter()
+                .filter(|(t, _)| !member_keys.contains(t))
+                .map(|(t, d)| (t, Some(d))),
+        );
         for (key, from) in reached {
             if !mapped.contains(&key) {
                 let dir = if key.is_empty() {
@@ -644,8 +753,18 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     }
 
     workspace_check(root, config, &mut findings);
+    // S-RAW-0 / S-RAW-0b: the file universe of the repository (the walk of the tree united with `git ls-files`)
+    let skip_dirs: BTreeSet<&str> = config
+        .settings
+        .sql_file_skip_dirs
+        .iter()
+        .map(String::as_str)
+        .collect();
+    let universe = files::list(root, &skip_dirs);
     // S-RAW-0: SQL files outside the migrations directory (a walk of the tree, not of the Rust sources)
-    findings.extend(sqlfiles::scan(root, config));
+    findings.extend(sqlfiles::scan(config, &universe));
+    // S-RAW-0b: database-capable dependencies of every manifest
+    dbdeps::check(root, config, &universe, &mut findings);
 
     let forbidden_for = |layer: &str| -> HashSet<String> {
         config
@@ -778,39 +897,57 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     }
 
     // ---- source level
-    let mut allow_hits = vec![0usize; allow_sql.len()];
-    for def in &config.krate {
-        let crate_dir = root.join(&def.path);
+    // Phase 1: every crate directory's Rust files (every dot-directory entered, `target` skipped only where cargo builds it),
+    // parsed once into a skeleton. The skeletons are shared by every crate: a `#[path]` or an `include!` may reach a file of
+    // another crate or outside the crates (S-RAW-0b, QA finding 4).
+    let exempt = |rel: &str| {
+        config.rust_out_of_scope.iter().any(|e| {
+            rel == e.dir
+                || rel
+                    .strip_prefix(e.dir.as_str())
+                    .is_some_and(|r| r.starts_with('/'))
+        })
+    };
+    let mut sk = tree::Skeletons::new(root);
+    let mut run_files: Vec<Vec<PathBuf>> = Vec::new();
+    let mut owner: HashMap<PathBuf, usize> = HashMap::new();
+    for (idx, def) in config.krate.iter().enumerate() {
+        let crate_dir = tree::clean(&root.join(&def.path));
         let mut files = Vec::new();
         collect_rs(&crate_dir, &mut files);
-        // Phase 1: parse every file once, keep only its `mod` declarations (and its text), drop the syntax tree.
-        let mut skeletons: HashMap<PathBuf, tree::Skel> = HashMap::new();
-        let mut texts: HashMap<PathBuf, String> = HashMap::new();
         for path in &files {
             let rel = rel_of(root, path);
             let text = match std::fs::read_to_string(path) {
                 Ok(t) => t.replace("\r\n", "\n"),
                 Err(e) => die(&format!("{rel}: {e}")),
             };
-            match syn::parse_file(&text) {
-                Ok(ast) => {
-                    skeletons.insert(path.clone(), tree::skeleton(&ast));
-                }
-                Err(e) => findings.push(Finding {
+            if let Err((line, message)) = sk.add(path.clone(), text) {
+                findings.push(Finding {
                     rule: rules::PARSE_ERROR,
                     file: rel,
-                    line: e.span().start().line,
-                    message: e.to_string(),
-                }),
+                    line,
+                    message,
+                });
             }
-            texts.insert(path.clone(), text);
+            owner.entry(path.clone()).or_insert(idx);
         }
+        run_files.push(files);
+    }
+    // Phase 2: the module tree of each crate (the roots: the primary one, a second main/lib, binaries, the build script,
+    // examples, benches and the integration-test targets, test code all the way down).
+    struct Run {
+        crate_dir: PathBuf,
+        root_file: Option<PathBuf>,
+        tree: tree::Tree,
+    }
+    let mut runs: Vec<Run> = Vec::new();
+    for (idx, def) in config.krate.iter().enumerate() {
+        let crate_dir = tree::clean(&root.join(&def.path));
+        let files = &run_files[idx];
         let root_file = ["src/main.rs", "src/lib.rs"]
             .iter()
             .map(|f| crate_dir.join(f))
-            .find(|p| skeletons.contains_key(p));
-        // every crate root: the primary one (`crate::name` resolves against it), a second main/lib, binaries, the
-        // build script, examples, benches and the integration-test targets (test code all the way down)
+            .find(|p| sk.map.contains_key(p));
         let mut roots: Vec<tree::Root> = Vec::new();
         if let Some(file) = &root_file {
             roots.push(tree::Root {
@@ -819,7 +956,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 primary: true,
             });
         }
-        for path in &files {
+        for path in files {
             let in_crate = rel_of(&crate_dir, path);
             let other_main = matches!(in_crate.as_str(), "src/main.rs" | "src/lib.rs")
                 && root_file.as_ref() != Some(path);
@@ -837,7 +974,71 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 });
             }
         }
-        let tree = tree::build(&roots, &skeletons);
+        let tree = tree::build(&roots, &crate_dir, &mut sk);
+        runs.push(Run {
+            crate_dir,
+            root_file,
+            tree,
+        });
+    }
+    // files that a `#[path]` / `include!` loaded from outside the crate directories belong to the first crate whose tree reaches them
+    for path in sk.loaded.clone() {
+        if owner.contains_key(&path) {
+            continue;
+        }
+        if let Some(idx) = runs.iter().position(|r| r.tree.files.contains_key(&path)) {
+            owner.insert(path.clone(), idx);
+            run_files[idx].push(path);
+        }
+    }
+    for (path, line, message) in sk.parse_errors.clone() {
+        findings.push(Finding {
+            rule: rules::PARSE_ERROR,
+            file: rel_of(root, &path),
+            line,
+            message,
+        });
+    }
+    // Test code is what NO production path of ANY crate reaches: a file that one crate's tree reaches through a production
+    // declaration or `include!` is production, whatever else names it (S-RAW-0b, QA finding 4a).
+    let mut reached: HashSet<PathBuf> = HashSet::new();
+    let mut production: HashSet<PathBuf> = HashSet::new();
+    for run in &runs {
+        for (path, info) in &run.tree.files {
+            reached.insert(path.clone());
+            if !info.test {
+                production.insert(path.clone());
+            }
+        }
+        for (path, line) in &run.tree.unresolved {
+            findings.push(Finding {
+                rule: rules::UNREACHABLE_RUST,
+                file: rel_of(root, path),
+                line: *line,
+                message: "include! of a file the checker cannot locate (not a literal path): the Rust it pulls in is not read".into(),
+            });
+        }
+    }
+
+    // The names the `use` items of the whole workspace give to watched paths (`use diesel::dsl as d;`), in a fixed order
+    let aliases = {
+        let mut keys: Vec<&PathBuf> = sk.map.keys().collect();
+        keys.sort();
+        let mut raw = Vec::new();
+        for key in keys {
+            raw.extend(sk.map[key].aliases.iter().cloned());
+        }
+        alias::Aliases::build(raw)
+    };
+
+    // Phase 3: the scan of every file of every crate
+    let mut allow_hits = vec![0usize; allow_sql.len()];
+    for (idx, def) in config.krate.iter().enumerate() {
+        let run = &runs[idx];
+        let crate_dir = run.crate_dir.clone();
+        let root_file = run.root_file.clone();
+        let tree = &run.tree;
+        let files = &run_files[idx];
 
         let layer_of = |rel: &str| -> Result<Option<String>, usize> {
             let hits: Vec<&config::Module> = config
@@ -882,6 +1083,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
 
         let mut sorted: Vec<&PathBuf> = files.iter().collect();
         sorted.sort();
+        sorted.dedup();
         for path in sorted {
             let rel = rel_of(root, path);
             for (hits, a) in allow_hits.iter_mut().zip(&allow_sql) {
@@ -890,25 +1092,27 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 }
             }
             let in_crate = rel_of(&crate_dir, path);
-            let info = tree.files.get(path);
+            let info = tree
+                .files
+                .get(path)
+                .or_else(|| runs.iter().find_map(|r| r.tree.files.get(path)));
             // Test code is what only `#[cfg(test)]` declarations reach, the crate-level `tests/` directory, or a
             // `[[test_glob]]` file that holds nothing but test items. A file NAME proves nothing.
-            let file_is_test = match info {
-                Some(i) => i.test,
-                None => {
-                    tree::in_crate_tests_dir(&in_crate)
-                        || (config
-                            .test_glob
-                            .iter()
-                            .any(|t| glob::matches(&t.glob, &rel))
-                            && skeletons.get(path).is_some_and(|s| s.test_only))
-                }
+            let file_is_test = if reached.contains(path) {
+                !production.contains(path)
+            } else {
+                tree::in_crate_tests_dir(&in_crate)
+                    || (config
+                        .test_glob
+                        .iter()
+                        .any(|t| glob::matches(&t.glob, &rel))
+                        && sk.map.get(path).is_some_and(|s| s.test_only))
             };
             files_total += 1;
             if file_is_test {
                 files_test += 1;
             }
-            let text = &texts[path];
+            let text = &sk.texts[path];
             let layer = if file_is_test {
                 None
             } else {
@@ -948,7 +1152,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                     });
                 }
             }
-            if !skeletons.contains_key(path) {
+            if !sk.map.contains_key(path) {
                 continue; // parse error, already reported
             }
             // Phase 2: parse again and visit; the syntax tree lives for this file only.
@@ -959,15 +1163,17 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 Some(i) => i.modpath.clone(),
                 None => derive_modpath(&in_crate),
             };
+            let in_adapter_sql = config
+                .settings
+                .sql_adapter_globs
+                .iter()
+                .any(|g| glob::matches(g, &rel));
+            let any_glob = |globs: &[String]| globs.iter().any(|g| glob::matches(g, &rel));
             let cx = FileCtx {
                 rel: &rel,
                 layer: layer.as_deref(),
                 file_is_test,
-                in_adapter_sql: config
-                    .settings
-                    .sql_adapter_globs
-                    .iter()
-                    .any(|g| glob::matches(g, &rel)),
+                in_adapter_sql,
                 sql_allowed: allow_sql.iter().any(|a| glob::matches(&a.file, &rel)),
                 infra_ok: layer
                     .as_deref()
@@ -981,12 +1187,38 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 is_root: root_file.as_ref() == Some(path),
                 crate_dir: &def.path,
                 migration_globs: &config.settings.sql_migration_globs,
+                aliases: &aliases,
+                diesel_file: text.contains("diesel"),
+                binding_ok: any_glob(&config.settings.sql_binding_globs),
+                operator_tokens: &config.settings.sql_operator_tokens,
+                process_ok: any_glob(&config.settings.process_spawn_globs),
+                ffi_ok: any_glob(&config.settings.ffi_extern_globs),
             };
             let mut visitor = Visitor::new(&cx, &ci, &world);
             syn::visit::Visit::visit_file(&mut visitor, &ast);
             findings.extend(visitor.out);
             drop(ast);
         }
+    }
+
+    // S-RAW-0b (QA finding 4): every Rust file of the repository that no module tree reaches is dead or hidden
+    for rel in universe.iter().filter(|r| files::is_rust(r)) {
+        let abs = tree::clean(&root.join(rel));
+        if reached.contains(&abs) || exempt(rel) {
+            continue;
+        }
+        // a file a `[[test_glob]]` declares test-only is the one orphan the map allows
+        let declared_test = config.test_glob.iter().any(|t| glob::matches(&t.glob, rel))
+            && sk.map.get(&abs).is_some_and(|s| s.test_only);
+        if declared_test {
+            continue;
+        }
+        findings.push(Finding {
+            rule: rules::UNREACHABLE_RUST,
+            file: rel.clone(),
+            line: 0,
+            message: "Rust file that no module tree reaches (no `mod`, `#[path]` or `include!` of a crate names it): dead, or hidden from the scan".into(),
+        });
     }
 
     // an [[allow_sql]] glob is a waiver of a handful of files, never of a tree: it may match at most
@@ -1174,8 +1406,10 @@ fn run() -> i32 {
     let today = config::today().unwrap_or_else(|e| die(&e));
     let config = Config::parse(&text, today)
         .unwrap_or_else(|e| die(&format!("config {}: {e}", args.config.display())));
-    let config_rel = rel_of(&args.root, &args.config);
-    let scan = scan(&args.root, &config, &config_rel, today);
+    // a root spelled `./x/../y` or with a trailing `/.` names the same files as `y`: every path below is built from this one
+    let root = tree::clean(&args.root);
+    let config_rel = rel_of(&root, &tree::clean(&args.config));
+    let scan = scan(&root, &config, &config_rel, today);
     let informational: HashSet<&str> = config
         .settings
         .informational_rules

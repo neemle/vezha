@@ -38,5 +38,6 @@
 1 db-handle-outside-adapter crates/core-domain/src/macro_paths.rs
 2 forbidden-crate-use crates/core-domain/src/macro_paths.rs
 1 unmapped-file crates/core-domain/src/orphan_mixed_tests.rs
+1 unreachable-rust-file crates/core-domain/src/orphan_mixed_tests.rs
 1 unmapped-file crates/core-domain/src/stray.rs
 1 sql-file-outside-migrations scripts/ops/unlisted.psql

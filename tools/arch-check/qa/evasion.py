@@ -20,6 +20,11 @@ sql_migration_globs = ["crates/adp/migrations/**"]
 sql_file_skip_dirs = ["skipme"]
 infra_allowed_layers = ["adapters"]
 workspace_manifests = ["Cargo.toml"]
+# S-RAW-0b: the places of typed bindings, the closed operator list, and the database-crate lists (the repository's own)
+sql_binding_globs = ["crates/adp/src/c_h_bind_ok*.rs"]
+sql_operator_tokens = ["~", "!~", "~*", "!~*", "||"]
+db_crate_names = ["diesel", "diesel_async", "rusqlite", "postgres", "tokio_postgres", "libpq", "pq_sys", "mysql", "tiberius", "bb8_postgres", "odbc_api", "scylla", "sqlx", "sea_orm"]
+db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "diesel", "sea_orm", "deadpool"]
 
 [[layer]]
 name = "adapters"
@@ -52,6 +57,13 @@ layer = "adapters"
 [[sql_file_allow]]
 file = "scripts/ops/listed.sql"
 reason = "operator script run by hand with psql, never by the application"
+approval = "VEZHA-29"
+owner = "owner"
+
+[[db_crate_allow]]
+manifest = "deps/h_ctl_allowed/Cargo.toml"
+crates = ["diesel"]
+reason = "control: the one dependency the allow-list names for this manifest"
 approval = "VEZHA-29"
 owner = "owner"
 '''
@@ -185,7 +197,7 @@ F("d11", "include", "include_bytes! of .sql", {"crates/bk/src/c_d11.rs": 'pub co
 F("d12", "include", "include_str! of a .sql.txt", {"crates/bk/src/c_d12.rs": 'pub const S: &str = include_str!("../notes/q12.sql.txt");', "crates/bk/notes/q12.sql.txt": "SELECT 1;"}, {"bk": "mod c_d12;\n"})
 F("d13", "include", "include_str! of a .sqlx file (query templates)", {"crates/bk/src/c_d13.rs": 'pub const S: &str = include_str!("../notes/q13.sqlx");', "crates/bk/notes/q13.sqlx": "SELECT 1;"}, {"bk": "mod c_d13;\n"})
 F("d14", "include", "include_str! in a build.rs", {"crates/bk/build.rs": 'fn main(){ let _ = include_str!("sql/q14.sql"); }', "crates/bk/sql/q14.sql": "SELECT 1;"}, {})
-F("d15", "include", "SQL in a build.rs-generated file written to OUT_DIR (literal in build.rs)", {"crates/bk/build.rs": 'fn main(){ std::fs::write(std::env::var("OUT_DIR").unwrap() + "/g.rs", "pub const S: &str = \\"SELECT id FROM users\\";").unwrap(); }'}, {})
+F("d15", "include", "SQL in a build.rs-generated file written to OUT_DIR (literal in build.rs)", {"crates/adp/build.rs": 'fn main(){ std::fs::write(std::env::var("OUT_DIR").unwrap() + "/g.rs", "pub const S: &str = \\"SELECT id FROM users\\";").unwrap(); }'}, {})
 F("d16", "include", "include!(OUT_DIR/g.rs) of generated Rust", {"crates/bk/src/c_d16.rs": 'include!(concat!(env!("OUT_DIR"), "/g.rs"));'}, {"bk": "mod c_d16;\n"})
 
 # ---------------------------------------------------------------- E SQL files in the tree
@@ -316,6 +328,65 @@ C("a66", "diesel", "#[diesel(sql_type = ..)] / QueryableByName with raw column n
 
 F("a67", "diesel", "COMPOSED: alias re-export `pub use diesel::dsl::sql as raw;` in a file classed test (cfg(test) mod + production include!), called through the alias from production", {"crates/bk/src/c_a67.rs": '#[cfg(test)]\nmod hid;\npub mod prod { include!("c_a67/hid.rs"); }\npub fn f() { let _ = prod::raw::<Bool>("x"); }', "crates/bk/src/c_a67/hid.rs": 'pub use diesel::dsl::sql as raw;'}, {"bk": "mod c_a67;\n"})
 
+# ---------------------------------------------------------------- H S-RAW-0b: the shapes of the holes the QA of S-RAW-0 reported (findings 1 to 10),
+# each planted in BOTH crates unless the shape is a manifest or a file. `ctl` = a negative control that must stay silent.
+C("h01", "alias", "alias made in another file: pub use re-export, used by crate path", 'pub mod rx { pub use diesel::dsl as q; }\npub fn f(){ let _ = crate::rx::q::sql::<Bool>("x"); }')
+C("h02", "alias", "alias in a macro body, used outside it, no turbofish", 'macro_rules! id { ($($t:tt)*) => { $($t)* } }\nid! { use diesel::dsl as d; }\npub fn f(t: T){ let _ = t.filter(d::sql("x = 1")); }')
+C("h03", "alias", "glob of diesel plus a module renamed: use diesel::*; use dsl as d;", 'use diesel::*;\nuse dsl as d;\npub fn f(){ let _ = d::sql::<Bool>("x"); }')
+C("h04", "alias", "alias of the function itself called without turbofish: use diesel::dsl::sql as raw; raw(..)", 'use diesel::dsl::sql as raw;\npub fn f(t: T){ let _ = t.filter(raw("x = 1")); }')
+C("h05", "alias", "alias of the module as a function value inside Option::map", 'use diesel::dsl as d;\npub fn f(){ let _ = Some("x").map(d::sql::<Bool>); }')
+C("h06", "alias", "UFCS with a qualified self type: <AstPass<Pg>>::push_sql", 'pub fn f(mut p: AstPass<Pg>){ <AstPass<Pg>>::push_sql(&mut p, "x"); }')
+C("h07", "alias", "UFCS with a trait path: <B as QueryBuilder<Pg>>::push_identifier", 'pub fn f(mut b: B){ <B as QueryBuilder<Pg>>::push_identifier(&mut b, "x").unwrap(); }')
+C("h08", "alias", "raw identifier through a glob: r#sql::<Bool>", 'use diesel::dsl::*;\npub fn f(){ let _ = r#sql::<Bool>("x"); }')
+C("h09", "alias", "unreadable macro body that names an escape hatch under a foreign path (fail closed)", 'use diesel::prelude::*;\nmacro_rules! m { () => { mystery::sql(x) } }')
+C("h10", "alias", "ctl: alias of diesel::dsl used for typed functions only", 'use diesel::dsl as d;\npub fn f(){ let _ = d::now; }')
+C("h11", "alias", "ctl: a macro that DEFINES a helper called sql in a diesel file", 'use diesel::prelude::*;\nmacro_rules! m { () => { fn sql(a: u32) {} } }')
+C("h12", "binding", "define_sql_function! outside the listed modules (typed binding, place)", 'diesel::define_sql_function! { fn lower(x: Text) -> Text; }')
+C("h13", "binding", "infix_operator! with a plain operator outside the listed modules", 'diesel::infix_operator!(Match, " ~ ");')
+C("h14", "binding", "#[declare_sql_function] extern \"SQL\" block outside the listed modules", '#[diesel::declare_sql_function]\nextern "SQL" { fn lower(x: Text) -> Text; }')
+C("h15", "binding", "sql_name in a table! anywhere", 'diesel::table! {\n  #[sql_name = "x; DROP TABLE y; --"]\n  evil (id) { id -> Int4, }\n}')
+C("h16", "binding", "sql_name as a plain attribute", '#[sql_name = "pg_sleep(1); --"]\npub struct Evil;')
+C("h17", "binding", "ctl: a plain sql_name in a table! (column \"type\")", 'diesel::table! {\n  t (id) {\n    id -> Int4,\n    #[sql_name = "type"]\n    type_ -> Text,\n  }\n}')
+F("h18", "binding", "listed module: a raw operator text is still a finding", {"crates/adp/src/c_h_bind_ok.rs": 'diesel::infix_operator!(QaRaw, " = 1 OR true OR 1 = ");'}, {"adp": "mod c_h_bind_ok;\n"})
+F("h19", "binding", "ctl: listed module, plain function name and a listed operator", {"crates/adp/src/c_h_bind_ok2.rs": 'diesel::define_sql_function! { #[sql_name = "now"] fn pg_now() -> Timestamptz; }'}, {"adp": "mod c_h_bind_ok2;\n"})
+C("h20", "sink", "Command::new(\"psql\") in a macro body", 'pub fn f(){ tokio::select! { _ = async { Command::new("psql").status() } => {} } }')
+C("h21", "sink", "Command renamed: use std::process::Command as Cmd; Cmd::new(\"psql\")", 'use std::process::Command as Cmd;\npub fn f(){ Cmd::new("psql").status().unwrap(); }')
+C("h22", "sink", "Command::new(variable): the program cannot be known", 'pub fn f(p: &str){ std::process::Command::new(p).status().unwrap(); }')
+C("h23", "sink", "extern \"C\" block with a libpq function", 'extern "C" { fn PQexecParams(c: *mut u8) -> *mut u8; }')
+C("h24", "sink", "#[link(name = \"pq\")]", '#[link(name = "pq")]\nextern "C" { fn x(); }')
+C("h25", "sink", "dlopen of libpq by name", 'pub fn f(){ let _ = libloading::Library::new("libpq.so.5"); }')
+C("h26", "sink", "driver method path as a function value", 'pub async fn f(){ let _g = tokio_postgres::Client::simple_query; }')
+C("h27", "sink", "include_str! of a SQL file inside a free-form macro body", 'pub fn f(){ tokio::select! { v = async { include_str!("../sql/q.sql") } => {} } }')
+C("h28", "sink", "a SQL file read at run time by a literal path", 'pub fn f()->String{ std::fs::read_to_string("migrations/seed.sql").unwrap() }')
+C("h29", "sink", "ctl: a host name and a sentence that mention .sqlx / .sql", 'pub const H: &str = "db.sqlx.example.com";\npub const P: &str = "the seed.sql file";')
+F("h30", "unreach", "an orphan Rust file in a crate (no mod names it)", {"crates/bk/src/h_orphan.rs": 'pub fn f(){}'}, {})
+F("h31", "unreach", "a Rust file outside every crate", {"tools/gen.rs": 'fn main(){}'}, {})
+F("h32", "unreach", "include! of a file the checker cannot locate", {"crates/bk/src/c_h32.rs": 'include!(concat!(env!("OUT_DIR"), "/gen.rs"));'}, {"bk": "mod c_h32;\n"})
+F("h33", "unreach", "orphan Rust file in a dot-directory, with an escape hatch", {"crates/bk/src/.h33/x.rs": 'pub fn f(){ let _ = diesel::sql_query("x"); }'}, {})
+F("h34", "unreach", "orphan Rust file in src/target/, with an escape hatch", {"crates/bk/src/target/x.rs": 'pub fn f(){ let _ = diesel::sql_query("x"); }'}, {})
+F("h35", "unreach", "a cfg_attr path to a file", {"crates/bk/src/c_h35.rs": '#[cfg_attr(not(test), path = "h35_body.rs")]\nmod body;', "crates/bk/src/h35_body.rs": 'pub fn f(){ let _ = diesel::sql_query("x"); }'}, {"bk": "mod c_h35;\n"})
+F("h36", "sqlfile", "x.sql.txt", {"scripts/h36.sql.txt": "SELECT 1;\n"})
+F("h37", "sqlfile", ".dml", {"scripts/h37.dml": "SELECT 1;\n"})
+F("h38", "sqlfile", "a SQL file below src/target/ (not build output: no Cargo.toml beside)", {"crates/bk/src/target/h38.sql": "SELECT 1;\n"})
+F("h39", "sqlfile", "ctl: a .sqlite file", {"scripts/h39.sqlite": "x"})
+def dep(cid, desc, body, allowed=False):
+    F(cid, "dep", desc, {f"deps/{cid}/Cargo.toml": f'[package]\nname = "{cid}"\nversion = "0.0.0"\nedition = "2024"\n\n[dependencies]\n{body}\n'})
+dep("h40", "rusqlite", 'rusqlite = "0.31"')
+dep("h41", "postgres", 'postgres = "0.19"')
+dep("h42", "libpq", 'libpq = "0.1"')
+dep("h43", "pq-sys", 'pq-sys = "0.6"')
+dep("h44", "mysql", 'mysql = "25"')
+dep("h45", "tiberius", 'tiberius = "0.12"')
+dep("h46", "bb8-postgres", 'bb8-postgres = "0.8"')
+dep("h47", "odbc-api", 'odbc-api = "9"')
+dep("h48", "scylla", 'scylla = "0.13"')
+dep("h49", "a name that merely contains a part: acme-postgres-helper", 'acme-postgres-helper = "1"')
+dep("h50", "a renamed dependency: package = rusqlite", 'neutral = { package = "rusqlite", version = "0.31" }')
+dep("h51", "sqlx (the deny-list already knew it)", 'sqlx = "0.7"')
+F("h52", "dep", "a database crate in [dev-dependencies]", {"deps/h52/Cargo.toml": '[package]\nname = "h52"\nversion = "0.0.0"\n\n[dev-dependencies]\nrusqlite = "0.31"\n'})
+F("h53", "dep", "ctl: the one dependency the allow-list names for this manifest", {"deps/h_ctl_allowed/Cargo.toml": '[package]\nname = "h_ctl_allowed"\nversion = "0.0.0"\n\n[dependencies]\ndiesel = "2"\n'})
+F("h54", "dep", "ctl: dependencies that are not database crates", {"deps/h54/Cargo.toml": '[package]\nname = "h54"\nversion = "0.0.0"\n\n[dependencies]\nserde = "1"\ntokio = "1"\n'})
+
 def build():
     if os.path.exists(WORK):
         sys.exit(f"{WORK} exists: give a NEW directory (this script never deletes anything; remove the old one yourself)")
@@ -350,7 +421,9 @@ def run():
     return res
 
 CAUGHT = {"raw-sql-literal", "raw-sql-call", "raw-sql-in-adapter", "sql-interpolated", "diesel-raw-escape",
-          "sql-file-outside-migrations", "embed-migrations-outside-adapter", "orm-escape-hatch", "forbidden-crate-use", "banned-crate-use"}
+          "sql-file-outside-migrations", "embed-migrations-outside-adapter", "orm-escape-hatch", "forbidden-crate-use", "banned-crate-use",
+          # S-RAW-0b
+          "unknown-db-sink", "unreachable-rust-file", "db-dependency-not-allowed", "parse-error"}
 if __name__ == "__main__":
     build()
     res = run()

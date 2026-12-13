@@ -1,6 +1,7 @@
 //! The per-file scan: one syn pass that finds SQL literals and call sites, bypass names, infrastructure
 //! literals, forbidden / banned crate paths and layer edges, each tagged production or test.
 
+use crate::alias::Aliases;
 use crate::sqlshape::is_sql;
 use crate::tree::is_test_attrs;
 use crate::{Finding, rules};
@@ -10,9 +11,18 @@ use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
 use syn::{
-    BinOp, Expr, ExprBinary, ExprCall, ExprMethodCall, ItemMod, ItemUse, LitStr, Macro, Meta, Path, Token,
-    UseTree,
+    BinOp, Expr, ExprBinary, ExprCall, ExprMethodCall, ExprPath, ItemMod, ItemUse, LitStr, Macro,
+    Meta, Path, Token, UseTree,
 };
+
+/// An identifier as its name: a raw identifier (`r#sql_query`) is the same name (S-RAW-0b, QA finding 7).
+pub fn idstr(ident: &syn::Ident) -> String {
+    let text = ident.to_string();
+    match text.strip_prefix("r#") {
+        Some(rest) => rest.to_string(),
+        None => text,
+    }
+}
 
 /// What the walker knows about the crate that holds the file.
 pub struct CrateInfo {
@@ -51,6 +61,18 @@ pub struct FileCtx<'a> {
     pub crate_dir: &'a str,
     /// `settings.sql_migration_globs`: where an `include_str!` of a SQL file is allowed to point.
     pub migration_globs: &'a [String],
+    /// S-RAW-0b: the names the workspace's `use` items give to watched paths (`use diesel::dsl as d;`).
+    pub aliases: &'a Aliases,
+    /// The file mentions diesel / diesel-async: its free-form macro bodies are read lexically, fail closed.
+    pub diesel_file: bool,
+    /// The file is one of `settings.sql_binding_globs`: `define_sql_function!` and the operator macros may be declared here.
+    pub binding_ok: bool,
+    /// `settings.sql_operator_tokens`: the only operators an `infix_operator!` family macro may splice into SQL.
+    pub operator_tokens: &'a [String],
+    /// The file is one of `settings.process_spawn_globs`.
+    pub process_ok: bool,
+    /// The file is one of `settings.ffi_extern_globs`.
+    pub ffi_ok: bool,
 }
 
 pub fn norm(name: &str) -> String {
@@ -64,7 +86,12 @@ pub fn norm(name: &str) -> String {
 fn call_min_args(name: &str) -> Option<usize> {
     Some(match name {
         "query" | "query_opt" | "query_raw" | "query_typed" | "query_typed_raw" | "execute_raw"
-        | "prepare_typed" | "prepare_typed_cached" => 2,
+        | "prepare_typed" | "prepare_typed_cached"
+        // S-RAW-0b (QA finding 5c): the verbs of the other drivers (rusqlite `query_row` / `query_map`, mysql
+        // `exec_drop` / `exec_batch` / `exec_first` / `exec_iter`, odbc `exec_direct`): none of those crates may be a
+        // dependency (rule `db-dependency-not-allowed`), the names are the second line of defence
+        | "query_row" | "query_map" | "exec_drop" | "exec_batch" | "exec_first" | "exec_iter"
+        | "exec_direct" => 2,
         "execute"
         | "query_one"
         | "query_all"
@@ -74,7 +101,10 @@ fn call_min_args(name: &str) -> Option<usize> {
         | "prepare"
         | "prepare_cached"
         | "copy_in"
-        | "copy_out" => 1,
+        | "copy_out"
+        | "execute_batch"
+        | "query_drop"
+        | "query_iter" => 1,
         _ => return None,
     })
 }
@@ -165,6 +195,118 @@ const MIGRATION_TYPES: &[&str] = &[
     "HarnessWithOutput",
 ];
 
+/// The methods of diesel's `AstPass` / `QueryBuilder` that put text into the statement: as a path (`AstPass::push_sql(&mut p, ..)`,
+/// `<AstPass<Pg>>::push_sql(..)`, `<B as QueryBuilder<Pg>>::push_identifier`) or as a function value, the `.push_sql(..)` method
+/// rule does not see them (S-RAW-0b, QA finding 2).
+const AST_PASS_METHODS: &[&str] = &["push_sql", "push_identifier"];
+
+/// The `define_sql_function!` family and the operator macros: each splices a STRING of its declaration into the statement
+/// (`#[sql_name = ".."]`, `infix_operator!(Name, " op ")`). A typed binding is not raw SQL only while that string is a plain
+/// function name or one of a closed list of operators (S-RAW-0b, QA finding 3).
+const BINDING_MACROS: &[&str] = &[
+    "define_sql_function",
+    "sql_function",
+    "infix_operator",
+    "postfix_operator",
+    "prefix_operator",
+];
+const OPERATOR_MACROS: &[&str] = &["infix_operator", "postfix_operator", "prefix_operator"];
+
+/// A `#[sql_name = ".."]` value: a (schema-qualified) lower-case identifier, `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$`.
+pub fn valid_sql_name(name: &str) -> bool {
+    let part = |p: &str| {
+        let mut chars = p.chars();
+        chars
+            .next()
+            .is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+            && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+    };
+    let mut parts = name.split('.');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(a), None, _) => part(a),
+        (Some(a), Some(b), None) => part(a) && part(b),
+        _ => false,
+    }
+}
+
+/// The text of an operator macro: one of the configured tokens, with at most one space on each side.
+pub fn valid_operator(text: &str, tokens: &[String]) -> bool {
+    let inner = text.strip_prefix(' ').unwrap_or(text);
+    let inner = inner.strip_suffix(' ').unwrap_or(inner);
+    tokens.iter().any(|t| t == inner)
+}
+
+/// File names of the shared libraries of database client libraries (a string handed to `dlopen` / `libloading`).
+const DB_LIBRARIES: &[&str] = &[
+    "libpq",
+    "libsqlite3",
+    "libmysqlclient",
+    "libmariadb",
+    "libodbc",
+    "libclntsh",
+    "libcassandra",
+];
+
+/// Names of the command line clients of databases: a process that runs one is a database access that no SQL rule reads.
+const DB_TOOLS: &[&str] = &[
+    "psql",
+    "pg_dump",
+    "pg_dumpall",
+    "pg_restore",
+    "pg_basebackup",
+    "createdb",
+    "dropdb",
+    "createuser",
+    "dropuser",
+    "pgcli",
+    "usql",
+    "sqlite3",
+    "litecli",
+    "mysql",
+    "mysqldump",
+    "mysqlsh",
+    "mariadb",
+    "mycli",
+    "sqlcmd",
+    "isql",
+    "clickhouse-client",
+    "clickhouse",
+    "cockroach",
+    "duckdb",
+    "cqlsh",
+    "sqlplus",
+];
+
+/// Prefixes of the functions of the C client libraries of databases (libpq, sqlite3, the MySQL client, ODBC, OCI).
+const DB_FFI_PREFIXES: &[&str] = &[
+    "PQ",
+    "sqlite3_",
+    "mysql_",
+    "mariadb_",
+    "SQLExec",
+    "SQLPrepare",
+    "SQLConnect",
+    "OCI",
+];
+
+/// Library names of a `#[link(name = "..")]` of a database client library.
+const DB_LINK_NAMES: &[&str] = &[
+    "pq",
+    "sqlite3",
+    "mysqlclient",
+    "mariadb",
+    "odbc",
+    "clntsh",
+    "cassandra",
+];
+
+/// The program name of a `Command::new("..")` literal: the last path component without `.exe`.
+fn program_name(literal: &str) -> String {
+    let base = literal.rsplit(['/', '\\']).next().unwrap_or(literal);
+    let lower = base.to_ascii_lowercase();
+    lower.strip_suffix(".exe").unwrap_or(&lower).to_string()
+}
+
 /// Is this path (an expression, a type or one leaf of a `use`) a raw-string escape hatch of the ORM? Returns its text.
 /// The forms: `diesel::sql_query`, `diesel::dsl::sql` / `dsl::sql` / `sql_literal::sql` (also as a `use` leaf, which is
 /// what makes the bare `sql_query(..)` / `sql::<T>(..)` calls of the file possible), the type names of [`ESCAPE_TYPES`],
@@ -173,11 +315,14 @@ fn escape_path(segs: &[String]) -> Option<String> {
     let n = segs.len();
     let last = segs.last()?.as_str();
     let hit = segs.iter().any(|s| ESCAPE_TYPES.contains(&s.as_str()))
+        || (n >= 2 && AST_PASS_METHODS.contains(&last))
         || (n >= 2 && last == "sql_query")
         || (n >= 2
             && last == "sql"
             && matches!(segs[n - 2].as_str(), "dsl" | "sql_literal" | "diesel"))
         || (norm(&segs[0]) == "sea_query" && n >= 2)
+        // the struct literal `sea_orm::Statement { sql: .., .. }` is `Statement::from_string` without the call (S-RAW-0b)
+        || (norm(&segs[0]) == "sea_orm" && n >= 2 && last == "Statement")
         || (n >= 2
             && matches!(
                 (segs[n - 2].as_str(), last),
@@ -215,6 +360,21 @@ const HANDLE_NAMES: &[&str] = &[
     "DatabaseTransaction",
 ];
 const FORMAT_MACROS: &[&str] = &["format", "format_args", "write", "writeln", "concat"];
+/// Types whose method paths, used as function VALUES, are database calls (`tokio_postgres::Client::batch_execute`).
+const DRIVER_TYPES: &[&str] = &[
+    "Client",
+    "Transaction",
+    "GenericClient",
+    "GenericConnection",
+    "Connection",
+    "AsyncPgConnection",
+    "PgConnection",
+    "SimpleConnection",
+    "SimpleAsyncConnection",
+    "DatabaseConnection",
+    "DatabaseTransaction",
+    "ConnectionTrait",
+];
 
 pub struct Visitor<'a> {
     pub cx: &'a FileCtx<'a>,
@@ -227,6 +387,10 @@ pub struct Visitor<'a> {
     add_depth: usize,
     /// Inside a `concat!` whose joined text was judged as one SQL statement: its fragments are not judged again.
     concat_sql: usize,
+    /// Inside the arguments of `include_str!` / `include_bytes!` / `include!` (judged by the include rules, not as a literal).
+    include_depth: usize,
+    /// The address of the `ExprPath` that is the callee of the call being visited (a callee is judged as a call, not as a value).
+    callee: usize,
 }
 
 impl<'a> Visitor<'a> {
@@ -241,6 +405,8 @@ impl<'a> Visitor<'a> {
             macros: Vec::new(),
             add_depth: 0,
             concat_sql: 0,
+            include_depth: 0,
+            callee: 0,
         }
     }
 
@@ -306,6 +472,28 @@ impl<'a> Visitor<'a> {
                 || self.add_depth > 0;
             self.sql_text(&shown, line, formatted);
         }
+        // S-RAW-0b: the name of a shared library of a database client handed to the loader (`libpq.so.5`)
+        let lower = value.to_ascii_lowercase();
+        if value.len() <= 200
+            && !value.contains(char::is_whitespace)
+            && DB_LIBRARIES.iter().any(|l| lower.starts_with(l))
+        {
+            self.sink(&format!("database client library named: {shown}"), line);
+        }
+        // S-RAW-0b (QA finding 8): a SQL file named by a literal path in production code is a SQL file read at run time
+        // (`std::fs::read_to_string("migrations/seed.sql")`); the compile-time includes are judged where they are made
+        if self.include_depth == 0
+            && !self.in_test()
+            && value.len() <= 300
+            && !value.contains(char::is_whitespace)
+            && crate::sqlfiles::ends_with_sql_ext(value)
+        {
+            self.push(
+                rules::SQL_FILE_OUTSIDE_MIGRATIONS,
+                line,
+                format!("SQL file named by a path literal in production code: {shown}"),
+            );
+        }
         if self.in_test() || self.cx.infra_ok {
             return;
         }
@@ -348,6 +536,38 @@ impl<'a> Visitor<'a> {
         self.push(rule, line, format!("raw SQL escape hatch: {what}"));
     }
 
+    /// S-RAW-0b: a database sink no other rule knows: a database client process, a foreign function interface, the name of a
+    /// database client library. Test code is the informational twin.
+    fn sink(&mut self, what: &str, line: usize) {
+        let rule = if self.in_test() {
+            rules::UNKNOWN_DB_SINK_TEST
+        } else {
+            rules::UNKNOWN_DB_SINK
+        };
+        self.push(rule, line, format!("unknown database sink: {what}"));
+    }
+
+    /// The first alias resolution of `segs` that is an escape hatch, as the text of the finding.
+    fn resolved_escape(&self, segs: &[String]) -> Option<String> {
+        self.cx.aliases.resolutions(segs).iter().find_map(|r| {
+            escape_path(r).map(|_| format!("{} (alias of {})", segs.join("::"), r.join("::")))
+        })
+    }
+
+    /// A call `name(..)` of a single-segment callee that is itself an alias of an escape hatch (`use diesel::dsl::sql as raw;`:
+    /// `raw::<Bool>("..")`). Only the callee position is judged: a variable called `raw` is not a call.
+    fn alias_call(&mut self, name: &str, line: usize) {
+        let hit = self
+            .cx
+            .aliases
+            .of(name)
+            .iter()
+            .find_map(|t| escape_path(t).map(|_| t.join("::")));
+        if let Some(target) = hit {
+            self.escape(&format!("{name}(..) (alias of {target})"), line);
+        }
+    }
+
     /// S-RAW-0: the migration facility outside the Postgres adapter (inside it is the one allowed place).
     fn migration(&mut self, what: &str, line: usize) {
         if self.cx.in_adapter_sql {
@@ -367,8 +587,150 @@ impl<'a> Visitor<'a> {
 
     /// The method forms of the escape hatches: `SqlLiteral::sql(self, "..")` and `AstPass::push_sql("..")`, one argument.
     fn escape_method(&mut self, name: &str, arity: usize, line: usize) {
-        if matches!(name, "sql" | "push_sql") && arity == 1 {
+        if matches!(name, "sql" | "push_sql" | "push_identifier") && arity == 1 {
             self.escape(&format!(".{name}(..)"), line);
+        }
+    }
+
+    /// `include_str!` / `include_bytes!` of a SQL file (judged by `tokens`, the arguments of the macro; also called for the
+    /// ones inside a free-form macro body, S-RAW-0b).
+    fn include_check(&mut self, name: &str, tokens: &TokenStream, line: usize) {
+        if name != "include_str" && name != "include_bytes" {
+            return;
+        }
+        let mut lits = Vec::new();
+        Self::string_literals(tokens, &mut lits);
+        if let Some(file) = lits
+            .iter()
+            .find(|l| l.to_ascii_lowercase().ends_with(".sql"))
+            && let Some(rule) = self.sql_rule(false)
+        {
+            self.push(rule, line, format!("SQL file included: {file}"));
+        }
+        // S-RAW-0: the same include is a `sql-file-outside-migrations` finding in production code unless it points into
+        // the migrations directory (the path is resolved: relative to this file, or to the crate with env!("CARGO_MANIFEST_DIR"))
+        if !self.in_test()
+            && let Some(file) = lits.iter().find(|l| crate::sqlfiles::has_sql_ext(l))
+        {
+            let resolved = crate::sqlfiles::resolve_include(
+                self.cx.rel,
+                self.cx.crate_dir,
+                file,
+                tokens_have_ident(tokens, "env"),
+            );
+            let inside = resolved
+                .as_deref()
+                .is_some_and(|r| crate::sqlfiles::in_migrations(self.cx.migration_globs, r));
+            if !inside {
+                self.push(
+                    rules::SQL_FILE_OUTSIDE_MIGRATIONS,
+                    line,
+                    format!("{name}! of a SQL file outside the migrations directory: {file}"),
+                );
+            }
+        }
+    }
+
+    /// S-RAW-0b (QA finding 3): a typed binding is not raw SQL only while the string of its declaration is a plain name or
+    /// one of a closed list of operators, and only in the modules that list names. Called once per macro invocation.
+    fn binding_macro(&mut self, name: &str, tokens: &TokenStream, line: usize) {
+        if !BINDING_MACROS.contains(&name) {
+            return;
+        }
+        if !self.cx.binding_ok {
+            self.escape(
+                &format!("typed-binding macro `{name}!` outside the modules of settings.sql_binding_globs"),
+                line,
+            );
+        }
+        if OPERATOR_MACROS.contains(&name) {
+            // `infix_operator!(Name, " op ", ReturnType)`: the string literal after the first comma
+            let mut commas = 0;
+            let mut text = None;
+            for token in tokens.clone() {
+                match token {
+                    TokenTree::Punct(p) if p.as_char() == ',' => commas += 1,
+                    TokenTree::Literal(l) if commas == 1 => {
+                        text = syn::parse_str::<LitStr>(&l.to_string())
+                            .ok()
+                            .map(|s| s.value());
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            match text {
+                Some(t) if valid_operator(&t, self.cx.operator_tokens) => {}
+                Some(t) => self.escape(
+                    &format!("`{name}!` splices {t:?} into the statement: not one of settings.sql_operator_tokens"),
+                    line,
+                ),
+                None => self.escape(
+                    &format!("`{name}!` with an operator text the checker cannot read (not a string literal)"),
+                    line,
+                ),
+            }
+        }
+    }
+
+    /// Every `sql_name = ".."` of a token stream: the name diesel splices into the statement must be a plain identifier.
+    fn sql_names(&mut self, tokens: &TokenStream) {
+        let list: Vec<TokenTree> = tokens.clone().into_iter().collect();
+        for (i, token) in list.iter().enumerate() {
+            match token {
+                TokenTree::Group(g) => self.sql_names(&g.stream()),
+                TokenTree::Ident(id)
+                    if id == "sql_name"
+                        && matches!(list.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '=') =>
+                {
+                    let line = id.span().start().line;
+                    let value = match list.get(i + 2) {
+                        Some(TokenTree::Literal(l)) => syn::parse_str::<LitStr>(&l.to_string())
+                            .ok()
+                            .map(|s| s.value()),
+                        _ => None,
+                    };
+                    self.sql_name(value.as_deref(), line);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn sql_name(&mut self, value: Option<&str>, line: usize) {
+        match value {
+            Some(v) if valid_sql_name(v) => {}
+            Some(v) => self.escape(
+                &format!("sql_name {v:?} is not a plain (schema-qualified) lower-case identifier: diesel splices it into the statement"),
+                line,
+            ),
+            None => self.escape(
+                "sql_name with a value the checker cannot read (not a string literal): diesel splices it into the statement",
+                line,
+            ),
+        }
+    }
+
+    /// Does this path (or one of its alias resolutions) end in `Command::new`?
+    fn is_command_new(&self, segs: &[String]) -> bool {
+        let ends =
+            |s: &[String]| s.len() >= 2 && s[s.len() - 2] == "Command" && s[s.len() - 1] == "new";
+        ends(segs) || self.cx.aliases.resolutions(segs).iter().any(|r| ends(r))
+    }
+
+    /// S-RAW-0b (QA finding 5): a process spawn. The program of a `Command::new("..")` that is a database client is a database
+    /// access no SQL rule reads; any other spawn in production code needs the module to be listed in
+    /// `settings.process_spawn_globs` (the checker cannot tell what a program does with its arguments).
+    fn spawn(&mut self, program: Option<String>, line: usize) {
+        match program {
+            Some(p) if DB_TOOLS.contains(&program_name(&p).as_str()) => {
+                self.sink(&format!("process spawn of the database client `{p}`"), line);
+            }
+            _ if !self.cx.process_ok => self.sink(
+                "`Command::new` outside the modules of settings.process_spawn_globs (a program can run SQL without the application containing any)",
+                line,
+            ),
+            _ => {}
         }
     }
 
@@ -380,9 +742,22 @@ impl<'a> Visitor<'a> {
         // S-RAW-0 (test code too: the twin rules are informational)
         if let Some(what) = escape_path(segs) {
             self.escape(&what, line);
+        } else if !is_use && segs.len() >= 2 {
+            // S-RAW-0b (QA finding 1): the same path with the names of the workspace's aliases replaced
+            // (`use diesel::dsl as d;`: `d::sql` is `diesel::dsl::sql`), judged where it is USED
+            if let Some(what) = self.resolved_escape(segs) {
+                self.escape(&what, line);
+            }
         }
         if let Some(what) = migration_path(segs, is_use) {
             self.migration(&what, line);
+        } else if !is_use && segs.len() >= 2 {
+            for resolved in self.cx.aliases.resolutions(segs) {
+                if let Some(what) = migration_path(&resolved, false) {
+                    self.migration(&format!("{} (via {what})", segs.join("::")), line);
+                    break;
+                }
+            }
         }
         if multi && self.cx.banned.contains(&first_norm) {
             self.push(
@@ -553,11 +928,42 @@ impl<'a> Visitor<'a> {
         }
     }
 
+    /// Every string literal of a token stream, space separated.
+    fn string_literals_into(tokens: &TokenStream, out: &mut String) {
+        let mut all = Vec::new();
+        Self::string_literals(tokens, &mut all);
+        for s in all {
+            out.push_str(&s);
+            out.push(' ');
+        }
+    }
+
     /// The fallback for a macro body that is not a comma list of expressions (`tokio::select! { .. }`, tracing's
     /// `name = %expr`, `macro_rules!` bodies): walk the token tree and count what a syn visit would have:
     /// string literals, `.call(..)` shapes, `a::b::c` paths, `use` trees and nested macro calls.
     fn scan_tokens(&mut self, tokens: TokenStream) {
-        self.scan_tokens_in(tokens, false);
+        let before = self.out.len();
+        self.scan_tokens_in(tokens.clone(), false);
+        // S-RAW-0b (QA finding 1, fail closed): a macro body the parser cannot read is only a token tree, and an escape hatch
+        // can hide in it in a spelling the token walk does not know. In a file that mentions diesel, a body that holds the
+        // name of an escape hatch and produced no escape finding of its own is itself a finding. False positives: a helper of
+        // the file's own called `sql(..)` / `sql_query` inside a free-form macro of a file that also mentions diesel.
+        if self.cx.diesel_file
+            && !self.out[before..].iter().any(|f| {
+                matches!(
+                    f.rule,
+                    rules::DIESEL_RAW_ESCAPE | rules::DIESEL_RAW_ESCAPE_TEST
+                )
+            })
+            && let Some((name, line)) = lexical_escape(&tokens)
+        {
+            self.escape(
+                &format!(
+                    "`{name}` in a macro body the parser cannot read (read lexically, fail closed)"
+                ),
+                line,
+            );
+        }
     }
 
     /// `paths_only`: attributes (`derive(sqlx::FromRow)`): paths of two or more segments only.
@@ -602,14 +1008,26 @@ impl<'a> Visitor<'a> {
                     }
                     let after_dot = i > 0 && is_punct(list.get(i - 1), '.');
                     let after_dollar = i > 0 && is_punct(list.get(i - 1), '$');
-                    let mut segs = vec![id.to_string()];
+                    let id_s = idstr(id);
+                    let mut segs = vec![id_s.clone()];
                     let mut j = i + 1;
                     while is_punct(list.get(j), ':')
                         && is_punct(list.get(j + 1), ':')
                         && let Some(TokenTree::Ident(next)) = list.get(j + 2)
                     {
-                        segs.push(next.to_string());
+                        segs.push(idstr(next));
                         j += 3;
+                    }
+                    // S-RAW-0b: `Command::new(..)` of a macro body
+                    if !paths_only
+                        && !after_dot
+                        && !after_dollar
+                        && segs.len() >= 2
+                        && let Some(TokenTree::Group(g)) = list.get(j)
+                        && g.delimiter() == Delimiter::Parenthesis
+                        && self.is_command_new(&segs)
+                    {
+                        self.spawn(first_string_token(g), line);
                     }
                     // the path form of a call inside a macro body: `Client::execute(c, sql, &[])`,
                     // `<C as GenericClient>::query(c, sql, &[])` (the receiver is the first argument)
@@ -624,7 +1042,11 @@ impl<'a> Visitor<'a> {
                         && g.delimiter() == Delimiter::Parenthesis
                     {
                         let arity = token_arity(g);
-                        let words = || { let mut w = String::new(); token_words(g.stream(), &mut w); w };
+                        let words = || {
+                            let mut w = String::new();
+                            token_words(g.stream(), &mut w);
+                            w
+                        };
                         if arity >= 1 && call_matches(last, arity - 1, &words) {
                             self.call(last, line);
                         }
@@ -649,12 +1071,15 @@ impl<'a> Visitor<'a> {
                         let turbofish = is_punct(list.get(j), ':')
                             && is_punct(list.get(j + 1), ':')
                             && is_punct(list.get(j + 2), '<');
-                        if id == "sql_query" && group.is_some_and(|a| a >= 1)
-                            || id == "sql" && (turbofish || group == Some(1))
+                        if id_s == "sql_query" && group.is_some_and(|a| a >= 1)
+                            || id_s == "sql" && (turbofish || group == Some(1))
                         {
-                            self.escape(&format!("{id}(..)"), line);
+                            self.escape(&format!("{id_s}(..)"), line);
+                        } else if group.is_some() || turbofish {
+                            // S-RAW-0b: a call of a name that stands for an escape hatch (`use diesel::dsl::sql as raw;`)
+                            self.alias_call(&id_s, line);
                         }
-                        if id == "embed_migrations" && macro_call {
+                        if id_s == "embed_migrations" && macro_call {
                             self.migration("embed_migrations!", line);
                         }
                     }
@@ -667,7 +1092,20 @@ impl<'a> Visitor<'a> {
                             && !paths_only
                             && let Some(TokenTree::Group(g)) = list.get(j + 1)
                         {
-                            self.macros.push(segs.last().cloned().unwrap_or_default());
+                            let macro_name = segs.last().cloned().unwrap_or_default();
+                            self.binding_macro(&macro_name, &g.stream(), line);
+                            if matches!(
+                                macro_name.as_str(),
+                                "include_str" | "include_bytes" | "include"
+                            ) {
+                                self.include_check(&macro_name, &g.stream(), line);
+                                self.include_depth += 1;
+                                self.scan_tokens_in(g.stream(), false);
+                                self.include_depth -= 1;
+                                i = j + 2;
+                                continue;
+                            }
+                            self.macros.push(macro_name);
                             self.scan_tokens_in(g.stream(), false);
                             self.macros.pop();
                             i = j + 2;
@@ -686,8 +1124,12 @@ impl<'a> Visitor<'a> {
                         && dot.as_char() == '.'
                     {
                         let arity = token_arity(g);
-                        let name = name.to_string();
-                        let words = || { let mut w = String::new(); token_words(g.stream(), &mut w); w };
+                        let name = idstr(name);
+                        let words = || {
+                            let mut w = String::new();
+                            token_words(g.stream(), &mut w);
+                            w
+                        };
                         if call_matches(&name, arity, &words) {
                             self.call(&name, list[i - 1].span().start().line);
                         }
@@ -700,6 +1142,51 @@ impl<'a> Visitor<'a> {
             i += 1;
         }
     }
+}
+
+/// The first string literal at the top level of a parenthesised token group (`Command::new("psql")`).
+fn first_string_token(g: &proc_macro2::Group) -> Option<String> {
+    match g.stream().into_iter().next() {
+        Some(TokenTree::Literal(l)) => syn::parse_str::<LitStr>(&l.to_string())
+            .ok()
+            .map(|s| s.value()),
+        _ => None,
+    }
+}
+
+/// The first identifier of a token stream that names an escape hatch of diesel, wherever it stands (the fail-closed reading of
+/// a macro body the parser cannot read): `sql_query`, `push_sql`, `push_identifier`, the type names of [`ESCAPE_TYPES`], and
+/// `sql` when it is a path segment (`a::sql`, `sql::<T>`) or called.
+fn lexical_escape(tokens: &TokenStream) -> Option<(String, usize)> {
+    let list: Vec<TokenTree> = tokens.clone().into_iter().collect();
+    let punct =
+        |t: Option<&TokenTree>, c: char| matches!(t, Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (i, token) in list.iter().enumerate() {
+        match token {
+            TokenTree::Ident(id) => {
+                let name = idstr(id);
+                let path_segment =
+                    (i >= 2 && punct(list.get(i - 1), ':') && punct(list.get(i - 2), ':'))
+                        || (punct(list.get(i + 1), ':') && punct(list.get(i + 2), ':'));
+                let called = matches!(list.get(i + 1), Some(TokenTree::Group(g)) if g.delimiter() == Delimiter::Parenthesis);
+                let hit = matches!(name.as_str(), "sql_query" | "push_sql" | "push_identifier")
+                    || ESCAPE_TYPES.contains(&name.as_str())
+                    || (name == "sql" && (path_segment || called));
+                // `fn sql(..)` DEFINES a helper of the file's own: it is not a use of the escape hatch
+                let defines = i > 0 && matches!(&list[i - 1], TokenTree::Ident(p) if p == "fn");
+                if hit && !defines {
+                    return Some((name, id.span().start().line));
+                }
+            }
+            TokenTree::Group(g) => {
+                if let Some(found) = lexical_escape(&g.stream()) {
+                    return Some(found);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// Number of comma-separated arguments of a parenthesised token group.
@@ -715,21 +1202,21 @@ fn token_arity(g: &proc_macro2::Group) -> usize {
 fn flatten(tree: &UseTree, prefix: &mut Vec<String>, out: &mut Vec<(Vec<String>, usize)>) {
     match tree {
         UseTree::Path(p) => {
-            prefix.push(p.ident.to_string());
+            prefix.push(idstr(&p.ident));
             flatten(&p.tree, prefix, out);
             prefix.pop();
         }
         UseTree::Name(n) => {
             let mut v = prefix.clone();
             if n.ident != "self" {
-                v.push(n.ident.to_string());
+                v.push(idstr(&n.ident));
             }
             out.push((v, n.ident.span().start().line));
         }
         UseTree::Rename(r) => {
             let mut v = prefix.clone();
             if r.ident != "self" {
-                v.push(r.ident.to_string());
+                v.push(idstr(&r.ident));
             }
             out.push((v, r.ident.span().start().line));
         }
@@ -807,12 +1294,75 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             self.test_depth += 1;
         }
         if node.ident != "self" {
-            self.check_path(
-                &[node.ident.to_string()],
-                node.ident.span().start().line,
-                true,
-            );
+            self.check_path(&[idstr(&node.ident)], node.ident.span().start().line, true);
         }
+        if test {
+            self.test_depth -= 1;
+        }
+    }
+
+    /// `extern "C" { fn PQexec(..); }` and every other foreign-function block: libpq (or any database client library) can be
+    /// reached without a crate, so a block outside `settings.ffi_extern_globs` is a finding, and a database client function or
+    /// `#[link(name = "pq")]` is one wherever it stands. `extern "SQL"` is diesel's own (`#[declare_sql_function]`).
+    fn visit_item_foreign_mod(&mut self, node: &'ast syn::ItemForeignMod) {
+        let test = is_test_attrs(&node.attrs);
+        if test {
+            self.test_depth += 1;
+        }
+        let line = node.abi.extern_token.span.start().line;
+        let abi = node.abi.name.as_ref().map(LitStr::value);
+        if abi.as_deref() == Some("SQL") {
+            if node.attrs.iter().any(|a| {
+                a.path()
+                    .segments
+                    .last()
+                    .is_some_and(|s| s.ident == "declare_sql_function")
+            }) && !self.cx.binding_ok
+            {
+                self.escape(
+                    "typed-binding attribute `declare_sql_function` outside the modules of settings.sql_binding_globs",
+                    line,
+                );
+            }
+        } else {
+            if !self.cx.ffi_ok {
+                self.sink(
+                    "a foreign-function `extern` block outside the modules of settings.ffi_extern_globs",
+                    line,
+                );
+            }
+            for item in &node.items {
+                let name = match item {
+                    syn::ForeignItem::Fn(f) => Some(idstr(&f.sig.ident)),
+                    syn::ForeignItem::Static(s) => Some(idstr(&s.ident)),
+                    _ => None,
+                };
+                if let Some(name) = name
+                    && DB_FFI_PREFIXES.iter().any(|p| name.starts_with(p))
+                {
+                    self.sink(
+                        &format!("foreign function `{name}` of a database client library"),
+                        line,
+                    );
+                }
+            }
+            for attr in &node.attrs {
+                if attr.path().is_ident("link")
+                    && let Meta::List(list) = &attr.meta
+                {
+                    let mut text = String::new();
+                    Self::string_literals_into(&list.tokens, &mut text);
+                    let lower = text.to_ascii_lowercase();
+                    if DB_LINK_NAMES.iter().any(|n| lower.contains(n)) {
+                        self.sink(
+                            &format!("#[link] of a database client library: {text}"),
+                            line,
+                        );
+                    }
+                }
+            }
+        }
+        visit::visit_item_foreign_mod(self, node);
         if test {
             self.test_depth -= 1;
         }
@@ -822,6 +1372,21 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     // `#[derive(sqlx::FromRow)]` on a domain type is a persistence dependency.
     fn visit_attribute(&mut self, node: &'ast syn::Attribute) {
         let path = node.path();
+        // S-RAW-0b: `#[sql_name = ".."]` on a function or column declaration is spliced into the statement
+        if path.is_ident("sql_name")
+            && let Meta::NameValue(nv) = &node.meta
+        {
+            let line = path.segments[0].ident.span().start().line;
+            let value = match &nv.value {
+                Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(s),
+                    ..
+                }) => Some(s.value()),
+                _ => None,
+            };
+            self.sql_name(value.as_deref(), line);
+            return;
+        }
         let Meta::List(list) = &node.meta else { return };
         if path.is_ident("derive") {
             self.scan_tokens_in(list.tokens.clone(), true);
@@ -848,7 +1413,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
 
     fn visit_path(&mut self, node: &'ast Path) {
         if let Some(first) = node.segments.first() {
-            let segs: Vec<String> = node.segments.iter().map(|s| s.ident.to_string()).collect();
+            let segs: Vec<String> = node.segments.iter().map(|s| idstr(&s.ident)).collect();
             self.check_path(&segs, first.ident.span().start().line, false);
         }
         visit::visit_path(self, node);
@@ -858,9 +1423,38 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         self.literal(&node.value(), node.span().start().line);
     }
 
+    /// A path in expression position that is not a callee: a method path used as a function VALUE
+    /// (`let g = tokio_postgres::Client::batch_execute;`, S-RAW-0b QA finding 6), and the `AstPass` text methods spelled with a
+    /// qualified self type (`<AstPass<Pg>>::push_sql`, whose path is the single segment `push_sql`, QA finding 2).
+    fn visit_expr_path(&mut self, node: &'ast ExprPath) {
+        let is_callee = std::ptr::from_ref(node) as usize == self.callee;
+        if let Some(last) = node.path.segments.last() {
+            let name = idstr(&last.ident);
+            let line = last.ident.span().start().line;
+            if node.qself.is_some()
+                && AST_PASS_METHODS.contains(&name.as_str())
+                && node.path.segments.len() == 1
+            {
+                self.escape(&format!("<..>::{name}"), line);
+            }
+            let n = node.path.segments.len();
+            if !is_callee && n >= 2 && call_min_args(&name).is_some() {
+                let owner = idstr(&node.path.segments[n - 2].ident);
+                if DRIVER_TYPES.contains(&owner.as_str()) {
+                    self.call(&name, line);
+                }
+            }
+        }
+        visit::visit_expr_path(self, node);
+    }
+
     fn visit_expr_method_call(&mut self, node: &'ast ExprMethodCall) {
-        let name = node.method.to_string();
-        let words = || { let mut w = String::new(); node.args.iter().for_each(|a| expr_words(a, &mut w)); w };
+        let name = idstr(&node.method);
+        let words = || {
+            let mut w = String::new();
+            node.args.iter().for_each(|a| expr_words(a, &mut w));
+            w
+        };
         if call_matches(&name, node.args.len(), &words) {
             self.call(&name, node.method.span().start().line);
         }
@@ -871,14 +1465,43 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
     /// The path form of a method call (UFCS): `Client::execute(&c, sql, &[])`, `<C as GenericClient>::query(c, ..)`:
     /// the receiver is the first argument, so the call needs one argument more than the method form.
     fn visit_expr_call(&mut self, node: &'ast ExprCall) {
+        if let Expr::Path(p) = &*node.func {
+            self.callee = std::ptr::from_ref(p) as usize;
+        }
         if let Expr::Path(p) = &*node.func
             && (p.path.segments.len() >= 2 || p.qself.is_some())
             && let Some(last) = p.path.segments.last()
         {
-            let name = last.ident.to_string();
-            let words = || { let mut w = String::new(); node.args.iter().skip(1).for_each(|a| expr_words(a, &mut w)); w };
+            let name = idstr(&last.ident);
+            let words = || {
+                let mut w = String::new();
+                node.args.iter().skip(1).for_each(|a| expr_words(a, &mut w));
+                w
+            };
             if !node.args.is_empty() && call_matches(&name, node.args.len() - 1, &words) {
                 self.call(&name, last.ident.span().start().line);
+            }
+        }
+        // S-RAW-0b: `Command::new(..)` (also `std::process::Command::new`, an alias of `Command`)
+        if let Expr::Path(p) = &*node.func
+            && p.qself.is_none()
+            && p.path.segments.len() >= 2
+        {
+            let segs: Vec<String> = p.path.segments.iter().map(|s| idstr(&s.ident)).collect();
+            if self.is_command_new(&segs) {
+                let literal = match node.args.first() {
+                    Some(Expr::Lit(syn::ExprLit {
+                        lit: syn::Lit::Str(s),
+                        ..
+                    })) => Some(s.value()),
+                    _ => None,
+                };
+                let line = p
+                    .path
+                    .segments
+                    .last()
+                    .map_or(0, |s| s.ident.span().start().line);
+                self.spawn(literal, line);
             }
         }
         // S-RAW-0: the calls `check_path` cannot see by their path alone: the bare `sql_query(..)` / `sql(..)` of a glob or
@@ -889,18 +1512,27 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         {
             let n = p.path.segments.len();
             let turbofish = !last.arguments.is_empty();
-            let name = last.ident.to_string();
+            let name = idstr(&last.ident);
             let line = last.ident.span().start().line;
             let named_dsl = n >= 2
                 && matches!(
-                    p.path.segments[n - 2].ident.to_string().as_str(),
+                    idstr(&p.path.segments[n - 2].ident).as_str(),
                     "dsl" | "sql_literal" | "diesel"
                 );
-            if n == 1 && name == "sql_query" && !node.args.is_empty()
+            // a path the alias table resolves to an escape hatch was judged (once) by `check_path` already
+            let resolved = n >= 2 && {
+                let segs: Vec<String> = p.path.segments.iter().map(|s| idstr(&s.ident)).collect();
+                escape_path(&segs).is_some() || self.resolved_escape(&segs).is_some()
+            };
+            if (n == 1 && name == "sql_query" && !node.args.is_empty()
                 || n == 1 && name == "sql" && (turbofish || node.args.len() == 1)
-                || n >= 2 && name == "sql" && turbofish && !named_dsl
+                || n >= 2 && name == "sql" && turbofish && !named_dsl)
+                && !resolved
             {
                 self.escape(&format!("{name}(..)"), line);
+            } else if n == 1 {
+                // S-RAW-0b: a call of a name that stands for an escape hatch (`use diesel::dsl::sql as raw;`)
+                self.alias_call(&name, line);
             }
         }
         visit::visit_expr_call(self, node);
@@ -923,7 +1555,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .path
             .segments
             .last()
-            .map(|s| s.ident.to_string())
+            .map(|s| idstr(&s.ident))
             .unwrap_or_default();
         let line = node
             .path
@@ -931,39 +1563,17 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .last()
             .map_or(0, |s| s.ident.span().start().line);
         // SQL kept in a .sql file and pulled in at compile time is SQL in this file
-        if name == "include_str" || name == "include_bytes" {
-            let mut lits = Vec::new();
-            Self::string_literals(&node.tokens, &mut lits);
-            if let Some(file) = lits
-                .iter()
-                .find(|l| l.to_ascii_lowercase().ends_with(".sql"))
-                && let Some(rule) = self.sql_rule(false)
-            {
-                self.push(rule, line, format!("SQL file included: {file}"));
-            }
-            // S-RAW-0: the same include is a `sql-file-outside-migrations` finding in production code unless it points into
-            // the migrations directory (the path is resolved: relative to this file, or to the crate with env!("CARGO_MANIFEST_DIR"))
-            if !self.in_test()
-                && let Some(file) = lits.iter().find(|l| crate::sqlfiles::has_sql_ext(l))
-            {
-                let resolved = crate::sqlfiles::resolve_include(
-                    self.cx.rel,
-                    self.cx.crate_dir,
-                    file,
-                    tokens_have_ident(&node.tokens, "env"),
-                );
-                let inside = resolved
-                    .as_deref()
-                    .is_some_and(|r| crate::sqlfiles::in_migrations(self.cx.migration_globs, r));
-                if !inside {
-                    self.push(
-                        rules::SQL_FILE_OUTSIDE_MIGRATIONS,
-                        line,
-                        format!("{name}! of a SQL file outside the migrations directory: {file}"),
-                    );
-                }
-            }
+        let include = matches!(name.as_str(), "include_str" | "include_bytes" | "include");
+        if include {
+            self.include_check(&name, &node.tokens, line);
+            self.include_depth += 1;
         }
+        // S-RAW-0b: the text a typed binding splices into the statement (`#[sql_name = ".."]`, an operator string) is read in
+        // every macro, once per outermost macro (its tokens hold the nested ones)
+        if self.macros.is_empty() {
+            self.sql_names(&node.tokens);
+        }
+        self.binding_macro(&name, &node.tokens, line);
         // S-RAW-0: a bare `embed_migrations!` (the qualified form is a path the visitor above already judged)
         if name == "embed_migrations" && node.path.segments.len() == 1 {
             self.migration("embed_migrations!", line);
@@ -1011,6 +1621,9 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             Err(_) => self.scan_tokens(node.tokens.clone()),
         }
         self.macros.pop();
+        if include {
+            self.include_depth -= 1;
+        }
     }
 }
 
@@ -1069,7 +1682,40 @@ mod s_raw0_tests {
 
     /// (rule, count) of the S-RAW-0 rules for one source text.
     fn run(src: &str, test_file: bool, adapter: bool) -> BTreeMap<&'static str, usize> {
+        run_with(src, test_file, adapter, &[], false)
+    }
+
+    pub(super) fn run_with_pub(
+        src: &str,
+        test_file: bool,
+        adapter: bool,
+        others: &[&str],
+        binding_ok: bool,
+    ) -> BTreeMap<&'static str, usize> {
+        run_with(src, test_file, adapter, others, binding_ok)
+    }
+
+    /// `others`: sources of other files of the workspace (their `use` items make the alias table); `binding_ok`: the file is one
+    /// of `settings.sql_binding_globs`.
+    fn run_with(
+        src: &str,
+        test_file: bool,
+        adapter: bool,
+        others: &[&str],
+        binding_ok: bool,
+    ) -> BTreeMap<&'static str, usize> {
         let ast = syn::parse_file(src).expect("the case parses");
+        let mut raw = crate::alias::collect(&ast);
+        for other in others {
+            raw.extend(crate::alias::collect(
+                &syn::parse_file(other).expect("the case parses"),
+            ));
+        }
+        let aliases = Aliases::build(raw);
+        let operators: Vec<String> = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
         let (forbidden, banned) = (HashSet::new(), HashSet::new());
         let migrations = vec!["crates/a/migrations/**".to_string()];
         let cx = FileCtx {
@@ -1085,6 +1731,12 @@ mod s_raw0_tests {
             is_root: false,
             crate_dir: "crates/a",
             migration_globs: &migrations,
+            aliases: &aliases,
+            diesel_file: src.contains("diesel"),
+            binding_ok,
+            operator_tokens: &operators,
+            process_ok: false,
+            ffi_ok: false,
         };
         let ci = CrateInfo {
             name_norm: "a".into(),
@@ -1109,6 +1761,10 @@ mod s_raw0_tests {
                     | rules::SQL_FILE_OUTSIDE_MIGRATIONS
                     | rules::EMBED_MIGRATIONS
                     | rules::EMBED_MIGRATIONS_TEST
+                    | rules::UNKNOWN_DB_SINK
+                    | rules::UNKNOWN_DB_SINK_TEST
+                    | rules::RAW_SQL_CALL
+                    | rules::RAW_SQL_CALL_TEST
             ) {
                 *counts.entry(f.rule).or_insert(0) += 1;
             }
@@ -1166,12 +1822,15 @@ mod s_raw0_tests {
             "fn sql(a: u32, b: u32) -> u32 { a + b } fn g() { let _ = sql(1, 2); }",
             "fn f(a: A) { a.sql(1, 2); }",
             "fn f(a: A) { a.to_sql(); a.as_sql(); }",
-            "diesel::define_sql_function! { fn lower(x: Text) -> Text; }",
             "macro_rules! m { () => { fn sql(a: u32) {} } }",
             "use diesel::prelude::*; fn f() { let _ = users::table.select(users::id); }",
         ] {
             assert!(run(case, false, false).is_empty(), "{case}");
         }
+        // a typed binding is not an escape hatch inside the modules `sql_binding_globs` names (S-RAW-0b)
+        let binding = "diesel::define_sql_function! { fn lower(x: Text) -> Text; }";
+        assert!(run_with(binding, false, false, &[], true).is_empty());
+        assert_eq!(run(binding, false, false), one(rules::DIESEL_RAW_ESCAPE));
     }
 
     #[test]
@@ -1246,5 +1905,408 @@ mod s_raw0_tests {
                 "{inside}"
             );
         }
+    }
+}
+
+/// S-RAW-0b: the five holes the QA of S-RAW-0 found, each with the planted case that must be red and the look-alike that must
+/// stay quiet.
+#[cfg(test)]
+mod s_raw0b_tests {
+    use super::*;
+
+    fn run(src: &str, others: &[&str]) -> BTreeMap<&'static str, usize> {
+        super::s_raw0_tests::run_with_pub(src, false, false, others, false)
+    }
+
+    fn run_test_file(src: &str) -> BTreeMap<&'static str, usize> {
+        super::s_raw0_tests::run_with_pub(src, true, false, &[], false)
+    }
+
+    fn escapes(map: &BTreeMap<&'static str, usize>) -> usize {
+        map.get(rules::DIESEL_RAW_ESCAPE).copied().unwrap_or(0)
+    }
+
+    /// Hole 1: a module alias, a rename, a re-export in another file; as a call, a function value, in a macro body.
+    #[test]
+    fn a_path_that_resolves_to_an_escape_hatch_is_flagged_where_it_is_used() {
+        for case in [
+            "use diesel::dsl as d; fn f() { let _ = d::sql::<Bool>(\"x\"); }",
+            "use diesel::dsl as d; fn f() { let _ = t.filter(d::sql(\"x = 1\")); }",
+            "use diesel::dsl as d; fn f() { let _ = Some(\"x\").map(d::sql::<Bool>); }",
+            "use diesel::dsl::{self as d}; fn f() { let _ = t.filter(d::sql(\"x\")); }",
+            "use diesel::{dsl as dd, sql_types::Bool}; fn f() { let _ = t.filter(dd::sql(\"x\")); }",
+            "use diesel::expression::sql_literal as sl; fn f() { let _ = t.filter(sl::sql(\"x\")); }",
+            "use diesel::query_builder::functions as fns; fn f() { let _ = fns::sql_query(\"x\"); }",
+            "extern crate diesel as dz; fn f() { let _ = t.filter(dz::dsl::sql(\"x\")); }",
+            "use diesel::dsl as d; fn f() { let _ = vec![d::sql::<Bool>(\"x\")]; }",
+            "use diesel::dsl as d; fn f() { let _ = format!(\"{:?}\", d::sql::<Bool>(\"x\")); }",
+            "use diesel::dsl as d; async fn f() { tokio::select! { v = async { d::sql::<Bool>(\"x\") } => { drop(v) } } }",
+            "macro_rules! id { ($($t:tt)*) => { $($t)* } } id! { use diesel::dsl as d; pub fn f() { let _ = d::sql::<Bool>(\"x\"); } }",
+            "use diesel::dsl::sql as raw; fn f() { let _ = raw::<Bool>(\"x\"); }",
+            "use diesel::sql_query as q; fn f() { let _ = q(\"x\"); }",
+            "use diesel as d; fn f() { let _ = d::sql_query(\"x\"); }",
+        ] {
+            assert!(escapes(&run(case, &[])) >= 1, "{case}");
+        }
+        // the alias is made in ANOTHER file of the workspace (a `pub use` re-export), the use in this one
+        let other = "pub mod x { pub use diesel::dsl as d; }";
+        assert_eq!(
+            escapes(&run(
+                "use crate::x::d; fn f() { let _ = d::sql::<Bool>(\"x\"); }",
+                &[other]
+            )),
+            1
+        );
+        assert_eq!(
+            escapes(&run(
+                "fn f() { let _ = crate::x::d::sql::<Bool>(\"x\"); }",
+                &[other]
+            )),
+            1
+        );
+        // look-alikes: an alias of something that is not an escape hatch, a local module of the same name, a typed expression
+        for quiet in [
+            "use diesel::dsl as d; fn f() { let _ = d::count_star(); }",
+            "use diesel::dsl as d; fn f() { let _ = t.select(d::now); }",
+            "use std::collections as c; fn f() { let _ = c::HashMap::<u8, u8>::new(); }",
+            "mod d { pub fn sql(a: u8, b: u8) -> u8 { a + b } } fn f() { let _ = d::sql(1, 2); }",
+            "use diesel::dsl as d; fn f(sql: &str) -> &str { sql }",
+        ] {
+            assert_eq!(escapes(&run(quiet, &[])), 0, "{quiet}");
+        }
+        // the informational twin in test code
+        assert_eq!(
+            run_test_file("use diesel::dsl as d; fn f() { let _ = d::sql::<Bool>(\"x\"); }")
+                .get(rules::DIESEL_RAW_ESCAPE_TEST),
+            Some(&1)
+        );
+    }
+
+    /// Hole 1, the part no parser can read: a free-form macro body in a file that mentions diesel is read lexically, fail closed.
+    #[test]
+    fn a_macro_body_the_parser_cannot_read_is_read_lexically_in_a_diesel_file() {
+        for case in [
+            "use diesel::prelude::*; macro_rules! m { () => { weird::sql(x) } }",
+            "use diesel::prelude::*; fn f() { tokio::select! { v = async { q.push_sql(1, 2) } => {} } }",
+            "use diesel::prelude::*; macro_rules! m { () => { Foo::<SqlLiteral<Bool>>::new() } }",
+            "use diesel::prelude::*; macro_rules! m { () => { go!(a => sql_query) } }",
+        ] {
+            assert!(escapes(&run(case, &[])) >= 1, "{case}");
+        }
+        // not a diesel file: no lexical reading (a name `sql` is a name)
+        assert_eq!(
+            escapes(&run("macro_rules! m { () => { weird::sql(x) } }", &[])),
+            0
+        );
+        // a diesel file whose macro body names no escape hatch, and a variable called `sql` in a body
+        assert_eq!(
+            escapes(&run(
+                "use diesel::prelude::*; macro_rules! m { () => { let sql = 1; log(sql); } }",
+                &[]
+            )),
+            0
+        );
+    }
+
+    /// Hole 2: `push_sql` / `push_identifier` through a path, a qualified self type, a trait path or as a function value.
+    #[test]
+    fn the_ast_pass_text_methods_are_flagged_in_every_spelling() {
+        for case in [
+            "fn f(mut p: AstPass<Pg>) { AstPass::push_sql(&mut p, \"x\"); }",
+            "fn f(mut p: AstPass<Pg>) { <AstPass<Pg>>::push_sql(&mut p, \"x\"); }",
+            "fn f(mut p: AstPass<Pg>) { <AstPass<Pg> as Something>::push_sql(&mut p, \"x\"); }",
+            "fn f() { let g = AstPass::<Pg>::push_sql; }",
+            "fn f(mut b: B) { <B as QueryBuilder<Pg>>::push_identifier(&mut b, \"x\").unwrap(); }",
+            "fn f(mut b: B) { b.push_identifier(\"x\").unwrap(); }",
+            "fn f(mut p: P) { p.push_sql(\"x\"); }",
+            "fn f() { let _ = QueryBuilder::push_sql; }",
+        ] {
+            assert_eq!(escapes(&run(case, &[])), 1, "{case}");
+        }
+        assert_eq!(
+            escapes(&run(
+                "fn f(mut p: P) { p.push_bind_param::<Int4, _>(&1).unwrap(); }",
+                &[]
+            )),
+            0
+        );
+    }
+
+    /// Hole 3: a typed binding is raw text unless its string is a plain name or one of the operators, in a listed module.
+    #[test]
+    fn typed_bindings_with_text_are_checked_for_shape_and_place() {
+        let in_list = |src: &str| super::s_raw0_tests::run_with_pub(src, false, false, &[], true);
+        // the place
+        for decl in [
+            "diesel::define_sql_function! { fn lower(x: Text) -> Text; }",
+            "diesel::sql_function! { fn lower(x: Text) -> Text; }",
+            "diesel::infix_operator!(Match, \" ~ \");",
+            "diesel::postfix_operator!(Desc, \" DESC\");",
+            "diesel::prefix_operator!(Not, \"NOT \");",
+            "#[diesel::declare_sql_function] extern \"SQL\" { fn lower(x: Text) -> Text; }",
+        ] {
+            assert!(escapes(&run(decl, &[])) >= 1, "outside the list: {decl}");
+        }
+        assert_eq!(
+            escapes(&in_list(
+                "diesel::define_sql_function! { fn lower(x: Text) -> Text; }"
+            )),
+            0
+        );
+        assert_eq!(
+            escapes(&in_list(
+                "#[diesel::declare_sql_function] extern \"SQL\" { fn lower(x: Text) -> Text; }"
+            )),
+            0
+        );
+        // the shape of a sql_name, everywhere (also in the listed modules)
+        for bad in [
+            "#[sql_name = \"1) OR (true\"]",
+            "#[sql_name = \"pg_sleep(1); --\"]",
+            "#[sql_name = \"A\"]",
+            "#[sql_name = \"a.b.c\"]",
+            "#[sql_name = \"\"]",
+            "#[sql_name = \"a b\"]",
+            "#[sql_name = \"1a\"]",
+        ] {
+            let src = format!("diesel::define_sql_function! {{ {bad} fn evil(x: Text) -> Text; }}");
+            assert!(escapes(&in_list(&src)) >= 1, "{bad}");
+            let src = format!("{bad} fn evil() {{}}");
+            assert!(escapes(&in_list(&src)) >= 1, "attribute form: {bad}");
+            let src = format!("diesel::table! {{ {bad} evil (id) {{ id -> Int4, }} }}");
+            assert!(escapes(&in_list(&src)) >= 1, "table!: {bad}");
+        }
+        for good in ["now", "type", "pg_sleep", "_x1", "pg_catalog.now"] {
+            let src = format!(
+                "diesel::define_sql_function! {{ #[sql_name = \"{good}\"] fn f(x: Text) -> Text; }}"
+            );
+            assert_eq!(escapes(&in_list(&src)), 0, "{good}");
+        }
+        // an unreadable sql_name fails closed
+        assert!(
+            escapes(&in_list(
+                "diesel::define_sql_function! { #[sql_name = NAME] fn f(x: Text) -> Text; }"
+            )) >= 1
+        );
+        // the operator text
+        for good in [
+            "\" ~ \"",
+            "\" !~* \"",
+            "\"~\"",
+            "\" || \"",
+            "\" @> \"",
+            "\" ?? \"",
+        ] {
+            let src = format!("diesel::infix_operator!(Op, {good});");
+            assert_eq!(escapes(&in_list(&src)), 0, "{good}");
+        }
+        for bad in [
+            "\" = 1 OR true OR 1 = \"",
+            "\" ; DROP TABLE t; SELECT \"",
+            "\"  ~  \"",
+            "\" LIKE \"",
+            "\"\"",
+            "concat!(\" \", \"~\")",
+        ] {
+            let src = format!("diesel::infix_operator!(Op, {bad});");
+            assert!(escapes(&in_list(&src)) >= 1, "{bad}");
+            let src = format!("diesel::postfix_operator!(Op, {bad});");
+            assert!(escapes(&in_list(&src)) >= 1, "postfix {bad}");
+        }
+        // the informational twin in test code
+        assert_eq!(
+            run_test_file("diesel::define_sql_function! { #[sql_name = \"1) OR (true\"] fn evil(x: Text) -> Text; }")
+                .get(rules::DIESEL_RAW_ESCAPE_TEST),
+            Some(&2)
+        );
+    }
+
+    #[test]
+    fn sql_names_and_operators() {
+        assert!(
+            valid_sql_name("now") && valid_sql_name("type") && valid_sql_name("pg_catalog.now")
+        );
+        assert!(
+            !valid_sql_name("")
+                && !valid_sql_name("Now")
+                && !valid_sql_name("a.b.c")
+                && !valid_sql_name("a-b")
+        );
+        let ops: Vec<String> = ["~", "!~*", "||"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(
+            valid_operator(" ~ ", &ops)
+                && valid_operator("||", &ops)
+                && valid_operator(" !~*", &ops)
+        );
+        assert!(
+            !valid_operator("  ~  ", &ops)
+                && !valid_operator(" = ", &ops)
+                && !valid_operator("", &ops)
+        );
+    }
+
+    /// Hole 5: the sinks no SQL rule knew.
+    #[test]
+    fn a_database_client_process_a_foreign_function_block_and_a_client_library_are_sinks() {
+        let sinks = |src: &str| {
+            run(src, &[])
+                .get(rules::UNKNOWN_DB_SINK)
+                .copied()
+                .unwrap_or(0)
+        };
+        for case in [
+            "fn f() { std::process::Command::new(\"psql\").arg(\"-c\").status().unwrap(); }",
+            "fn f() { Command::new(\"/usr/bin/pg_dump\").status().unwrap(); }",
+            "fn f() { tokio::process::Command::new(\"pg_restore\").status(); }",
+            "use std::process::Command as Cmd; fn f() { Cmd::new(\"sqlite3\").status().unwrap(); }",
+            "fn f() { Command::new(\"PSQL.EXE\").status().unwrap(); }",
+            "fn f(p: &str) { Command::new(p).status().unwrap(); }",
+            "fn f() { Command::new(\"sh\").arg(\"-c\").arg(\"psql -c 'select 1'\").status().unwrap(); }",
+            "extern \"C\" { fn PQexec(c: *mut u8, q: *const i8) -> *mut u8; }",
+            "unsafe extern \"C\" { pub fn sqlite3_exec(db: *mut u8) -> i32; }",
+            "#[link(name = \"pq\")] extern \"C\" { fn other(); }",
+            "extern { fn nothing(); }",
+            "fn f() { let _ = libloading::Library::new(\"libpq.so.5\"); }",
+            "const L: &str = \"libsqlite3.so.0\";",
+            "fn f() { tokio::select! { _ = async { Command::new(\"psql\").status() } => {} } }",
+        ] {
+            assert!(sinks(case) >= 1, "{case}");
+        }
+        for quiet in [
+            "fn f() { let c = Command; }",
+            "fn f() { let _ = Foo::new(\"psql\"); }",
+            "extern \"SQL\" { fn lower(x: Text) -> Text; }",
+            "extern \"C\" fn callback() {}",
+            "fn f() { let _ = \"the psql client\"; }",
+        ] {
+            assert_eq!(sinks(quiet), 0, "{quiet}");
+        }
+        // in test code: the informational twin only
+        let twin = run_test_file("fn f() { Command::new(\"psql\").status().unwrap(); }");
+        assert_eq!(twin.get(rules::UNKNOWN_DB_SINK_TEST), Some(&1));
+        assert_eq!(twin.get(rules::UNKNOWN_DB_SINK), None);
+    }
+
+    /// QA finding 6: a method path used as a VALUE is a database call too; a call through the path is judged once.
+    #[test]
+    fn a_driver_method_path_used_as_a_value_is_a_call() {
+        let calls = |src: &str| run(src, &[]).get(rules::RAW_SQL_CALL).copied().unwrap_or(0);
+        assert_eq!(
+            calls("fn f() { let g = tokio_postgres::Client::batch_execute; }"),
+            1
+        );
+        assert_eq!(calls("fn f() { let g = Client::simple_query; }"), 1);
+        assert_eq!(
+            calls("fn f(c: &C, s: &str) { tokio_postgres::Client::batch_execute(c, s); }"),
+            1
+        );
+        assert_eq!(calls("fn f() { let g = Foo::batch_execute; }"), 0);
+        assert_eq!(calls("fn f() { let g = Client::new; }"), 0);
+    }
+
+    /// QA finding 7: a raw identifier is the same name.
+    #[test]
+    fn a_raw_identifier_is_the_same_name() {
+        assert_eq!(
+            escapes(&run(
+                "use diesel::*; fn f() { let _ = r#sql_query(\"x\"); }",
+                &[]
+            )),
+            1
+        );
+        assert_eq!(
+            escapes(&run("fn f() { let _ = diesel::r#sql_query(\"x\"); }", &[])),
+            1
+        );
+        assert_eq!(
+            escapes(&run("fn f() { let _ = r#sql::<Bool>(\"x\"); }", &[])),
+            1
+        );
+        assert_eq!(escapes(&run("fn f(a: A) { a.r#push_sql(\"x\"); }", &[])), 1);
+    }
+
+    /// QA finding 8: a SQL file named by a path literal in production code is a SQL file read at run time.
+    #[test]
+    fn a_sql_path_literal_in_production_code_is_a_finding() {
+        let files = |src: &str, test: bool| {
+            let m = if test {
+                run_test_file(src)
+            } else {
+                run(src, &[])
+            };
+            m.get(rules::SQL_FILE_OUTSIDE_MIGRATIONS)
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            files(
+                "fn f() -> String { std::fs::read_to_string(\"migrations/seed.sql\").unwrap() }",
+                false
+            ),
+            1
+        );
+        assert_eq!(
+            files("const S: &str = \"sql/incident-one-open.sql\";", false),
+            1
+        );
+        assert_eq!(
+            files(
+                "fn f() { let p = Path::new(\"x\").join(\"seed.psql\"); }",
+                false
+            ),
+            1
+        );
+        // not a file: prose, a host name, an include (judged by the include rule), test code
+        assert_eq!(
+            files("const S: &str = \"the seed.sql file is read\";", false),
+            0
+        );
+        assert_eq!(files("const H: &str = \"db.sqlx.example.com\";", false), 0);
+        assert_eq!(
+            files(
+                "const S: &str = include_str!(\"../migrations/1/up.sql\");",
+                false
+            ),
+            0
+        );
+        assert_eq!(files("const S: &str = \"sql/x.sql\";", true), 0);
+        // inside a free-form macro body
+        assert_eq!(
+            files(
+                "fn f() { tokio::select! { v = async { read(\"x.sql\") } => {} } }",
+                false
+            ),
+            1
+        );
+    }
+
+    /// The `include_str!` of a SQL file inside a free-form macro body was a documented limit of S-RAW-0; it is judged now.
+    #[test]
+    fn an_include_inside_a_free_form_macro_body_is_judged() {
+        let files = |src: &str| {
+            run(src, &[])
+                .get(rules::SQL_FILE_OUTSIDE_MIGRATIONS)
+                .copied()
+                .unwrap_or(0)
+        };
+        assert_eq!(
+            files(
+                "fn f() { tokio::select! { v = async { include_str!(\"../sql/q.sql\") } => {} } }"
+            ),
+            1
+        );
+        assert_eq!(
+            files("macro_rules! m { () => { include_str!(\"../sql/q.sql\") } }"),
+            1
+        );
+        assert_eq!(
+            files(
+                "fn f() { tokio::select! { v = async { include_str!(\"../migrations/1/up.sql\") } => {} } }"
+            ),
+            0
+        );
     }
 }

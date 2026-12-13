@@ -878,7 +878,91 @@ commit
 guard
 check "PLANTED a new [[sql_file_allow]] (S-RAW-0: another SQL file allowed outside the migrations)" 1 'new \[\[sql_file_allow\]\] scripts/ops/a-new-operator-script.sql'
 
+# S-RAW-0b: the places a typed binding / a process spawn / a foreign-function block may be declared, the operators a binding may
+# splice, the waiver switch, the database-crate lists and allowances
+fresh
+cedit 's#^sql_binding_globs = \[$#sql_binding_globs = [\n  "rust-backend/crates/vezha-backend/src/anywhere.rs",#'
+commit
+guard
+check "PLANTED sql_binding_globs gains a module (S-RAW-0b: a typed binding may be declared in one more place)" 1 "settings.sql_binding_globs gains 'rust-backend/crates/vezha-backend/src/anywhere.rs'"
+
+fresh
+cedit 's#^sql_operator_tokens = \[#sql_operator_tokens = ["=", #'
+commit
+guard
+check "PLANTED sql_operator_tokens gains an operator (S-RAW-0b)" 1 "settings.sql_operator_tokens gains '='"
+
+fresh
+cedit 's#^process_spawn_globs = \[\]#process_spawn_globs = ["rust-backend/crates/vezha-backend/src/runner.rs"]#'
+commit
+guard
+check "PLANTED process_spawn_globs gains a module (S-RAW-0b: a process may be spawned there)" 1 "settings.process_spawn_globs gains 'rust-backend/crates/vezha-backend/src/runner.rs'"
+
+fresh
+cedit 's#^ffi_extern_globs = \[\]#ffi_extern_globs = ["rust-backend/crates/vezha-backend/src/ffi.rs"]#'
+commit
+guard
+check "PLANTED ffi_extern_globs gains a module (S-RAW-0b: a foreign-function block may be declared there)" 1 "settings.ffi_extern_globs gains 'rust-backend/crates/vezha-backend/src/ffi.rs'"
+
+fresh
+cedit 's#^no_sql_waivers = true$#no_sql_waivers = false#'
+commit
+guard
+check "PLANTED no_sql_waivers = false (S-RAW-0b: a waiver of raw SQL is accepted again)" 1 'settings.no_sql_waivers is no longer true'
+
+fresh
+cedit '/^no_sql_waivers = true$/d'
+commit
+guard
+check "PLANTED no_sql_waivers removed" 1 'settings.no_sql_waivers is no longer true'
+
+fresh
+cedit 's#"rusqlite", ##'
+commit
+guard
+check "PLANTED db_crate_names loses rusqlite (S-RAW-0b: it is no longer a database crate)" 1 "settings.db_crate_names loses 'rusqlite'"
+
+fresh
+cedit 's#"sql", ##'
+commit
+guard
+check "PLANTED db_crate_name_parts loses the part sql" 1 "settings.db_crate_name_parts loses 'sql'"
+
+fresh
+cedit 's#^crates = \["tokio-postgres", "vezha-adapter-postgres"\]#crates = ["tokio-postgres", "vezha-adapter-postgres", "rusqlite"]#'
+commit
+guard
+check "PLANTED a database crate added to the allowance of an existing manifest (rusqlite in the backend)" 1 "\\[\\[db_crate_allow\\]\\] rust-backend/crates/vezha-backend/Cargo.toml gains 'rusqlite'"
+
+fresh
+cappend '[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-application/Cargo.toml"
+crates = ["rusqlite"]
+reason = "someone wants a database driver in the application layer"
+approval = "VEZHA-29"
+owner = "team-core"'
+commit
+guard
+check "PLANTED a new [[db_crate_allow]] (S-RAW-0b: another manifest may name a database crate)" 1 'new \[\[db_crate_allow\]\] rust-backend/crates/vezha-application/Cargo.toml'
+
+fresh
+cappend '[[rust_out_of_scope]]
+dir = "rust-backend/crates/vezha-backend/src/hidden"
+reason = "someone wants a directory of Rust sources the scan does not reach"
+approval = "VEZHA-29"
+owner = "team-core"'
+commit
+guard
+check "PLANTED a new [[rust_out_of_scope]] directory (S-RAW-0b: Rust sources the unreachable-rust-file rule stops reporting)" 1 'new \[\[rust_out_of_scope\]\] rust-backend/crates/vezha-backend/src/hidden'
+
 # -- tightening and neutral edits: green
+fresh
+cedit 's#^db_crate_names = \[$#db_crate_names = [\n  "a_new_database_crate",#'
+cedit 's#^db_crate_name_parts = \["postgres"#db_crate_name_parts = ["newpart", "postgres"#'
+commit
+guard
+check "PASS db_crate_names / db_crate_name_parts gain an entry (tightening: more crates are judged)" 0 'OK:'
+
 fresh
 cedit 's#^sql_migration_globs = .*#sql_migration_globs = []#'
 commit

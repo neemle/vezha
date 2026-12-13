@@ -14,12 +14,29 @@
 use crate::config::Config;
 use crate::{Finding, glob, rules};
 use std::collections::BTreeSet;
-use std::path::Path;
 
-/// Extensions that make a file a SQL file (compared lower-cased).
-pub const SQL_EXTENSIONS: &[&str] = &["sql", "psql", "pgsql", "plpgsql", "ddl"];
+/// Extensions that make a file a SQL file (compared lower-cased). S-RAW-0b (QA finding 8): `.dml`, `.sqlx`, `.sqlt` and the
+/// Oracle PL/SQL file kinds were not on the list.
+pub const SQL_EXTENSIONS: &[&str] = &[
+    "sql", "psql", "pgsql", "plpgsql", "ddl", "dml", "sqlx", "sqlt", "pls", "pks", "pkb", "plsql",
+];
 
+/// Is this file name a SQL file? Every dot-separated component after the stem is tried, so that a template or a copy
+/// (`x.sql.txt`, `x.sql.j2`, `x.sql.bak`) is a SQL file too; a Rust file (`x.sql.rs`) is Rust and is read as Rust.
 pub fn has_sql_ext(name: &str) -> bool {
+    let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
+    let mut parts = file.split('.');
+    let _stem = parts.next();
+    let exts: Vec<String> = parts.map(str::to_ascii_lowercase).collect();
+    if exts.last().is_some_and(|e| e == "rs") {
+        return false;
+    }
+    exts.iter().any(|e| SQL_EXTENSIONS.contains(&e.as_str()))
+}
+
+/// Does the LAST component of a name say SQL (`migrations/seed.sql`)? The test for a string literal: a literal such as
+/// `db.sqlx.example.com` is a host name, not a file.
+pub fn ends_with_sql_ext(name: &str) -> bool {
     let file = name.rsplit(['/', '\\']).next().unwrap_or(name);
     file.rsplit_once('.')
         .is_some_and(|(_, ext)| SQL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
@@ -75,55 +92,16 @@ pub fn resolve_include(
     normalize(&joined)
 }
 
-fn walk(dir: &Path, rel: &str, skip: &BTreeSet<&str>, out: &mut Vec<String>) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let mut entries: Vec<_> = entries.filter_map(Result::ok).collect();
-    entries.sort_by_key(|e| e.file_name());
-    for entry in entries {
-        let name = entry.file_name().to_string_lossy().to_string();
-        let path = entry.path();
-        let child = if rel.is_empty() {
-            name.clone()
-        } else {
-            format!("{rel}/{name}")
-        };
-        let Ok(kind) = entry.file_type() else {
-            continue;
-        };
-        if kind.is_dir() {
-            // not followed through symlinks (a link is not a directory here), so the walk cannot loop
-            if matches!(name.as_str(), ".git" | "target" | "node_modules")
-                || skip.contains(child.as_str())
-                || path.join(".git").exists()
-            {
-                continue;
-            }
-            walk(&path, &child, skip, out);
-        } else if has_sql_ext(&name) {
-            out.push(child);
-        }
-    }
-}
-
-/// Every SQL file of the tree (repository-relative, sorted), whatever its place.
-pub fn find_sql_files(root: &Path, config: &Config) -> Vec<String> {
-    let skip: BTreeSet<&str> = config
-        .settings
-        .sql_file_skip_dirs
+/// The findings of the file half of the rule. `universe` is the list of every file of the repository (`files::list`: the walk of
+/// the tree united with `git ls-files`; `target` and `node_modules` are skipped only where they are build output, dot-directories
+/// are entered). A `[[sql_file_allow]]` entry that names no file of the tree stops the run (exit 2): a dead allowance would let a
+/// file of that name come back unnoticed, so the list is kept equal to reality.
+pub fn scan(config: &Config, universe: &[String]) -> Vec<Finding> {
+    let files: Vec<String> = universe
         .iter()
-        .map(String::as_str)
+        .filter(|f| has_sql_ext(f))
+        .cloned()
         .collect();
-    let mut files = Vec::new();
-    walk(root, "", &skip, &mut files);
-    files
-}
-
-/// The findings of the file half of the rule. A `[[sql_file_allow]]` entry that names no file of the tree stops the run
-/// (exit 2): a dead allowance would let a file of that name come back unnoticed, so the list is kept equal to reality.
-pub fn scan(root: &Path, config: &Config) -> Vec<Finding> {
-    let files = find_sql_files(root, config);
     let found: BTreeSet<&str> = files.iter().map(String::as_str).collect();
     for allow in &config.sql_file_allow {
         if !found.contains(allow.file.as_str()) {
@@ -168,14 +146,35 @@ mod tests {
             ".sql",
             "a.b.sql",
             "c\\d.sql",
+            // S-RAW-0b (QA finding 8): other extensions, and a SQL extension that is not the last component
+            "a.dml",
+            "a.sqlx",
+            "a.sqlt",
+            "a.pls",
+            "x.sql.txt",
+            "x.sql.j2",
+            "x.SQL.bak",
+            "dir/x.psql.template",
         ] {
             assert!(has_sql_ext(yes), "{yes}");
         }
         for no in [
-            "a.rs", "sql", "a.sql.rs", "a.sqlx", "a.sqlite", "a.txt", "x.sql/y", "",
+            "a.rs",
+            "sql",
+            "a.sql.rs",
+            "a.sqlite",
+            "a.txt",
+            "x.sql/y",
+            "",
+            "sql.txt",
+            "mysql.txt",
         ] {
             assert!(!has_sql_ext(no), "{no}");
         }
+        // a string literal is judged by its last component only (a host name is not a file)
+        assert!(ends_with_sql_ext("migrations/seed.sql"));
+        assert!(!ends_with_sql_ext("db.sqlx.example.com"));
+        assert!(!ends_with_sql_ext("x.sql.txt"));
     }
 
     #[test]

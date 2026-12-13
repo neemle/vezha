@@ -34,6 +34,7 @@
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
+1 sql-file-outside-migrations rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/ca.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/ca.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/ca.rs
