@@ -1017,6 +1017,46 @@ printf 'business/x/up.sql nolength 0123456789abcdef\n' >>"$(hfile)"
 guard
 check "PLANTED a malformed line of the hash list fails closed" 2 "expected '<file> <length> <hash>'"
 
+# VEZHA-29 S-RAW-1b QA: the cases the dev's six leave open (a line of the OTHER sets, a length, a rename, a duplicate, order and comments)
+fresh
+grep -v '^#' "$root/$hp" | awk '{ l[NR] = $0 } END { for (i = NR; i >= 1; i--) print l[i] }' >"$tmp/h.rev"
+{ grep '^#' "$root/$hp"; cat "$tmp/h.rev"; } >"$(hfile)"
+commit
+guard
+check "PASS the lines of the hash list only REORDERED (order is not part of the pin)" 0 'OK:'
+
+fresh
+printf '# a new comment line\n' | cat - "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PASS a comment-only edit of the hash list" 0 'OK:'
+
+fresh
+metrics_line=$(grep '^metrics/' "$root/$hp" | head -n 1)
+[ -n "$metrics_line" ] || { echo "test-baseline-guard: $hp has no metrics/ entry" >&2; exit 2; }
+metrics_file=$(printf '%s' "$metrics_line" | cut -d' ' -f1)
+awk -v f="$metrics_file" '$1 == f { $3 = "ffffffffffffffff" } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration of the METRICS set is edited (the guard covers every set, not only the business one)" 1 "released migration file ${metrics_file//./\\.} changed"
+
+fresh
+awk -v f="$hash_file" '$1 == f { $2 = $2 + 1 } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED only the LENGTH of a released migration file changes in the list" 1 "released migration file ${hash_file//./\\.} changed"
+
+fresh
+awk -v f="$hash_file" '$1 == f { $1 = "business/00000000000001_baseline_renamed/up.sql" } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration directory is renamed (the same hash under a new path: the old path is gone)" 1 "released migration file ${hash_file//./\\.} is no longer listed"
+
+fresh
+printf '%s\n' "$first_hash_line" >>"$(hfile)"
+guard
+check "PLANTED a duplicate entry in the hash list fails closed" 2 "duplicate entry for"
+
 # ---------------------------------------------------------------- the wire conformance call (VEZHA-59 M5b, M5c Q4/Q6)
 # baseline-guard.sh also runs scripts/ci/check-conformance-changes.sh against the same merge base: a frame of
 # proto/conformance that changed or went missing needs a contract version and a CHANGES.md row; the label does not accept

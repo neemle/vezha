@@ -453,6 +453,8 @@ mod startup_sraw1_qa_tests;
 #[cfg(test)]
 mod startup_sraw1_tests;
 #[cfg(test)]
+mod startup_sraw1b_qa_tests;
+#[cfg(test)]
 mod startup_sraw1b_tests;
 #[cfg(test)]
 mod startup_tests;
