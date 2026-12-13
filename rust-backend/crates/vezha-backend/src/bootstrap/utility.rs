@@ -77,7 +77,7 @@ pub(crate) async fn run_migrate(args: Vec<String>) -> Result<()> {
     startup::apply_business_schema_at_start(&business_conn).await?;
 
     if let Some(metrics_conn) = optional_metrics_connection_string() {
-        apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
+        startup::apply_metrics_schema_at_start(&metrics_conn).await?;
     } else {
         warn!("metrics DB connection string is missing; skipping metrics migration");
     }
@@ -108,6 +108,10 @@ pub(crate) fn validate_migrate_args(args: &[String]) -> Result<()> {
     );
 }
 
+/// Test builds only (VEZHA-29 S-RAW-1): the harness of the database tier applies a schema TEXT to its template databases. No production code
+/// runs a script text any more: the schema is a migration of the Postgres adapter (`startup::apply_business_schema`,
+/// `startup::apply_metrics_schema`).
+#[cfg(test)]
 pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) -> Result<()> {
     let client = connect_postgres(connection, label).await?;
     client
@@ -126,8 +130,14 @@ pub(crate) async fn apply_migration(connection: &str, sql: &str, label: &str) ->
 /// the table). The SQL of the block (`bootstrap/schema.rs`) spells the same number; a test pins the two together.
 pub(crate) const ONE_OPEN_INLINE_MAX_OPEN: i64 = 2_000;
 
-/// The owner-run script that builds the index without a table lock, named exactly as the warning prints it.
+/// The owner-run script that builds the index without a table lock, named as the SCHEMA BLOCK of the baseline migration spells it in its own
+/// `RAISE WARNING` (frozen text: the baseline is the old start-up script byte for byte; the file moved, see [`ONE_OPEN_RUNBOOK_PATH`]).
+#[cfg(test)]
 pub(crate) const ONE_OPEN_OWNER_SCRIPT: &str = "sql/incident-one-open-up-concurrently.sql";
+
+/// Where that script is since VEZHA-29 S-RAW-1 (the eight scripts of `sql/` became migrations): in the directory of the migration that carries
+/// its down, next to it. The start-up warning prints THIS path.
+pub(crate) const ONE_OPEN_RUNBOOK_PATH: &str = "rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/runbook-up-concurrently.sql";
 
 /// The text of the start-up warning of an absent one-open index with `open` open incidents: names the script, says why
 /// it was not run here and what the service does without the index.
@@ -139,7 +149,7 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
          open incident per rule, server and dimension by its advisory lock and the check under it, only a lost lock \
          (a stalled connection) can let a duplicate in, and it adopts the open incidents of the release before the \
          keys at their first evaluation (keyed, not announced again). Build the index without a lock: run \
-         {ONE_OPEN_OWNER_SCRIPT} (rust-backend/crates/vezha-adapter-postgres/{ONE_OPEN_OWNER_SCRIPT}) with psql \
+         {ONE_OPEN_RUNBOOK_PATH} with psql \
          outside a transaction, then restart; the next start finds the index and does nothing"
     )
 }

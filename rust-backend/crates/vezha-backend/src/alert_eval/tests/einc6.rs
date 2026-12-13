@@ -18,8 +18,10 @@ use serde_json::json;
 const GROUP: &str = "7777777a-7777-4777-8777-00000000000b";
 
 /// The owner-run script of the one-open migration (read from the adapter crate that owns it).
-const OWNER_SCRIPT: &str =
-    include_str!("../../../../vezha-adapter-postgres/sql/incident-one-open-up-concurrently.sql");
+const OWNER_SCRIPT: &str = include_str!(concat!(
+    "../../../../vezha-adapter-postgres/migrations/business/",
+    "00000000000008_incident_one_open/runbook-up-concurrently.sql"
+));
 
 /// The text of the production part of the evaluator (everything before its tests).
 fn production() -> &'static str {
@@ -198,7 +200,9 @@ fn the_exclusion_adds_no_statement_and_no_call_site() {
 fn the_collapse_reads_the_ranked_set_once_in_both_forms() {
     // F-QA5-2: the three LATERALs that scanned the whole ranked set per duplicate group are gone; the newest Critical
     // and the latest acknowledgement are picked by one `DISTINCT ON` pass each, the survivor's metadata by a join
-    let block = include_str!("../../bootstrap/schema.rs");
+    let block = include_str!(
+        "../../../../vezha-adapter-postgres/migrations/business/00000000000001_baseline/up.sql"
+    );
     let mut checks = Checks::default();
     for (name, text) in [
         ("the owner-run script", OWNER_SCRIPT),
@@ -742,8 +746,26 @@ async fn the_schema_step_hands_back_the_one_read_and_the_evaluators_flag_follows
     }
     assert_eq!(adoption_of(read), LegacyAdoption::Possible);
     // the open incidents close, the next start builds the index: settled again
+    //
+    // VEZHA-29 S-RAW-1: ... only when the baseline is APPLIED again. The facility records the baseline once and a
+    // later start applies nothing, so the inline build is no longer retried by every restart (the owner-run script,
+    // or the down of the block, is the way: both are what the warning says). The start that follows the close finds
+    // the index still absent and says so; forgetting the baseline's record (what the down of a block does) makes
+    // the next start build it.
     w.biz
         .batch_execute("UPDATE incidents SET ended_at = NOW() WHERE title = 'pad'")
+        .await
+        .unwrap();
+    let read = apply_business_schema(&url, "business", &limits)
+        .await
+        .unwrap();
+    assert_eq!(
+        read.map(|(_, absent, _)| absent),
+        Some(true),
+        "a start with nothing pending does not retry the inline build"
+    );
+    w.biz
+        .batch_execute("DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'")
         .await
         .unwrap();
     let read = apply_business_schema(&url, "business", &limits)
@@ -761,7 +783,12 @@ async fn the_schema_step_hands_back_the_one_read_and_the_evaluators_flag_follows
         .await
         .unwrap();
     // (the start-up block drops an INVALID index and builds it again, so the read after the step says built; the
-    // evaluator's flag is made from what the step read AFTER its schema transaction)
+    // evaluator's flag is made from what the step read AFTER its schema transaction). VEZHA-29 S-RAW-1: the block
+    // runs when the baseline is applied, so its record is forgotten first (see above)
+    w.biz
+        .batch_execute("DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'")
+        .await
+        .unwrap();
     let read = apply_business_schema(&url, "business", &limits)
         .await
         .unwrap();

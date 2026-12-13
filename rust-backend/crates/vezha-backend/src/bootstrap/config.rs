@@ -573,6 +573,16 @@ fn open_pg_adapters_on(
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
+    // VEZHA-29 S-RAW-1: the schema step is the migrator of the Postgres adapter, once per start, on a connection of its own and BEFORE
+    // the pool opens (a pool connection never sees a half-migrated database of this start)
+    let limits = startup::StartupLimits::production();
+    startup::migrate_database(
+        connection,
+        "business",
+        vezha_adapter_postgres::MigrationSet::Business,
+        &limits,
+    )
+    .await?;
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;
@@ -582,7 +592,6 @@ pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
             .get()
             .await
             .map_err(|_| anyhow!("could not take a connection from the new business pool"))?;
-        let limits = startup::StartupLimits::production();
         startup::prepare_business_database(&mut conn, "business", &limits).await?;
     }
     // VEZHA-33 F2 TL review: a pool that starts with one connection meets its first crowd (the

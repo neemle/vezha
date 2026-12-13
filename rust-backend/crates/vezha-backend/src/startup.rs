@@ -1,47 +1,55 @@
-//! Start-up of the business database (VEZHA-33, slice T-START): the schema script, the sync of the
-//! legacy users into `app_users`, run on the pool
-//! (or, for the auxiliary modes and the `migrate` command, on one private connection) inside
-//! transactions, under ONE advisory lock, and bounded.
+//! Start-up of the business database (VEZHA-33, slice T-START; VEZHA-29 S-RAW-1): the schema step, the sync of the legacy users into
+//! `app_users`, and the same for the metrics database, each behind ONE advisory lock and bounded.
+//!
+//! Since VEZHA-29 S-RAW-1 the SCHEMA step is the migrator of the Postgres adapter (`vezha_adapter_postgres::migrate_up`): the business and
+//! the metrics schema are migrations (`vezha-adapter-postgres/migrations/**`), applied once per start, BEFORE any pool of the process opens,
+//! on a connection of the migrator's own, under the start-up lock (a typed session advisory lock on the key every earlier release took as a
+//! transaction lock: the two kinds exclude each other, so a rolling deploy of old and new replicas is serialised in both orders) and with
+//! the bounds below set on that connection. This module names no SQL of the schema and no ORM type.
 //!
 //! Why each of the three (nothing is loaded into memory at start since VEZHA-33 F1):
 //!
 //! * Transactions. The legacy-user sync was a loop of autocommits (`remap_app_user_id` deleted a
 //!   user's memberships and refresh tokens, moved the row, then re-inserted the memberships one by
 //!   one: a crash in between lost the memberships). The whole sync is one transaction now, so it
-//!   either happened or it did not.
+//!   either happened or it did not. Each migration is a transaction of its own (the three `CREATE INDEX CONCURRENTLY` ones, one
+//!   statement each, are the declared exceptions).
 //! * The lock. Every process that builds the business state (the API, enrolment, ingress, the
-//!   workers, `migrate`) runs the schema script at start, concurrently on a rolling deploy;
-//!   `CREATE TABLE IF NOT EXISTS` racing itself fails on the catalogue's unique index, and two
-//!   remaps of the same user interleave. `pg_advisory_xact_lock` on one key serialises the phases of
-//!   all of them (it is released by the commit or the rollback, never by a connection that stays
-//!   open); the second start waits, then finds the work done (every statement of both phases is
-//!   idempotent).
+//!   workers, `migrate`) migrates at start, concurrently on a rolling deploy; two applications of one
+//!   migration racing would fail on the catalogue's unique index, and two remaps of the same user
+//!   interleave. One key serialises the phases of all of them; the second start waits, then finds the work done (the
+//!   migrator applies only what is pending, the sync is idempotent).
 //! * The bounds. A start-up that waits for ever on a database that accepts the connection and never
 //!   answers, or on a lock another session holds, is neither up nor down. Every phase has a bound of
-//!   its own on the SERVER (`SET LOCAL lock_timeout` / `statement_timeout`) and one on the client
+//!   its own on the SERVER (`lock_timeout` / `statement_timeout`, session settings of the migrator's connection, `SET LOCAL` of the
+//!   sync's transaction) and one on the client
 //!   side (`overall`), and a failure names the database and says that the service does not start
 //!   without it.
 //!
 //! The in-memory persistence (no business database at all) is still there until slice F2; this
 //! module is only about a business database that IS configured.
 //!
-//! Not covered by the bounds: the metrics schema script (`apply_migration`: connect bound only), the
-//! NATS connect of the auxiliary modes (it logs and leaves the worker unspawned), and the catalogue
-//! query of `report_missing_trial_index` after the commit.
-
+//! Not covered by the bounds: the NATS connect of the auxiliary modes (it logs and leaves the worker unspawned), and the catalogue
+//! query of `report_missing_trial_index` after the migrations.
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 
-use crate::pg_pool::{PgConn, TxOptions};
-use crate::{
-    BUSINESS_SCHEMA_SQL, StartUpRead, check_start_up_indexes, connect_postgres_within,
-    report_missing_trial_index,
+use vezha_adapter_postgres::{
+    MigrateError, MigrationLimits, MigrationOutcome, MigrationSet, migrate_up,
 };
 
-/// The advisory lock of the start-up phases: transaction-scoped, one key for the whole database.
-/// The key is a name hashed by Postgres, like the other advisory locks of the code base
-/// (`pg_advisory_xact_lock(hashtextextended(name, 0))`).
+use crate::pg_pool::{PgConn, TxOptions};
+use crate::{
+    StartUpRead, check_start_up_indexes, connect_postgres_within, report_missing_trial_index,
+};
+
+/// The advisory lock of the LEGACY-USER SYNC (`sync_legacy_users`): transaction-scoped, one key for the whole database. The key is a name
+/// hashed by Postgres, like the other advisory locks of the code base (`pg_advisory_xact_lock(hashtextextended(name, 0))`). Since VEZHA-29
+/// S-RAW-1 the SCHEMA step no longer takes it here: the migrator of the Postgres adapter takes the SAME key as a session lock
+/// (`pg_advisory_lock(hashtextextended('vezha:startup:business-database', 0))`, typed, on its own connection), and a session lock and a
+/// transaction lock on one key exclude each other, so a release before the facility and one with it still serialise. This constant is the
+/// legacy sync's, and goes with it (S-RAW-15).
 pub(crate) const STARTUP_LOCK_SQL: &str =
     "SELECT pg_advisory_xact_lock(hashtextextended('vezha:startup:business-database', 0))";
 
@@ -162,39 +170,77 @@ async fn bounded<T>(
 /// it says what happens next (TL review F3). The tests look for "start-up lock" and "lock timeout".
 const LOCK_FAILED: &str = "failed to take the start-up lock of the business database (another start or session holds it; the service does not start without it, it ends and is restarted by its supervisor)";
 
-/// The schema script, behind the advisory lock, on the transaction `tx`.
-async fn schema_in(tx: &tokio_postgres::Transaction<'_>) -> Result<()> {
-    tx.batch_execute(STARTUP_LOCK_SQL)
-        .await
-        .context(LOCK_FAILED)?;
-    tx.batch_execute(BUSINESS_SCHEMA_SQL)
-        .await
-        .context("failed to ensure business database schema")?;
-    Ok(())
+impl StartupLimits {
+    /// The same bounds as the migrator of the Postgres adapter takes them: the connect, the whole run, and the three the server enforces
+    /// on the migrator's own connection (the values the schema transaction used to set with `SET LOCAL`).
+    pub(crate) fn migration(&self) -> MigrationLimits {
+        MigrationLimits {
+            connect: self.connect,
+            phase: self.phase,
+            lock_timeout: self.tx.lock_timeout,
+            statement_timeout: self.tx.statement_timeout,
+            idle_in_transaction_timeout: self.tx.idle_in_transaction_timeout,
+        }
+    }
 }
 
-/// Applies the business schema on a connection of its own (the `migrate` and `seed` commands, the
-/// gRPC modes, the auxiliary modes): connect (bounded), one transaction with the lock and the
-/// script, commit, then the check of the indexes: ONE bounded read, reported and handed back (E-INC-6, N-1: the alert
-/// evaluator takes its adoption flag from it, there is no second read).
+/// The error of a migration run, as a start-up reports it: it names the database and says what happens next, with the server's words
+/// underneath, in the words the start-up used before the facility (the tests and the operators look for them).
+pub(crate) fn migration_failure(label: &str, what: &str, error: MigrateError) -> anyhow::Error {
+    match error {
+        MigrateError::Config(text) => anyhow!(text),
+        MigrateError::Connect(text) => unreachable_at_start(
+            label,
+            anyhow!(text).context(format!("failed to connect to {label} database")),
+        ),
+        MigrateError::ConnectTimeout(limit) => unreachable_at_start(
+            label,
+            anyhow!("timed out after {limit:?} connecting to {label} database"),
+        ),
+        MigrateError::PhaseTimeout(limit) => anyhow!(
+            "the {label} database did not finish {what} within {limit:?} at start-up; the service \
+             does not start without it"
+        ),
+        MigrateError::Lock(text) => anyhow!(text).context(LOCK_FAILED),
+        other => anyhow!(other).context(format!("failed to ensure {label} database schema")),
+    }
+}
+
+/// THE schema step of every start: the migrator of the Postgres adapter brings the database named by `connection` to the newest version of
+/// `set`, on a connection of its own, under the start-up lock, bounded by `limits`. Runs BEFORE any pool of the process opens, once per start.
+pub(crate) async fn migrate_database(
+    connection: &str,
+    label: &str,
+    set: MigrationSet,
+    limits: &StartupLimits,
+) -> Result<MigrationOutcome> {
+    let outcome = migrate_up(connection, set, &limits.migration())
+        .await
+        .map_err(|e| migration_failure(label, "the schema script", e))?;
+    if outcome.applied.is_empty() {
+        tracing::info!(
+            database = label,
+            migrations = outcome.total,
+            "the schema is up to date"
+        );
+    } else {
+        tracing::info!(database = label, applied = ?outcome.applied, "applied {} migration(s)", outcome.applied.len());
+    }
+    Ok(outcome)
+}
+
+/// Applies the business migrations on a connection of its own (the `migrate` and `seed` commands, the gRPC modes, the auxiliary modes),
+/// then the check of the indexes: ONE bounded read, reported and handed back (E-INC-6, N-1: the alert evaluator takes its adoption flag
+/// from it, there is no second read).
 pub(crate) async fn apply_business_schema(
     connection: &str,
     label: &str,
     limits: &StartupLimits,
 ) -> Result<StartUpRead> {
-    let mut client = connect_postgres_within(connection, label, limits.connect)
+    migrate_database(connection, label, MigrationSet::Business, limits).await?;
+    let client = connect_postgres_within(connection, label, limits.connect)
         .await
         .map_err(|e| unreachable_at_start(label, e))?;
-    bounded(limits.phase, label, "the schema script", async {
-        let tx = client.transaction().await.context("begin")?;
-        tx.batch_execute(&limits.tx.set_local_sql())
-            .await
-            .context("failed to set the start-up limits")?;
-        schema_in(&tx).await?;
-        tx.commit().await.context("failed to commit the schema")?;
-        Ok(())
-    })
-    .await?;
     Ok(check_start_up_indexes(&client).await)
 }
 
@@ -204,23 +250,37 @@ pub(crate) async fn apply_business_schema_at_start(connection: &str) -> Result<S
     apply_business_schema(connection, "business", &StartupLimits::production()).await
 }
 
-/// What the business API does with its pool before it serves: the schema script, then the sync of
-/// the legacy users (a transaction each, both behind the lock).
+/// The metrics database (TimescaleDB, the set every service that needs metrics applies): the migrator, the same lock discipline and bounds
+/// as the business one (the metrics script was applied with the connect bound only, and under no lock, before the facility).
+///
+/// It names [`MigrationSet::MetricsTimescale`] and NO OTHER metrics set: the plain-PostgreSQL baseline of the VEZHA-31 cut-over
+/// (`MigrationSet::MetricsPartitioned`) ships in the adapter and is selected by changing this one line in the cut-over release (a plain test
+/// pins that no other variant is named in this crate's production code).
+pub(crate) async fn apply_metrics_schema(
+    connection: &str,
+    limits: &StartupLimits,
+) -> Result<MigrationOutcome> {
+    migrate_database(
+        connection,
+        "metrics",
+        MigrationSet::MetricsTimescale,
+        limits,
+    )
+    .await
+}
+
+/// [`apply_metrics_schema`] with the production limits.
+pub(crate) async fn apply_metrics_schema_at_start(connection: &str) -> Result<MigrationOutcome> {
+    apply_metrics_schema(connection, &StartupLimits::production()).await
+}
+
+/// What the business API does with its pool before it serves, AFTER the schema step ([`migrate_database`], which `open_business_pool` ran
+/// before it opened the pool): the report of the indexes, then the sync of the legacy users (a transaction behind the lock).
 pub(crate) async fn prepare_business_database(
     conn: &mut PgConn,
     label: &str,
     limits: &StartupLimits,
 ) -> Result<()> {
-    bounded(limits.phase, label, "the schema script", async {
-        let tx = conn
-            .begin_with(limits.tx)
-            .await
-            .map_err(|e| unreachable_at_start(label, e.into()))?;
-        schema_in(&tx).await?;
-        tx.commit().await.context("failed to commit the schema")?;
-        Ok(())
-    })
-    .await?;
     report_missing_trial_index(conn).await;
     sync_legacy_users(conn, label, limits).await
 }
@@ -253,6 +313,7 @@ pub(crate) async fn sync_legacy_users(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::BUSINESS_SCHEMA_SQL;
 
     /// The production values are pinned by the source (a test process uses long ones, so nothing in
     /// the suite would notice a change).
@@ -311,7 +372,8 @@ mod tests {
     #[test]
     fn the_refusal_threshold_of_the_schema_and_the_warning_that_names_the_script_agree() {
         use crate::bootstrap::utility::{
-            ONE_OPEN_INLINE_MAX_OPEN, ONE_OPEN_OWNER_SCRIPT, one_open_index_warning,
+            ONE_OPEN_INLINE_MAX_OPEN, ONE_OPEN_OWNER_SCRIPT, ONE_OPEN_RUNBOOK_PATH,
+            one_open_index_warning,
         };
         assert_eq!(ONE_OPEN_INLINE_MAX_OPEN, 2_000);
         assert!(
@@ -323,9 +385,16 @@ mod tests {
             "sql/incident-one-open-up-concurrently.sql"
         );
         assert!(BUSINESS_SCHEMA_SQL.contains(&format!("run {ONE_OPEN_OWNER_SCRIPT}")));
+        // VEZHA-29 S-RAW-1: the script moved into the directory of its migration; the baseline keeps the old name in its frozen
+        // RAISE WARNING, the warning the start-up logs prints the real path, and the file is there
+        let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../..")
+            .join(ONE_OPEN_RUNBOOK_PATH);
+        assert!(at.is_file(), "the runbook is at {at:?}");
         let text = one_open_index_warning(2_001);
+        assert!(!text.contains("adapter-postgres/sql/"), "{text}");
         for needed in [
-            ONE_OPEN_OWNER_SCRIPT,
+            ONE_OPEN_RUNBOOK_PATH,
             "(2001 open incidents",
             "up to 2000",
             "advisory lock",

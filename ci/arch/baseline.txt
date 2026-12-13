@@ -22,9 +22,9 @@
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/modes.rs
 9 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 12 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
-14 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
+12 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
-2 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
+1 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/ca.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/ca.rs
@@ -147,7 +147,6 @@
 6 raw-sql-call rust-backend/crates/vezha-backend/src/metrics_rollup.rs
 6 raw-sql-literal rust-backend/crates/vezha-backend/src/metrics_rollup.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_rollup.rs
-1 raw-sql-literal rust-backend/crates/vezha-backend/src/metrics_schema_partitioned.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_schema_partitioned.rs
 7 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/notify.rs
 5 layer-edge rust-backend/crates/vezha-backend/src/notify.rs
@@ -168,8 +167,8 @@
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/pg_pool.rs
-4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/startup.rs
-4 raw-sql-call rust-backend/crates/vezha-backend/src/startup.rs
+3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/startup.rs
+1 raw-sql-call rust-backend/crates/vezha-backend/src/startup.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/startup.rs
 4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/storage_health.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/storage_health.rs

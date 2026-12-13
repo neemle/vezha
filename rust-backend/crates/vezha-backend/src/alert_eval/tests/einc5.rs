@@ -22,8 +22,10 @@ const R3: &str = "33333333-3333-4333-8333-333333333333";
 const G1: &str = "44444444-4444-4444-8444-444444444444";
 
 /// The owner-run script of the one-open migration (read from the adapter crate that owns it).
-const OWNER_SCRIPT: &str =
-    include_str!("../../../../vezha-adapter-postgres/sql/incident-one-open-up-concurrently.sql");
+const OWNER_SCRIPT: &str = include_str!(concat!(
+    "../../../../vezha-adapter-postgres/migrations/business/",
+    "00000000000008_incident_one_open/runbook-up-concurrently.sql"
+));
 
 /// The statements of a script: the comment lines gone, split at `;` (the script has no `;` inside a literal). The
 /// owner-run script's retry passes are skipped and its `\gset` line ends its statement (`einc6::psql_code`, E-INC-7).
@@ -163,7 +165,9 @@ fn the_script_and_the_start_up_block_collapse_the_stragglers_before_they_key_and
  {
     // F-2 (the text; the database tests below run both forms): the collapse statement comes before the keying UPDATE,
     // ranks a keyed row before a keyless one, and a keyed survivor keeps its metadata
-    let block = include_str!("../../bootstrap/schema.rs");
+    let block = include_str!(
+        "../../../../vezha-adapter-postgres/migrations/business/00000000000001_baseline/up.sql"
+    );
     let mut checks = Checks::default();
     for (name, text) in [
         ("the owner-run script", OWNER_SCRIPT),

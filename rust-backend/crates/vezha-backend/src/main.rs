@@ -344,9 +344,10 @@ mod qa_pg2c2_review_tests;
 mod vezha33_f2_tests;
 #[cfg(test)]
 pub(crate) use pg_pool::{BackoffClock, ReconnectBackoff};
-pub(crate) use pg_pool::{
-    CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres, connect_postgres_within,
-};
+pub(crate) use pg_pool::{CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_postgres_within};
+// VEZHA-29 S-RAW-1: the plain connect (the pool's own default bound) is only used by test code since the start-up connects through the migrator
+#[cfg(test)]
+pub(crate) use pg_pool::connect_postgres;
 #[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
@@ -406,6 +407,8 @@ mod source_corpus;
 mod startup;
 #[cfg(test)]
 mod startup_qa_tests;
+#[cfg(test)]
+mod startup_sraw1_tests;
 #[cfg(test)]
 mod startup_tests;
 mod storage_health;

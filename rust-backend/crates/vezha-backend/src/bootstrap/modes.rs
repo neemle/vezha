@@ -209,7 +209,7 @@ pub(crate) async fn build_aux_mode_state(mode: ServiceMode) -> Result<(AuxModeSt
 
     if profile.requires_metrics_db {
         let metrics_conn = required_metrics_connection_string()?;
-        apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
+        startup::apply_metrics_schema_at_start(&metrics_conn).await?;
         startup_checks.push(AuxModeCheck {
             name: "metrics-db".to_string(),
             status: "ready".to_string(),
