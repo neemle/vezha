@@ -63274,6 +63274,8 @@ Five mutants are killed ONLY by QA tests: the three isolation plants (Q1 to Q3),
 
 **Trial merge** into local main `65e46a5b` (batch 14): `git merge-tree --write-tree --name-only` reports four conflicts (F-QA8-7). I resolved them in a throw-away detached worktree (keeping both sides, main's floors), copied that tree to the worker without `stack/`, and ran `cargo check --workspace --tests --locked --offline`: **rc 0** (6 min). On that tree a scratch test (not committed: it needs main's `disabled_bounds()`) measured F-QA8-1: plain string 0 disabled bounds; a string with `options` and `tcp_user_timeout=0` 5 disabled bounds, statement bound `None`, no warning from the evaluator arm or from `PgPool::incident_reads`.
 
+**Final run on the committed text** (commit `0e69f166`, a throw-away repository of the committed files with the two `stack/` stand-ins, network cut, `FLOOR_SLACK=0`): plain **4 800 passed, 0 failed**, 100 binaries, 443 s, floor 4 800 exactly, `snapshots unchanged`, rc 0; the database tier and the clippy, arch, guard and export gates above ran on the same files (the files of my tests and the floors are byte-identical, `git hash-object` against the worker's copy; TESTING.md differs by the sentences added after those runs).
+
 ### 10. NOT verified
 
 * A real evaluator PROCESS (`MODE=alert-evaluator`) against a database: the lookup, the clock and the refusal were exercised through `open_or_renotify`, `database_clock` and `incident_reads_pool_config`, not through `spawn_aux_workers` with the process environment.
