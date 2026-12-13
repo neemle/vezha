@@ -173,6 +173,7 @@ mod tests {
         }
         // a string literal is judged by its last component only (a host name is not a file)
         assert!(ends_with_sql_ext("migrations/seed.sql"));
+        assert!(ends_with_sql_ext("migrations/SEED.SQL"));
         assert!(!ends_with_sql_ext("db.sqlx.example.com"));
         assert!(!ends_with_sql_ext("x.sql.txt"));
     }

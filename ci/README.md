@@ -1271,7 +1271,7 @@ is the reason a reviewer still reads the diff of a database slice):
 bash scripts/ci/arch-gate.sh                       # the CI check
 bash scripts/ci/arch-gate.sh --refresh             # after a migration: lock the improvement in, then review git diff ci/arch
 bash scripts/ci/test-arch-gate.sh                  # the self-test: planted violations, modes, no slack, waivers
-bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 81 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed
+bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 173 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed (the unit tests of the tool count)
 ```
 
 The self-test plants each failure in a copy of a mini workspace (`tools/arch-check/fixtures/ok`, clean) and runs the gate as CI
@@ -1282,7 +1282,13 @@ compliant fixture is green in the same mode. Section 16 (S-RAW-0) plants every s
 in the adapter, SQL files in 11 places outside the migrations (and the controls: the migrations directory, `target`, `node_modules`,
 a nested checkout, a skipped directory), the include forms, the migration facility in a domain file and in a manifest, the refused
 shapes of `[[sql_file_allow]]` and of the new settings, and a moved violation (a new group of the ratchet).
+Section 18 (S-RAW-0b) plants each hole the QA of S-RAW-0 found: 15 alias spellings in a domain file and in the adapter, aliases
+re-exported across files and made inside macro bodies, the UFCS forms, typed bindings (place, `sql_name` shape, operator list),
+include / `#[path]` classification, dot-directories, `target`, a git-tracked file under a build directory, process spawns, extern
+blocks, client libraries, 13 database dependencies in two manifests, the waiver switch, and the controls that must stay green.
 `bash scripts/ci/test-arch-gate-qa.sh` holds the detection-quality cases (`e_*` files of `fixtures/qa` for the new rules).
+`python3 tools/arch-check/qa/evasion.py <arch-check binary> <new directory>` is the QA's evasion campaign (279 shapes): it prints per
+shape which rule flagged it; a shape that is not flagged is a control or a named limit (rust-backend/TESTING.md, "VEZHA-29 S-RAW-0b").
 
 ## Public client repository: the proto mirror and the client fetch (VEZHA-59, NOT ARMED)
 

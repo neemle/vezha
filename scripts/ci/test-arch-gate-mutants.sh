@@ -56,9 +56,9 @@ add 4 "ratchet comparison > becomes >= (fails on its own baseline)" tool/src/mai
 add 5 "ratchet tolerates one more finding per group" tool/src/main.rs \
   'if *now > was {' \
   'if *now > was + 1 {'
-add 6 "skip a directory (deep/) while collecting sources" tool/src/main.rs \
+add 6 "skip a directory (sub/) while collecting sources (an orphan file in it is never scanned)" tool/src/main.rs \
   'if name != ".git"' \
-  'if name != ".git" && name != "deep"'
+  'if name != ".git" && name != "sub"'
 add 7 "no directory recursion" tool/src/main.rs \
   'collect_rs(&path, out);' \
   'let _ = &path;'
@@ -348,8 +348,11 @@ add 97 "the SQL extension list forgets .plpgsql" tool/src/sqlfiles.rs \
   '"sql", "psql", "pgsql", "plpgsql", "ddl", "dml",' \
   '"sql", "psql", "pgsql", "ddl", "dml",'
 add 98 "the SQL extension is compared case-sensitively (.SQL escapes)" tool/src/sqlfiles.rs \
-  'SQL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())' \
-  'SQL_EXTENSIONS.contains(&ext)'
+  'parts.map(str::to_ascii_lowercase).collect();' \
+  'parts.map(str::to_string).collect();'
+add 173 "the SQL extension of a string literal is compared case-sensitively" tool/src/sqlfiles.rs \
+  '.is_some_and(|(_, ext)| SQL_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))' \
+  '.is_some_and(|(_, ext)| SQL_EXTENSIONS.contains(&ext))'
 add 99 "the file walk skips node_modules but no longer target" tool/src/files.rs \
   '|| (name == "target" && has_cargo)' \
   '|| false'
@@ -368,9 +371,9 @@ add 103 "a migrations glob of two segments is accepted" tool/src/config.rs \
 add 104 "[[sql_file_allow]] approval is not checked" tool/src/config.rs \
   $'            if !approval_is_reference(&a.approval) {\n                return Err(format!(\n                    "[[sql_file_allow]]' \
   $'            if false && !approval_is_reference(&a.approval) {\n                return Err(format!(\n                    "[[sql_file_allow]]'
-add 105 "sql_file_skip_dirs accepts an absolute path or a trailing slash" tool/src/config.rs \
-  $'                || d.starts_with(\x27/\x27)\n                || d.ends_with(\x27/\x27)' \
-  $'                || false\n                || false'
+add 105 "sql_file_skip_dirs accepts an absolute path or a trailing slash (the empty-segment test; the two explicit tests were redundant with it, the QA's equivalent survivor, and are gone)" tool/src/config.rs \
+  $'                || d.split(\x27/\x27).any(|p| p.is_empty() || p == "." || p == "..");' \
+  $'                || d.split(\x27/\x27).any(|p| p == "." || p == "..");'
 add 106 "the embed-migrations twin is counted (only the diesel-raw-escape twin stays informational)" tool/src/main.rs \
   $'    rules::EMBED_MIGRATIONS_TEST,\n    rules::UNKNOWN_DB_SINK_TEST,\n];' \
   $'    rules::UNKNOWN_DB_SINK_TEST,\n];'

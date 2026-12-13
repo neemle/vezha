@@ -698,8 +698,7 @@ impl Config {
             let bad = d.trim().is_empty()
                 || d != d.trim()
                 || d.contains(['*', '?', '\\'])
-                || d.starts_with('/')
-                || d.ends_with('/')
+                // a leading or trailing `/` is an empty segment too
                 || d.split('/').any(|p| p.is_empty() || p == "." || p == "..");
             if bad {
                 return Err(format!(

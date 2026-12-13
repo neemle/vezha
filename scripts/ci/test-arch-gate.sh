@@ -1341,6 +1341,8 @@ hit s0b4h crates/core-domain/src/target/mod.rs diesel-raw-escape "S-RAW-0b plant
 # an ORPHAN file (no mod names it) in a dot-directory or a directory called target is still read as production code of its crate
 plant_file s0b4s crates/core-domain/src/.orphan/y.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
 hit s0b4s crates/core-domain/src/.orphan/y.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in a dot-directory is scanned"
+plant_file s0b4u crates/core-domain/src/sub/dir/orphan.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+hit s0b4u crates/core-domain/src/sub/dir/orphan.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in an ordinary subdirectory of a crate is scanned"
 plant_file s0b4t crates/core-domain/src/target/y.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
 hit s0b4t crates/core-domain/src/target/y.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in a directory called target (no Cargo.toml beside it) is scanned"
 plant_file s0b4i crates/core-domain/target/debug/build/x/out/gen.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
