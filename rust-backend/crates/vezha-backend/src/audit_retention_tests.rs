@@ -861,8 +861,10 @@ async fn slow_every_delete(w: &World, seconds: u32) {
 async fn running_batches(w: &World) -> i64 {
     w.client
         .query_one(
+            // (VEZHA-29 S-RAW-13: the batch is two statements of one transaction, and the one that sleeps in the planted trigger is the
+            // DELETE of the ids the selection took: it was `WITH doomed AS ..`, the whole CTE, before)
             "SELECT count(*) FROM pg_stat_activity \
-             WHERE state = 'active' AND query LIKE 'WITH doomed AS%' \
+             WHERE state = 'active' AND query LIKE 'DELETE FROM \"audit_log\" WHERE%' \
              AND datname = current_database()",
             &[],
         )

@@ -238,30 +238,47 @@ fn scrub(text: &str) -> String {
             i += len;
             continue;
         }
-        // the address the harness gives a request (`next_client_ip`: a counter of the process, so a run beside other tests numbers it
-        // differently); the rows still say WHETHER an address was recorded
-        const HARNESS_IP: &str = "10.0.0.";
-        if chars[i..]
-            .iter()
-            .take(HARNESS_IP.len())
-            .copied()
-            .eq(HARNESS_IP.chars())
-            && (i == 0 || !chars[i - 1].is_ascii_digit())
+        // the address the harness gives a request (`next_client_ip`: `10.a.b.c` of a counter of the process, so a run beside other
+        // tests numbers it differently and the counter's high octets move with the number of tests that ran before); the rows still
+        // say WHETHER an address was recorded. The three planted addresses of the seed rows are not the counter's and stay as written.
+        if let Some(end) =
+            harness_ip_len(&chars[i..]).filter(|_| i == 0 || !chars[i - 1].is_ascii_digit())
         {
-            let mut end = i + HARNESS_IP.len();
-            while end < chars.len() && chars[end].is_ascii_digit() {
-                end += 1;
-            }
-            if end > i + HARNESS_IP.len() {
-                out.push_str("<ip>");
-                i = end;
-                continue;
-            }
+            out.push_str("<ip>");
+            i += end;
+            continue;
         }
         out.push(chars[i]);
         i += 1;
     }
     out
+}
+
+/// The length of a `10.a.b.c` address at the start of `rest` that is not one of the planted ones (`10.1.1.1`, `10.1.1.2`, `10.2.2.2`).
+fn harness_ip_len(rest: &[char]) -> Option<usize> {
+    const PLANTED: [&str; 3] = ["10.1.1.1", "10.1.1.2", "10.2.2.2"];
+    if !rest.starts_with(&['1', '0', '.']) {
+        return None;
+    }
+    let mut end = 3;
+    for part in 0..3 {
+        let from = end;
+        while end < rest.len() && rest[end].is_ascii_digit() {
+            end += 1;
+        }
+        if end == from {
+            return None;
+        }
+        if part < 2 {
+            if rest.get(end) != Some(&'.') {
+                return None;
+            }
+            end += 1;
+        }
+    }
+    let text: String = rest[..end].iter().collect();
+    // an address that goes on (`10.1.1.12`, `10.1.1.1.5`) is not a planted one
+    (!PLANTED.contains(&text.as_str())).then_some(end)
 }
 
 fn looks_like_uuid(window: &[char]) -> bool {

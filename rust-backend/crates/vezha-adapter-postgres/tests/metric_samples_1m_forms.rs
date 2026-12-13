@@ -163,7 +163,7 @@ async fn on_the_partitioned_form_the_read_table_and_the_nine_column_table_both_r
         .unwrap();
     assert_eq!(found, 3);
     // and the nine-column declaration reads the same row with its generated key
-    let nine_rows: Vec<(
+    type NineColumns = (
         OffsetDateTime,
         String,
         String,
@@ -173,7 +173,8 @@ async fn on_the_partitioned_form_the_read_table_and_the_nine_column_table_both_r
         f64,
         i64,
         String,
-    )> = nine::table.load(&mut conn).await.unwrap();
+    );
+    let nine_rows: Vec<NineColumns> = nine::table.load(&mut conn).await.unwrap();
     assert_eq!(nine_rows.len(), 1);
     assert_eq!(nine_rows[0].8.len(), 64);
 }

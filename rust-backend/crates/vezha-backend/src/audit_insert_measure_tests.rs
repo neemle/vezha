@@ -99,6 +99,7 @@ async fn qa_sraw13_insert_latency() {
     for task in warm {
         task.await.expect("warm-up");
     }
+    let failures_before = crate::metrics::audit_write_failures().get();
     let started = Instant::now();
     let mut tasks = Vec::new();
     // `SRAW13_PAUSE_MS`: the time a writer waits after each call (default 0: a closed loop that saturates the pool; a pause makes the load
@@ -133,11 +134,23 @@ async fn qa_sraw13_insert_latency() {
         .await
         .expect("count")
         .get(0);
-    // every call wrote its row exactly once (the warm-up included): the measurement is of a pipeline that loses nothing
-    assert_eq!(
-        usize::try_from(rows).unwrap(),
-        writers * per_writer + writers.min(16) * 5,
-        "a row was lost or duplicated"
+    // every call wrote its row at most once (the warm-up included) and every row that is not there was COUNTED as a failed write
+    // (the audit path is fail-open by policy: a call that cannot get a connection within the pool's bound ends as a counted
+    // `audit_write_failures`, never as a silent gap). The counter is the process's: a test running beside this one may add to it,
+    // so the bound on the loss is one-sided (a loss is silent only if the rows plus ALL counted failures fall short of the calls).
+    let calls = writers * per_writer + writers.min(16) * 5;
+    let stored = usize::try_from(rows).unwrap();
+    let counted = usize::try_from(
+        crate::metrics::audit_write_failures()
+            .get()
+            .saturating_sub(failures_before),
+    )
+    .unwrap_or(usize::MAX);
+    eprintln!("qa_sraw13_insert_latency: calls={calls} stored={stored} counted_failures={counted}");
+    assert!(stored <= calls, "a row was duplicated");
+    assert!(
+        stored.saturating_add(counted) >= calls,
+        "a row was lost without being counted"
     );
     let ms = |d: Duration| d.as_secs_f64() * 1000.0;
     eprintln!(

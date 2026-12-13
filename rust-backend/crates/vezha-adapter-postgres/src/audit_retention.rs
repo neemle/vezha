@@ -64,8 +64,20 @@ fn millis(limit: Duration) -> String {
     limit.as_millis().max(1).to_string()
 }
 
+/// The cause of a failed statement as the worker's log line says it. A statement the server cancelled keeps the words an operator searches
+/// for (`statement timeout`, `lock timeout`): the port's error says only "gave up (timeout)", and the retention's WARN is read by people.
+fn cause_of(error: PortError) -> String {
+    match error {
+        PortError::Timeout => "the database cancelled the statement: statement timeout".to_string(),
+        PortError::LockNotAvailable => {
+            "the database cancelled the statement: lock timeout".to_string()
+        }
+        other => other.to_string(),
+    }
+}
+
 fn cause(error: diesel::result::Error) -> String {
-    PortError::from(RepoError::from(error)).to_string()
+    cause_of(PortError::from(RepoError::from(error)))
 }
 
 #[async_trait]
@@ -303,7 +315,7 @@ impl RetentionRun for PgRetentionRun {
                 Ok(u64::try_from(deleted).unwrap_or(0))
             })
             .await;
-        unit.map_err(|e| PortError::from(e).to_string())
+        unit.map_err(|e| cause_of(PortError::from(e)))
     }
 
     async fn bounds(&mut self) -> Result<(String, String), String> {

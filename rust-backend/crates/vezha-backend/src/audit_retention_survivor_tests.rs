@@ -249,12 +249,28 @@ async fn qa_a_row_exactly_at_the_cutoff_is_kept_and_one_microsecond_older_goes()
             .await
             .unwrap();
     }
-    let outcome = run_once(&w.client, 7, &limits(1_000, 100_000, 0)).await;
-    assert!(!outcome.failed, "{outcome:?}");
-    assert_eq!(outcome.deleted, 1);
+    // (VEZHA-29 S-RAW-13: the batch runs on a session of its own, which cannot see this transaction's uncommitted rows, so the boundary is
+    // asked of the SELECTION the batch is built on: the typed statement of the store, run here in this transaction with its binds written
+    // in. It must return the row one microsecond older and not the row exactly at the cutoff; the delete takes only what it returned.)
+    let selection = super::audit_retention_test_support::inline_binds(
+        &vezha_adapter_postgres::audit_retention::doomed_statement(
+            vezha_application::audit_retention::RowClass::Ordinary,
+            7,
+            1_000,
+        ),
+    );
+    let taken = w.client.query(&selection, &[]).await.unwrap();
+    assert_eq!(taken.len(), 1, "exactly the older row is due");
+    let taken_id: Uuid = taken[0].get(0);
+    let action: String = w
+        .client
+        .query_one("SELECT action FROM audit_log WHERE id = $1", &[&taken_id])
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(action, "OneMicroOlder");
     w.client.batch_execute("COMMIT").await.unwrap();
     assert_eq!(w.count("action = 'AtCutoff'").await, 1);
-    assert_eq!(w.count("action = 'OneMicroOlder'").await, 0);
 }
 
 /// Survivor `no_clamp` (the `min(MAX_RETENTION_DAYS)` in `run_once` removed): `run_once` is

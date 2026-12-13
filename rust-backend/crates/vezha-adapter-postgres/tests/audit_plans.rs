@@ -131,7 +131,7 @@ fn walk(node: &Value, shape: &mut Shape) {
 async fn shape_of(conn: &mut AsyncPgConnection, sql: &str) -> Shape {
     let escaped = sql.replace('\'', "''");
     // EXPLAIN as a function result so that a statement with a DELETE or a lock can be explained without running
-    conn.batch_execute(&format!("SET plan_cache_mode = force_custom_plan"))
+    conn.batch_execute("SET plan_cache_mode = force_custom_plan")
         .await
         .expect("set");
     let rows: Vec<Json> = diesel::sql_query(format!(
@@ -403,7 +403,7 @@ fn the_statements_of_the_retention_are_typed_text_with_their_binds() {
             "{text}"
         );
         assert!(
-            text.contains(&format!("left(\"audit_log\".\"action\", $"))
+            text.contains("left(\"audit_log\".\"action\", $")
                 && text.contains(&format!(") {op} $")),
             "{text}"
         );

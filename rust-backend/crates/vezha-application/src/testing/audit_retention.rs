@@ -71,9 +71,9 @@ struct Run {
 /// A timeout as the server prints a setting of milliseconds: the largest whole unit (`1min`, `5s`, `300ms`), never zero.
 fn setting_text(limit: std::time::Duration) -> String {
     let ms = limit.as_millis().max(1);
-    if ms % 60_000 == 0 {
+    if ms.is_multiple_of(60_000) {
         format!("{}min", ms / 60_000)
-    } else if ms % 1_000 == 0 {
+    } else if ms.is_multiple_of(1_000) {
         format!("{}s", ms / 1_000)
     } else {
         format!("{ms}ms")
