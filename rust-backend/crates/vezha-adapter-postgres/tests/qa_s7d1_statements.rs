@@ -153,8 +153,8 @@ fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_
             "{name}: a partial index: {startup}"
         );
         assert!(
-            DOWN.contains(&format!("DROP INDEX IF EXISTS {name};")),
-            "{name}: the down script drops it"
+            DOWN.contains(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name};")),
+            "{name}: the down script drops it (S-RAW-1b: CONCURRENTLY, no lock that stops a writer)"
         );
     }
     // and the script builds nothing else
@@ -195,8 +195,8 @@ fn the_down_is_the_two_drops_and_nothing_else() {
     assert_eq!(
         statements,
         [
-            "DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;",
-            "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;",
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_channel_cluster;",
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_cluster_id;",
         ]
     );
 }

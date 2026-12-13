@@ -1,7 +1,11 @@
 -- VEZHA-208 S7d-1: the DOWN migration of the index of the cluster-wide delivery history (the block "VEZHA-208 S7d-1" of the baseline). With
 -- the next migration (00000000000005) it is the old script `notification-deliveries-s7d1-down.sql`, which dropped both indexes: the facility
--- reverts newest first, so `00000000000005` drops `idx_notification_deliveries_channel_cluster`, this one drops the other. It is run by an
--- operator (`migrate revert`, never by a start-up path), with the services that read the cluster-wide history stopped (the route still answers
--- without the index, but a page then walks the primary key). It drops an index and nothing else: no row, column, table or constraint is
--- touched. Running it twice is harmless.
-DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;
+-- reverts newest first, so `00000000000005` drops `idx_notification_deliveries_channel_cluster`, this one drops the other. It drops an index
+-- and nothing else: no row, column, table or constraint is touched. Running it twice is harmless.
+--
+-- NOT IN A TRANSACTION, ON PURPOSE (VEZHA-29 S-RAW-1b, QF-2 and QF-3): it is `DROP INDEX CONCURRENTLY`, which takes no lock that stops a writer
+-- of the table (a plain `DROP INDEX` waits for ACCESS EXCLUSIVE on `notification_deliveries` and, queued, stops every insert behind it) and
+-- which cannot run in a transaction block. It is ONE statement, atomic by itself. Run it with `psql -v ON_ERROR_STOP=1 -f <this file>
+-- "$BUSINESS_DB_URL"`, NEVER with `-1` / `--single-transaction`. The facility runs it outside a transaction too (`metadata.toml`), and it
+-- is also what the facility runs to drop a half-built INVALID copy of this index before it builds it again (the migrator, `Checked`).
+DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_cluster_id;

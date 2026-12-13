@@ -112,6 +112,19 @@ async fn exec(conn: &mut AsyncPgConnection, sql: &str) {
         .unwrap_or_else(|e| panic!("`{}`: {e}", &sql[..sql.len().min(80)]));
 }
 
+/// The S7d-1 downs, one statement per call (VEZHA-29 S-RAW-1b: they are `DROP INDEX CONCURRENTLY`, which the server refuses in a multi-statement
+/// string, as it refuses it in a transaction block; the two files are two migrations, run one after the other).
+async fn exec_down3(conn: &mut AsyncPgConnection) {
+    let code: String = DOWN3_SQL
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    for statement in code.split(';').map(str::trim).filter(|s| !s.is_empty()) {
+        exec(conn, statement).await;
+    }
+}
+
 async fn refused(conn: &mut AsyncPgConnection, sql: &str, expect: &str) {
     let error = conn
         .batch_execute(sql)
@@ -548,8 +561,9 @@ fn the_baseline_before_is_the_baseline_minus_exactly_the_s7b_1_block() {
 
 #[test]
 fn the_down_script_is_one_transaction_that_drops_only_what_the_migration_added() {
-    // VEZHA-29 S-RAW-1: the facility wraps a down in a transaction (a BEGIN of its own would end it early), so the script has none
-    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
+    // VEZHA-29 S-RAW-1b (QF-3): the script is ONE transaction of its own again (BEGIN .. COMMIT in the file, the migration says
+    // `run_in_transaction = false` so the facility does not wrap it), as the owner-run script it came from was
+    assert!(DOWN_SQL.contains("\nBEGIN;\n") && DOWN_SQL.contains("\nCOMMIT;\n"));
     for column in [
         "cluster_id",
         "kind",
@@ -627,11 +641,16 @@ fn the_s7b2_baseline_is_the_baseline_minus_exactly_the_s7d_1_block() {
 
 #[test]
 fn the_s7d1_down_script_is_one_transaction_that_drops_only_the_two_indexes_s7d1_added() {
+    // VEZHA-29 S-RAW-1b: the two downs are `DROP INDEX CONCURRENTLY IF EXISTS` (no lock that stops a writer; one statement each, outside a
+    // transaction by necessity: a BEGIN or COMMIT would be refused by the server around them)
     assert!(!DOWN3_SQL.contains("\nBEGIN;") && !DOWN3_SQL.contains("COMMIT;"));
-    assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;"));
     assert!(
-        DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;")
+        DOWN3_SQL
+            .contains("DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_cluster_id;")
     );
+    assert!(DOWN3_SQL.contains(
+        "DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_channel_cluster;"
+    ));
     let statements: String = DOWN3_SQL
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
@@ -745,13 +764,13 @@ async fn the_s7d1_migration_adds_one_index_is_idempotent_goes_down_and_touches_n
     );
 
     // DOWN: the S7b-2 shape again, every row where it was; twice is harmless; UP again gives the same shape
-    exec(&mut conn, DOWN3_SQL).await;
+    exec_down3(&mut conn).await;
     assert_eq!(
         shape(&mut conn).await,
         s7b2_shape,
         "after the S7d-1 down migration the shape is the S7b-2 one"
     );
-    exec(&mut conn, DOWN3_SQL).await;
+    exec_down3(&mut conn).await;
     assert_eq!(shape(&mut conn).await, s7b2_shape);
     assert_eq!(legacy_rows(&mut conn).await, legacy_before);
     assert_eq!(
@@ -775,7 +794,8 @@ async fn the_s7d1_migration_adds_one_index_is_idempotent_goes_down_and_touches_n
 
 #[test]
 fn the_s7b2_down_script_is_one_transaction_that_deletes_nothing_and_removes_only_what_s7b2_added() {
-    assert!(!DOWN2_SQL.contains("\nBEGIN;") && !DOWN2_SQL.contains("COMMIT;"));
+    // VEZHA-29 S-RAW-1b (QF-3): ONE transaction of the file's own again (BEGIN .. COMMIT; the migration says `run_in_transaction = false`)
+    assert!(DOWN2_SQL.contains("\nBEGIN;\n") && DOWN2_SQL.contains("\nCOMMIT;\n"));
     for wanted in [
         "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_origin_time;",
         "DROP CONSTRAINT IF EXISTS notification_channels_owner_chk;",
@@ -890,7 +910,7 @@ async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_l
     );
 
     // DOWN (S7b-2 only): every cluster channel has a user again, nothing is deleted, the shape is the S7b-1 one
-    exec(&mut conn, DOWN3_SQL).await;
+    exec_down3(&mut conn).await;
     exec(&mut conn, DOWN2_SQL).await;
     assert_eq!(
         shape(&mut conn).await,
@@ -909,7 +929,7 @@ async fn the_s7b2_migration_makes_channels_cluster_owned_and_goes_down_without_l
         "a channel gets its creator back, and the channel whose creator is gone gets its cluster's owner"
     );
     // DOWN twice is harmless
-    exec(&mut conn, DOWN3_SQL).await;
+    exec_down3(&mut conn).await;
     exec(&mut conn, DOWN2_SQL).await;
     assert_eq!(shape(&mut conn).await, s7b1_shape);
 
@@ -1018,7 +1038,7 @@ async fn qa_the_s7b2_migration_survives_a_row_whose_updater_account_is_gone_and_
 
     // every order of the two down scripts and the up, three times round: the shape and the legacy rows are always the expected ones
     for round in 0..3 {
-        exec(&mut conn, DOWN3_SQL).await;
+        exec_down3(&mut conn).await;
         exec(&mut conn, DOWN2_SQL).await;
         assert_eq!(
             shape(&mut conn).await,

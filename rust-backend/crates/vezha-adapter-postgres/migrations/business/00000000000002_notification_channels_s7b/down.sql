@@ -12,7 +12,10 @@
 --   * the eleven columns, the three CHECK constraints (they go with their columns), the shape constraint and the index;
 --   * KEPT, untouched: every LEGACY row (`kind` IS NULL: the Email and Telegram channels), with every column it had, byte for byte.
 -- Running it twice is harmless (every statement is IF EXISTS). Running the up migration again afterwards recreates the new shape
--- (empty). One transaction: it either puts the old shape back whole or changes nothing.
+-- (empty). One transaction: it either puts the old shape back whole or changes nothing. The transaction is the file's own (BEGIN .. COMMIT
+-- below: `psql -v ON_ERROR_STOP=1 -f` stops at the first error and the open transaction ends with the session, so nothing is kept), and the
+-- facility runs this file OUTSIDE its own transaction (`metadata.toml`: `run_in_transaction = false`), so that the file's COMMIT is the only one.
+BEGIN;
 
 -- VEZHA-29 S-RAW-1: the baseline migration (00000000000001) is what builds the shape this script takes away, and its own up is a no-op
 -- here (00000000000002/up.sql). Forgetting the baseline's record makes the facility apply it again, idempotently, at the next `up`, so a revert
@@ -50,4 +53,6 @@ ALTER TABLE notification_channels DROP COLUMN IF EXISTS enabled;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS secrets_sealed;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS kind;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS cluster_id;
+
+COMMIT;
 

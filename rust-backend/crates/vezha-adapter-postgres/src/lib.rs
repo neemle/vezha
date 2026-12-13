@@ -51,8 +51,8 @@ pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
 pub use migrator::{
-    BUSINESS_LOCK_NAME, METRICS_LOCK_NAME, MigrateError, MigrationLimits, MigrationOutcome,
-    MigrationSet, migrate_up, migrate_up_with,
+    BUSINESS_LOCK_NAME, CLIENT_CHECK_INTERVAL, LOCK_POLL_INTERVAL, METRICS_LOCK_NAME, MigrateError,
+    MigrationLimits, MigrationOutcome, MigrationSet, migrate_up, migrate_up_with,
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};

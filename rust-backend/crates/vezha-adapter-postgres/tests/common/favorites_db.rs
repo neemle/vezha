@@ -64,6 +64,18 @@ pub struct FavoritesDb {
 
 impl FavoritesDb {
     pub async fn create() -> Self {
+        Self::create_with(false).await
+    }
+
+    /// VEZHA-29 S-RAW-1b (QF-8): the database a START builds. `create` applies the BASELINE text only (the old start-up's schema: neither
+    /// `vezha_interval_secs` nor any later migration); this one runs the migrator over the whole business set, as a service does, so the
+    /// helper function, the CONCURRENTLY indexes and every later migration are there and `__diesel_schema_migrations` records them. The first
+    /// test that calls `vezha_interval_secs` (S-RAW-5) builds its database with this.
+    pub async fn create_migrated() -> Self {
+        Self::create_with(true).await
+    }
+
+    async fn create_with(migrated: bool) -> Self {
         let admin_url = database_url();
         let name = format!("vezha_pg1_{}", Uuid::new_v4().simple());
         let url = url_for_database(&admin_url, &name);
@@ -74,12 +86,22 @@ impl FavoritesDb {
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await
             .expect("create the test database");
-        let mut conn = AsyncPgConnection::establish(&url)
+        if migrated {
+            vezha_adapter_postgres::migrate_up(
+                &url,
+                vezha_adapter_postgres::MigrationSet::Business,
+                &super::migrator_db::limits(),
+            )
             .await
-            .expect("a connection to the new database");
-        conn.batch_execute(baseline_schema_sql())
-            .await
-            .expect("the baseline schema applies");
+            .expect("the migrator builds the business schema");
+        } else {
+            let mut conn = AsyncPgConnection::establish(&url)
+                .await
+                .expect("a connection to the new database");
+            conn.batch_execute(baseline_schema_sql())
+                .await
+                .expect("the baseline schema applies");
+        }
         Self {
             name,
             admin_url,

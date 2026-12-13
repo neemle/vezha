@@ -12,7 +12,10 @@
 --   * the owner constraint, the two foreign keys and the index of the per-cluster count are dropped, `user_id` is NOT NULL again;
 --   * KEPT, untouched: every LEGACY row, byte for byte; every delivery row; the S7b-1 columns and table.
 -- Running it twice is harmless. One transaction: it puts the old shape back whole or changes nothing. NOTE: after it, deleting the
--- account of a channel's user deletes the channel again (the hazard the up migration closed).
+-- account of a channel's user deletes the channel again (the hazard the up migration closed). The transaction is the file's own
+-- (BEGIN .. COMMIT below; `psql -v ON_ERROR_STOP=1 -f` stops at the first error and the open transaction ends with the session), and the
+-- facility runs this file OUTSIDE its own transaction (`metadata.toml`: `run_in_transaction = false`), so that the file's COMMIT is the only one.
+BEGIN;
 
 -- VEZHA-29 S-RAW-1: forget the baseline's record so that the next `up` applies it again (see 00000000000002/down.sql).
 DO $vezha29down$ BEGIN IF to_regclass('__diesel_schema_migrations') IS NOT NULL THEN DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'; END IF; END $vezha29down$;
@@ -35,4 +38,6 @@ END
 $vezha208b2down$;
 
 ALTER TABLE notification_channels ALTER COLUMN user_id SET NOT NULL;
+
+COMMIT;
 

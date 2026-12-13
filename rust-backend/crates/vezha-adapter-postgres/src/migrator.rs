@@ -8,14 +8,50 @@
 //!   that starts today's services; see the type for how it is selected).
 //! * ONE dedicated connection (not the pool), opened and bounded here, carries the whole run: the session limits
 //!   (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, the values the start-up phases used with `SET LOCAL`),
-//!   the start-up lock and the migrations. The lock is the SESSION advisory lock `pg_advisory_lock(hashtextextended(name, 0))` with the
+//!   the start-up lock and the migrations. The lock is the SESSION advisory lock on `hashtextextended(name, 0)` with the
 //!   SAME name the start-up of the releases before the facility took as a transaction lock (`pg_advisory_xact_lock`): the two kinds
 //!   conflict on one key, so an old replica and a migrated one exclude each other during a rolling deploy, in both orders. A killed
 //!   process loses its connection and with it the lock; the lock is released here the moment the run ends.
+//! * **THE WAIT FOR THE LOCK HOLDS NO TRANSACTION AND NO SNAPSHOT (S-RAW-1b, QF-1).** A start that finds the lock taken does not sit inside
+//!   a `pg_advisory_lock` statement: it polls `pg_try_advisory_lock` (one autocommit statement every [`LOCK_POLL_INTERVAL`], none open
+//!   between two polls) until [`MigrationLimits::lock_timeout`] is over. A statement that WAITS has a snapshot, and a
+//!   `CREATE INDEX CONCURRENTLY` waits for every older snapshot of the database: the waiting start would wait for the lock of the build and
+//!   the build for the waiting start, the server's deadlock detector would abort the build and leave an INVALID index. What is applied is read
+//!   AFTER the lock is held (so a start that waited sees what the one it waited for did).
+//!   An OLD replica (before the facility) that WAITS for the lock inside its transaction does hold a snapshot, and no change of ours reaches the
+//!   old code: against it the build can still deadlock; the server aborts one of the two, and the facility's own checks (next point)
+//!   make the outcome safe for the migration (never recorded over an INVALID index, the leftover dropped).
 //! * `up` runs pending migrations in version order. Each one is applied by `diesel_migrations` in its own transaction unless its
-//!   `metadata.toml` says `run_in_transaction = false` (the three `CREATE INDEX CONCURRENTLY` migrations: one statement each, because a
-//!   string of several statements is ONE implicit transaction to the server). Applied versions are recorded in
-//!   `__diesel_schema_migrations`, a table that exists in a production database from the first start of a release with the facility on.
+//!   `metadata.toml` says `run_in_transaction = false` (the `CREATE INDEX CONCURRENTLY` migrations: ONE statement each, because a
+//!   string of several statements is ONE implicit transaction to the server; their `down.sql` is the ONE `DROP INDEX CONCURRENTLY IF
+//!   EXISTS` of the same index). Applied versions are recorded in `__diesel_schema_migrations`, a table that exists in a production
+//!   database from the first start of a release with the facility on.
+//! * **A `CONCURRENTLY` index migration is CHECKED (S-RAW-1b, QF-2).** It is the migration that runs outside a transaction AND whose directory
+//!   name ends in `_index` ([`is_index_migration`]: `run_in_transaction = false` alone is also true of a block migration whose down is its own
+//!   `BEGIN .. COMMIT` and drops tables, which the check must never run as a clean-up). A failed or cancelled `CREATE INDEX CONCURRENTLY` leaves
+//!   an INVALID index under its name, which the same statement with `IF NOT EXISTS` would take for present at the next start and the
+//!   facility would record as applied (the planner ignores such an index). So around such a migration the facility reads `pg_index.indisvalid`
+//!   (typed, the private `catalog` module below): INVALID indexes that appear in the run are dropped by the migration's own `down.sql` (a `DROP INDEX CONCURRENTLY
+//!   IF EXISTS`, which needs no table lock), the migration is NOT recorded and the start fails with the server's words and the drop's
+//!   outcome; INVALID indexes that are there BEFORE the run (a leftover of a killed run) make the facility run that same `down.sql` first, so
+//!   the build starts clean (the cost, in the rare case of an unrelated INVALID index in the database: the index of this migration is
+//!   dropped and built again).
+//! * **A killed migrator (QF-2).** `kill -9` closes the socket; a server backend that is inside a long statement (a `CONCURRENTLY` build
+//!   waits for older snapshots for as long as they last, `pg_sleep`, a big build) does not look at the socket and keeps the session, and with
+//!   it the session lock, until the statement ends: 30 s in the QA's lab, up to `statement_timeout`. The run therefore sets
+//!   `client_connection_check_interval` ([`CLIENT_CHECK_INTERVAL`]) on its connection: the server then checks the socket of a running
+//!   statement every interval and ends the session when the client is gone (PostgreSQL 14 or later, Linux; where the server refuses the
+//!   setting it is skipped and the old bound stays). The bound is measured in the adapter's test `a_killed_migrator_...`.
+//! * **A direct connection is required (QF-5).** The run uses a session advisory lock, session settings and named prepared statements; a
+//!   transaction-mode pooler (PgBouncer `pool_mode = transaction`) in between breaks all three (the QA measured 6 of 6 rounds failing, session
+//!   locks left on idle server connections and `statement_timeout` leaked onto a shared server connection). The run refuses to go on when the
+//!   server backend of the connection changes between two of its statements ([`MigrateError::Lock`], a clear text). It cannot see a
+//!   pooler that happens to give the same backend every time: the deployment must give the migrator the direct database address (today's
+//!   stack does; a pooler needs a separate direct connection string for the schema step, which is a later, deliberate change).
+//! * **Server notices are not logged (QF-6).** diesel-async 0.10 drops the `NOTICE`/`WARNING` messages a migration raises; hearing them needs
+//!   a direct `tokio-postgres` dependency, which the adapter's dependency guard forbids. They are in the SERVER's log (the baseline's
+//!   `RAISE WARNING` about the one-open index is, and the backend's own `WARN` at every start says the same, with the runbook path). A
+//!   migration that must be heard raises an exception, or the backend reads the state after the migration.
 //! * The baseline migrations (`00000000000001_*`) are the schema constants of the releases before the facility, byte for byte; they are
 //!   idempotent, so applying one to a database the old start-up built is the no-op every start used to be, and it is recorded.
 //!
@@ -24,17 +60,27 @@
 //! bound. A run that is cancelled at [`MigrationLimits::phase`] leaves its blocking thread behind until the server answers or the
 //! connection is lost: the caller ends the process (a start-up that cannot migrate does not start), and the SERVER bounds hold regardless.
 
+use std::collections::BTreeMap;
 use std::fmt;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use diesel::migration::MigrationSource;
+use diesel::connection::BoxableConnection;
+use diesel::migration::{Migration, MigrationMetadata, MigrationName, MigrationSource};
 use diesel::pg::Pg;
-use diesel::sql_types::{BigInt, Bool, Text};
+use diesel::sql_types::{BigInt, Bool, Integer, Text};
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
 use crate::config::normalize_connection_string;
+
+/// How often a start that finds the start-up lock taken asks for it again (QF-1: one short autocommit statement per poll, nothing open
+/// in between). A start that waits is rare (every service of the stack starts together, so on a deploy there are a few), and 200 ms is
+/// below the noise of a deploy.
+pub const LOCK_POLL_INTERVAL: Duration = Duration::from_millis(200);
+/// `client_connection_check_interval` of the run's connection (QF-2): how soon the server notices, inside a running statement, that the
+/// client is gone. A larger value lengthens the time a killed migrator keeps the lock; the check is one `poll(2)` of the socket.
+pub const CLIENT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
 
 /// The migrations of the business database.
 const BUSINESS: EmbeddedMigrations = embed_migrations!("migrations/business");
@@ -54,8 +100,12 @@ diesel::define_sql_function! {
     fn hashtextextended(name: Text, seed: BigInt) -> BigInt;
 }
 diesel::define_sql_function! {
-    /// The session-level advisory lock: waits (bounded by `lock_timeout`) until it holds the key.
-    fn pg_advisory_lock(key: BigInt) -> Text;
+    /// The session-level advisory lock WITHOUT waiting: true when this session now holds the key (QF-1: the wait is a poll of this).
+    fn pg_try_advisory_lock(key: BigInt) -> Bool;
+}
+diesel::define_sql_function! {
+    /// The process id of the server backend this statement runs in (QF-5: the pooler guard).
+    fn pg_backend_pid() -> Integer;
 }
 diesel::define_sql_function! {
     /// Releases a session-level advisory lock; true when this session held it.
@@ -250,13 +300,30 @@ where
     ))
     .execute(&mut conn)
     .await
-    .map_err(|e| MigrateError::Limits(e.to_string()))?;
+    .map_err(|e| MigrateError::Limits(pooler_hint(e.to_string())))?;
+    // QF-2: the server looks at the socket of a RUNNING statement too, so a killed migrator does not keep the lock until its statement ends.
+    // Best effort: a server that refuses it (an older one, a platform without POLLRDHUP) leaves the old bound.
+    if let Err(e) = diesel::select(set_config(
+        "client_connection_check_interval",
+        CLIENT_CHECK_INTERVAL.as_millis().to_string(),
+        false,
+    ))
+    .execute(&mut conn)
+    .await
+    {
+        tracing::debug!(error = %e, "the server did not take client_connection_check_interval; a killed migrator keeps the lock until its statement ends");
+    }
+    // QF-5: the session of this connection is ONE server backend for the whole run, or the run is not safe (a transaction-mode pooler)
+    let backend = backend_pid(&mut conn)
+        .await
+        .map_err(|e| MigrateError::Limits(pooler_hint(e.to_string())))?;
 
     // ONE lock for the whole run: the migrations are applied one at a time by one process of the stack
-    diesel::select(pg_advisory_lock(hashtextextended(lock_name, 0i64)))
-        .execute(&mut conn)
+    take_lock(&mut conn, lock_name, limits.lock_timeout).await?;
+    let held_on = backend_pid(&mut conn)
         .await
-        .map_err(|e| MigrateError::Lock(e.to_string()))?;
+        .map_err(|e| MigrateError::Lock(pooler_hint(e.to_string())))?;
+    check_same_backend(backend, held_on)?;
 
     let wrapper = AsyncConnectionWrapper::<AsyncPgConnection>::from(conn);
     let blocking = tokio::task::spawn_blocking(move || {
@@ -305,16 +372,203 @@ fn apply_pending<S: MigrationSource<Pg>>(
     let mut applied = Vec::with_capacity(pending.len());
     for migration in pending {
         let name = migration.name().to_string();
-        wrapper
-            .run_migration(&migration)
-            .map_err(|e| MigrateError::Migration {
-                name: name.clone(),
-                cause: e.to_string(),
-            })?;
+        let outcome = if !migration.metadata().run_in_transaction() && is_index_migration(&name) {
+            // QF-2: outside a transaction nothing undoes a half-done build; the check does, and keeps it out of the record
+            wrapper.run_migration(&Checked(&*migration))
+        } else {
+            wrapper.run_migration(&*migration)
+        };
+        outcome.map_err(|e| MigrateError::Migration {
+            name: name.clone(),
+            cause: e.to_string(),
+        })?;
         tracing::info!(migration = %name, "applied migration");
         applied.push(name);
     }
     Ok(MigrationOutcome { applied, total })
+}
+
+/// Waits for the start-up lock by POLLING (QF-1): one autocommit `pg_try_advisory_lock` per [`LOCK_POLL_INTERVAL`], so that the waiting session
+/// holds no transaction and no snapshot between two polls (and none for longer than one statement during a poll). The wait ends with the
+/// lock, or with the words of the server's own lock timeout when `wait` is over.
+async fn take_lock(
+    conn: &mut AsyncPgConnection,
+    lock_name: &str,
+    wait: Duration,
+) -> Result<(), MigrateError> {
+    let started = Instant::now();
+    loop {
+        let held = diesel::select(pg_try_advisory_lock(hashtextextended(lock_name, 0i64)))
+            .get_result::<bool>(conn)
+            .await
+            .map_err(|e| MigrateError::Lock(pooler_hint(e.to_string())))?;
+        if held {
+            return Ok(());
+        }
+        let waited = started.elapsed();
+        if waited >= wait {
+            return Err(MigrateError::Lock(format!(
+                "canceling statement due to lock timeout: the start-up lock is held by another start or session (waited {waited:?} of {wait:?})"
+            )));
+        }
+        tokio::time::sleep(LOCK_POLL_INTERVAL.min(wait - waited)).await;
+    }
+}
+
+/// QF-5: the session lock, the session settings and the prepared statements of the run are bound to ONE server backend. When the backend of
+/// the connection is not the same at two statements of the run, something between the migrator and the database hands the connection to
+/// another backend (a pooler in transaction mode), and the run must not go on: its lock would be held by a connection nobody is using.
+fn check_same_backend(before: i32, after: i32) -> Result<(), MigrateError> {
+    if before == after {
+        return Ok(());
+    }
+    Err(MigrateError::Lock(format!(
+        "the connection changed server backend ({before} -> {after}) between two statements: a connection pooler in transaction mode is between the \
+         migrator and the database; the schema step holds a session lock and session settings and needs a direct connection"
+    )))
+}
+
+async fn backend_pid(conn: &mut AsyncPgConnection) -> Result<i32, diesel::result::Error> {
+    diesel::select(pg_backend_pid())
+        .get_result::<i32>(conn)
+        .await
+}
+
+/// What a start behind a transaction-mode pooler runs into first: the named prepared statements of the client are not on the server
+/// connection the next statement lands on. Say what the cause is.
+fn pooler_hint(text: String) -> String {
+    if text.contains("prepared statement") {
+        format!(
+            "{text} (a prepared statement that is not there or is there twice: a connection pooler in transaction mode is between the migrator \
+             and the database; the schema step needs a direct connection)"
+        )
+    } else {
+        text
+    }
+}
+
+/// The convention that names a migration of the kind [`Checked`] guards: ONE `CREATE INDEX CONCURRENTLY IF NOT EXISTS`, whose `down.sql` is
+/// the ONE `DROP INDEX CONCURRENTLY IF EXISTS` of the same index: the directory name ends in `_index`. `run_in_transaction = false` alone is
+/// NOT enough to tell: a block migration whose down is its own `BEGIN .. COMMIT` (02, 03, 06, 08) is outside the facility's transaction too, and
+/// its down DROPS TABLES, which the check must never run as a clean-up. `migration_files::the_names_that_end_in_index_are_exactly_the_concurrently_migrations`
+/// pins the convention on disk; `a_migration_outside_a_transaction_that_is_not_an_index_is_never_reverted_by_the_check` pins the behaviour.
+fn is_index_migration(name: &str) -> bool {
+    name.ends_with("_index")
+}
+
+/// A migration that runs outside a transaction (a `CREATE INDEX CONCURRENTLY`), checked (QF-2). See the module documentation.
+struct Checked<'a>(&'a dyn Migration<Pg>);
+
+impl Checked<'_> {
+    fn indexes(
+        wrapper: &mut AsyncConnectionWrapper<AsyncPgConnection>,
+    ) -> diesel::migration::Result<BTreeMap<u32, String>> {
+        catalog::invalid_indexes(wrapper)
+            .map_err(|e| format!("could not read the INVALID indexes of the database: {e}").into())
+    }
+
+    fn names(indexes: &BTreeMap<u32, String>) -> String {
+        indexes.values().cloned().collect::<Vec<_>>().join(", ")
+    }
+}
+
+impl Migration<Pg> for Checked<'_> {
+    fn run(&self, conn: &mut dyn BoxableConnection<Pg>) -> diesel::migration::Result<()> {
+        let wrapper = conn
+            .downcast_mut::<AsyncConnectionWrapper<AsyncPgConnection>>()
+            .ok_or("the connection of the migration is not the facility's")?;
+        let before = Self::indexes(wrapper)?;
+        let mut known = before.clone();
+        if !before.is_empty() {
+            // an INVALID index of an earlier run (a killed one) may be this migration's own: its `down.sql` (a `DROP INDEX CONCURRENTLY IF
+            // EXISTS` of its own index) clears it, and the build below starts clean
+            tracing::warn!(
+                migration = %self.0.name(),
+                indexes = %Self::names(&before),
+                "INVALID indexes in the database before a CONCURRENTLY migration: running its down script first so a leftover of its own is not taken for the index"
+            );
+            self.0.revert(&mut *wrapper)?;
+            known = Self::indexes(wrapper)?;
+        }
+        let ran = self.0.run(&mut *wrapper);
+        let after = Self::indexes(wrapper);
+        let fresh: BTreeMap<u32, String> = match &after {
+            Ok(after) => after
+                .iter()
+                .filter(|(oid, _)| !known.contains_key(oid))
+                .map(|(oid, name)| (*oid, name.clone()))
+                .collect(),
+            Err(_) => BTreeMap::new(),
+        };
+        if fresh.is_empty() {
+            // nothing of this run is INVALID: the statement's own verdict stands (an error is the server's words, untouched)
+            after?;
+            return ran;
+        }
+        let dropped = match self.0.revert(&mut *wrapper) {
+            Ok(()) => "dropped by the migration's down script".to_string(),
+            Err(e) => format!(
+                "NOT dropped (the down script failed: {e}); the next start drops it before it builds again"
+            ),
+        };
+        let cause = match ran {
+            Ok(()) => "the statement finished but left the index INVALID".to_string(),
+            Err(e) => e.to_string(),
+        };
+        Err(format!(
+            "{cause} (the index {} is INVALID after the build: {dropped}; the migration is not recorded and runs again at the next start)",
+            Self::names(&fresh)
+        )
+        .into())
+    }
+
+    fn revert(&self, conn: &mut dyn BoxableConnection<Pg>) -> diesel::migration::Result<()> {
+        self.0.revert(conn)
+    }
+
+    fn metadata(&self) -> &dyn MigrationMetadata {
+        self.0.metadata()
+    }
+
+    fn name(&self) -> &dyn MigrationName {
+        self.0.name()
+    }
+}
+
+/// The two catalogue tables the check reads, declared by hand (the typed query builder, no SQL text): `pg_index.indisvalid` of every index.
+/// (S-RAW-2 declares the catalogue module of the program; this one is private to the facility and can be absorbed by it.)
+mod catalog {
+    use std::collections::BTreeMap;
+
+    use diesel::prelude::*;
+    use diesel_async::AsyncPgConnection;
+    use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
+
+    diesel::table! {
+        pg_catalog.pg_class (oid) {
+            oid -> Oid,
+            relname -> Text,
+        }
+    }
+    diesel::table! {
+        pg_catalog.pg_index (indexrelid) {
+            indexrelid -> Oid,
+            indisvalid -> Bool,
+        }
+    }
+    diesel::allow_tables_to_appear_in_same_query!(pg_class, pg_index);
+
+    /// The INVALID indexes of the database (object id -> name): what a cancelled or failed `CREATE INDEX CONCURRENTLY` leaves.
+    pub(super) fn invalid_indexes(
+        conn: &mut AsyncConnectionWrapper<AsyncPgConnection>,
+    ) -> QueryResult<BTreeMap<u32, String>> {
+        let rows: Vec<(u32, String)> = pg_index::table
+            .inner_join(pg_class::table.on(pg_class::oid.eq(pg_index::indexrelid)))
+            .filter(pg_index::indisvalid.eq(false))
+            .select((pg_index::indexrelid, pg_class::relname))
+            .load(conn)?;
+        Ok(rows.into_iter().collect())
+    }
 }
 
 #[cfg(test)]
@@ -347,6 +601,81 @@ mod tests {
         };
         assert_eq!(zero.settings()[0].1, "1");
         assert_eq!(zero.settings()[1].1, "1");
+    }
+
+    #[test]
+    fn a_connection_that_changes_server_backend_is_refused_with_the_pooler_as_the_reason() {
+        assert!(check_same_backend(41, 41).is_ok());
+        let refused = check_same_backend(41, 57).expect_err("another backend");
+        assert!(
+            matches!(&refused, MigrateError::Lock(text) if text.contains("41 -> 57") && text.contains("pooler") && text.contains("direct connection")),
+            "{refused}"
+        );
+        // the run asks twice (after the settings, after the lock) and refuses before it migrates anything
+        let source = include_str!("migrator.rs");
+        let run = &source[source.find("async fn run<S>").expect("run")
+            ..source.find("fn apply_pending").expect("apply_pending")];
+        assert!(run.contains("check_same_backend(backend, held_on)?;"));
+        assert!(
+            run.find("check_same_backend").expect("check")
+                < run.find("spawn_blocking").expect("blocking"),
+            "the check comes before any migration runs"
+        );
+    }
+
+    /// The PG2c-8 rule (every place that connects from a string is behind the gate of that string: no TLS requirement, no
+    /// `sslnegotiation=direct`, which this build would run in clear with the requirement dropped): the migrator's dial string is
+    /// `normalize_connection_string`'s, applied before the dial. Port 1 is dead: a string that passed the gate would end in `Connect`.
+    #[tokio::test]
+    async fn the_migrator_dials_behind_the_gate_of_the_string_and_refuses_tls_and_sslnegotiation_before_any_dial()
+     {
+        for raw in [
+            "postgres://u:p@127.0.0.1:1/d?sslmode=require",
+            "postgres://u:p@127.0.0.1:1/d?sslnegotiation=direct",
+            "postgres://u:p@127.0.0.1:1/d?sslmode=disable&sslnegotiation=direct",
+            "postgres://u:p@127.0.0.1:1/d?sslcert=/c.pem",
+            "Host=127.0.0.1;Port=1;Database=d;Username=u;Password=p;SSL Mode=Require",
+        ] {
+            let err = migrate_up(raw, MigrationSet::Business, &limits())
+                .await
+                .expect_err(raw);
+            assert!(matches!(err, MigrateError::Config(_)), "{raw}: {err}");
+        }
+        let err = migrate_up(
+            "postgres://u:p@127.0.0.1:1/d?sslmode=disable",
+            MigrationSet::Business,
+            &limits(),
+        )
+        .await
+        .expect_err("nothing listens on port 1");
+        assert!(
+            matches!(err, MigrateError::Connect(_)),
+            "a string that passes the gate is dialled: {err}"
+        );
+    }
+
+    #[test]
+    fn the_error_of_a_named_prepared_statement_gets_the_pooler_hint_and_nothing_else_does() {
+        let hinted = pooler_hint("prepared statement \"s0\" already exists".to_string());
+        assert!(
+            hinted.contains("pooler in transaction mode") && hinted.contains("direct connection")
+        );
+        assert_eq!(
+            pooler_hint("deadlock detected".to_string()),
+            "deadlock detected"
+        );
+    }
+
+    #[test]
+    fn the_poll_and_the_connection_check_are_short_and_bounded() {
+        assert!(
+            LOCK_POLL_INTERVAL >= Duration::from_millis(50)
+                && LOCK_POLL_INTERVAL <= Duration::from_secs(1)
+        );
+        assert!(
+            CLIENT_CHECK_INTERVAL >= Duration::from_secs(1)
+                && CLIENT_CHECK_INTERVAL <= Duration::from_secs(10)
+        );
     }
 
     #[test]

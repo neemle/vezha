@@ -20,7 +20,6 @@ use common::NEEDS_DATABASE;
 use common::fault::FaultyPostgres;
 use common::favorites_db::FavoritesDb;
 use diesel::QueryableByName;
-use diesel::connection::{Instrumentation, InstrumentationEvent, set_default_instrumentation};
 use diesel::sql_types::{Bool, Text};
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
@@ -33,58 +32,13 @@ const SERVER: &str = "00000000-0000-0000-0000-0000000000f1";
 const RULE: &str = "3b3b3b3b-1b1b-4c1c-8d1d-000000000001";
 const INCIDENT: &str = "e8e80000-0000-4000-8000-000000000001";
 
-/// What the global instrumentation does when it meets the statement of step 2: run `sql` on the writer's connection, wait for its ack.
-struct Armed {
-    on_judge: mpsc::Sender<String>,
-    acked: Option<mpsc::Receiver<Result<String, String>>>,
-    texts: Vec<String>,
-    fired: bool,
-    report: Option<Result<String, String>>,
-}
-
-static HOOK: Mutex<Option<Armed>> = Mutex::new(None);
-
-fn instrumentation() -> Option<Box<dyn Instrumentation>> {
-    Some(Box::new(|event: InstrumentationEvent<'_>| {
-        let (InstrumentationEvent::StartQuery { query, .. }
-        | InstrumentationEvent::FinishQuery { query, .. }) = &event
-        else {
-            return;
-        };
-        let text = query.to_string();
-        let wait = {
-            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(armed) = guard.as_mut() else { return };
-            if !matches!(event, InstrumentationEvent::StartQuery { .. }) {
-                return;
-            }
-            armed.texts.push(text.clone());
-            // step 2 is the one select of `incidents` that asks for the severity
-            if !armed.fired
-                && text.contains("FROM \"incidents\"")
-                && text.contains("\"incidents\".\"severity\"")
-                && text.contains("ANY(")
-            {
-                armed.fired = true;
-                armed
-                    .on_judge
-                    .send("go".to_string())
-                    .expect("the writer is there");
-                armed.acked.take()
-            } else {
-                None
-            }
-        };
-        // the lock is NOT held while the writer works (its own connection carries this hook too)
-        if let Some(acked) = wait {
-            let report = acked.recv().expect("the writer answers");
-            let mut guard = HOOK.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(armed) = guard.as_mut() {
-                armed.report = Some(report);
-            }
-        }
-    }))
-}
+// VEZHA-29 S-RAW-1b (701.1): the pause between the two statements used to be made by a global diesel instrumentation that caught the text of
+// step 2 and ran the writer before the statement went on. Since PG2c-8 (batch 14, `activity.rs`) every pool puts its OWN counting
+// instrumentation on each connection once it is established, which REPLACES the global default: the hook saw the connection's two setup
+// statements (`SET TIME ZONE`, `SET CLIENT_ENCODING`) and nothing after, `fired` stayed false. It failed the same way on batch 14 plus the
+// E-INC-8 QA without S-RAW-1 (measured). The pause is now made where it cannot be replaced: the fault endpoint sits between the pool and the
+// server, sees the bytes of the statement of step 2 (the select of `incidents` that asks for the severity) and holds that chunk until the
+// writer has committed. The guarantee asserted below is the one it always was.
 
 #[derive(QueryableByName)]
 struct Held {
@@ -183,34 +137,46 @@ async fn round(write: &str) -> (Option<Uuid>, String, Vec<String>) {
     let db = FavoritesDb::create().await;
     let _conn = lab(&db).await;
     let (writer, go, acked) = Writer::start(db.url().to_string(), write.to_string());
-    *HOOK.lock().unwrap() = Some(Armed {
-        on_judge: go,
-        acked: Some(acked),
-        texts: Vec::new(),
-        fired: false,
-        report: None,
-    });
-    set_default_instrumentation(instrumentation).expect("the default instrumentation");
-    // a pool built AFTER the hook is set: its connection carries it
-    let reads = PgIncidentReads::new(db.pool(2));
+    // the endpoint between the reads' pool and the server: it holds the chunk of step 2 until the writer has committed
+    let endpoint = FaultyPostgres::forwarding(db.url()).await;
+    let report: std::sync::Arc<Mutex<Option<Result<String, String>>>> = std::sync::Arc::default();
+    let reported = report.clone();
+    let acked = Mutex::new(Some(acked));
+    endpoint.tap_statement(
+        &["FROM \"incidents\"", "\"incidents\".\"severity\"", "ANY("],
+        move || {
+            go.send("go".to_string()).expect("the writer is there");
+            let answer = acked
+                .lock()
+                .unwrap()
+                .take()
+                .expect("one pause")
+                .recv()
+                .expect("the writer answers");
+            *reported.lock().unwrap() = Some(answer);
+        },
+    );
+    let reads =
+        PgIncidentReads::new(PgPool::build(&common::config(endpoint.url(), 2)).expect("a pool"));
     let cluster: Uuid = CLUSTER.parse().unwrap();
     let server: Uuid = SERVER.parse().unwrap();
     let got = reads
         .legacy_open(cluster, server, &key(), 500)
         .await
         .expect("the lookup");
-    let armed = HOOK.lock().unwrap().take().expect("armed");
+    let (seen, fired) = endpoint.tapped();
     assert!(
-        armed.fired,
-        "the statement of step 2 was never seen: {:#?}",
-        armed.texts
+        fired,
+        "the statement of step 2 never went through the endpoint: {seen:?}"
     );
     writer.finish();
-    let report = armed
-        .report
+    let report = report
+        .lock()
+        .unwrap()
+        .take()
         .expect("the writer reported")
         .expect("the write committed");
-    (got.map(|g| g.id), report, armed.texts)
+    (got.map(|g| g.id), report, vec![seen])
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

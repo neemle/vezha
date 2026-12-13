@@ -291,9 +291,9 @@ fn the_owner_run_script_runs_outside_a_transaction_and_says_how_to_find_a_broken
 
 #[test]
 fn the_down_script_is_one_transaction_that_deletes_only_the_events_the_migration_wrote() {
-    // VEZHA-29 S-RAW-1: the facility wraps a down in the transaction itself (a BEGIN or COMMIT of the script's own would end it early)
-    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
-    // ... and the first statement forgets the baseline's record (guarded: a database the old start-up built has no bookkeeping table), so the
+    // VEZHA-29 S-RAW-1b (QF-3): ONE transaction of the file's own again (BEGIN .. COMMIT; the migration says `run_in_transaction = false`)
+    assert!(DOWN_SQL.contains("\nBEGIN;\n") && DOWN_SQL.contains("\nCOMMIT;\n"));
+    // ... and the first statement after the BEGIN forgets the baseline's record (guarded: a database the old start-up built has no bookkeeping table), so the
     // next `up` applies the baseline again
     let bookkeeping: Vec<String> = statements(DOWN_SQL)
         .into_iter()

@@ -5,11 +5,13 @@
 //! * QF-1: a second start that WAITS for the start-up lock deadlocks with a `CREATE INDEX CONCURRENTLY` migration that holds it (the waiter's
 //!   `pg_advisory_lock` statement has a snapshot the build waits for; the build holds the lock the waiter waits for). The server aborts one of
 //!   them, the build's victim leaves an INVALID index, and the next start records the migration as applied.
-//!   Written as a CHARACTERISATION: when the lock wait stops holding a snapshot (a `pg_try_advisory_lock` poll) the first test is the one to flip.
-//! * QF-2: a statement bound that fires inside the CONCURRENTLY build leaves an INVALID index which the next start records as applied
-//!   (`IF NOT EXISTS` takes the name for present); nothing in the facility looks at `indisvalid`. Characterisation as well.
+//!   Written as a CHARACTERISATION, FLIPPED by S-RAW-1b: the wait is a `pg_try_advisory_lock` poll that holds no snapshot, so both starts succeed.
+//! * QF-2: a statement bound that fires inside the CONCURRENTLY build leaves an INVALID index which the next start used to record as applied
+//!   (`IF NOT EXISTS` takes the name for present). FLIPPED by S-RAW-1b: the facility reads `indisvalid`, the leftover is dropped by the
+//!   migration's own down before the build, and the index that is recorded is valid.
 //! * QF-3: the downs lost their own transaction (the facility wraps a down, but there is no command that runs one): the documented
-//!   `psql -v ON_ERROR_STOP=1 -f down.sql` is a run of autocommit statements, and a failure half way leaves half of a revert.
+//!   `psql -v ON_ERROR_STOP=1 -f down.sql` is a run of autocommit statements, and a failure half way left half of a revert. FLIPPED by
+//!   S-RAW-1b: the block downs carry their own `BEGIN .. COMMIT` (`run_in_transaction = false`), so a failure keeps nothing.
 //! * the upgrade path from the schema of OLDER releases (three constants of the history, as fixtures): the migrator brings each to the
 //!   database the old start-up would have produced, once; a second `up` applies nothing; a restart never repairs what was dropped by hand.
 //! * `vezha_interval_secs` against `make_interval(secs => ..)` over the edge values, on whichever server the tier runs on.
@@ -62,7 +64,7 @@ async fn index_valid(conn: &mut diesel_async::AsyncPgConnection) -> String {
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently_build_and_the_next_start_records_an_invalid_index()
+async fn qf1_a_second_start_waiting_for_the_lock_does_not_deadlock_with_the_concurrently_build_and_nothing_invalid_is_recorded()
  {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
@@ -76,21 +78,19 @@ async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently
     let second =
         tokio::spawn(async move { migrate_up_with(&url_b, source_b, LOCK_NAME, &limits()).await });
     let (a, b) = (first.await.expect("joined"), second.await.expect("joined"));
-    let errors: Vec<String> = [&a, &b]
-        .into_iter()
-        .filter_map(|r| r.as_ref().err().map(|e| e.to_string()))
-        .collect();
+    // FLIPPED (S-RAW-1b, QF-1): the waiting start polls `pg_try_advisory_lock` and holds no snapshot, so the build is not waiting for it: no
+    // deadlock, both starts succeed, the first applies everything and the one that waited finds nothing left to do after it gets the lock
+    let a = a.expect("the first start succeeds: the build is not a deadlock victim");
+    let b = b.expect("the waiting start succeeds");
     assert_eq!(
-        errors.len(),
-        1,
-        "exactly one of the two starts is the deadlock's victim: {a:?} / {b:?}"
+        a.applied,
+        ["00000000000001_table", "00000000000002_index"],
+        "{a:?}"
     );
     assert!(
-        errors[0].contains("deadlock detected"),
-        "the server's deadlock detector ended one start (CHARACTERISATION of QF-1; flip this test when the lock wait holds no snapshot): {errors:?}"
+        b.applied.is_empty(),
+        "the start that waited re-reads what is applied after it holds the lock: {b:?}"
     );
-    // when the BUILD was the victim, the waiting start gets the lock next, finds the INVALID index, takes the name for present and RECORDS the
-    // migration as applied: both migrations are recorded and a start after that applies nothing
     let mut conn = db.connect().await;
     let third = migrate_up_with(db.url(), source.clone(), LOCK_NAME, &limits())
         .await
@@ -98,23 +98,11 @@ async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently
     let recorded = recorded_versions(&mut conn).await;
     assert_eq!(recorded.len(), 2, "both migrations recorded: {recorded:?}");
     assert!(third.applied.is_empty(), "nothing left to apply: {third:?}");
-    let valid = index_valid(&mut conn).await;
-    if a.is_err() {
-        let b_outcome = b
-            .as_ref()
-            .expect("the waiting start went on after the victim");
-        assert_eq!(
-            b_outcome.applied,
-            ["00000000000002_index"],
-            "the waiting start recorded the index migration over the aborted build"
-        );
-        assert_eq!(
-            valid, "false",
-            "the index of the aborted build stays INVALID, and recorded (QF-1)"
-        );
-    } else {
-        assert_eq!(valid, "true");
-    }
+    assert_eq!(
+        index_valid(&mut conn).await,
+        "true",
+        "the index is VALID and recorded"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -123,7 +111,7 @@ async fn qf1_a_second_start_waiting_for_the_lock_deadlocks_with_the_concurrently
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_index_the_next_start_records_as_applied()
+async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_no_invalid_index_and_the_next_start_builds_a_valid_one()
  {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
@@ -157,6 +145,17 @@ async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_i
         message.contains("statement timeout"),
         "the server's own words: {message}"
     );
+    // S-RAW-1b (QF-2): the facility reads `indisvalid` around a migration that runs outside a transaction and says what it found. Its own
+    // cleanup (the migration's down, a DROP of the index) has to wait for the very holder that made the build time out, so it is bound by the
+    // same statement bound and fails here: the error says the index is NOT dropped and that the next start drops it
+    assert!(
+        message.contains("INVALID") && message.contains("not recorded"),
+        "the error says what was left and that nothing is recorded: {message}"
+    );
+    assert!(
+        message.contains("NOT dropped"),
+        "and that the cleanup could not run behind the holder: {message}"
+    );
     let mut conn = db.connect().await;
     assert_eq!(
         index_valid(&mut conn).await,
@@ -169,7 +168,8 @@ async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_i
         "the failed migration is not recorded"
     );
     holder.await.expect("holder ended");
-    // 3) the next start: no holder; `IF NOT EXISTS` takes the INVALID name for present, the migration is RECORDED
+    // 3) the next start: no holder; the leftover INVALID index is dropped by the migration's down BEFORE the build, the index is built for
+    // real and the migration is recorded (FLIPPED: it used to take the INVALID name for present and record it)
     let again = migrate_up_with(db.url(), source, LOCK_NAME, &limits())
         .await
         .expect("the next start succeeds");
@@ -177,8 +177,8 @@ async fn qf2_a_statement_bound_inside_the_concurrently_build_leaves_an_invalid_i
     assert_eq!(recorded_versions(&mut conn).await.len(), 2);
     assert_eq!(
         index_valid(&mut conn).await,
-        "false",
-        "QF-2 (CHARACTERISATION): the index is still INVALID and now recorded; nothing in the facility looks at indisvalid"
+        "true",
+        "QF-2 (FLIPPED): the index is VALID now, and recorded"
     );
     assert_eq!(
         text(
@@ -258,22 +258,24 @@ const DOWN_08: &str =
     include_str!("../migrations/business/00000000000008_incident_one_open/down.sql");
 
 #[test]
-fn qf3_the_down_header_still_says_one_transaction_and_documents_a_run_that_is_not() {
-    // CHARACTERISATION: the header of the down says "in one transaction" and the documented command is `psql -v ON_ERROR_STOP=1 -f`, which
-    // sends the statements one by one (no `-1` / `--single-transaction`). Flip this when the header says how to run it atomically.
+fn qf3_the_down_header_says_one_transaction_and_the_file_is_one() {
+    // FLIPPED (S-RAW-1b, QF-3): the header of the down says "in one transaction" and the documented command is `psql -v ON_ERROR_STOP=1 -f`,
+    // which sends the statements one by one: so the file carries its own `BEGIN .. COMMIT` (no `-1` / `--single-transaction` needed)
     assert!(DOWN_08.contains("in one transaction"));
     assert!(DOWN_08.contains("psql -v ON_ERROR_STOP=1 -f"));
-    assert!(!DOWN_08.contains("--single-transaction") && !DOWN_08.contains("psql -1 "));
+    let statements = psql_statements(DOWN_08);
     assert!(
-        psql_statements(DOWN_08).len() > 5,
+        statements.len() > 5,
         "more than one statement: {:?}",
-        psql_statements(DOWN_08).len()
+        statements.len()
     );
+    assert_eq!(statements.first().map(String::as_str), Some("BEGIN;"));
+    assert_eq!(statements.last().map(String::as_str), Some("COMMIT;"));
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did() {
+async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_nothing_of_what_it_did() {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     migrate_up(db.url(), MigrationSet::Business, &limits())
@@ -300,10 +302,11 @@ async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did(
             }
         }
     }
+    // (FLIPPED, S-RAW-1b QF-3: the statement before the file's COMMIT is the last one that runs, and psql stops there)
     assert_eq!(
         failed_at,
-        Some(statements.len() - 1),
-        "the last statement fails (the view): {failure}"
+        Some(statements.len() - 2),
+        "the last statement before the COMMIT fails (the view): {failure}"
     );
     assert!(failure.contains("cannot drop column"), "{failure}");
     let mut conn = db.connect().await;
@@ -313,8 +316,8 @@ async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did(
             "SELECT count(*)::text AS line FROM pg_indexes WHERE indexname = 'idx_incidents_one_open_per_alert'"
         )
         .await,
-        "0",
-        "the index is gone although the down failed: half of a revert (the old script was one BEGIN .. COMMIT and left everything)"
+        "1",
+        "the file is one BEGIN .. COMMIT: the failed run, whose session ended, left the index (the old script's guarantee)"
     );
     assert_eq!(
         text(
@@ -322,13 +325,13 @@ async fn qf3_a_down_run_the_documented_way_stops_half_way_and_keeps_what_it_did(
             "SELECT count(*)::text AS line FROM information_schema.columns WHERE table_name = 'incidents' AND column_name = 'alert_key'"
         )
         .await,
-        "0",
-        "a column is gone"
+        "1",
+        "the column is still there"
     );
     assert_eq!(
         text(&mut conn, "SELECT count(*)::text AS line FROM __diesel_schema_migrations WHERE version = '00000000000001'").await,
-        "0",
-        "and the baseline's record is forgotten although the revert did not finish"
+        "1",
+        "and the baseline's record is NOT forgotten when the revert did not finish"
     );
     // the same text in ONE transaction (what the old script did, and what `psql -1` does) leaves nothing
     let db2 = EmptyDb::create().await;

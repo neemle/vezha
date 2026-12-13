@@ -262,8 +262,8 @@ async fn migrate_down_twice_and_up(conn: &mut AsyncPgConnection, before: &str) {
 
 #[test]
 fn the_down_script_is_one_transaction_and_names_what_it_drops() {
-    // VEZHA-29 S-RAW-1: the facility wraps a down in ONE transaction itself (a BEGIN or COMMIT of the script's own would end it early)
-    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
+    // VEZHA-29 S-RAW-1b (QF-3): ONE transaction of the file's own again (BEGIN .. COMMIT; the migration says `run_in_transaction = false`)
+    assert!(DOWN_SQL.contains("\nBEGIN;\n") && DOWN_SQL.contains("\nCOMMIT;\n"));
     for table in TABLES {
         let statement = format!("DROP TABLE IF EXISTS {table};");
         assert!(DOWN_SQL.contains(&statement), "{table}");
