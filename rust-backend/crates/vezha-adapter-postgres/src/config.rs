@@ -8,11 +8,25 @@
 //! TLS decision of PG0b is in rust-backend/TESTING.md). The normalisation below is a copy of
 //! `normalize_pg_connection_string` of the backend (bootstrap/config.rs) because an adapter may not depend on the
 //! backend; the unit tests pin the same cases.
+//!
+//! **What the operator should configure on the SERVER side (the owner recommendation of VEZHA-35 PG2c-8; the measurements are in
+//! `rust-backend/TESTING.md`, `## VEZHA-35 PG2c-7` and `## VEZHA-35 PG2c-8`).** The pools send the server's dead-client detection in the
+//! startup `options` of every connection ([`ServerKeepalive`]); the better place for it is the Postgres configuration of the stack, which
+//! then holds for EVERY client of that server and for a connection string that sets `options` of its own (such a string keeps its own set
+//! and the pools say so at the start: [`crate::bounds::disabled_bounds`]). The configuration should list exactly these four settings and no other:
+//! `tcp_keepalives_idle = 10`, `tcp_keepalives_interval = 5`, `tcp_keepalives_count = 3` (the three `tcp_keepalives_*`) and
+//! `tcp_user_timeout = 30000` (milliseconds). Three things the operator must know: a pooler in front of the database (PgBouncer) refuses
+//! startup `options` unless it is told to ignore them (`ignore_startup_parameters = options`, and its own server-side keepalive settings are
+//! its own); the startup `options` parameter and `tcp_user_timeout` as a server setting need PostgreSQL 12 or newer (an older server
+//! refuses every connection with `unrecognized configuration parameter`); and `tcp_user_timeout` on the server also ends a healthy but
+//! SLOW reader (a `pg_dump` or `COPY .. TO STDOUT` piped to a consumer that stops reading for 30 s: F-1 of the PG2c-7 QA), which is why it
+//! is a decision of the owner of the server and not a default of this crate.
 
 use std::collections::BTreeMap;
 use std::fmt;
 use std::time::Duration;
 
+use crate::bounds::DisabledBound;
 use crate::conn_url;
 
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
@@ -261,6 +275,10 @@ pub struct PgConfig {
     /// The kernel-level guard of every connection (`tcp_user_timeout`, keepalive), or `None` (the bare default of `new`: the operating
     /// system's own, which gives up on a black hole after minutes). The production pools set it ([`SocketGuard::production`]).
     pub socket_guard: Option<SocketGuard>,
+    /// The counters the pool's connections report to ([`PoolActivity`]), or `None`: the pool makes its own (`PgPool::activity`). A caller
+    /// that builds the pool through another constructor (a repository set) and wants to read its counters hands them in
+    /// ([`with_activity`](Self::with_activity)).
+    pub activity: Option<std::sync::Arc<crate::activity::PoolActivity>>,
 }
 
 impl fmt::Debug for PgConfig {
@@ -297,7 +315,18 @@ impl PgConfig {
             recycle_timeout: DEFAULT_RECYCLE_TIMEOUT,
             reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
             socket_guard: None,
+            activity: None,
         })
+    }
+
+    /// The same with the counters its connections report to (see [`PoolActivity`]).
+    #[must_use]
+    pub fn with_activity(
+        mut self,
+        activity: std::sync::Arc<crate::activity::PoolActivity>,
+    ) -> Self {
+        self.activity = Some(activity);
+        self
     }
 
     /// The same with the kernel-level guard of its connections (see [`SocketGuard`]).
@@ -347,6 +376,18 @@ impl PgConfig {
             self.statement_timeout,
             self.lock_timeout,
             &keepalive,
+        )
+    }
+
+    /// The bounds this pool would set that the operator's connection string disables (see [`crate::bounds::disabled_bounds`]): names and causes, never a
+    /// value. Empty for a string that leaves the pool's bounds alone. Not part of [`dial_url`](Self::dial_url): a string that sets `options`
+    /// still builds a pool (a start that worked before the bounds existed must keep working); this is what the composition root says about it.
+    pub fn disabled_bounds(&self) -> Vec<DisabledBound> {
+        crate::bounds::disabled_bounds(
+            &self.connection,
+            self.socket_guard.as_ref(),
+            self.statement_timeout,
+            self.lock_timeout,
         )
     }
 
@@ -411,9 +452,19 @@ fn names_parameter(connection: &str, key: &str) -> bool {
 
 /// The keys of the connection string (see [`names_parameter`]): decoded for a URL, as written for a key/value string.
 fn parameter_keys(connection: &str) -> Vec<String> {
+    parameter_pairs(connection)
+        .into_iter()
+        .map(|(key, _)| key)
+        .collect()
+}
+
+/// The `(key, value)` pairs of the connection string, in order, read by the one rule of [`names_parameter`]: decoded for a URL (the value
+/// lossily), the key as written and the value unquoted and unescaped for a libpq key/value string. A string the reader cannot read has no
+/// pairs (the driver refuses it at the first dial). VEZHA-35 PG2c-8: the values are what [`crate::bounds::disabled_bounds`] reads (a zero).
+pub(crate) fn parameter_pairs(connection: &str) -> Vec<(String, String)> {
     if conn_url::is_url(connection) {
         return conn_url::parse(connection)
-            .map(|url| url.keys().map(String::from).collect())
+            .map(|url| url.pairs().to_vec())
             .unwrap_or_default();
     }
     // libpq key/value: `key = value` pairs separated by whitespace; a value is a run of non-blanks or `'...'` with `\` escapes
@@ -439,22 +490,35 @@ fn parameter_keys(connection: &str) -> Vec<String> {
             // a word without `=` is no pair (the driver refuses the string); it is not a key either
             continue;
         }
-        keys.push(key);
         at += 1;
         while at < chars.len() && chars[at].is_whitespace() {
             at += 1;
         }
+        let mut value = String::new();
+        // `\x` is the character `x` (a quote, a backslash, a blank); a trailing lone `\` is dropped
+        let mut take = |at: &mut usize| {
+            if chars[*at] == '\\' {
+                if let Some(next) = chars.get(*at + 1) {
+                    value.push(*next);
+                }
+                *at += 2;
+            } else {
+                value.push(chars[*at]);
+                *at += 1;
+            }
+        };
         if at < chars.len() && chars[at] == '\'' {
             at += 1;
             while at < chars.len() && chars[at] != '\'' {
-                at += if chars[at] == '\\' { 2 } else { 1 };
+                take(&mut at);
             }
             at += 1;
         } else {
             while at < chars.len() && !chars[at].is_whitespace() {
-                at += if chars[at] == '\\' { 2 } else { 1 };
+                take(&mut at);
             }
         }
+        keys.push((key, value));
     }
     keys
 }
@@ -719,6 +783,14 @@ fn refuse_tls_requirement(kv: &BTreeMap<String, String>) -> Result<(), ConfigErr
 /// driver's (PG2c-7: [`conn_url`], not a split at the first `?`): a raw `?` in a password is not the start of one. A URL that has no
 /// structure (a parameter without `=`, a garbled host literal) is not judged here: the driver refuses it at the first dial, so no TLS
 /// requirement of it can be run in clear.
+///
+/// **`sslnegotiation` (VEZHA-35 PG2c-8, F-2 of the PG2c-7 QA)**: the only value this build can run is `postgres` (the plain start, then
+/// the server's answer to the SSL request). `direct` opens the connection with a TLS handshake that this build has no connector for, and
+/// the driver of this version ignores it and connects in clear, so a string that asks for it ran in clear with the requirement dropped.
+/// It is refused HERE with a [`ConfigError::is_tls_refusal`] error that names the key, never the value, in every pool and before any
+/// dial: see [`refuse_ssl_negotiation_in_url`]. The match is exact, as the driver's own (`postgres` and `direct`, lower case, no
+/// blanks): a different spelling is a string the driver would refuse, and it is refused here first. A repeated key is refused if ANY of
+/// its values is not `postgres` (the driver takes the last, so `postgres` then `direct` is `direct`).
 fn refuse_tls_in_url(url: &str) -> Result<(), ConfigError> {
     let Ok(parsed) = conn_url::parse(url) else {
         return Ok(());
@@ -729,11 +801,41 @@ fn refuse_tls_in_url(url: &str) -> Result<(), ConfigError> {
                 Ok(false) => {}
                 Ok(true) | Err(()) => return Err(tls_refusal("sslmode")),
             },
+            "sslnegotiation" => refuse_ssl_negotiation(value)?,
             "sslcert" | "sslkey" | "sslrootcert" | "sslpassword" => return Err(tls_refusal(key)),
             _ => {}
         }
     }
     Ok(())
+}
+
+/// The URL form's `sslnegotiation` alone (the rule of [`refuse_tls_requirement_in`] for that one key), for a pool that has no other URL
+/// gate: the backend's in-tree normaliser returns a URL as it is, and a URL that asks for `sslnegotiation=direct` was connected IN CLEAR
+/// by the driver (F-2 of the PG2c-7 QA). A string that is not a URL, or a URL this reader cannot read (the driver refuses it at the
+/// first dial), is not judged here. `Err` names the key and never the value.
+pub fn refuse_ssl_negotiation_in_url(raw: &str) -> Result<(), ConfigError> {
+    if !conn_url::is_url(raw) {
+        return Ok(());
+    }
+    let Ok(parsed) = conn_url::parse(raw) else {
+        return Ok(());
+    };
+    for (key, value) in parsed.pairs() {
+        if squashed(key) == "sslnegotiation" {
+            refuse_ssl_negotiation(value)?;
+        }
+    }
+    Ok(())
+}
+
+/// `Ok` for exactly `postgres`, the one negotiation this build can run; every other value (`direct`, another case, blanks, empty, text
+/// the driver does not know) is the typed TLS refusal.
+fn refuse_ssl_negotiation(value: &str) -> Result<(), ConfigError> {
+    if value == "postgres" {
+        Ok(())
+    } else {
+        Err(tls_refusal("sslnegotiation"))
+    }
 }
 
 fn parse_dotnet_connection_string(raw: &str) -> Result<BTreeMap<String, String>, ConfigError> {
@@ -1618,5 +1720,133 @@ mod tests {
         // the URL form
         let url = normalize_connection_string("postgres://u@h/d?sslmode=require").unwrap_err();
         assert!(url.is_tls_refusal());
+    }
+
+    /// VEZHA-35 PG2c-8 (F-2 of the PG2c-7 QA): `sslnegotiation` other than `postgres` in a URL is a typed TLS refusal, in every shape the
+    /// driver's reader can see it: a key in any case or percent-encoded, a value in any case, with blanks (raw or encoded), empty,
+    /// encoded, repeated in either order, alone or with an `sslmode` that would otherwise be fine.
+    #[test]
+    fn sslnegotiation_other_than_postgres_is_refused_in_every_spelling_of_a_url() {
+        let refused = [
+            "sslnegotiation=direct",
+            "sslnegotiation=direct&sslmode=disable",
+            "sslmode=prefer&sslnegotiation=direct",
+            // value shapes: case, blanks, encoding, empty, an unknown word
+            "sslnegotiation=Direct",
+            "sslnegotiation=DIRECT",
+            "sslnegotiation=dIrEcT",
+            "sslnegotiation=direct%20",
+            "sslnegotiation=%20direct",
+            "sslnegotiation=%20postgres",
+            "sslnegotiation=postgres%20",
+            "sslnegotiation=postgres%0A",
+            "sslnegotiation=%64irect",
+            "sslnegotiation=%64%69%72%65%63%74",
+            "sslnegotiation=%44IRECT",
+            "sslnegotiation=",
+            "sslnegotiation=%20",
+            "sslnegotiation=Postgres",
+            "sslnegotiation=POSTGRES",
+            "sslnegotiation=postgres%00",
+            "sslnegotiation=tls",
+            // key shapes: case, encoding, separators the reader squashes
+            "SSLNEGOTIATION=direct",
+            "SslNegotiation=direct",
+            "ssl%6Eegotiation=direct",
+            "%73slnegotiation=direct",
+            "ssl_negotiation=direct",
+            "ssl-negotiation=direct",
+            "%20sslnegotiation=direct",
+            // repeated: ANY non-`postgres` value refuses (the driver takes the last)
+            "sslnegotiation=postgres&sslnegotiation=direct",
+            "sslnegotiation=direct&sslnegotiation=postgres",
+            "sslnegotiation=postgres&sslmode=disable&sslnegotiation=Direct",
+            // behind other parameters and a raw `?`, `#`, `@` in a value
+            "application_name=a%3Fb&sslnegotiation=direct",
+            "application_name=a#b&sslnegotiation=direct",
+            "options=-c%20search_path%3Dx&sslnegotiation=direct",
+        ];
+        for query in refused {
+            for scheme in ["postgres", "postgresql"] {
+                let raw = format!("{scheme}://u:pw@h:5432/db?{query}");
+                let error = normalize_connection_string(&raw).expect_err(&raw);
+                assert!(error.is_tls_refusal(), "{raw}");
+                assert!(error.to_string().contains("sslnegotiation"), "{raw}");
+                // the PgConfig of every pool is built from the same string: refused at the construction
+                assert!(PgConfig::new(&raw, 1).is_err(), "{raw}");
+                // the rule that the backend's in-tree normaliser applies on its own
+                assert!(
+                    refuse_ssl_negotiation_in_url(&raw)
+                        .expect_err(&raw)
+                        .is_tls_refusal(),
+                    "{raw}"
+                );
+                // nothing of the string is in the text: no value, no password
+                let text = format!("{error} {error:?}");
+                assert!(
+                    !text.contains("pw") && !text.contains("direct") && !text.contains("Direct"),
+                    "{raw}: {text}"
+                );
+            }
+        }
+    }
+
+    /// The other side: `postgres` (the plain start) and strings that only look like the setting are not refused, and a string the reader
+    /// cannot read is not judged (the driver refuses it at the first dial).
+    #[test]
+    fn sslnegotiation_postgres_and_lookalikes_are_accepted() {
+        for raw in [
+            "postgres://u@h/db?sslnegotiation=postgres",
+            "postgres://u@h/db?sslnegotiation=postgres&sslmode=disable",
+            "postgres://u@h/db?sslnegotiation=postgres&sslnegotiation=postgres",
+            "postgres://u@h/db?ssl%6Eegotiation=postgres",
+            "postgres://u@h/db",
+            // text, not a key: a password, a path, the value of another key
+            "postgres://u:sslnegotiation=direct@h/db",
+            "postgres://u:p?sslnegotiation=direct@h/db",
+            "postgres://u@h/sslnegotiation=direct",
+            "postgres://u@h/db?application_name=sslnegotiation%3Ddirect",
+            "postgres://u@h/db?application_name=sslnegotiation=direct",
+            "postgres://u@h/db?options=-c%20sslnegotiation%3Ddirect",
+            "postgres://u@h/db?x=1&y=sslnegotiation=direct",
+            // a longer key is another key
+            "postgres://u@h/db?sslnegotiations=direct",
+            "postgres://u@h/db?xsslnegotiation=direct",
+        ] {
+            assert!(normalize_connection_string(raw).is_ok(), "{raw}");
+            assert!(refuse_ssl_negotiation_in_url(raw).is_ok(), "{raw}");
+            assert!(PgConfig::new(raw, 1).is_ok(), "{raw}");
+        }
+        // not a URL: the .NET form has its own rule (`SSL Negotiation`), the key/value form is not read as a URL
+        assert!(refuse_ssl_negotiation_in_url("Host=h;Database=d;Username=u").is_ok());
+        assert!(refuse_ssl_negotiation_in_url("host=h sslnegotiation=direct").is_ok());
+        // a URL with no structure is the driver's to refuse
+        for unreadable in [
+            "postgres://u@h/db?sslnegotiation",
+            "postgres://u@h/db?a=1&sslnegotiation",
+            "postgres://[::1/db?sslnegotiation=direct",
+        ] {
+            assert!(
+                refuse_ssl_negotiation_in_url(unreadable).is_ok(),
+                "{unreadable}"
+            );
+        }
+    }
+
+    /// The .NET form keeps its own refusal of the same setting (a regression pin for the rule this one mirrors).
+    #[test]
+    fn the_dotnet_form_refuses_ssl_negotiation_direct_too() {
+        for asks in ["SSL Negotiation=Direct", "SslNegotiation=direct"] {
+            let raw = format!("Host=h;Database=d;Username=u;{asks}");
+            assert!(
+                normalize_connection_string(&raw)
+                    .unwrap_err()
+                    .is_tls_refusal()
+            );
+        }
+        assert!(
+            normalize_connection_string("Host=h;Database=d;Username=u;SSL Negotiation=Postgres")
+                .is_ok()
+        );
     }
 }

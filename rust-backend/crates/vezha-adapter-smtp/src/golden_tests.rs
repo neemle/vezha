@@ -85,7 +85,7 @@ fn the_message_of_a_verification_mail_is_todays_bytes() {
                 "Your Vezha verification code is: 123456\n\nThis code expires in 10 minutes."
             )
         ),
-        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: Vezha Email Verification\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nDate: <DATE>\r\n\r\nYour Vezha verification code is: 123456\r\n\r\nThis code expires in 10 minutes."
+        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: Vezha Email Verification\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\nDate: <DATE>\r\n\r\nYour Vezha verification code is: 123456\r\n\r\nThis code expires in 10 minutes."
     );
 }
 
@@ -100,7 +100,7 @@ fn the_message_of_an_alert_with_a_non_ascii_subject_is_todays_bytes() {
                 "Zażółć\n.\nline"
             )
         ),
-        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: =?utf-8?b?WmHFvMOzxYLEhyBnxJnFm2zEhSBqYcW6xYQg4oCUINGC0LXRgdGC?=\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\nDate: <DATE>\r\n\r\nWmHFvMOzxYLEhw0KLg0KbGluZQ=="
+        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: =?utf-8?b?WmHFvMOzxYLEhyBnxJnFm2zEhSBqYcW6xYQg4oCUINGC0LXRgdGC?=\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: base64\r\nMIME-Version: 1.0\r\nDate: <DATE>\r\n\r\nWmHFvMOzxYLEhw0KLg0KbGluZQ=="
     );
 }
 
@@ -124,7 +124,9 @@ fn a_display_name_is_quoted_and_a_non_ascii_one_is_an_encoded_word() {
 fn an_empty_body_is_an_empty_seven_bit_body() {
     let text = golden(FROM, &mail("a@example.test", "s", ""));
     assert!(
-        text.ends_with("Content-Transfer-Encoding: 7bit\r\nDate: <DATE>\r\n\r\n"),
+        text.ends_with(
+            "Content-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\nDate: <DATE>\r\n\r\n"
+        ),
         "{text:?}"
     );
 }
@@ -301,7 +303,7 @@ fn crafted(head: &str, body: &str) -> Vec<u8> {
     format!("{head}\r\n\r\n{body}").into_bytes()
 }
 
-const GOOD_HEAD: &str = "From: a@vezha.test\r\nTo: b@vezha.test\r\nSubject: s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nDate: Sun, 29 Nov 2026 13:30:23 +0000";
+const GOOD_HEAD: &str = "From: a@vezha.test\r\nTo: b@vezha.test\r\nSubject: s\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\nDate: Sun, 29 Nov 2026 13:30:23 +0000";
 
 #[test]
 fn verify_refuses_a_message_a_header_library_could_have_got_wrong() {
@@ -338,6 +340,14 @@ fn verify_refuses_a_message_a_header_library_could_have_got_wrong() {
                 &GOOD_HEAD.replace("\r\nDate: Sun, 29 Nov 2026 13:30:23 +0000", ""),
                 "b",
             ),
+        ),
+        (
+            "a missing MIME-Version",
+            crafted(&GOOD_HEAD.replace("\r\nMIME-Version: 1.0", ""), "b"),
+        ),
+        (
+            "a second MIME-Version",
+            crafted(&format!("{GOOD_HEAD}\r\nMIME-Version: 1.0"), "b"),
         ),
         (
             "a header without a colon",

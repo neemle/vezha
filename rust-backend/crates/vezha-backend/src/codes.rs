@@ -85,6 +85,9 @@ pub(crate) const ERR_SERVICE_CONTROL_NOT_IMPLEMENTED: u64 = 0x00030030;
 pub(crate) const ERR_ALERT_RULE_UPDATE_DENIED: u64 = 0x00050006;
 /// 403: an alert group update by a caller below the required cluster role.
 pub(crate) const ERR_GROUP_UPDATE_DENIED: u64 = 0x0005001B;
+/// 400: an alert group created or renamed with a name of more than 200 characters (AUDIT-3; `alert_eval::group_name`), or with one Postgres
+/// cannot store (a NUL, AUDIT-4: the same validation answer, a text of its own; no second code).
+pub(crate) const ERR_GROUP_NAME_INVALID: u64 = 0x00050028;
 /// 403: an alert group delete by a caller below the required cluster role.
 pub(crate) const ERR_GROUP_DELETE_DENIED: u64 = 0x0005001E;
 /// 403: a favourite delete by a caller below the required cluster role.

@@ -10,11 +10,11 @@ are byte-identical); do not edit by hand (regenerate it when the lockfile change
 
 | Licence | Crate licence files (a crate that ships several files counts once per file) |
 |---|---|
-| MIT License | 483 |
+| MIT License | 480 |
 | ISC License | 25 |
 | Unicode License v3 | 19 |
 | Apache License 2.0 | 14 |
-| BSD 3-Clause "New" or "Revised" License | 8 |
+| BSD 3-Clause "New" or "Revised" License | 6 |
 | Community Data License Agreement Permissive 2.0 | 1 |
 | Mozilla Public License 2.0 | 1 |
 | zlib License | 1 |
@@ -1245,31 +1245,12 @@ Used by:
 ### BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 
 Used by:
-- curve25519-dalek 4.1.3 (https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
-
-```text
-Copyright (c) <year> <owner>. 
-
-Redistribution and use in source and binary forms, with or without modification, are permitted provided that the following conditions are met:
-
-1. Redistributions of source code must retain the above copyright notice, this list of conditions and the following disclaimer.
-
-2. Redistributions in binary form must reproduce the above copyright notice, this list of conditions and the following disclaimer in the documentation and/or other materials provided with the distribution.
-
-3. Neither the name of the copyright holder nor the names of its contributors may be used to endorse or promote products derived from this software without specific prior written permission.
-
-THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT HOLDER OR CONTRIBUTORS BE LIABLE FOR ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES (INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES; LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
-
-```
-
-### BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
-
-Used by:
-- curve25519-dalek 5.0.0 (https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
+- curve25519-dalek 5.1.0 (https://github.com/dalek-cryptography/curve25519-dalek/tree/main/curve25519-dalek)
 
 ```text
 Copyright (c) 2016-2021 isis agora lovecruft. All rights reserved.
 Copyright (c) 2016-2021 Henry de Valence. All rights reserved.
+Copyright (c) 2025-2026 The Beneficial AI Foundation. All rights reserved.
 
 Redistribution and use in source and binary forms, with or without
 modification, are permitted provided that the following conditions are
@@ -1303,7 +1284,6 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 ### BSD 3-Clause "New" or "Revised" License (BSD-3-Clause)
 
 Used by:
-- ed25519-dalek 2.2.0 (https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 - ed25519-dalek 3.0.0 (https://github.com/dalek-cryptography/curve25519-dalek/tree/main/ed25519-dalek)
 
 ```text
@@ -2375,7 +2355,7 @@ Used by:
 - picky-krb 0.12.4 (https://github.com/Devolutions/picky-rs)
 - pin-project 1.1.13 (https://github.com/taiki-e/pin-project)
 - pin-project-internal 1.1.13 (https://github.com/taiki-e/pin-project)
-- pin-project-lite 0.2.17 (https://github.com/taiki-e/pin-project-lite)
+- pin-project-lite 0.2.19 (https://github.com/taiki-e/pin-project-lite)
 - prettyplease 0.2.37 (https://github.com/dtolnay/prettyplease)
 - prettyplease 0.3.0 (https://github.com/dtolnay/prettyplease)
 - proc-macro2 1.0.107 (https://github.com/dtolnay/proc-macro2)
@@ -2383,11 +2363,11 @@ Used by:
 - rustix 1.1.6 (https://github.com/bytecodealliance/rustix)
 - rustversion 1.0.23 (https://github.com/dtolnay/rustversion)
 - semver 1.0.28 (https://github.com/dtolnay/semver)
-- serde 1.0.229 (https://github.com/serde-rs/serde)
+- serde 1.0.230 (https://github.com/serde-rs/serde)
 - serde_bytes 0.11.19 (https://github.com/serde-rs/bytes)
-- serde_core 1.0.229 (https://github.com/serde-rs/serde)
-- serde_derive 1.0.229 (https://github.com/serde-rs/serde)
-- serde_json 1.0.154 (https://github.com/serde-rs/json)
+- serde_core 1.0.230 (https://github.com/serde-rs/serde)
+- serde_derive 1.0.230 (https://github.com/serde-rs/serde)
+- serde_json 1.0.157 (https://github.com/serde-rs/json)
 - sspi 0.23.0 (https://github.com/devolutions/sspi-rs)
 - syn 2.0.119 (https://github.com/dtolnay/syn)
 - syn 3.0.10 (https://github.com/dtolnay/syn)
@@ -4393,48 +4373,13 @@ DEALINGS IN THE SOFTWARE.
 ### MIT License (MIT)
 
 Used by:
-- ecdsa 0.17.0 (https://github.com/RustCrypto/signatures)
+- ecdsa 0.17.1 (https://github.com/RustCrypto/signatures)
 - ed25519 3.0.0 (https://github.com/RustCrypto/signatures)
 - rfc6979 0.6.0 (https://github.com/RustCrypto/signatures)
 - signature 3.0.0 (https://github.com/RustCrypto/traits)
 
 ```text
 Copyright (c) 2018-2026 RustCrypto Developers
-
-Permission is hereby granted, free of charge, to any
-person obtaining a copy of this software and associated
-documentation files (the "Software"), to deal in the
-Software without restriction, including without
-limitation the rights to use, copy, modify, merge,
-publish, distribute, sublicense, and/or sell copies of
-the Software, and to permit persons to whom the Software
-is furnished to do so, subject to the following
-conditions:
-
-The above copyright notice and this permission notice
-shall be included in all copies or substantial portions
-of the Software.
-
-THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF
-ANY KIND, EXPRESS OR IMPLIED, INCLUDING BUT NOT LIMITED
-TO THE WARRANTIES OF MERCHANTABILITY, FITNESS FOR A
-PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT
-SHALL THE AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY
-CLAIM, DAMAGES OR OTHER LIABILITY, WHETHER IN AN ACTION
-OF CONTRACT, TORT OR OTHERWISE, ARISING FROM, OUT OF OR
-IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER
-DEALINGS IN THE SOFTWARE.
-
-```
-
-### MIT License (MIT)
-
-Used by:
-- ed25519 2.2.3 (https://github.com/RustCrypto/signatures/tree/master/ed25519)
-- signature 2.2.0 (https://github.com/RustCrypto/traits/tree/master/signature)
-
-```text
-Copyright (c) 2018-2023 RustCrypto Developers
 
 Permission is hereby granted, free of charge, to any
 person obtaining a copy of this software and associated
@@ -4503,7 +4448,7 @@ DEALINGS IN THE SOFTWARE.
 Used by:
 - elliptic-curve 0.14.3 (https://github.com/RustCrypto/traits)
 - p256 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
-- p521 0.14.0 (https://github.com/RustCrypto/elliptic-curves)
+- p521 0.14.1 (https://github.com/RustCrypto/elliptic-curves)
 
 ```text
 Copyright (c) 2020-2026 RustCrypto Developers
@@ -4665,7 +4610,6 @@ THE SOFTWARE.
 ### MIT License (MIT)
 
 Used by:
-- fiat-crypto 0.2.9 (https://github.com/mit-plv/fiat-crypto)
 - fiat-crypto 0.3.0 (https://github.com/mit-plv/fiat-crypto)
 
 ```text

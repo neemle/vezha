@@ -83,6 +83,8 @@ use super::http_harness::{HttpResponse, TestRequest};
 use super::mail_stub::MailMode;
 use super::pg_test_harness::TestDb;
 
+mod audit3_group_name;
+mod audit4_group_name;
 mod berserk_s2g2;
 mod d33_d1;
 mod d33_d1_qa;
@@ -105,6 +107,8 @@ mod pg2c3_f2;
 mod pg2c4_blackhole;
 mod pg2c4_bulkhead;
 mod pg2c4_channel_cut;
+mod qa_audit3_group_name;
+mod qa_audit4_group_name;
 mod qa_pg1q;
 mod qa_pg2a;
 mod qa_pg2a_diff;

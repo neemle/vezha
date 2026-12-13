@@ -890,8 +890,10 @@ async fn qa_pg2c7_real_netfault_fake_server_refuses_the_startup_options_what_the
 async fn qa_pg2c7_the_driver_fails_closed_for_the_tls_requirements_the_url_gate_does_not_read() {
     let base = std::env::var("VEZHA_TEST_DATABASE_URL").expect("VEZHA_TEST_DATABASE_URL");
     let base = base.split('?').next().unwrap().to_string();
-    // `Some(b)`: asserted. `None`: OBSERVED only (the finding of the QA, F-2: `sslnegotiation=direct` without `sslmode=require` is run in
-    // clear by this driver version, while the .NET form `SSL Negotiation=Direct` is refused by the gate; libpq itself refuses the pair)
+    // `Some(b)`: asserted. `None`: OBSERVED only. VEZHA-35 PG2c-8 (rulebook 701.1, F-2 of this QA closed): `sslnegotiation=direct` without
+    // `sslmode=require` was run in clear by this driver version (the three `None` rows below were `None`: connected, observed only); it is
+    // now refused before the dial by the gate and by the in-tree normaliser, so the three rows are ASSERTED `Some(false)` (the gate refuses
+    // and the in-tree connect fails), and `sslnegotiation=postgres` stays connected.
     for (query, expectation) in [
         ("sslmode=disable", Some(true)),
         ("sslmode=prefer", Some(true)),
@@ -901,9 +903,9 @@ async fn qa_pg2c7_the_driver_fails_closed_for_the_tls_requirements_the_url_gate_
         ("sslmode=disable&sslmode=require", Some(false)),
         ("sslmode=require&sslmode=disable", Some(true)),
         ("sslnegotiation=direct&sslmode=require", Some(false)),
-        ("sslnegotiation=direct", None),
-        ("sslnegotiation=direct&sslmode=disable", None),
-        ("sslnegotiation=direct&sslmode=prefer", None),
+        ("sslnegotiation=direct", Some(false)),
+        ("sslnegotiation=direct&sslmode=disable", Some(false)),
+        ("sslnegotiation=direct&sslmode=prefer", Some(false)),
         ("sslnegotiation=postgres", Some(true)),
         ("channel_binding=require", Some(false)),
         ("channel_binding=prefer", Some(true)),
@@ -920,6 +922,12 @@ async fn qa_pg2c7_the_driver_fails_closed_for_the_tls_requirements_the_url_gate_
                 Err(e) => format!("fails: {e:#}"),
             }
         );
+        if query.contains("sslnegotiation=direct") {
+            assert!(
+                gate.as_ref().is_err_and(|e| e.is_tls_refusal()),
+                "{query}: the gate refuses a negotiation this build cannot run, as a TLS refusal"
+            );
+        }
         if let Some(should_connect) = expectation {
             assert_eq!(
                 in_tree.is_ok(),
