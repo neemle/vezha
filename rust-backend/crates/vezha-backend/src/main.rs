@@ -79,6 +79,8 @@ mod app_state;
 #[cfg(test)]
 mod audit_command_tests;
 #[cfg(test)]
+mod audit_insert_measure_tests;
+#[cfg(test)]
 mod audit_integration_tests;
 mod audit_retention;
 #[cfg(test)]
