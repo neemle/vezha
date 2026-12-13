@@ -106,11 +106,11 @@ D03 SECURITY.md:24
 D03 SECURITY.md:35
 D03 SECURITY.md:135
 D03 scripts/ci/baseline.py:431
-D03 scripts/ci/baseline_guard.py:46
-D03 scripts/ci/baseline_guard.py:352
-D03 scripts/ci/baseline_guard.py:353
-D03 scripts/ci/baseline_guard.py:356
-D03 scripts/ci/baseline_guard.py:361
+D03 scripts/ci/baseline_guard.py:55
+D03 scripts/ci/baseline_guard.py:432
+D03 scripts/ci/baseline_guard.py:433
+D03 scripts/ci/baseline_guard.py:436
+D03 scripts/ci/baseline_guard.py:441
 D03 scripts/public-export/licence_report.py:257
 D03 scripts/public-export/xsfx-pack.sh:12
 D03 scripts/public-export/xsfx-pack.sh:33
@@ -1160,7 +1160,7 @@ T01 scripts/ci/baseline.py:2
 T01 scripts/ci/baseline_guard.py:2
 T01 scripts/ci/baseline_guard.py:26
 T01 scripts/ci/baseline_guard.py:31
-T01 scripts/ci/baseline_guard.py:72
+T01 scripts/ci/baseline_guard.py:81
 T01 scripts/ci/check-conformance-changes.sh:2
 T01 scripts/ci/check-toolchain-pin.sh:2
 T01 scripts/ci/check-toolchain-pin.sh:26
