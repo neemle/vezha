@@ -16,6 +16,7 @@
 //! | [`gen_random_uuid`] | | `uuid` | the server-side id of an inserted row |
 //! | [`pg_input_is_valid`] | `text or NULL, text` | `bool` or NULL | is a text a valid `jsonb` (the incident metadata is free text) |
 //! | [`nullif`], [`greatest`], [`least`] | `T or NULL, T`; `T, T` | `T or NULL`; `T`; `T` | the usual |
+//! | [`coalesce`], [`coalesce_nullable`], [`coalesce3`] | `T or NULL, T`; `T or NULL, T or NULL`; `T or NULL, T or NULL, T` | `T`; `T or NULL`; `T` | `COALESCE(..)` (VEZHA-29 S-RAW-2b, QA finding QF-1): three Rust names of one SQL name, the nullability of the result is that of the last argument |
 //! | [`left`], [`char_length`] | `text, integer`; `text` | `text`; `integer` | the audit action prefix, the code length |
 //! | [`jsonb_typeof`] | `jsonb or NULL` | `text` or NULL | `'object'`, `'string'`, .. |
 //! | [`date_trunc`] (3 arguments), [`date_bin`] | `text, timestamptz, text`; `interval, timestamptz, timestamptz` | `timestamptz` | day buckets in a time zone, the metrics' coarse buckets |
@@ -107,7 +108,10 @@ diesel::define_sql_function! {
 }
 
 diesel::define_sql_function! {
-    /// `current_setting(name, true)` with the flag as an argument: an unknown name gives NULL instead of an error.
+    /// `current_setting(name, true)` with the flag as an argument: an unknown name gives NULL instead of an error. **After a
+    /// transaction-local `set_config` of a CUSTOM name has ended, the same session answers the EMPTY STRING, not NULL** (the
+    /// placeholder stays, and a pooled connection keeps it): a reader of a custom setting treats `''` as unset too (VEZHA-29
+    /// S-RAW-2b, QA finding QF-4). Built-in names are unaffected. The functions of this file need PostgreSQL 16 (`pg_input_is_valid`).
     #[sql_name = "current_setting"]
     fn current_setting_missing_ok(name: Text, missing_ok: Bool) -> Nullable<Text>;
 }
@@ -132,6 +136,39 @@ diesel::define_sql_function! {
 diesel::define_sql_function! {
     /// `nullif(value, sentinel)`: NULL when the two are equal, `value` otherwise.
     fn nullif<ST: SqlType + SingleValue>(value: Nullable<ST>, sentinel: ST) -> Nullable<ST>;
+}
+
+// ---- COALESCE (VEZHA-29 S-RAW-2b: the QA finding QF-1 of S-RAW-2) ----
+//
+// diesel 2.4 has no `coalesce` and about 60 production statements use `COALESCE(..)`. One SQL name, three declarations, because the
+// result's nullability is a property of the LAST argument: a plain last argument makes the result plain (`coalesce`, `coalesce3`), a
+// nullable one leaves it nullable (`coalesce_nullable`). A NOT NULL column goes in as the fallback as it is, and as the first argument
+// through `.nullable()` (diesel does not lift an expression by itself). Where "absent" is NOT the default (a gate), do not coalesce: read
+// the `Option` and decide.
+
+diesel::define_sql_function! {
+    /// `COALESCE(value, fallback)` with a plain fallback: the plain type (`COALESCE(s.platform_paused, FALSE)`).
+    #[sql_name = "coalesce"]
+    fn coalesce<ST: SqlType + SingleValue>(value: Nullable<ST>, fallback: ST) -> ST;
+}
+
+diesel::define_sql_function! {
+    /// `COALESCE(value, fallback)` with a nullable fallback: the result is nullable (`COALESCE(a, b)` of two nullable columns).
+    #[sql_name = "coalesce"]
+    fn coalesce_nullable<ST: SqlType + SingleValue>(
+        value: Nullable<ST>,
+        fallback: Nullable<ST>,
+    ) -> Nullable<ST>;
+}
+
+diesel::define_sql_function! {
+    /// `COALESCE(first, second, fallback)` with a plain fallback (`COALESCE(last_notified_at, started_at, created_at)`): the plain type.
+    #[sql_name = "coalesce"]
+    fn coalesce3<ST: SqlType + SingleValue>(
+        first: Nullable<ST>,
+        second: Nullable<ST>,
+        fallback: ST,
+    ) -> ST;
 }
 
 diesel::define_sql_function! {
