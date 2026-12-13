@@ -1,6 +1,6 @@
 //! The Postgres implementation of the notification policy store port (VEZHA-208 S9b): the policy of a cluster, the
 //! state of its alerts as ROWS, the outbox and the decision log, on four tables (`schema.rs`, the migration in the
-//! backend's `bootstrap/schema.rs`, the down script `sql/notification-policy-s9b-down.sql`). Every statement is
+//! backend's `bootstrap/schema.rs`, the down script `migrations/business/00000000000006_notification_policy_s9b/down.sql`). Every statement is
 //! diesel's DSL: no raw SQL (rulebook 202.10). One connection per port call (`call::checkout`), and no raw
 //! `diesel::result::Error` outlives a method.
 //!

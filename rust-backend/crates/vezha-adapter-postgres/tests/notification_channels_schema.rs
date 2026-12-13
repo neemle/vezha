@@ -1,5 +1,5 @@
 //! VEZHA-208 S7b-1: the MIGRATION of the channel storage, on a real database. It is additive and idempotent (it runs at every start of
-//! every service, inside `BUSINESS_SCHEMA_SQL`) and REVERSIBLE (`sql/notification-channels-s7b-down.sql`). The test builds the database
+//! every service, inside `BUSINESS_SCHEMA_SQL`) and REVERSIBLE (`migrations/business/00000000000002_notification_channels_s7b/down.sql`). The test builds the database
 //! the way a deployment has it before this release (the baseline text WITHOUT the S7b-1 block), puts legacy rows in it, applies the
 //! whole baseline, proves nothing of a legacy row changed, takes the migration down and proves the shape is the old one again, takes it
 //! up again, and attacks the constraints of the new columns and of the new table. Database tier (`#[ignore]`d).
@@ -13,10 +13,19 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncC
 use uuid::Uuid;
 
 /// The text of the S7b-1 down migration (the whole of the channel storage) and of the S7b-2 down migration (cluster-owned channels).
-const DOWN_SQL: &str = include_str!("../sql/notification-channels-s7b-down.sql");
-const DOWN2_SQL: &str = include_str!("../sql/notification-channels-s7b2-down.sql");
+const DOWN_SQL: &str =
+    include_str!("../migrations/business/00000000000002_notification_channels_s7b/down.sql");
+const DOWN2_SQL: &str =
+    include_str!("../migrations/business/00000000000003_notification_channels_s7b2/down.sql");
 /// The S7d-1 down migration (the index of the cluster-wide delivery history): it goes first, because it was added last.
-const DOWN3_SQL: &str = include_str!("../sql/notification-deliveries-s7d1-down.sql");
+const DOWN3_SQL: &str = concat!(
+    include_str!(
+        "../migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/down.sql"
+    ),
+    include_str!(
+        "../migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/down.sql"
+    )
+);
 
 /// The first line of the S7b-1 block of the baseline, the first line of the S7b-2 block that follows it, the first line of the S7d-1 block
 /// that follows that one, and the last line of the S7d-1 block (the index of the cluster-wide history of the log; since S7d-1 the three
@@ -539,7 +548,8 @@ fn the_baseline_before_is_the_baseline_minus_exactly_the_s7b_1_block() {
 
 #[test]
 fn the_down_script_is_one_transaction_that_drops_only_what_the_migration_added() {
-    assert!(DOWN_SQL.contains("\nBEGIN;") && DOWN_SQL.trim_end().ends_with("COMMIT;"));
+    // VEZHA-29 S-RAW-1: the facility wraps a down in a transaction (a BEGIN of its own would end it early), so the script has none
+    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
     for column in [
         "cluster_id",
         "kind",
@@ -617,7 +627,7 @@ fn the_s7b2_baseline_is_the_baseline_minus_exactly_the_s7d_1_block() {
 
 #[test]
 fn the_s7d1_down_script_is_one_transaction_that_drops_only_the_two_indexes_s7d1_added() {
-    assert!(DOWN3_SQL.contains("\nBEGIN;") && DOWN3_SQL.trim_end().ends_with("COMMIT;"));
+    assert!(!DOWN3_SQL.contains("\nBEGIN;") && !DOWN3_SQL.contains("COMMIT;"));
     assert!(DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;"));
     assert!(
         DOWN3_SQL.contains("DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;")
@@ -765,7 +775,7 @@ async fn the_s7d1_migration_adds_one_index_is_idempotent_goes_down_and_touches_n
 
 #[test]
 fn the_s7b2_down_script_is_one_transaction_that_deletes_nothing_and_removes_only_what_s7b2_added() {
-    assert!(DOWN2_SQL.contains("\nBEGIN;") && DOWN2_SQL.trim_end().ends_with("COMMIT;"));
+    assert!(!DOWN2_SQL.contains("\nBEGIN;") && !DOWN2_SQL.contains("COMMIT;"));
     for wanted in [
         "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_origin_time;",
         "DROP CONSTRAINT IF EXISTS notification_channels_owner_chk;",

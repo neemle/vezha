@@ -3,7 +3,7 @@
 -- the shape it had before it. It is NOT run by any start-up path: an operator runs it by hand, with the services that read the new
 -- columns stopped, e.g.
 --
---     psql -v ON_ERROR_STOP=1 -f rust-backend/crates/vezha-adapter-postgres/sql/notification-channels-s7b-down.sql "$BUSINESS_DB_URL"
+--     psql -v ON_ERROR_STOP=1 -f rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000002_notification_channels_s7b/down.sql "$BUSINESS_DB_URL"
 --
 -- What it removes, and what it keeps:
 --   * the delivery log table (`notification_deliveries`) and its three indexes: the log of the attempts is DELETED with it;
@@ -13,7 +13,12 @@
 --   * KEPT, untouched: every LEGACY row (`kind` IS NULL: the Email and Telegram channels), with every column it had, byte for byte.
 -- Running it twice is harmless (every statement is IF EXISTS). Running the up migration again afterwards recreates the new shape
 -- (empty). One transaction: it either puts the old shape back whole or changes nothing.
-BEGIN;
+
+-- VEZHA-29 S-RAW-1: the baseline migration (00000000000001) is what builds the shape this script takes away, and its own up is a no-op
+-- here (00000000000002/up.sql). Forgetting the baseline's record makes the facility apply it again, idempotently, at the next `up`, so a revert
+-- followed by a deploy puts the block back exactly as a restart did before the facility existed. (Every down of a block that lives in the baseline
+-- does the same; the index-only downs do not need it.)
+DO $vezha29down$ BEGIN IF to_regclass('__diesel_schema_migrations') IS NOT NULL THEN DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'; END IF; END $vezha29down$;
 
 DROP TABLE IF EXISTS notification_deliveries;
 
@@ -46,4 +51,3 @@ ALTER TABLE notification_channels DROP COLUMN IF EXISTS secrets_sealed;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS kind;
 ALTER TABLE notification_channels DROP COLUMN IF EXISTS cluster_id;
 
-COMMIT;

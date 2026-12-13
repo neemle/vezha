@@ -1,6 +1,6 @@
 //! VEZHA-208 S9b: the MIGRATION of the notification policy store, on a real database. It is additive and idempotent
 //! (it runs at every start of every service, inside `BUSINESS_SCHEMA_SQL`) and REVERSIBLE
-//! (`sql/notification-policy-s9b-down.sql`). The test builds the database the way a deployment has it before this
+//! (`migrations/business/00000000000006_notification_policy_s9b/down.sql`). The test builds the database the way a deployment has it before this
 //! release (the baseline text WITHOUT the S9b block), applies the whole baseline twice, proves no other table changed,
 //! takes the migration down twice and up again, and attacks the constraints, the foreign keys and the cascade of the
 //! new tables. Database tier (`#[ignore]`d).
@@ -13,7 +13,8 @@ use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
 
-const DOWN_SQL: &str = include_str!("../sql/notification-policy-s9b-down.sql");
+const DOWN_SQL: &str =
+    include_str!("../migrations/business/00000000000006_notification_policy_s9b/down.sql");
 
 const BLOCK_START: &str = "-- VEZHA-208 S9b: the NOTIFICATION POLICY STORE";
 const BLOCK_END: &str = "ON notification_policy_log (cluster_id, logged_at, id);\n";
@@ -33,7 +34,9 @@ fn baseline_before() -> String {
     format!("{}{}", &sql[..start], &sql[end..])
 }
 
-const RUNBOOK_SQL: &str = include_str!("../sql/notification-policy-s9b2-up-concurrently.sql");
+const RUNBOOK_SQL: &str = include_str!(
+    "../migrations/business/00000000000007_notification_policy_s9b2_cluster_wake_index/up.sql"
+);
 
 /// The `CREATE INDEX` statements of a script, each on one line with its whitespace collapsed, the comment lines gone
 /// and `CONCURRENTLY` left out (the one word the owner-run form adds).
@@ -259,7 +262,8 @@ async fn migrate_down_twice_and_up(conn: &mut AsyncPgConnection, before: &str) {
 
 #[test]
 fn the_down_script_is_one_transaction_and_names_what_it_drops() {
-    assert!(DOWN_SQL.contains("BEGIN;") && DOWN_SQL.contains("COMMIT;"));
+    // VEZHA-29 S-RAW-1: the facility wraps a down in ONE transaction itself (a BEGIN or COMMIT of the script's own would end it early)
+    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
     for table in TABLES {
         let statement = format!("DROP TABLE IF EXISTS {table};");
         assert!(DOWN_SQL.contains(&statement), "{table}");

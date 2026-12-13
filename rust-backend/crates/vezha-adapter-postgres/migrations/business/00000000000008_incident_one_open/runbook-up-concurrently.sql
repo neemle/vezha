@@ -7,7 +7,7 @@
 -- (`CREATE INDEX CONCURRENTLY` cannot run in one):
 --
 --     psql -v ON_ERROR_STOP=1 -f \
---         rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-up-concurrently.sql \
+--         rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/runbook-up-concurrently.sql \
 --         "$BUSINESS_DB_URL"
 --
 -- ORDER OF OPERATIONS (E-INC-7): (1) STOP the evaluator of the PREVIOUS release, the one writer that still opens

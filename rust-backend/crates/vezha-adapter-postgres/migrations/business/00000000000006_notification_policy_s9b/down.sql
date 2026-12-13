@@ -5,17 +5,18 @@
 -- operator runs it by hand, with the services that read the tables stopped, e.g.
 --
 --     psql -v ON_ERROR_STOP=1 -f \
---         rust-backend/crates/vezha-adapter-postgres/sql/notification-policy-s9b-down.sql "$BUSINESS_DB_URL"
+--         rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000006_notification_policy_s9b/down.sql "$BUSINESS_DB_URL"
 --
 -- What it loses: the stored policies, the engine's state and the notices of the outbox that were not delivered yet.
 -- Nothing writes these tables before the evaluator is wired (a later slice), so on a deployment that never wired it
 -- nothing is lost. KEPT, untouched: every other table. Running it twice is harmless. One transaction: it drops all four
 -- or none.
-BEGIN;
+
+-- VEZHA-29 S-RAW-1: forget the baseline's record so that the next `up` applies it again (see 00000000000002/down.sql).
+DO $vezha29down$ BEGIN IF to_regclass('__diesel_schema_migrations') IS NOT NULL THEN DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'; END IF; END $vezha29down$;
 
 DROP TABLE IF EXISTS notification_policy_log;
 DROP TABLE IF EXISTS notification_policy_outbox;
 DROP TABLE IF EXISTS notification_policy_rows;
 DROP TABLE IF EXISTS notification_policy_clusters;
 
-COMMIT;

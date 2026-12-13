@@ -24,6 +24,7 @@ pub mod error;
 pub mod favorites;
 pub mod gate;
 pub mod incident_reads;
+pub mod migrator;
 pub mod policy;
 mod policy_json;
 pub mod pool;
@@ -43,6 +44,10 @@ pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
 pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
+pub use migrator::{
+    BUSINESS_LOCK_NAME, METRICS_LOCK_NAME, MigrateError, MigrationLimits, MigrationOutcome,
+    MigrationSet, migrate_up, migrate_up_with,
+};
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};

@@ -524,6 +524,11 @@ glob = "rust-backend/crates/vezha-adapter-postgres/src/tx.rs"
 layer = "adapters"
 note = "the per-transaction timeouts through the declared function set_config(.., true)"
 
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/migrator.rs"
+layer = "adapters"
+note = "the migration facility (VEZHA-29 S-RAW-1): diesel_migrations over diesel-async's connection wrapper, three embedded sets (business, metrics on TimescaleDB, the plain-PostgreSQL metrics baseline of the VEZHA-31 cut-over), ONE dedicated connection with the session limits and the typed start-up lock (pg_advisory_lock on the key the pre-facility start-up took as a transaction lock); the SQL itself lives only under migrations/**"
+
 # -- application: use cases, workers, guards ---------------------------------------------------------------------
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/alert_eval.rs"

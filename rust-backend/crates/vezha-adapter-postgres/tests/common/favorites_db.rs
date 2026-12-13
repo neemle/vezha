@@ -28,20 +28,15 @@ diesel::table! {
     }
 }
 
-/// The baseline schema of every deployment, as the backend runs it at start.
-const BACKEND_SCHEMA_SOURCE: &str = include_str!("../../../vezha-backend/src/bootstrap/schema.rs");
+/// The baseline schema of every deployment: the BASELINE MIGRATION of the business set (VEZHA-29 S-RAW-1), which is the text of the
+/// `BUSINESS_SCHEMA_SQL` constant the backend ran at every start before the facility, byte for byte (`tests/migration_files.rs` pins its hash).
+/// ONE `include_str!` for every fixture of this crate's tests.
+const BASELINE_MIGRATION: &str =
+    include_str!("../../migrations/business/00000000000001_baseline/up.sql");
 
-/// The text of `BUSINESS_SCHEMA_SQL`: the raw string literal after the constant's name.
+/// The text of the business baseline: what the old start-up applied, what the migrator applies first.
 pub fn baseline_schema_sql() -> &'static str {
-    let at = BACKEND_SCHEMA_SOURCE
-        .find("BUSINESS_SCHEMA_SQL")
-        .expect("the schema constant");
-    let rest = &BACKEND_SCHEMA_SOURCE[at..];
-    let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..]
-        .find("\"#;")
-        .expect("the end of the raw string");
-    &rest[start..start + end]
+    BASELINE_MIGRATION
 }
 
 /// `url` with the database name replaced by `database` (the path of a `postgres://` URL).

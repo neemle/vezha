@@ -1,0 +1,3 @@
+-- VEZHA-208 S9b (the notification policy store), VEZHA-29 S-RAW-1: NOTHING TO DO, the block is part of the baseline migration
+-- (00000000000001): see 00000000000002/up.sql. This numbered migration carries the old owner-run script
+-- `notification-policy-s9b-down.sql` as its down.sql.

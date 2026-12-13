@@ -1,7 +1,7 @@
 //! VEZHA-208 E-INC: the MIGRATION of "one open incident per alert", on a real database. Additive for every writer that
 //! exists before it (the new columns are nullable or defaulted, the unique partial index covers only rows that carry a
 //! key, and only this release writes one), idempotent (it runs at every start of every service, inside
-//! `BUSINESS_SCHEMA_SQL`) and REVERSIBLE (`sql/incident-one-open-down.sql`, rulebook 202.7). The data change is the
+//! `BUSINESS_SCHEMA_SQL`) and REVERSIBLE (`migrations/business/00000000000008_incident_one_open/down.sql`, rulebook 202.7). The data change is the
 //! collapse of the duplicate open incidents the old evaluator left (no row is deleted: the later ones are closed with a
 //! `Superseded` event). The test builds the database the way a deployment has it BEFORE this release (the baseline text
 //! with the E-INC block cut out), fills it with a table of hostile and ordinary incidents, then:
@@ -24,8 +24,11 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncC
 use uuid::Uuid;
 use vezha_domain::alerting_incident::legacy_alert_key;
 
-const DOWN_SQL: &str = include_str!("../sql/incident-one-open-down.sql");
-const UP_SCRIPT: &str = include_str!("../sql/incident-one-open-up-concurrently.sql");
+const DOWN_SQL: &str =
+    include_str!("../migrations/business/00000000000008_incident_one_open/down.sql");
+const UP_SCRIPT: &str = include_str!(
+    "../migrations/business/00000000000008_incident_one_open/runbook-up-concurrently.sql"
+);
 
 const BLOCK_START: &str = "-- VEZHA-208 E-INC (placed after";
 const BLOCK_END: &str = "$einc$;\n";
@@ -288,10 +291,24 @@ fn the_owner_run_script_runs_outside_a_transaction_and_says_how_to_find_a_broken
 
 #[test]
 fn the_down_script_is_one_transaction_that_deletes_only_the_events_the_migration_wrote() {
-    assert!(DOWN_SQL.contains("BEGIN;") && DOWN_SQL.contains("COMMIT;"));
+    // VEZHA-29 S-RAW-1: the facility wraps a down in the transaction itself (a BEGIN or COMMIT of the script's own would end it early)
+    assert!(!DOWN_SQL.contains("\nBEGIN;") && !DOWN_SQL.contains("COMMIT;"));
+    // ... and the first statement forgets the baseline's record (guarded: a database the old start-up built has no bookkeeping table), so the
+    // next `up` applies the baseline again
+    let bookkeeping: Vec<String> = statements(DOWN_SQL)
+        .into_iter()
+        .filter(|s| s.contains("__diesel_schema_migrations"))
+        .collect();
+    assert_eq!(
+        bookkeeping.len(),
+        1,
+        "ONE guarded DO block (split at its inner semicolons it is one piece naming the table): {bookkeeping:?}"
+    );
+    assert!(bookkeeping[0].contains("to_regclass('__diesel_schema_migrations') IS NOT NULL"));
+    assert!(bookkeeping[0].contains("WHERE version = '00000000000001'"));
     let deletes: Vec<String> = statements(DOWN_SQL)
         .into_iter()
-        .filter(|s| s.contains("DELETE"))
+        .filter(|s| s.contains("DELETE") && !s.contains("__diesel_schema_migrations"))
         .collect();
     assert_eq!(
         deletes,
@@ -1272,11 +1289,14 @@ fn the_threshold_of_the_block_and_the_script_name_of_the_warning_are_the_ones_do
     );
     assert!(
         block.contains("run sql/incident-one-open-up-concurrently.sql"),
-        "the warning names the owner-run script"
+        "the warning names the owner-run script (by the name it had when the baseline was the start-up script: frozen text)"
     );
+    // VEZHA-29 S-RAW-1: the file moved into the directory of its migration; the backend's warning prints the real path
     assert!(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("sql/incident-one-open-up-concurrently.sql")
+            .join(
+                "migrations/business/00000000000008_incident_one_open/runbook-up-concurrently.sql"
+            )
             .exists()
     );
 }

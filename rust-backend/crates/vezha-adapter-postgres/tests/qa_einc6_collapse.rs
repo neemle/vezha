@@ -14,7 +14,9 @@ use diesel::sql_types::Text;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
 
-const UP_SCRIPT: &str = include_str!("../sql/incident-one-open-up-concurrently.sql");
+const UP_SCRIPT: &str = include_str!(
+    "../migrations/business/00000000000008_incident_one_open/runbook-up-concurrently.sql"
+);
 const CLUSTER: &str = "00000000-0000-0000-0000-0000000000c1";
 const OWNER: &str = "00000000-0000-0000-0000-0000000000a1";
 const RULE_X: &str = "e6000000-0000-4000-8000-0000000000a1";

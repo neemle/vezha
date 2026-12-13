@@ -34,3 +34,7 @@ agent/tests/fixtures/** text eol=lf
 proto/** text eol=lf
 /proto.lock text eol=lf
 /client.lock text eol=lf
+
+# The migrations of the Postgres adapter (VEZHA-29 S-RAW-1): the baselines are the schema constants of the releases before the facility BYTE FOR BYTE
+# (a test compares the hash the database template is keyed on), so a checkout with core.autocrlf=true must not turn one line ending into another.
+rust-backend/crates/vezha-adapter-postgres/migrations/** text eol=lf
