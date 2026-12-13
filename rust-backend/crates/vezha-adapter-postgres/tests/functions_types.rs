@@ -23,11 +23,12 @@ use diesel::sql_types::{
 };
 use time::OffsetDateTime;
 use vezha_adapter_postgres::functions::{
-    RegexExpressionMethods, TextToJsonbMethods, Void, char_length, current_setting,
-    current_setting_missing_ok, date_bin, date_trunc, gen_random_uuid, greatest, hashtext,
-    hashtextextended, jsonb_typeof, least, left, nullif, pg_advisory_lock, pg_advisory_unlock,
-    pg_advisory_xact_lock, pg_database_size, pg_input_is_valid, pg_total_relation_size,
-    pg_try_advisory_lock, pg_try_advisory_xact_lock, set_config, to_regclass,
+    RegexExpressionMethods, TextToJsonbMethods, Void, char_length, coalesce, coalesce_nullable,
+    coalesce3, current_setting, current_setting_missing_ok, date_bin, date_trunc, gen_random_uuid,
+    greatest, hashtext, hashtextextended, jsonb_typeof, least, left, nullif, pg_advisory_lock,
+    pg_advisory_unlock, pg_advisory_xact_lock, pg_database_size, pg_input_is_valid,
+    pg_total_relation_size, pg_try_advisory_lock, pg_try_advisory_xact_lock, set_config,
+    to_regclass,
 };
 use vezha_adapter_postgres::schema::{audit_log, clusters, incidents, servers};
 
@@ -203,6 +204,55 @@ fn nullif_takes_a_nullable_value_and_a_sentinel_of_its_type_and_returns_a_nullab
     );
     let text = built!(nullif("a".into_sql::<Nullable<Text>>(), "a"));
     assert!(text.to_lowercase().contains("nullif("), "{text}");
+}
+
+#[test]
+fn coalesce_answers_the_plain_type_for_a_plain_fallback_and_the_nullable_type_for_a_nullable_one() {
+    // a nullable column and a plain fallback: the plain type
+    pin!(coalesce(servers::alias, "none"), Text);
+    pin!(coalesce(servers::platform_paused.nullable(), false), Bool);
+    // a plain column goes in as the FALLBACK as it is, and as the first argument through `.nullable()`
+    pin!(
+        coalesce(
+            clusters::offline_threshold_seconds.nullable(),
+            clusters::offline_threshold_seconds
+        ),
+        Integer
+    );
+    // a nullable fallback leaves the result nullable
+    pin!(
+        coalesce_nullable(servers::alias, servers::hostname),
+        Nullable<Text>
+    );
+    pin!(
+        coalesce_nullable(servers::alias, "x".into_sql::<Nullable<Text>>()),
+        Nullable<Text>
+    );
+    // three arguments, the last plain: plain
+    pin!(coalesce3(servers::alias, servers::hostname, "none"), Text);
+    for text in [
+        built_on!(servers::table, coalesce(servers::alias, "none")),
+        built_on!(
+            servers::table,
+            coalesce_nullable(servers::alias, servers::hostname)
+        ),
+        built_on!(
+            servers::table,
+            coalesce3(servers::alias, servers::hostname, "none")
+        ),
+    ] {
+        assert!(text.to_lowercase().contains("coalesce("), "{text}");
+    }
+    assert_eq!(
+        built_on!(
+            servers::table,
+            coalesce3(servers::alias, servers::hostname, "none")
+        )
+        .matches('$')
+        .count(),
+        1,
+        "the fallback is the only bound parameter"
+    );
 }
 
 #[test]
