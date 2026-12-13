@@ -1,20 +1,20 @@
 //! VEZHA-26 E-VIEW-6 QA: attacks on the guard test
 //! `no_thread_or_runtime_of_the_agent_is_started_outside_thread_heap` and on its scanner
-//! (`unhooked_sites`, a line-by-line substring scan), and the pin that `thread_heap` stays a leaf.
+//! (`unhooked_sites`), and the pin that `thread_heap` stays a leaf.
 //!
 //! This module is declared INSIDE `thread_heap_tests.rs` (`mod qa;`), so that it can call the dev's
 //! private scanner and not a copy of it.
 //!
-//! Layout: for every construct, one characterisation test says what the scanner does TODAY (these pass
-//! and are the evidence), and the shapes that start a thread or a runtime without being flagged are
-//! also in ONE `#[ignore]`d red repro (`the_scanner_flags_every_way_to_start_a_thread`), which fails
-//! on the tip and is the acceptance test of the fix (a scanner that resolves paths, or clippy's
-//! `disallowed_methods`, see the QA section of TESTING.md).
+//! Layout (E-VIEW-7: F1 and F2 fixed): the shapes the E-VIEW-6 scanner (a line-by-line substring search)
+//! did not see are the table `MISSED`, the shapes it flagged without a thread are `CRIED`; the scanner
+//! is now `thread_heap_scan_tests.rs`, the red repro of the QA is un-ignored and passes, the two
+//! characterisation tests (which said "delete me when the scanner is fixed") are gone, and the primary
+//! guard is clippy's `disallowed-methods` (see `thread_heap_eview7_tests.rs`).
 
 use super::*;
 
-/// Shapes that START A THREAD OR A RUNTIME outside `thread_heap` and are NOT flagged by the scanner
-/// (false negatives). Each is valid Rust of the kind a rename, a `use` list or rustfmt produces.
+/// Shapes that START A THREAD OR A RUNTIME outside `thread_heap` and were NOT flagged by the E-VIEW-6
+/// scanner (false negatives). Each is valid Rust of the kind a rename, a `use` list or rustfmt produces.
 const MISSED: &[(&str, &str)] = &[
     ("use thread as a module alias", "use std::thread as t;\nfn f() { t::spawn(|| {}); }"),
     (
@@ -28,6 +28,10 @@ const MISSED: &[(&str, &str)] = &[
     (
         "use list that renames Builder",
         "use std::thread::{Builder as B};\nfn f() { B::new().spawn(|| {}).unwrap(); }",
+    ),
+    (
+        "an unchecked spawn through a use list (E-VIEW-7: `Builder::spawn_unchecked` is stable)",
+        "use std::thread::{Builder as B};\nfn f() { let _ = unsafe { B::new().spawn_unchecked(|| {}) }; }",
     ),
     (
         "a tokio Builder renamed",
@@ -55,9 +59,9 @@ const MISSED: &[(&str, &str)] = &[
     ),
 ];
 
-/// Shapes that are NOT a thread or runtime of the agent, or are test-only, and ARE flagged (false
-/// positives: the scanner cries wolf and the author is pushed to a `thread_heap` call he does not
-/// need, or to reword a string).
+/// Shapes that are NOT a thread or runtime of the agent, or are test-only, and WERE flagged by the
+/// E-VIEW-6 scanner (false positives: the scanner cries wolf and the author is pushed to a `thread_heap`
+/// call he does not need, or to reword a string).
 const CRIED: &[(&str, &str)] = &[
     (
         "a #[cfg(test)] fn helper that spawns a raw thread",
@@ -89,43 +93,12 @@ fn flagged(text: &str) -> bool {
     !unhooked_sites(text).is_empty()
 }
 
-/// CHARACTERISATION: what the scanner misses TODAY. Passing means "the blind spot is there"; when the
-/// scanner is fixed this test fails and is deleted together with the `#[ignore]` below.
+/// E-VIEW-7 (F1): the shapes of `MISSED` start a thread or a runtime that the E-VIEW-6 scanner did not
+/// see, so a PR could add one and stay green. They are all flagged now. This is the QA's red repro
+/// (`the_scanner_flags_every_way_to_start_a_thread`, it was `#[ignore]`d and failing on the tip),
+/// un-ignored: the acceptance test of the fix. The primary guard that sees through them by RESOLVING the
+/// path is clippy's `disallowed-methods` (`tests/clippy_disallowed_canary.rs`); this is the backstop.
 #[test]
-fn characterise_the_shapes_the_scanner_does_not_see() {
-    let mut seen = Vec::new();
-    for (name, text) in MISSED {
-        if flagged(text) {
-            seen.push(*name);
-        }
-    }
-    // a shape that is flagged now is not a blind spot any more: list which
-    assert!(
-        seen.is_empty(),
-        "these shapes ARE flagged now (the scanner improved; update the QA tables): {seen:?}"
-    );
-}
-
-/// CHARACTERISATION: what the scanner flags that it need not.
-#[test]
-fn characterise_the_shapes_the_scanner_flags_without_a_thread() {
-    let mut quiet = Vec::new();
-    for (name, text) in CRIED {
-        if !flagged(text) {
-            quiet.push(*name);
-        }
-    }
-    assert!(
-        quiet.is_empty(),
-        "these shapes are NOT flagged now (the scanner improved; update the QA tables): {quiet:?}"
-    );
-}
-
-/// RED REPRO (ignored on purpose): every shape of `MISSED` starts a thread or a runtime that the
-/// guard test does not see, so a PR can add one and stay green. Run by hand:
-/// `cargo test -p vezha-agent thread_heap::tests::qa::the_scanner_flags_every_way -- --ignored`.
-#[test]
-#[ignore = "QA red repro (E6-QA-1): the guard's scanner is blind to renamed imports, use lists, a renamed scope and a line break; fix = resolve paths (clippy disallowed_methods) instead of grepping lines"]
 fn the_scanner_flags_every_way_to_start_a_thread() {
     let missed: Vec<&str> = MISSED
         .iter()
@@ -138,6 +111,20 @@ fn the_scanner_flags_every_way_to_start_a_thread() {
         missed.len(),
         missed.join("\n  ")
     );
+}
+
+/// E-VIEW-7 (F2): the shapes of `CRIED` are test-only code or no code at all (a `#[cfg(test)]` function,
+/// a `cfg(all(test, ..))` module, a one-line `#[cfg(test)] mod x {`, text in a string, a block comment or
+/// behind code on a line). The E-VIEW-6 scanner flagged each of them (`characterise_the_shapes_the_scanner_
+/// flags_without_a_thread` pinned that); the scanner no longer cries wolf at any.
+#[test]
+fn the_scanner_does_not_cry_wolf_at_test_only_shapes_or_text() {
+    let cried: Vec<&str> = CRIED
+        .iter()
+        .filter(|(_, text)| flagged(text))
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(cried.is_empty(), "flagged without a thread: {cried:?}");
 }
 
 /// What the scanner is right about, to keep the table honest: the plain forms, a module that spawns
@@ -229,11 +216,10 @@ fn every_skipped_file_is_test_code() {
         if rel == "thread_heap.rs" || !is_test_or_kit(&rel) {
             continue;
         }
-        // `ports/doubles.rs` is skipped by NAME but is compiled into the production binary
-        // (`pub mod doubles;` in ports/mod.rs has no cfg): it is scanned by its own test below.
-        if rel == "ports/doubles.rs" {
-            continue;
-        }
+        // (E-VIEW-7, F2: `ports/doubles.rs` was exempted here on the E-VIEW-6 QA's reading that
+        // `pub mod doubles;` has no cfg. It has `#[cfg(test)]` on the line above, so it is declared as
+        // test code like every other skipped file, and `the_doubles_module_is_compiled_only_in_tests`
+        // pins that line exactly.)
         let stem = file.file_stem().unwrap().to_string_lossy().to_string();
         let text = std::fs::read_to_string(file).unwrap();
         // an inner `#![cfg(test)]`, or a file under a `*_tests/` directory (its parent is test code)
@@ -365,20 +351,27 @@ fn a_panicking_blocking_task_does_not_skip_the_hook_of_its_thread() {
     assert_eq!(seen_in_tests::calls_on(blocking), 1);
 }
 
-/// `ports/doubles.rs` ships in the production binary (`pub mod doubles;` has no `cfg(test)`), yet the
-/// guard skips it because of its NAME. It holds no unhooked thread today: pinned, so that the next one
-/// that is added there is seen.
+/// `ports/doubles.rs` is skipped by the guard because of its NAME, so it must be test code. The E-VIEW-6
+/// QA read `pub mod doubles;` as having no `cfg` (and pinned "no thread in it" for that reason); the line
+/// above it is `#[cfg(test)]`, so the module is not in the release binary at all (E-VIEW-7, F2). Pinned
+/// exactly: the attribute is the line right above the declaration, and the module is declared once.
 #[test]
-fn the_doubles_module_that_ships_in_production_holds_no_unhooked_thread() {
-    let mod_rs = include_str!("ports/mod.rs");
-    assert!(
-        mod_rs.lines().any(|l| l.trim() == "pub mod doubles;"),
-        "ports/mod.rs declares doubles"
-    );
-    let doubles = include_str!("ports/doubles.rs");
-    let sites = unhooked_sites(doubles);
-    assert!(
-        sites.is_empty(),
-        "ports/doubles.rs starts a thread or a runtime: {sites:?}"
+fn the_doubles_module_is_compiled_only_in_tests() {
+    let mod_rs: Vec<&str> = include_str!("ports/mod.rs")
+        .lines()
+        .map(str::trim)
+        .collect();
+    let at: Vec<usize> = mod_rs
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| l.ends_with("mod doubles;"))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(at.len(), 1, "ports/mod.rs declares doubles once: {at:?}");
+    assert_eq!(mod_rs[at[0]], "pub mod doubles;");
+    assert_eq!(
+        mod_rs[at[0] - 1],
+        "#[cfg(test)]",
+        "ports/doubles.rs is skipped by the thread guard by its name: it must be test-only code"
     );
 }

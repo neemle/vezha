@@ -54,6 +54,10 @@ fn what_the_sender_would_refuse_is_no_mailbox() {
         "a@",
         "a@.test",
         "a@x..test",
+        // an address literal: refused with lettre 0.11.24 (the recipient was lost on the way back from the headers), kept refused
+        // explicitly in `message::build_message` since lettre 0.11.26 reads literals back (AUDIT-2)
+        "ops@[1.2.3.4]",
+        "a@[IPv6:::1]",
     ] {
         assert_eq!(parse_mailbox(text), None, "{text:?}");
     }

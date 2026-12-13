@@ -149,6 +149,12 @@ fn every_byte_is_delivered_dropped_and_counted_or_held() {
 /// the chunk size it was told (`viewer_mic_chunk`), and the bridge loop takes NOTHING meanwhile (the
 /// worst case). For every packet size a server can announce, no byte is dropped: 1 MiB of uplink queue
 /// is 5.4 s of that audio.
+///
+/// E-VIEW-7 (F4, 701.1): the uplink queue is now also limited to `MIC_UPLINK_MAX_ITEMS` (4096) packets,
+/// so for the three sizes under 141 bytes (2, 4 and 96: under 0.8 ms of audio per packet, which no real
+/// service asks for) 3 s are more than 4096 packets and the rest of the burst is dropped, counted: those
+/// are asserted as bounded below, and every other size still loses nothing (a 141-byte packet holds
+/// the whole burst in 4086 packets, 3840 bytes, the usual packet, in 150).
 #[test]
 fn a_three_second_burst_is_never_dropped_for_a_reachable_packet_size() {
     const THREE_SECONDS: usize = 3 * 48_000 * 4;
@@ -160,6 +166,18 @@ fn a_three_second_burst_is_never_dropped_for_a_reachable_packet_size() {
             let n = chunk.min(THREE_SECONDS - sent);
             r.st.push(&vec![0u8; n]);
             sent += n;
+        }
+        if THREE_SECONDS.div_ceil(packet) > MIC_UPLINK_MAX_ITEMS {
+            // the item limit decides: 4096 packets queued, the rest dropped and counted, nothing lost
+            // from the books
+            assert_eq!(r.queued(), MIC_UPLINK_MAX_ITEMS, "packet {packet}");
+            assert_eq!(
+                r.delivered() + r.st.drops.bytes + r.st.pending.len() as u64,
+                THREE_SECONDS as u64,
+                "packet {packet}: the bytes do not add up"
+            );
+            assert!(r.st.drops.events > 0, "packet {packet}");
+            continue;
         }
         assert_eq!(
             r.st.drops,
@@ -189,10 +207,20 @@ fn a_stalled_loop_holds_the_limit_and_not_less() {
         }
         let held = r.delivered();
         assert!(held <= MIC_BACKLOG_MAX as u64, "packet {packet}: {held}");
-        assert!(
-            held + packet as u64 > MIC_BACKLOG_MAX as u64,
-            "packet {packet}: only {held} of {MIC_BACKLOG_MAX} used"
-        );
+        // E-VIEW-7 (F4, 701.1): the queue is used up to the limit that binds: 1 MiB of payload, or
+        // 4096 packets when the packets are small enough for that to come first
+        if r.st.uplink_limit() < MIC_UPLINK_MAX_ITEMS {
+            assert!(
+                held + packet as u64 > MIC_BACKLOG_MAX as u64,
+                "packet {packet}: only {held} of {MIC_BACKLOG_MAX} used"
+            );
+        } else {
+            assert_eq!(
+                held,
+                (MIC_UPLINK_MAX_ITEMS * packet) as u64,
+                "packet {packet}"
+            );
+        }
         assert_eq!(r.queued(), r.st.uplink_limit(), "packet {packet}");
         assert!(r.st.drops.events > 0, "packet {packet}");
     }
@@ -249,19 +277,21 @@ fn the_backlog_limit_is_exact() {
     assert!(r.st.pending.is_empty());
 }
 
-/// The one thing the dev's note says that is NOT true of memory for a small server packet: the uplink
-/// limit is `1 MiB / packet` ITEMS, so for the smallest packet a server can announce (2 bytes) it is
-/// half a million queued messages, each a `Vec<SvcMessage>` with two encoded PDUs, not 1 MiB. The
-/// BYTE claim of the finding (payload at most 1 MiB) holds; the item count is what costs. Pinned as it
-/// is today (characterisation); the measured cost is `measure_..._tiny_packets` below.
+/// The one thing the dev's note said that was NOT true of memory for a small server packet: the uplink
+/// limit was `1 MiB / packet` ITEMS, so for the smallest packet a server can announce (2 bytes) it was
+/// half a million queued messages, each a `Vec<SvcMessage>` with two encoded PDUs, not 1 MiB. The BYTE
+/// claim of the finding (payload at most 1 MiB) held; the item count is what costs. E-VIEW-7 (F4, 701.1):
+/// this test pinned 524 288 as the characterisation and now pins the fix: 4096 items for the smallest
+/// packet, and the bytes of every reachable size still at most 1 MiB. The measured cost is
+/// `measure_..._tiny_packets` below.
 #[test]
-fn characterise_the_uplink_item_count_for_the_smallest_reachable_packet() {
+fn the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet() {
     let st = MicState {
         packet_size: 2,
         ..Default::default()
     };
-    assert_eq!(st.uplink_limit(), MIC_BACKLOG_MAX / 2);
-    assert_eq!(st.uplink_limit(), 524_288);
+    assert_eq!(st.uplink_limit(), MIC_UPLINK_MAX_ITEMS);
+    assert_eq!(st.uplink_limit(), 4096);
     for packet in REACHABLE {
         let st = MicState {
             packet_size: packet,
@@ -271,6 +301,7 @@ fn characterise_the_uplink_item_count_for_the_smallest_reachable_packet() {
             st.uplink_limit() * packet <= MIC_BACKLOG_MAX,
             "bytes: {packet}"
         );
+        assert!(st.uplink_limit() <= MIC_UPLINK_MAX_ITEMS, "items: {packet}");
     }
 }
 
@@ -435,8 +466,11 @@ fn a_viewer_thread_and_a_loop_thread_keep_both_limits() {
 /// MEASUREMENT (Linux, `--ignored --nocapture`): what a stalled loop costs in memory when the server
 /// announces the smallest packet (2 bytes): the real client's sink, a real unbounded channel as in
 /// `connect`, 600 000 two-byte messages from the viewer. Prints the resident size per queued packet.
+/// Not deterministic in a shared process (RSS), so it stays `#[ignore]`d; the count it checks is pinned
+/// without RSS by `the_uplink_item_count_is_bounded_for_the_smallest_reachable_packet` and
+/// `vnc::rdp::eview7_tests`.
 #[test]
-#[ignore = "QA measurement: memory held by the uplink queue for a 2-byte server packet (Linux RSS)"]
+#[ignore = "QA measurement: memory held by the uplink queue for a 2-byte server packet (Linux RSS; run alone with --test-threads=1)"]
 fn measure_the_memory_of_a_full_uplink_queue_for_tiny_packets() {
     fn rss() -> usize {
         let s = std::fs::read_to_string("/proc/self/statm").unwrap_or_default();
@@ -503,13 +537,21 @@ fn measure_the_memory_of_a_full_uplink_queue_for_tiny_packets() {
         mic.lock().unwrap().push(&[0u8; 2]);
     }
     let after = rss();
+    let grown = after.saturating_sub(before);
     let held = mic.lock().unwrap().queued.load(Ordering::Acquire);
     println!(
         "QA E6-2: {held} queued packets of 2 bytes = {} KiB payload; resident growth {} KiB = {} bytes per packet",
         held * 2 / 1024,
-        (after - before) / 1024,
-        (after - before) / held.max(1)
+        grown / 1024,
+        grown / held.max(1)
     );
     drop(cmd_rx);
-    assert_eq!(held, 524_288);
+    // E-VIEW-7 (F4): 524 288 packets (170 820 KiB resident) before the item limit, 4096 after. The
+    // resident growth is only compared with a ceiling 100 times the measured value (run it ALONE, with
+    // `--test-threads=1`: other tests in the process allocate too), the count is exact.
+    assert_eq!(held, MIC_UPLINK_MAX_ITEMS);
+    assert!(
+        grown < 16 << 20,
+        "{grown} bytes resident for {held} packets"
+    );
 }

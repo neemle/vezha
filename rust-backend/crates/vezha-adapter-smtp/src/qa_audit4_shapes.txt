@@ -1,0 +1,114 @@
+# QA AUDIT-4 (N2): mailbox shapes aimed at the colon / bracket rule of `is_address_literal`; one per line, escapes: \r \n \t \0 \\ \u{hex}; <empty> is the empty string
+# IPv4 literal, IPv6 literals, bare IPv6, in every spelling
+a@[1.2.3.4]
+a@[IPv6:::1]
+a@[IPv6:2001:db8::1]
+a@[ipv6:::1]
+a@[IPV6:::1]
+a@[::1]
+a@[::ffff:1.2.3.4]
+a@[1:2:3:4:5:6:7:8]
+a@[1.2.3.4]x
+a@x[::1]
+a@x[1.2.3.4]
+a@x]
+a@]
+a@[
+a@[]
+a@::1
+a@::
+a@1::
+a@2001:db8::1
+a@::ffff:1.2.3.4
+a@1:2:3:4:5:6:7:8
+a@1:2:3:4:5:6:1.2.3.4
+a@fe80::1%eth0
+a@fe80::1%25eth0
+a@1.2.3.4
+a@1.2.3.4.
+a@256.1.1.1
+a@2130706433
+a@0x7f.1
+# ports and colons around the domain
+a@b:25
+a@b:
+a@:b
+a@:
+a@example.test:25
+a@example.test:
+a@example.test:0
+a@b:c:d
+a@example.test:25:
+a@[example.test:25]
+a@example.test#:25
+# colons that are not the ASCII one
+a@b\u{ff1a}25
+a@b\u{ff1a}
+a@\u{ff1a}
+a@\u{ff1a}\u{ff1a}1
+a@\u{fe55}1
+a@\u{2236}1
+a@b\u{2236}25
+a@b\u{a789}25
+a@x%3a1
+a@x%3A1
+a@x\u{ff3b}::1\u{ff3d}
+# a colon in the LOCAL part (quoted: RFC 5321 allows it) or in the display name
+"a:b"@example.test
+"a:b"@[1.2.3.4]
+"::1"@example.test
+"a@::1"@example.test
+"a b:c"@example.test
+"a:b"@::1
+a:b@example.test
+:a@example.test
+a:@example.test
+"x:y" <a@example.test>
+x:y <a@example.test>
+"x:y" <a@::1>
+"x:y" <a@[1.2.3.4]>
+x <a@b:25>
+<a@::1>
+<a@example.test:25>
+<a@example.test>:
+Name: a@example.test;
+Name: <a@example.test>;
+Name: a@example.test, b@example.test;
+Group:;
+:;
+a@example.test (c:d)
+(a:b) a@example.test
+# IDN, punycode, trailing dot
+a@xn--bcher-kva.example
+a@b\u{fc}cher.example
+a@m\u{fc}nchen.de.
+a@example.test.
+a@example.test..
+a@xn--80ak6aa92e.com
+a@xn--
+a@xn--:
+a@\u{4f8b}\u{3048}.\u{30c6}\u{30b9}\u{30c8}
+a@\u{4f8b}\u{3048}:25
+# injection and control characters next to the colon rule
+a@example.test\r\nBcc: x@y.test
+a@::1\r\nBcc: x@y.test
+a@b:\r\n
+a@example.test\0
+a@\0::1
+a@::1\0
+a\0@example.test
+a@example.test\n
+a@exam\r\nple.test
+a@[1.2.3.4\r\n]
+a@::1\n
+a@::\t1
+# whitespace around
+\u{20}a@::1
+a@::1\u{20}
+\ta@::1
+\u{20}a@example.test
+a@example.test\u{20}
+\u{a0}a@::1
+Name <a@::1>\u{20}
+Name <\u{20}a@::1\u{20}>
+Name <a@example.test:25>

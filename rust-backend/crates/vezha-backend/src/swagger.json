@@ -1228,7 +1228,7 @@
         "tags": ["Alert Rule Groups"],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleGroupRequest"}}}},
         "responses": {
-          "201": {"description": "Group created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+          "201": {"description": "Group created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}, "400": {"description": "Invalid group: name is longer than 200 characters, or holds a NUL character (code 0x00050028 for both; the characters of the text are counted, not its bytes). A caller who may not create groups never gets this answer. The name is part of the subject and the body of every notice of the group, which shows at most 256 characters of a name", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1248,7 +1248,7 @@
         "parameters": [{"$ref": "#/components/parameters/groupId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleGroupRequest"}}}},
         "responses": {
-          "200": {"description": "Group updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+          "200": {"description": "Group updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}, "400": {"description": "Invalid group: name holds a NUL character, or is longer than 200 characters and is not the name the group already has (code 0x00050028 for both; answered after the 403 and the 404, never before them). A group whose stored name is longer than 200 characters (made before this check) can still be updated: without a name, with its own name sent back, or with a shorter one; its notices show at most 256 characters of it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {

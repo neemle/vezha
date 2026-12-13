@@ -1,3 +1,9 @@
+// VEZHA-26 E-VIEW-7: the thread guard (`disallowed-methods` in clippy.toml, `deny` in Cargo.toml) is for the
+// agent the user runs. Test code starts raw threads of its own (a helper thread, a recorder, a race), and the
+// binary is compiled a second time as the test harness under `cargo clippy --all-targets`: this is the one
+// allowance outside src/thread_heap.rs (`thread_heap::tests` pins the list of allowances).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod adapters;
 mod clock;
 mod config;

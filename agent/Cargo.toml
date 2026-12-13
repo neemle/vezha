@@ -116,3 +116,8 @@ ironrdp-rdpeai = "0.2"
 ironrdp-input = "0.9"
 ironrdp-tokio = { version = "0.12", features = ["reqwest-rustls-ring"] }
 ironrdp-tls = { version = "0.3", features = ["rustls-ring"] }
+
+# VEZHA-26 E-VIEW-7: the thread guard (the list is in clippy.toml, `disallowed-methods`). `deny` so that a
+# raw thread or runtime fails `cargo clippy` outright and not as a new warning of the baseline.
+[lints.clippy]
+disallowed_methods = "deny"

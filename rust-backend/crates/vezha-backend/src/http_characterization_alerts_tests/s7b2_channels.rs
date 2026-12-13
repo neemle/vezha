@@ -23,6 +23,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 use vezha_adapter_crypto::{AesGcmCipher, KeyRing};
 use vezha_adapter_notify_http::{HttpClient, HttpPolicy, all_channels};
+use vezha_adapter_postgres::{ActivityCounts, PoolActivity};
 use vezha_application::{
     ChannelConfig, ChannelRegistry, Clock, CreateChannel, DisabledSecretCipher, MinSeverity,
     RetryPolicy, SecretCipher,
@@ -180,12 +181,25 @@ fn cipher_of(text: &str) -> Arc<dyn SecretCipher> {
 /// Replaces the service of the app by one with `cipher` over the SAME database and a registry on the loopback-friendly policy: the one
 /// place a test names `HttpPolicy::local_test`.
 fn install(built: &mut Built, cipher: Arc<dyn SecretCipher>) {
+    install_counted(built, cipher, None);
+}
+
+/// [`install`] with the counters the notification pool's connections report to (VEZHA-35 PG2c-8): a test that asks what a request costs
+/// that pool holds them and compares exact counts.
+fn install_counted(
+    built: &mut Built,
+    cipher: Arc<dyn SecretCipher>,
+    activity: Option<Arc<PoolActivity>>,
+) {
     let clock: Arc<dyn Clock> = Arc::new(crate::app_state::BackendClock);
     let client = Arc::new(HttpClient::new(HttpPolicy::local_test()));
     let registry =
         Arc::new(ChannelRegistry::new(all_channels(client, clock.clone())).expect("the registry"));
     let url = built.app.db.as_ref().expect("a database").url().to_string();
-    let config = notification_pool_config(&url, 10).expect("the notification pool");
+    let mut config = notification_pool_config(&url, 10).expect("the notification pool");
+    if let Some(activity) = activity {
+        config = config.with_activity(activity);
+    }
     let settings = ChannelSettings {
         cipher,
         cipher_configured: true,
@@ -205,6 +219,14 @@ async fn world(cipher_text: &str) -> (Built, Stub) {
     assert_clean_environment();
     let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     install(&mut built, cipher_of(cipher_text));
+    (built, Stub::start().await)
+}
+
+/// [`world`] whose notification pool reports to `activity` (see [`install_counted`]).
+async fn world_counted(cipher_text: &str, activity: Arc<PoolActivity>) -> (Built, Stub) {
+    assert_clean_environment();
+    let mut built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
+    install_counted(&mut built, cipher_of(cipher_text), Some(activity));
     (built, Stub::start().await)
 }
 

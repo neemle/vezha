@@ -6,7 +6,7 @@
 //!
 //! The refusal happens before the data directory, the log file or any background loop is touched,
 //! so nothing here writes outside the temp directory.
-
+#![allow(clippy::disallowed_methods)] // raw test threads (E-VIEW-7: the thread guard of clippy.toml is for the agent)
 use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
