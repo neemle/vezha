@@ -986,8 +986,8 @@ async fn qa_hostile_names_prefixes_lifetimes_and_addresses_fail_whole_or_succeed
     for (ttl, ok) in [
         (0.0f64, true),
         (-5.0, true),
-        (9.2233720368547758e18, false),
-        (-9.2233720368547758e18, false),
+        (9.223_372_036_854_776e18, false),
+        (-9.223_372_036_854_776e18, false),
     ] {
         let answer = diesel::sql_query(format!(
             "SELECT (now() + make_interval(secs => {ttl:e}::DOUBLE PRECISION))::text AS t"

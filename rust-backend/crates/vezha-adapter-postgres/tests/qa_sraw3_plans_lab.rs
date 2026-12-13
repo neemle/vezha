@@ -304,8 +304,10 @@ async fn the_three_reads_of_every_call_use_the_indexes_the_old_statements_used()
         new.indexes, new.blocks, new.millis, old.indexes, old.blocks, old.millis
     );
     assert_eq!(new.indexes, old.indexes, "the gauge reads another index");
+    // (a scan of 5 700 blocks: the count varies by a few tens between two runs of the SAME text with the cache and the hint bits of the
+    // moment; the bound is two per cent, not the developer's 8 blocks of a scan of 1 400)
     assert!(
-        new.blocks <= old.blocks + 8,
+        new.blocks <= old.blocks + old.blocks / 50,
         "the typed gauge reads {} blocks, the old one {}",
         new.blocks,
         old.blocks
