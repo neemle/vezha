@@ -192,10 +192,19 @@ fn a_hashed_lock_key_is_one_cast_in_the_statement() {
 #[test]
 fn the_default_select_of_the_two_metric_tables_names_every_declared_column_including_the_fake_key_and_the_generated_one()
  {
-    // `table.load()` is `SELECT <all_columns>`: for `metric_samples_1m` that is NINE columns, the ninth `labels_key`, which the
-    // TimescaleDB aggregate of production does not have (QA finding: tests/qa_sraw2_db.rs shows the error on a real server)
+    // `table.load()` is `SELECT <all_columns>`: for the READ table `metric_samples_1m` that is EIGHT columns, the ones the TimescaleDB
+    // aggregate of production has (VEZHA-29 S-RAW-2b, QA finding QF-2); the nine-column declaration, the one with `labels_key`, is
+    // `schema_partitioned`'s (tests/qa_sraw2_db.rs shows its error on a real TimescaleDB server)
     let q = metric_samples_1m::table.as_query();
     let text = sql(&q);
+    assert!(!text.contains("labels_key"), "{text}");
+    assert_eq!(
+        text.matches("\"metric_samples_1m\".\"").count(),
+        8,
+        "{text}"
+    );
+    let nine = vezha_adapter_postgres::schema_partitioned::metric_samples_1m::table.as_query();
+    let text = sql(&nine);
     assert!(
         text.contains(r#""metric_samples_1m"."labels_key""#),
         "{text}"
@@ -217,9 +226,16 @@ fn the_default_select_of_the_two_metric_tables_names_every_declared_column_inclu
         metric_samples_1m::sample_count,
     ));
     assert!(!sql(&q).contains("labels_key"));
-    // and `find` on the key does
-    let q = metric_samples_1m::table.find(("s", time::OffsetDateTime::UNIX_EPOCH, "k", "l"));
+    // `find` on the nine-column key names it; on the read table's natural key it does not
+    let q = vezha_adapter_postgres::schema_partitioned::metric_samples_1m::table.find((
+        "s",
+        time::OffsetDateTime::UNIX_EPOCH,
+        "k",
+        "l",
+    ));
     assert!(sql(&q).contains("labels_key"));
+    let q = metric_samples_1m::table.find(("s", time::OffsetDateTime::UNIX_EPOCH, "k", "l"));
+    assert!(!sql(&q).contains("labels_key"));
     // the key-less table: `find` is a four-column filter
     let q = metric_samples::table.find(("s", "k", time::OffsetDateTime::UNIX_EPOCH, "l"));
     let text = sql(&q);
