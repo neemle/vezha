@@ -247,6 +247,30 @@ async fn a_hot_connection_is_not_verified_by_a_statement_when_the_pool_has_a_win
     );
 }
 
+/// ... and a connection that has been quiet for longer than the window IS verified by a statement. The window is a millisecond and the
+/// wait thirty: the order is certain, no duration is measured.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_connection_quiet_for_longer_than_the_window_is_verified_by_a_statement() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let pool = PgPool::build(
+        &db.config(1)
+            .with_verify_idle_after(std::time::Duration::from_millis(1)),
+    )
+    .expect("a pool");
+    drop(pool.get().await.expect("the first connection"));
+    std::thread::sleep(std::time::Duration::from_millis(30));
+    let before = pool.activity().counts();
+    drop(pool.get().await.expect("a checkout after the quiet"));
+    assert_eq!(
+        pool.activity().counts().since(before).statements,
+        1,
+        "the verifying `SELECT 1`"
+    );
+    pool.close();
+}
+
 /// The window is NOT a licence to hand out a dead connection silently: a backend killed under a pool with a window is met either by the
 /// local check (the driver has seen the socket close: the connection is replaced and the answer is right) or by the statement failing as a
 /// connection failure, never by a wrong answer, and the pool serves again from the next checkout. Killed by a plant that makes the
