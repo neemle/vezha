@@ -317,72 +317,17 @@ fn multi_thread_builder_hooks_the_blocking_threads_with_the_production_hook() {
 }
 
 // ----- the source of the agent: nothing starts a thread or a runtime on its own --------------------
+//
+// The PRIMARY guard is clippy's `disallowed-methods` (agent/clippy.toml, `deny` in Cargo.toml; the canary
+// is tests/clippy_disallowed_canary.rs, the checks that run it are `scripts/ci/clippy-gate.sh agent` and
+// `scripts/ci/check-agent-thread-lint.sh`). What follows is the BACKSTOP, a text scan of the whole source
+// that also sees code of another `cfg` than the one clippy ran for (thread_heap_scan_tests.rs).
 
-/// The constructs that start a thread or a runtime without the hook. A line that holds one, outside
-/// `thread_heap.rs`, tests and test kits, is a thread whose heap windows-gnu never gets back.
-const UNHOOKED: &[&str] = &[
-    "thread::spawn",
-    "thread::Builder",
-    "scope.spawn(",
-    "s.spawn(",
-    ".spawn_scoped(",
-    "Builder::new_current_thread",
-    "Builder::new_multi_thread",
-    "Runtime::new(",
-    "tokio::main",
-];
-
-/// The lines of `text` that are production code: no comment lines, and no `#[cfg(test)] mod ... {}`
-/// block (found by its indentation: the block ends at the first line that is the closing brace at
-/// the indentation of the `mod`). Returns the 1-based line number with the line.
-fn production_lines(text: &str) -> Vec<(usize, &str)> {
-    let lines: Vec<&str> = text.lines().collect();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < lines.len() {
-        let line = lines[i];
-        if line.trim_start().starts_with("#[cfg(test)]") {
-            // the item it applies to: the next line that is not another attribute
-            let mut j = i + 1;
-            while j < lines.len() && lines[j].trim_start().starts_with("#[") {
-                j += 1;
-            }
-            let item = lines.get(j).copied().unwrap_or("");
-            let t = item.trim_start();
-            let is_mod = t.starts_with("mod ")
-                || t.starts_with("pub mod ")
-                || t.starts_with("pub(crate) mod ")
-                || t.starts_with("pub(super) mod ");
-            if is_mod && t.trim_end().ends_with('{') {
-                let indent = item.len() - t.len();
-                let mut k = j + 1;
-                while k < lines.len() {
-                    let l = lines[k];
-                    if l.trim_end() == "}" && l.len() - l.trim_start().len() == indent {
-                        break;
-                    }
-                    k += 1;
-                }
-                i = k + 1;
-                continue;
-            }
-        }
-        if !line.trim_start().starts_with("//") {
-            out.push((i + 1, line));
-        }
-        i += 1;
-    }
-    out
-}
-
-/// The sites in `text` that start a thread or a runtime without going through `thread_heap`.
-fn unhooked_sites(text: &str) -> Vec<(usize, String)> {
-    production_lines(text)
-        .into_iter()
-        .filter(|(_, l)| UNHOOKED.iter().any(|p| l.contains(p)))
-        .map(|(n, l)| (n, l.trim().to_string()))
-        .collect()
-}
+// the scanner: `unhooked_sites` (what starts a thread or a runtime) and `production_lines` (the code
+// that is not comment, string or `#[cfg(test)]` item)
+#[path = "thread_heap_scan_tests.rs"]
+mod scan;
+use scan::{production_lines, unhooked_sites};
 
 /// Test code and test kits (files and directories), and the module this is about.
 fn is_test_or_kit(rel: &str) -> bool {
@@ -523,3 +468,20 @@ fn the_scanner_flags_each_unhooked_construct_and_passes_the_hooked_ones() {
 // VEZHA-26 E-VIEW-6 QA: attacks on the scanner above (declared here so that it can call the private scanner).
 #[path = "thread_heap_qa_tests.rs"]
 mod qa;
+
+// VEZHA-26 E-VIEW-7: where the thread guard may be allowed, and the attacks on the new scanner.
+#[path = "thread_heap_eview7_tests.rs"]
+mod eview7;
+
+// VEZHA-26 E-VIEW-7 QA: the group allows that blind clippy, and the red repros of what neither guard sees.
+#[path = "thread_heap_qa7_tests.rs"]
+mod qa7;
+
+// VEZHA-26 E-VIEW-8: the E-VIEW-7 QA's findings on the thread guard (the scan's three blind spots, the raw OS
+// thread starters, the allows outside `src/`, the list of clippy.toml).
+#[path = "thread_heap_eview8_tests.rs"]
+mod eview8;
+
+// VEZHA-26 E-VIEW-8 QA: more shapes against the backstop scan, and the red repro of a masking bug.
+#[path = "thread_heap_qa8_tests.rs"]
+mod qa8;
