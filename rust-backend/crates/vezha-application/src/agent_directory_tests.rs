@@ -465,6 +465,96 @@ fn the_viewers_contract_notices_every_flaw() {
     );
 }
 
+/// A join with await points, as the hub's has (VEZHA-36 O6c, F-4 of the O6b QA): it takes the count, WAITS (two `Pending`s, each wakes
+/// itself) and then answers. `gives_back` says whether a join dropped while it waits returns its count (the cancel safety clause of the
+/// port) or keeps it (the defect of O6 that the clause exists for).
+struct SlowViewers {
+    gives_back: bool,
+    counts: Arc<Mutex<HashMap<(Uuid, OnDemandFeature), u32>>>,
+    /// Joins that were dropped while they waited (a suite that never cancels one proves nothing).
+    cancelled: Arc<Mutex<u32>>,
+}
+
+/// Gives the count of a join back when it is dropped before it returned.
+struct JoinUndo {
+    counts: Arc<Mutex<HashMap<(Uuid, OnDemandFeature), u32>>>,
+    cancelled: Arc<Mutex<u32>>,
+    key: (Uuid, OnDemandFeature),
+    armed: bool,
+}
+
+impl Drop for JoinUndo {
+    fn drop(&mut self) {
+        if self.armed {
+            *lock(&self.cancelled) += 1;
+            let mut counts = lock(&self.counts);
+            let count = counts.entry(self.key).or_insert(0);
+            *count = count.saturating_sub(1);
+        }
+    }
+}
+
+impl SlowViewers {
+    fn new(gives_back: bool) -> Self {
+        SlowViewers {
+            gives_back,
+            counts: Arc::default(),
+            cancelled: Arc::default(),
+        }
+    }
+}
+
+#[async_trait]
+impl TelemetryViewers for SlowViewers {
+    async fn viewer_joined(&self, server: Uuid, feature: OnDemandFeature) -> u32 {
+        let key = (server, feature);
+        let count = {
+            let mut counts = lock(&self.counts);
+            let count = counts.entry(key).or_insert(0);
+            *count += 1;
+            *count
+        };
+        let mut undo = JoinUndo {
+            counts: self.counts.clone(),
+            cancelled: self.cancelled.clone(),
+            key,
+            armed: self.gives_back,
+        };
+        crate::testing::yield_now().await;
+        crate::testing::yield_now().await;
+        undo.armed = false;
+        count
+    }
+
+    async fn viewer_left(&self, server: Uuid, feature: OnDemandFeature) {
+        let mut counts = lock(&self.counts);
+        let count = counts.entry((server, feature)).or_insert(0);
+        *count = count.saturating_sub(1);
+    }
+}
+
+#[test]
+fn the_viewers_contract_is_passed_by_a_join_that_waits_and_gives_its_count_back_when_dropped() {
+    let slow = SlowViewers::new(true);
+    block_on(port_contract_telemetry_viewers(&slow, A, B));
+    assert!(
+        *lock(&slow.cancelled) >= 4,
+        "the clause cancelled joins that were waiting (a suite that never drops a waiting join proves nothing): {}",
+        *lock(&slow.cancelled)
+    );
+}
+
+#[test]
+fn the_viewers_contract_notices_a_join_that_keeps_its_count_when_dropped() {
+    let slow = SlowViewers::new(false);
+    let text = panic_text(|| block_on(port_contract_telemetry_viewers(&slow, A, B)))
+        .expect("a join that keeps the count of a dropped join passed the contract");
+    assert!(
+        text.contains("kept its count") && text.contains("dropped after 1 polls"),
+        "{text}"
+    );
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------
 // the closed set of features
 // ---------------------------------------------------------------------------------------------------------------------------------

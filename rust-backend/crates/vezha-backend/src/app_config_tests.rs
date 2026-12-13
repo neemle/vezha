@@ -821,8 +821,10 @@ fn the_repository_pool_holds_no_connection_of_its_own_until_a_favourites_call_us
         }
         let after = server_side().await;
         peak = peak.max(after);
+        // (PG2c-4: the directory pool is six and the account standing has two of the eight: the ceiling is the same number)
         let ceiling = in_tree
             + crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE
+            + crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE
             + crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE;
         assert!(
             after >= in_tree + 2 && after <= ceiling && peak <= ceiling,

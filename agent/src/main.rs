@@ -1,3 +1,9 @@
+// VEZHA-26 E-VIEW-7: the thread guard (`disallowed-methods` in clippy.toml, `deny` in Cargo.toml) is for the
+// agent the user runs. Test code starts raw threads of its own (a helper thread, a recorder, a race), and the
+// binary is compiled a second time as the test harness under `cargo clippy --all-targets`: this is the one
+// allowance outside src/thread_heap.rs (`thread_heap::tests` pins the list of allowances).
+#![cfg_attr(test, allow(clippy::disallowed_methods))]
+
 mod adapters;
 mod clock;
 mod config;
@@ -14,6 +20,7 @@ mod qa8_tests;
 mod sampling;
 mod service;
 mod terminal;
+mod thread_heap;
 mod tls;
 mod upgrade;
 #[cfg(test)]
@@ -147,8 +154,16 @@ enum Commands {
     Uninstall,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// What `#[tokio::main]` did (a multi-thread runtime with every driver on, `main_async` run on it),
+/// with one addition: the runtime gives a stopping thread's allocator heap back (see
+/// `thread_heap`; VEZHA-26 E-VIEW-5).
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    thread_heap::multi_thread_builder()
+        .build()?
+        .block_on(main_async())
+}
+
+async fn main_async() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     let default_level = if cli.verbose { "vezha_agent=debug" } else { "vezha_agent=info" };
@@ -355,12 +370,10 @@ async fn run_agent(config_path: Option<String>) -> Result<(), Box<dyn std::error
             // it has not within 5 s (a blocking task that keeps the runtime from dropping), leave
             // anyway. A stop is not a failure: exit 0, so that `Restart=on-failure` units do not
             // restart it. (A thread, not a task: the runtime drops its tasks first.)
-            let _ = std::thread::Builder::new()
-                .name("stop-watchdog".to_string())
-                .spawn(|| {
-                    std::thread::sleep(std::time::Duration::from_secs(5));
-                    std::process::exit(0);
-                });
+            let _ = thread_heap::spawn_named("stop-watchdog", || {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                std::process::exit(0);
+            });
         }
     });
     metrics::streamweb::spawn_discovery_loop();

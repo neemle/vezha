@@ -72,6 +72,7 @@ mod qa151;
 mod qa198;
 mod qa205;
 mod qa206;
+mod qa_o6d;
 mod qa_run8_be_permit;
 mod qa_vezha146;
 mod qa_vezha189;
@@ -1175,7 +1176,7 @@ use super::characterization::{scalar, token_spec};
 use super::fake_agent::{self, Received};
 use super::http_harness::{HttpResponse, next_client_ip};
 use super::socket_harness::{
-    NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseStream, WsClient, WsEvent, WsOutcome,
+    NO_PROGRESS, Observed, PROGRESS_CAP, STEP, SseEvent, SseStream, WsClient, WsEvent, WsOutcome,
     http_request, sse_open, until_progress, within, ws_connect,
 };
 use super::{TERMINAL_AUDIT_CUT_MARKER, TERMINAL_AUDIT_LINE_CAP, TERMINAL_AUDIT_LINE_ROWS};
@@ -1791,9 +1792,7 @@ async fn tunnel_terminal_keeps_relaying_between_the_revocation_and_the_next_watc
 /// the jump (the watchdog's database query is real I/O, which an auto-advancing
 /// paused clock would not wait for) and resumed at once.
 async fn let_the_watchdog_run() {
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(61)).await;
-    tokio::time::resume();
+    jump(WATCHDOG_JUMP).await;
 }
 
 /// A tick, then a bounded REAL wait for the tick's queries: the jump of the clock returns
@@ -1830,9 +1829,9 @@ async fn sse_is_still_open(stream: &mut SseStream) -> bool {
 async fn tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_tick() {
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     // A: a cluster Admin whose membership is removed; C: a platform admin who is blocked
-    let (mut removed_member, _removed_session) =
+    let (removed_member, _removed_session) =
         open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
-    let (mut blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
+    let (blocked_user, _) = open_tunnel(&built, Who::Admin, TERMINAL_PATH, 8).await;
     let client = connect_postgres(built.app.db.as_ref().unwrap().url(), "watchdog")
         .await
         .expect("connect");
@@ -1852,21 +1851,15 @@ async fn tunnel_watchdog_drops_a_blocked_user_and_a_removed_member_at_the_same_t
         .await
         .expect("block the platform admin");
 
-    let_the_watchdog_run().await;
-
-    // the blocked user's socket is dropped: no close frame and no reason, the
-    // browser cannot tell a revocation from a network error
-    let end = blocked_user
-        .expect_end("the watchdog to end the blocked user's session", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-    // the other session, whose owner lost the membership, is dropped at the SAME tick
-    // (VEZHA-139: it used to go on for the rest of the session, a removed Admin kept a
-    // root shell), the same way: no close frame and no reason
-    let end = removed_member
-        .expect_end("the watchdog to end the removed member's session", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    // the blocked user's socket is dropped: no close frame and no reason, the browser cannot tell a
+    // revocation from a network error; the other session, whose owner lost the membership, is
+    // dropped at the SAME tick (VEZHA-139: it used to go on for the rest of the session, a removed
+    // Admin kept a root shell), the same way
+    let mut sessions = vec![
+        ("the blocked user's session", blocked_user),
+        ("the removed member's session", removed_member),
+    ];
+    the_watchdog_ends_every_socket(&mut sessions, "a blocked user and a removed member").await;
 }
 
 // ---- session watchdog: membership and role (VEZHA-139) ------------------------
@@ -2023,18 +2016,199 @@ async fn assert_all_open(sockets: &mut [(&'static str, WsClient)], when: &str) {
     }
 }
 
-/// Every socket is over, with no close frame (the convention of the watchdog since
-/// VEZHA-96: the browser cannot tell a revocation from a network error).
-async fn assert_all_ended(sockets: &mut [(&'static str, WsClient)], what: &str) {
-    for (name, ws) in sockets {
-        let end = ws
-            .expect_end(&format!("the {name} tunnel to end ({what})"), STEP)
-            .await;
-        assert!(
-            matches!(end, WsEvent::Ended | WsEvent::Error(_)),
-            "{name}: {end:?}"
-        );
+/// The end of `ws` (`Close`, `Ended` or `Error`; data, pings and pongs are skipped) within `limit`; `None` when it is
+/// still open.
+async fn end_of(ws: &mut WsClient, limit: Duration) -> Option<WsEvent> {
+    let deadline = tokio::time::Instant::now() + limit;
+    loop {
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        match ws.next_event(left).await? {
+            end @ (WsEvent::Close(_) | WsEvent::Ended | WsEvent::Error(_)) => return Some(end),
+            _ => continue,
+        }
     }
+}
+
+/// How many times the clock is jumped (a tick of the watchdog asked for) before sockets that a revocation should have
+/// ended are declared open, when a tick of the round got NO answer. VEZHA-36 O6d, F-3 of the O6c QA: a tick that gets
+/// no answer within `SESSION_TICK_TIMEOUT` (10 s: the connection and the queries, which a starved runner can delay
+/// past that) keeps the session BY DESIGN and the next tick ends it, 60 s of real time later (measured: the sockets of
+/// a test that waited 90 s ended 53 to 57 s after the jump in 5 of 12 runs at 1 cpu under six busy loops, 1.3 to 4.4 s
+/// in the other 7). A jump of the clock makes the interval tick at once, so another jump is another tick. A tick that
+/// WAS answered earns no other jump (VEZHA-36 O6e, F-3 of the O6d QA): see `watch_a_round`.
+const WATCHDOG_TICKS_ASKED: usize = 3;
+
+/// The pause between two looks of `watch_a_round` at the ticks of the watchdogs while it reads the sockets (a pause,
+/// not a bound: nothing is asserted about how long anything takes).
+const WATCHDOG_LOOK: Duration = Duration::from_millis(100);
+
+/// One round of `the_watchdog_ends_every_socket`: until `deadline` (REAL time), the sockets not yet `ended` are read
+/// to their end, which must carry no close frame (the convention of the watchdog since VEZHA-96).
+async fn collect_ends(
+    sockets: &mut [(&'static str, WsClient)],
+    ended: &mut [bool],
+    deadline: tokio::time::Instant,
+) {
+    for (index, (name, ws)) in sockets.iter_mut().enumerate() {
+        if ended[index] {
+            continue;
+        }
+        let left = deadline.saturating_duration_since(tokio::time::Instant::now());
+        if let Some(end) = end_of(ws, left).await {
+            let silent = matches!(end, WsEvent::Ended | WsEvent::Error(_));
+            assert!(silent, "{name}: {end:?}");
+            ended[index] = true;
+        }
+    }
+}
+
+/// The names of the sockets that have not ended.
+fn still_open(sockets: &[(&'static str, WsClient)], ended: &[bool]) -> Vec<&'static str> {
+    let names = sockets.iter().map(|(name, _)| *name);
+    names
+        .zip(ended)
+        .filter(|(_, done)| !**done)
+        .map(|(name, _)| name)
+        .collect()
+}
+
+/// Reads the sockets after one jump of the clock (`round`: the watchdogs as they were at the jump). Returns `true`
+/// when every socket has ended, and `false` when `SESSION_TICK_TIMEOUT + STEP` of REAL time went by (a tick that
+/// overran its bound keeps the sessions; its successor, one more jump away, asks again).
+///
+/// Panics at once, after `STEP` more of real time for the ends to reach the sockets, when EVERY tick of the round was
+/// answered by the database and a socket is still open: the tick that decided on it said `Keep`, so the revocation
+/// is not applied and no later tick is owed (VEZHA-36 O6e: a revocation that came one, two or three ticks late used to
+/// pass, because the test jumped again and again until the sockets ended).
+async fn watch_a_round(
+    sockets: &mut [(&'static str, WsClient)],
+    ended: &mut [bool],
+    round: crate::http::ws_session::tick_probe::Round,
+    what: &str,
+) -> bool {
+    let round_end = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
+    let deadline = tokio::time::Instant::now() + round_end;
+    let mut settle_by = None;
+    loop {
+        let now = tokio::time::Instant::now();
+        match settle_by {
+            Some(by) if now >= by => panic!(
+                "the {:?} tunnel(s) were still open ({what}) after every tick of the watchdog was answered",
+                still_open(sockets, ended)
+            ),
+            None if now >= deadline => return false,
+            _ => {}
+        }
+        collect_ends(sockets, ended, now + WATCHDOG_LOOK).await;
+        if ended.iter().all(|done| *done) {
+            return true;
+        }
+        if settle_by.is_none() && round.every_tick_was_answered() {
+            settle_by = Some(tokio::time::Instant::now() + STEP);
+        }
+    }
+}
+
+/// The events of `stream` after one jump of the clock (`round`: the watchdogs as they were at the jump), until the
+/// stream ends, or until `SESSION_TICK_TIMEOUT + STEP` of REAL time went by (a tick that overran its bound keeps
+/// the session), or, once EVERY tick of the round was answered and the stream is still open, `STEP` more for the end
+/// to reach it: then the tick that decided on it said `Keep` and no later tick is owed. Returns the events and
+/// whether the round ended that way (every tick answered, the stream open).
+async fn events_until_the_round_is_over(
+    stream: &mut SseStream,
+    round: crate::http::ws_session::tick_probe::Round,
+) -> (Vec<SseEvent>, bool) {
+    let round_end = crate::http::ws_session::SESSION_TICK_TIMEOUT + STEP;
+    let deadline = tokio::time::Instant::now() + round_end;
+    let mut settle_by = None;
+    let mut events = Vec::new();
+    loop {
+        let now = tokio::time::Instant::now();
+        let over = settle_by.map_or(now >= deadline, |by| now >= by);
+        if over {
+            return (events, settle_by.is_some());
+        }
+        events.extend(stream.next_event(WATCHDOG_LOOK).await);
+        if stream.ended() {
+            return (events, false);
+        }
+        if settle_by.is_none() && round.every_tick_was_answered() {
+            settle_by = Some(tokio::time::Instant::now() + STEP);
+        }
+    }
+}
+
+/// VEZHA-36 O6e: the SSE counterpart of `the_watchdog_ends_every_socket` for a stream that a revocation should end.
+/// Jumps the clock and reads the stream to its end; when a tick of the round got no answer (the session is kept by
+/// design) the clock is jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all. Returns the events of the LAST round
+/// (the ones before it came out while an overrun tick was kept waiting, which a test of "the stream ends at the
+/// tick" does not count). The caller asserts `ended()`: a stream that is open after a round in which every tick was
+/// answered stays open here and fails there, at once. It replaced `let_the_watchdog_run()` followed by
+/// `read_to_end(STEP, ..)`, which gave up after 10 s of silence (history streams) or `LIVE_EVENTS_WHILE_A_TICK_RUNS`
+/// events (live streams): the time a tick may take before it is given up on.
+async fn read_to_end_after_a_tick(stream: &mut SseStream) -> Vec<SseEvent> {
+    rounds_to_the_end(stream, WATCHDOG_JUMP)
+        .await
+        .pop()
+        .unwrap_or_default()
+}
+
+/// The first jump of the clock of `read_to_end_after_a_tick` and of every later one: past the 60 s re-authentication
+/// interval of the session watchdog, so that each jump is one tick.
+const WATCHDOG_JUMP: Duration = Duration::from_secs(61);
+
+/// VEZHA-36 O6f: `read_to_end_after_a_tick` for a test that needs the events of EVERY round (one entry a round, the
+/// last is the one that `read_to_end_after_a_tick` returns) and, when its first tick is not a full interval away, a
+/// first jump of its own (`first_jump`; the later jumps, which an unanswered tick asks for, are `WATCHDOG_JUMP`).
+/// Same rule as the helper: the rounds stop at the end of the stream or at the first round in which EVERY tick was
+/// answered (a stream still open then was kept by an answer and fails at the caller's `ended()`), at most
+/// `WATCHDOG_TICKS_ASKED` rounds.
+async fn rounds_to_the_end(stream: &mut SseStream, first_jump: Duration) -> Vec<Vec<SseEvent>> {
+    let mut rounds = Vec::new();
+    for tick in 0..WATCHDOG_TICKS_ASKED {
+        let round = crate::http::ws_session::tick_probe::round_begins();
+        jump(if tick == 0 { first_jump } else { WATCHDOG_JUMP }).await;
+        let (round_events, answered) = events_until_the_round_is_over(stream, round).await;
+        rounds.push(round_events);
+        if stream.ended() || answered {
+            break;
+        }
+    }
+    rounds
+}
+
+/// `rounds_to_the_end`, the events of all the rounds in one list.
+async fn read_to_end_after_ticks_keeping_every_round(
+    stream: &mut SseStream,
+    first_jump: Duration,
+) -> Vec<SseEvent> {
+    rounds_to_the_end(stream, first_jump)
+        .await
+        .into_iter()
+        .flatten()
+        .collect()
+}
+
+/// Jumps the clock past the watchdog's interval and waits for every socket of `sockets` to end, with no close frame
+/// (the convention of the watchdog since VEZHA-96: the browser cannot tell a revocation from a network error; it
+/// replaced `assert_all_ended`, which waited `STEP` after one jump, at every site). A tick that overran
+/// its bound keeps the sessions, so after `SESSION_TICK_TIMEOUT + STEP` of REAL time without an end the clock is
+/// jumped again, up to `WATCHDOG_TICKS_ASKED` ticks in all; a session that a tick that ANSWERED does not end fails
+/// the test as soon as the round is over (`watch_a_round`), it does not wait for another tick. A green run is not
+/// slower than before: each wait returns at the end.
+async fn the_watchdog_ends_every_socket(sockets: &mut [(&'static str, WsClient)], what: &str) {
+    let mut ended = vec![false; sockets.len()];
+    for _ in 0..WATCHDOG_TICKS_ASKED {
+        let round = crate::http::ws_session::tick_probe::round_begins();
+        let_the_watchdog_run().await;
+        if watch_a_round(sockets, &mut ended, round, what).await {
+            return;
+        }
+    }
+    panic!(
+        "the {:?} tunnel(s) did not end ({what}) after {WATCHDOG_TICKS_ASKED} ticks of the watchdog",
+        still_open(sockets, &ended)
+    );
 }
 
 /// A cluster Admin has a terminal, a VNC and a docker exec session open; `revoke` happens;
@@ -2055,8 +2229,7 @@ async fn the_watchdog_ends_all_three_tunnels_when(revoke: Revoke) {
         &revoke.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, &format!("{revoke:?}")).await;
+    the_watchdog_ends_every_socket(&mut sockets, &format!("{revoke:?}")).await;
 }
 
 macro_rules! tunnel_revocation_tests {
@@ -2143,27 +2316,9 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut marker, "the marker session of the removed member").await;
-    for tick in 1..=4 {
-        if tick == 4 {
-            run_sql(
-                &built,
-                "revoke the late marker",
-                &format!(
-                    "DELETE FROM servers WHERE id = '{}'",
-                    fixture.id("db_server_id")
-                ),
-            )
-            .await;
-        }
+    the_watchdog_ends_every_socket(&mut marker, "the marker session of the removed member").await;
+    for tick in 1..=3 {
         let_the_watchdog_run().await;
-        if tick == 4 {
-            let end = late_marker
-                .expect_end("the watchdog to end the late marker at the LAST tick", STEP)
-                .await;
-            assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
-        }
         // a bounded real wait for the tick's queries (the clock is resumed)
         tokio::time::sleep(Duration::from_millis(300)).await;
         assert_all_open(&mut keepers, &format!("was closed at extra tick {tick}")).await;
@@ -2171,13 +2326,30 @@ async fn tunnel_watchdog_never_closes_a_session_that_is_still_authorised() {
             ping_barrier(&mut owner).await.is_empty(),
             "the owner's terminal at tick {tick}"
         );
-        if tick < 4 {
-            assert!(
-                ping_barrier(&mut late_marker).await.is_empty(),
-                "the late marker was closed at extra tick {tick}, before its revocation"
-            );
-        }
+        assert!(
+            ping_barrier(&mut late_marker).await.is_empty(),
+            "the late marker was closed at extra tick {tick}, before its revocation"
+        );
     }
+    // the LAST tick (VEZHA-36 O6e: it waited `STEP` after one jump for the end, like the sites the O6d
+    // fixed: 7 runs of 12 timed out at 1 cpu under six busy loops with the whole family running)
+    run_sql(
+        &built,
+        "revoke the late marker",
+        &format!(
+            "DELETE FROM servers WHERE id = '{}'",
+            fixture.id("db_server_id")
+        ),
+    )
+    .await;
+    let mut late = vec![("the late marker", *late_marker)];
+    the_watchdog_ends_every_socket(&mut late, "the late marker at the LAST tick").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_all_open(&mut keepers, "was closed at extra tick 4").await;
+    assert!(
+        ping_barrier(&mut owner).await.is_empty(),
+        "the owner's terminal at tick 4"
+    );
     drop(late_agent);
     // and it still relays
     owner.send_binary(b"still the owner").await;
@@ -2219,8 +2391,7 @@ async fn tunnel_watchdog_ends_the_session_of_a_grant_holder_when_the_grant_is_de
         &format!("DELETE FROM cluster_access_grants WHERE user_id = '{outsider}'"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the grant was deleted").await;
+    the_watchdog_ends_every_socket(&mut sockets, "the grant was deleted").await;
 }
 
 /// A change that leaves the session authorised does not end it: the member loses a DIFFERENT
@@ -2330,8 +2501,7 @@ async fn tunnel_watchdog_ends_a_nats_tunnel_of_a_member_removed_from_the_cluster
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(
+    the_watchdog_ends_every_socket(
         &mut sockets,
         "removed from the cluster, agent on another node",
     )
@@ -2379,8 +2549,7 @@ async fn tunnel_watchdog_stops_the_agent_side_session_and_closes_the_audit_trail
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "removed from the cluster").await;
+    the_watchdog_ends_every_socket(&mut sockets, "removed from the cluster").await;
     for (name, stop, session) in sessions {
         let wanted = session.clone();
         agent_got(
@@ -2448,10 +2617,7 @@ async fn the_sse_stream_ends_at_the_next_tick_when(revoke: Revoke, who: Who, use
     );
     let fixture = built.fixture.as_ref().unwrap();
     run_sql(&built, "sse-revoke", &revoke.sql(fixture, user)).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "{revoke:?}: the stream must have ended");
     assert!(
         leftovers.len() < LIVE_EVENTS_WHILE_A_TICK_RUNS,
@@ -2502,10 +2668,7 @@ async fn sse_live_telemetry_keeps_streaming_to_a_member_even_when_demoted() {
         ),
     )
     .await;
-    let_the_watchdog_run().await;
-    marker
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut marker).await;
     assert!(marker.ended(), "the removed manager's stream must end");
     for tick in 1..=4 {
         // a REAL wait after each tick (see `tick_and_settle`): without it the checks of
@@ -2648,12 +2811,8 @@ async fn a_platform_admin_demoted_through_the_route_loses_the_dashboard_and_the_
 
     demote_through_the_route(&built, &second_token, victim).await;
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut victim_tunnels, "the platform admin was demoted").await;
-    let end = victim_dashboard
-        .expect_end("the dashboard of the demoted platform admin to end", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    victim_tunnels.push(("dashboard", victim_dashboard));
+    the_watchdog_ends_every_socket(&mut victim_tunnels, "the platform admin was demoted").await;
     tick_and_settle().await;
     assert_all_open(
         &mut bystander_tunnels,
@@ -2700,14 +2859,12 @@ async fn a_platform_admin_whose_next_request_carries_no_admin_role_loses_the_das
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(
         &mut sockets,
         "the verified token no longer carries the role",
     )
     .await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
 }
 
 /// A cluster Owner who is also a platform admin: the terminal on their own cluster is held by
@@ -2726,7 +2883,7 @@ async fn a_cluster_owner_who_is_also_a_platform_admin_keeps_the_terminal_when_de
         .stub
         .mint(&fixture.auth.owner.token_spec().admin());
     let (_second, second_token) = seed_platform_admin(&built, "root-three@vezha.test").await;
-    let mut dashboard = open_dashboard(&built, &owner_token).await;
+    let dashboard = open_dashboard(&built, &owner_token).await;
     let (mut terminal, session) = open_terminal_with(&built, &owner_token).await;
     // the request that opened the sockets made the stored flag what the token says
     assert_eq!(stored_platform_flag(&built, owner).await, "true");
@@ -2735,11 +2892,8 @@ async fn a_cluster_owner_who_is_also_a_platform_admin_keeps_the_terminal_when_de
 
     demote_through_the_route(&built, &second_token, owner).await;
     assert_eq!(stored_platform_flag(&built, owner).await, "false");
-    let_the_watchdog_run().await;
-    let end = dashboard
-        .expect_end("the dashboard of the demoted platform admin to end", STEP)
-        .await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    let mut dashboards = vec![("dashboard", dashboard)];
+    the_watchdog_ends_every_socket(&mut dashboards, "the platform admin was demoted").await;
     for tick in 1..=3 {
         tick_and_settle().await;
         assert!(
@@ -2780,10 +2934,7 @@ async fn sse_live_telemetry_of_a_demoted_platform_admin_ends_at_the_next_tick() 
     assert!(sse_is_still_open(&mut demoted).await);
 
     demote_through_the_route(&built, &second_token, victim).await;
-    let_the_watchdog_run().await;
-    demoted
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut demoted).await;
     assert!(
         demoted.ended(),
         "the demoted platform admin's stream must end"
@@ -2883,10 +3034,8 @@ async fn a_token_without_the_realm_role_claim_does_not_end_the_sockets_of_a_plat
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "a verified role list without the role").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "a verified role list without the role").await;
 }
 
 /// QA (VEZHA-219): the stored flag is written by the request of THAT user (VEZHA-213) and by
@@ -2963,10 +3112,8 @@ async fn a_failed_write_of_the_stored_flag_ends_nothing_and_elevates_nobody() {
     let me = http_request(addr, "GET", "/api/auth/me", &bearer(&withdrawn_token), &[]).await;
     assert_eq!(me.status, StatusCode::OK);
     assert_eq!(stored_platform_flag(&built, victim).await, "false");
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the flag was written at last").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "the flag was written at last").await;
 }
 
 /// QA (VEZHA-219): the route has no lasting effect while the user's token still carries the
@@ -3009,10 +3156,8 @@ async fn a_demotion_undone_by_the_next_request_of_the_admin_before_the_tick_ends
 
     // and a demotion nobody undoes ends them at the first tick after it
     demote_through_the_route(&built, &second_token, victim).await;
-    let_the_watchdog_run().await;
-    assert_all_ended(&mut sockets, "the demotion stayed").await;
-    let end = dashboard.expect_end("the dashboard to end", STEP).await;
-    assert!(matches!(end, WsEvent::Ended | WsEvent::Error(_)), "{end:?}");
+    sockets.push(("dashboard", dashboard));
+    the_watchdog_ends_every_socket(&mut sockets, "the demotion stayed").await;
 }
 
 // ---- VEZHA-215: full process command lines are for Admin and above --------------------
@@ -4477,15 +4622,25 @@ async fn a_terminal_browser_that_keeps_reading_gets_every_frame_once_in_order_an
 /// second, a full channel the whole time) is not stalled. 6000 frames of 4 KiB are flooded at it
 /// (more than the channel and the kernel buffers hold, so the stream task of the agent waits for
 /// room all along); its tunnel is never cut off, no stop is sent, and every frame arrives once and
-/// in order. The bound is lowered to 1.5 s, so the 7.5 s of slow reading is five bounds.
+/// in order. The bound is lowered to 6 s (`SEND_BOUND`) and the slow reading is 3000 frames of 5 ms sleeps (15 s at
+/// the least), so it is two and a half bounds (it was five before VEZHA-36 O6e: 1500 frames against 1.5 s). That
+/// slice raised the bound from 1.5 s because under load the test failed (one run in five at 2 cpus; 10 of 10 at
+/// 1 cpu under six busy loops). The whole pipeline (the fake agent's flood, the hub, the relay, the WebSocket
+/// server and client, this reader) runs on ONE current-thread runtime, so on a starved runner the wait of the hub
+/// for ONE free slot of the full channel can cross a wall-clock bound that is tuned for an idle host, although no
+/// single stall nears it (measured: the cut came at frame 209 to 1595 after 11 to 50 s, the largest gap between two
+/// frames 0.2 to 0.8 s). At 1 cpu with six busy loops: 0 of 10 green at 1.5 s, 30 of 40 at 3 s, 40 of 40 at 6 s with
+/// the longer slow part. The hub is right to cut a consumer that frees no slot within the bound; the bound of the
+/// TEST is what moved, and the slow part with it, so that the channel is still full for several bounds.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_terminal_browser_that_reads_slowly_but_steadily_keeps_its_tunnel_under_a_flood() {
     const FRAMES: u32 = 6000;
-    const SLOWLY: u32 = 1500;
+    const SLOWLY: u32 = 3000;
+    const SEND_BOUND: Duration = Duration::from_millis(6000);
     let (built, _dirs) = agent_app(AgentScript::Obliging).await;
     let hub = built.app.state.agent_hub.clone();
-    hub.set_tunnel_send_timeout(Duration::from_millis(1500));
+    hub.set_tunnel_send_timeout(SEND_BOUND);
     let agent = built.agent.as_ref().expect("a fake agent");
     let (mut ws, session) = open_tunnel(&built, Who::Owner, TERMINAL_PATH, 8).await;
     let mark = agent.mark();
@@ -5678,10 +5833,7 @@ async fn sse_live_telemetry_keeps_streaming_until_the_next_tick_after_the_user_i
         );
     }
     // the tick ends it
-    let_the_watchdog_run().await;
-    stream
-        .read_to_end(STEP, LIVE_EVENTS_WHILE_A_TICK_RUNS)
-        .await;
+    read_to_end_after_a_tick(&mut stream).await;
     assert!(
         stream.ended(),
         "the tick must end the blocked user's stream"
@@ -7436,8 +7588,7 @@ async fn the_historical_stream_ends_at_the_next_tick_when(revoke: Revoke, user: 
 
     let fixture = built.fixture.as_ref().unwrap();
     run_sql(&built, "history-revoke", &revoke.sql(fixture, user)).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(
         stream.ended(),
         "{revoke:?}: the stream must end at the next tick, it is still held"
@@ -7703,8 +7854,7 @@ async fn sse_historical_stream_of_a_platform_admin_ends_at_the_next_tick_when_th
         &Revoke::Block.sql(fixture, "platform_admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "a blocked platform admin's stream went on");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
@@ -7764,8 +7914,10 @@ async fn sse_historical_stream_is_cut_by_its_first_tick_and_not_before() {
         sse_is_still_open(&mut stream).await,
         "a tick came before the interval was over"
     );
-    jump(Duration::from_secs(25)).await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    // the first tick falls inside this jump; one that the database does not answer in time keeps the stream by
+    // design and the helper asks again (a tick that WAS answered and left the stream open fails below)
+    let leftovers =
+        read_to_end_after_ticks_keeping_every_round(&mut stream, Duration::from_secs(25)).await;
     assert!(stream.ended(), "the first tick did not cut the stream");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
 }
@@ -7799,8 +7951,7 @@ async fn sse_historical_stream_with_a_tick_at_its_last_chunk_is_whole_when_kept_
                 &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
             )
             .await;
-            let_the_watchdog_run().await;
-            let leftovers = stream.read_to_end(STEP, 6).await;
+            let leftovers = read_to_end_after_a_tick(&mut stream).await;
             assert!(stream.ended(), "the tick at the last chunk did not cut");
             assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
             allow_chunks(&gate, 1_000_000).await;
@@ -7876,8 +8027,13 @@ async fn sse_historical_streams_of_two_members_only_the_removed_ones_is_cut() {
         &Revoke::RemoveMember.sql(fixture, "admin_user_id"),
     )
     .await;
-    let_the_watchdog_run().await;
-    removed_got.extend(data_events(&removed.read_to_end(STEP, 400).await));
+    // every round's events are kept: no `done` event may come before the cut, in an earlier round either.
+    // A tick that gets no answer still fails this test, as it did before: the history FLOWS (50 ms a chunk), so
+    // it is complete within the wait of the unanswered round and the stream ends by itself, after `done`
+    // (VEZHA-36 O6f; the sites whose stream is held at the gate survive such a tick)
+    removed_got.extend(data_events(
+        &read_to_end_after_ticks_keeping_every_round(&mut removed, WATCHDOG_JUMP).await,
+    ));
     assert!(removed.ended());
     assert!(
         removed_got.iter().all(|event| event["done"] == false),
@@ -7924,8 +8080,7 @@ async fn sse_historical_stream_of_a_member_removed_and_added_again_is_kept_betwe
     );
     // removed at the next tick: cut
     run_sql(&built, "history-remove", &remove).await;
-    let_the_watchdog_run().await;
-    let leftovers = stream.read_to_end(STEP, 6).await;
+    let leftovers = read_to_end_after_a_tick(&mut stream).await;
     assert!(stream.ended(), "the removed member's stream went on");
     assert!(data_events(&leftovers).is_empty(), "{leftovers:?}");
     // added again after the cut: the stream stays over, even once the hold is released
@@ -9336,15 +9491,50 @@ async fn sse_web_flags_of_a_caller_the_route_refuses_register_no_viewer() {
 
 // ---- VEZHA-155 QA: the web collectors through the real backend and the fake agent ----
 
-/// The `active_collectors` of every config update in `received`, oldest first.
+/// The `active_collectors` of every config update in `received` that a viewer or a refused caller CAUSED, oldest
+/// first. The policy loop pushes the STANDING config of every connected agent again every 30 s, whether or not
+/// anything changed (`policy.rs`: `push_collection_config` after each refresh, then the `PolicyUpdate`; VEZHA-36 O6d,
+/// F-1 of the O6c QA: `[10]` at 30.1 s and 60.1 s after the connection of an agent nobody watches), and a test whose
+/// window holds a tick would read that push as one more list (`[[10, 3], [10, 1, 3]]` for `[[10, 1, 3]]`). The tick's
+/// config push is the config update that a `PolicyUpdate` directly follows, and it is left out BY THAT, not by what
+/// it says: a list that is pushed twice by two callers stays twice (the tests that say "each change is sent once"
+/// still say it), and a refused caller that started a collector still adds its list.
 fn config_lists(received: Vec<Received>) -> Vec<Vec<i32>> {
-    received
-        .into_iter()
-        .filter_map(|r| match r {
-            Received::ConfigUpdate { active_collectors } => Some(active_collectors),
-            _ => None,
+    let mut lists = Vec::new();
+    let mut config_before = false;
+    for message in received {
+        match message {
+            Received::ConfigUpdate { active_collectors } => {
+                lists.push(active_collectors);
+                config_before = true;
+            }
+            Received::PolicyUpdate => {
+                if config_before {
+                    lists.pop();
+                }
+                config_before = false;
+            }
+            _ => config_before = false,
+        }
+    }
+    lists
+}
+
+/// A tick of the policy loop falls in the window that starts at `mark`, with certainty: the clock is moved past the
+/// interval and the `PolicyUpdate` of the tick is waited for, so that what a test asserts about the window holds
+/// because the tick's push is no news (`config_lists`), not because no tick happened to come. The wait is the bound of
+/// a tick that overran (`SESSION_TICK_TIMEOUT`-sized database steps on a starved runner give up and send nothing) plus
+/// the 30 s of the next, natural tick.
+async fn a_policy_tick_falls_in_the_window(built: &Built, mark: usize) {
+    let_the_watchdog_run().await;
+    let agent = built.agent.as_ref().expect("a fake agent");
+    let what = "the policy update of a tick of the policy loop";
+    let tick = Duration::from_secs(45);
+    agent
+        .wait_for(what, mark, tick, |r| {
+            matches!(r, Received::PolicyUpdate).then_some(())
         })
-        .collect()
+        .await;
 }
 
 /// The cluster's policy lists exactly `names` (the saved collectors): in the hub now, and in the
@@ -9392,9 +9582,33 @@ async fn agent_config_is(built: &Built, mark: usize, expected: &[i32]) -> Durati
     started.elapsed()
 }
 
+/// The hub owes nothing: every viewer of the fixture's server has left (the server noticed each closed stream: up to one event tick,
+/// 1 s, more on a loaded runner, and a leave is a task of its own) and no stop debounce is pending (a debounce leaves the map after its
+/// push has been sent). The viewers are read BEFORE the map: a leave takes the count down and registers its debounce under one hold
+/// of the debounce lock, so a count of 0 followed by an empty map is not a leave that has not registered yet (VEZHA-36 O6c, hosted run
+/// 47159804092). Sent is not read: the agent's own log is synchronised by a barrier viewer, see the test that uses it. Bounded.
+async fn wait_for_quiet_hub(built: &Built) {
+    let server = built.fixture.as_ref().unwrap().id("server_id");
+    let hub = &built.app.state.agent_hub;
+    let quiet_by = Instant::now() + Duration::from_secs(60);
+    loop {
+        if hub.viewers_held(server).await == 0 && hub.pending_stop_debounces().await == 0 {
+            return;
+        }
+        assert!(
+            Instant::now() < quiet_by,
+            "the hub is not quiet 60 s after the last stream closed: {} viewers held, {} stop debounces pending",
+            hub.viewers_held(server).await,
+            hub.pending_stop_debounces().await
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+}
+
 const FEATURE_CPU: i32 = 10;
 const FEATURE_CONTAINERS: i32 = 2;
 const FEATURE_PROCESSES: i32 = 1;
+const FEATURE_SERVICES: i32 = 3;
 
 /// A web viewer that goes and comes back WITHIN the 5 s debounce is never switched off, whichever of
 /// the two orders the server sees the close and the new connection in; the collectors stop once,
@@ -9596,19 +9810,25 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
         drop(web);
         drop(containers);
         agent_config_is(&built, mark, &[FEATURE_CPU]).await;
+        // (the config above is the first of the two stop pushes of the round, or even a late one of
+        // the round before: the round is over when the hub is quiet)
+        wait_for_quiet_hub(&built).await;
     }
-    // The hub owes no push any more: the two stops of the last round (web, containers) are two
-    // debounce tasks of 5 s each, and the second one can push AFTER the first one's config was seen
-    // above; a mark taken before it would count that push as the refused callers' (a flake under
-    // load). A debounce leaves the map after its push, so an empty map is a quiet hub (bounded).
-    let quiet_by = Instant::now() + Duration::from_secs(30);
-    while built.app.state.agent_hub.pending_stop_debounces().await != 0 {
-        assert!(
-            Instant::now() < quiet_by,
-            "the hub still owes a stop push 30 s after the last stream closed"
-        );
-        tokio::time::sleep(Duration::from_millis(50)).await;
-    }
+    // The hub is quiet (every viewer left, every stop debounce pushed and gone) ... but a debounce
+    // leaves the map after its push has been SENT, not read: an empty map says the hub has sent its
+    // last stop push, not that the agent has read it (VEZHA-36 O6c, hosted run 47159804092:
+    // `[[10], [10, 1]]` instead of `[[10, 1]]`; reproduced at 1 cpu under load as `[[10], [10, 1]]`
+    // and `[[10], [10], [10, 1]]`, and, with the wait on the map alone, as two stops that came after
+    // the barrier because the server had not noticed the closed streams yet when the map was read).
+    // The agent's stream is one ordered stream and the hub has sent every owed stop push before it
+    // sends the config of a viewer that joins now, so a viewer of a feature none of the refused
+    // requests asks for (services), whose config the agent has read, is a barrier behind which every
+    // earlier push is already in the agent's log: the mark of the refused callers' window is taken
+    // after it, and the barrier's own viewer stays until the end so that no stop of its own can
+    // fall in the window.
+    let before_barrier = agent.mark();
+    let barrier = open_sse(&built, Who::Owner, &live_with("includeServices=true")).await;
+    agent_config_is(&built, before_barrier, &[FEATURE_CPU, FEATURE_SERVICES]).await;
     // the refused: no config at all
     let mark = agent.mark();
     let addr = built.socket().await.addr();
@@ -9630,14 +9850,23 @@ async fn sse_every_member_role_may_start_the_web_collectors_like_the_containers_
     // push (the hub sends it before the handler answers) is logged before the config this
     // legitimate processes viewer (a feature none of the refused requests asks for) makes the hub
     // push; so when that config is in the log, everything owed to the refused callers is too.
+    // A tick of the policy loop pushes the standing config in this window, as one fell in it at 35 to 47 s on the
+    // hosted runner (`[[10, 3], [10, 1, 3]]`): here one does, certainly, and `config_lists` leaves its push out.
+    a_policy_tick_falls_in_the_window(&built, mark).await;
     let sentinel = open_sse(&built, Who::Owner, &live_with("includeProcesses=true")).await;
-    agent_config_is(&built, mark, &[FEATURE_CPU, FEATURE_PROCESSES]).await;
+    agent_config_is(
+        &built,
+        mark,
+        &[FEATURE_CPU, FEATURE_PROCESSES, FEATURE_SERVICES],
+    )
+    .await;
     assert_eq!(
         config_lists(agent.received_since(mark)),
-        vec![vec![FEATURE_CPU, FEATURE_PROCESSES]],
+        vec![vec![FEATURE_CPU, FEATURE_PROCESSES, FEATURE_SERVICES]],
         "a refused caller made the hub push a config"
     );
     drop(sentinel);
+    drop(barrier);
 }
 
 /// `(command, count)` of the TerminalCommand rows, oldest first.

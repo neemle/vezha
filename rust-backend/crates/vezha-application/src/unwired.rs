@@ -36,6 +36,7 @@ use crate::identity::{
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
+use vezha_domain::access::OwnerStanding;
 use vezha_domain::policy::LicenceFacts;
 
 /// Implements every port by failing it as "not wired".
@@ -270,6 +271,13 @@ impl ClusterAccess for Unwired {
         Err(RepoError::NotWired(nw(
             "cluster_access",
             "licence_of_server_owner",
+        )))
+    }
+
+    async fn account_standing(&self, _user: Uuid) -> Result<Option<OwnerStanding>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "cluster_access",
+            "account_standing",
         )))
     }
 }

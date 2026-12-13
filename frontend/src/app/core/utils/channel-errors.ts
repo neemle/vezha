@@ -3,11 +3,14 @@ import { getApiErrorCode, parseRetryAfterSeconds } from './type-guards';
 
 /**
  * VEZHA-208 S7c: what the notification channel routes answer when they refuse, and what the page
- * says about it. The BACKEND's text is never shown: it is English, and although the channel
- * routes promise that a detail names a field and never a value, the page does not depend on that
- * promise (a refusal that echoed a value would put a secret on the screen). The page reads the
- * status, the code (`{ error, code }` body) and, from a 400, the NAME of the field the detail
- * starts with, and says it in its own words (`channels.error.*` in en.json).
+ * says about it. The page reads the status, the code (`{ error, code }` body) and, from a 400, the
+ * NAME of the field the detail starts with, and says it in its own words (`channels.error.*` in
+ * en.json). From S7c-5 the server's own REASON of a 400 is shown too, next to the field it names (or
+ * in the dialog when it names none), because the server alone judges a value now (the page no longer
+ * runs the catalog's patterns). The routes promise that a detail names a field and never a value, and
+ * the page does not rely on the promise: the reason passes `safeServerText` (a string, at most 160
+ * characters, printable ASCII without markup characters, nothing that holds a value the user typed)
+ * or it is dropped, and it is only ever drawn as text (an interpolation, never HTML).
  *
  * Source: the one error table of rust-backend/TESTING.md `## VEZHA-208 S7b-2` section 5
  * (`channel_error`). `channel-kind-catalog.spec.ts` pins this table against a literal copy of it.
@@ -60,6 +63,35 @@ export interface ChannelErrorInfo {
   fields: string[];
   /** The secrets the server says must be entered again (the destination changed). */
   retypeFields: string[];
+  /** The server's reason of a 400, by the field (a key of `fields`) it names; only text that passed `safeServerText`. */
+  fieldReasons: ReadonlyMap<string, string>;
+  /** The server's reason of a 400 that names no field of the form (shown in the dialog); null when there is none or it is unsafe. */
+  serverText: string | null;
+}
+
+/** The longest server reason that is shown. */
+export const MAX_SERVER_TEXT = 160;
+/** A 400 body longer than this is not read for a reason at all (the route cuts its detail at 200 characters). */
+const MAX_BODY_TEXT = 400;
+/** Values shorter than this are not looked for in a reason (a 2-character value is in every sentence). */
+const MIN_ECHO_GUARD = 4;
+
+/**
+ * A server text that may be shown, or null. Untrusted: the value must be a string, short, printable ASCII, free of
+ * markup characters (`< > & " \` \\`), and must not contain a value the user typed (`typed`, compared without regard to
+ * case, values of 4 characters or more): a refusal that echoed a secret never reaches the screen. White space is folded.
+ */
+export function safeServerText(raw: unknown, typed: readonly string[] = []): string | null {
+  if (typeof raw !== 'string') return null;
+  // ASCII white space only is folded: a no-break space or a line separator is not plain text and is refused below
+  const folded = raw.replace(/[ \t\r\n]+/g, ' ').replace(/^ | $/g, '');
+  if (folded.length === 0 || folded.length > MAX_SERVER_TEXT) return null;
+  if (!/^[\x20-\x7e]+$/.test(folded) || /[<>&"`\\]/.test(folded)) return null;
+  const lower = folded.toLowerCase();
+  for (const value of typed) {
+    if (value.length >= MIN_ECHO_GUARD && lower.includes(value.toLowerCase())) return null;
+  }
+  return folded;
 }
 
 const MESSAGE_KEYS: Readonly<Record<ChannelErrorKind, string>> = {
@@ -89,21 +121,25 @@ const RETYPE_MARKER = 'config: the destination changed, enter again:';
 /**
  * Reads a failed request of the channel routes. `knownFields` are the config field names of the
  * kind in the form: a 400 detail is mapped onto a field only when its first word is one of them
- * (or `name`, `retry`, `config`), so no other server text ever becomes a field name.
+ * (or `name`, `retry`, `config`), so no other server text ever becomes a field name. `typed` are the values the
+ * user typed (secrets included): a server reason that holds one of them is dropped (`safeServerText`).
  */
 export function classifyChannelError(
   err: unknown,
   knownFields: readonly string[] = [],
+  typed: readonly string[] = [],
 ): ChannelErrorInfo {
   const info = (
     kind: ChannelErrorKind,
-    extra: Partial<Pick<ChannelErrorInfo, 'retryAfterSeconds' | 'fields' | 'retypeFields'>> = {},
+    extra: Partial<Omit<ChannelErrorInfo, 'kind' | 'messageKey'>> = {},
   ): ChannelErrorInfo => ({
     kind,
     messageKey: MESSAGE_KEYS[kind],
     retryAfterSeconds: null,
     fields: [],
     retypeFields: [],
+    fieldReasons: new Map(),
+    serverText: null,
     ...extra,
   });
 
@@ -119,7 +155,7 @@ export function classifyChannelError(
   if (row) {
     switch (row.kind) {
       case 'invalid':
-        return { ...info('invalid'), ...invalidDetail(err.error, knownFields) };
+        return { ...info('invalid'), ...invalidDetail(err.error, knownFields, typed) };
       case 'rateLimited':
       case 'unavailable':
         return info(row.kind, { retryAfterSeconds: retryAfter });
@@ -147,17 +183,20 @@ export function classifyChannelError(
   }
 }
 
-/** The field a 400 `0x00110011` names, and the secrets to enter again. Reads field NAMES only. */
-function invalidDetail(
-  body: unknown,
-  knownFields: readonly string[],
-): Pick<ChannelErrorInfo, 'fields' | 'retypeFields'> {
-  const none = { fields: [], retypeFields: [] };
+type InvalidDetail = Pick<ChannelErrorInfo, 'fields' | 'retypeFields' | 'fieldReasons' | 'serverText'>;
+
+/**
+ * The field a 400 `0x00110011` names, the secrets to enter again and the server's reason (S7c-5). The body is untrusted
+ * JSON: only a string `error` of a bounded length is read, and a reason is kept only when `safeServerText` accepts it.
+ * A reason that follows a field name is the field's; a detail that names no field of the form is the dialog's own text.
+ */
+function invalidDetail(body: unknown, knownFields: readonly string[], typed: readonly string[]): InvalidDetail {
+  const none: InvalidDetail = { fields: [], retypeFields: [], fieldReasons: new Map(), serverText: null };
   const text =
     typeof body === 'object' && body !== null && typeof (body as Record<string, unknown>)['error'] === 'string'
       ? ((body as Record<string, unknown>)['error'] as string)
       : '';
-  if (!text.startsWith(INVALID_PREFIX)) return none;
+  if (text.length > MAX_BODY_TEXT || !text.startsWith(INVALID_PREFIX)) return none;
   const detail = text.slice(INVALID_PREFIX.length);
   if (detail.startsWith(RETYPE_MARKER)) {
     const names = detail
@@ -165,10 +204,26 @@ function invalidDetail(
       .split(',')
       .map((n) => n.trim())
       .filter((n) => knownFields.includes(n));
-    return { fields: ['config'], retypeFields: [...new Set(names)] };
+    return { ...none, fields: ['config'], retypeFields: [...new Set(names)] };
   }
-  const first = /^[a-z_]+/.exec(detail)?.[0] ?? '';
-  if (first === 'name') return { fields: ['displayName'], retypeFields: [] };
-  if (first === 'retry' || first === 'config') return { fields: [first], retypeFields: [] };
-  return knownFields.includes(first) ? { fields: [first], retypeFields: [] } : none;
+  // the first word is a whole field name (letters, digits, underscore) followed by a space, a colon or the end (`config.` for the
+  // unknown-field refusal): `toString is ...` is not about a field `to`, and `url2 is ...` is not about `url`
+  const first = /^[a-z][a-z0-9_]*/.exec(detail)?.[0] ?? '';
+  const next = detail.charAt(first.length);
+  const delimited = next === '' || next === ' ' || next === ':' || (first === 'config' && next === '.');
+  const field =
+    first !== '' && delimited
+      ? first === 'name'
+        ? 'displayName'
+        : first === 'retry' || first === 'config' || knownFields.includes(first)
+          ? first
+          : null
+      : null;
+  // what follows the field's name is the reason ("url is not a Slack incoming webhook (hooks.slack.com/services/...)")
+  const reason = safeServerText(detail.slice(first.length).replace(/^\s*:\s*/, ''), typed);
+  if (field === null || field === 'config') {
+    // no field of the form: the whole detail is the dialog's text
+    return { ...none, fields: field === null ? [] : [field], serverText: safeServerText(detail, typed) };
+  }
+  return { ...none, fields: [field], fieldReasons: reason === null ? new Map() : new Map([[field, reason]]) };
 }

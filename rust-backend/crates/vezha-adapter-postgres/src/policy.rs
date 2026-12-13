@@ -23,7 +23,9 @@
 //! * `mark_outbox_sent`: `UPDATE .. SET sent_at = $now WHERE cluster_id = $1 AND id = ANY($2) AND sent_at IS NULL`.
 //! * `decision_log`: `.. WHERE cluster_id = $1 ORDER BY id DESC LIMIT $2`.
 //! * `prune`: ONE transaction: the oldest `limit` log rows older than the bound and the oldest `limit` SENT outbox
-//!   rows older than the bound, of one cluster, selected and then deleted by id.
+//!   rows older than the bound, of one cluster, selected `FOR UPDATE SKIP LOCKED` (a row a concurrent prune holds is
+//!   skipped, not waited for, so two evaluators take different rows: S9b-2 QA F-12) and then deleted by id; it says
+//!   whether either selection was a full batch (`PruneBatch::more`), not how many rows it deleted.
 //!
 //! # Why the version is read first
 //!
@@ -47,9 +49,9 @@ use diesel::upsert::excluded;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use serde_json::Value;
 use uuid::Uuid;
-use vezha_application::policy_repo::{FULL_TICK_PERIOD_SECS, RETENTION_RETRY_SECS};
+use vezha_application::policy_repo::{FULL_TICK_PERIOD_SECS, retention_retry_secs};
 use vezha_application::{
-    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, Pruned,
+    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, PruneBatch, Pruned,
     RepoError as PortError, Row, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
     Writes,
 };
@@ -231,7 +233,7 @@ impl NotificationPolicyRepo for PgNotificationPolicy {
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, PortError> {
+    ) -> Result<PruneBatch, PortError> {
         let mut conn = checkout(&self.pool).await?;
         let result =
             prune_in_transaction(&mut conn, cluster, (decisions_before, sent_before), limit).await;
@@ -272,8 +274,8 @@ async fn prune_in_transaction(
     cluster: Uuid,
     before: (Secs, Secs),
     limit: usize,
-) -> Result<Pruned, RepoError> {
-    conn.transaction::<Pruned, RepoError, _>(async |tx: &mut AsyncPgConnection| {
+) -> Result<PruneBatch, RepoError> {
+    conn.transaction::<PruneBatch, RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
         prune_rows(tx, cluster, before, limit).await
     })
@@ -381,6 +383,7 @@ async fn read_slice(
     let mut slice = StateSlice {
         version: head.version,
         policy: head.policy,
+        retention_failures: head.retention_failures,
         wakeup: head.wakeup,
         full,
         ..StateSlice::default()
@@ -393,13 +396,25 @@ async fn read_slice(
     Ok(slice)
 }
 
-/// What the cluster's own row says: the state version, the earliest wake-up, the next full tick and, when asked for,
-/// the policy and its version (the SAME row as the state version: one statement, one snapshot).
+/// What the cluster's own row says: the state version, the earliest wake-up, the next full tick, the retention failure
+/// streak and, when asked for, the policy and its version (the SAME row as the state version: one statement, one
+/// snapshot).
 struct Head {
     version: i64,
     wakeup: Option<i64>,
     full_tick_at: i64,
+    retention_failures: u32,
     policy: StoredPolicy,
+}
+
+/// The streak as the port counts it: the column holds a non-negative `INTEGER` (a `CHECK`).
+fn streak_of(column: i32) -> u32 {
+    u32::try_from(column).unwrap_or(0)
+}
+
+/// The streak as the column stores it, saturating at the largest `INTEGER`.
+fn streak_column(streak: u32) -> i32 {
+    i32::try_from(streak).unwrap_or(i32::MAX)
 }
 
 /// The cluster's row; `None` for a cluster with no state. The policy is read only when `with_policy`.
@@ -426,14 +441,16 @@ async fn read_head_alone(
             clusters::state_version,
             clusters::next_wakeup,
             clusters::full_tick_at,
+            clusters::retention_failures,
         ))
-        .first::<(i64, Option<i64>, i64)>(tx)
+        .first::<(i64, Option<i64>, i64, i32)>(tx)
         .await
         .optional()?;
-    Ok(found.map(|(version, wakeup, full_tick_at)| Head {
+    Ok(found.map(|(version, wakeup, full_tick_at, failures)| Head {
         version,
         wakeup,
         full_tick_at,
+        retention_failures: streak_of(failures),
         policy: StoredPolicy::default(),
     }))
 }
@@ -449,22 +466,28 @@ async fn read_head_with_policy(
             clusters::state_version,
             clusters::next_wakeup,
             clusters::full_tick_at,
+            clusters::retention_failures,
             clusters::policy_json,
             clusters::policy_version,
         ))
-        .first::<(i64, Option<i64>, i64, Option<Value>, i64)>(tx)
+        .first::<HeadWithPolicy>(tx)
         .await
         .optional()?;
-    found
-        .map(|(version, wakeup, full_tick_at, json, policy_version)| {
-            Ok(Head {
-                version,
-                wakeup,
-                full_tick_at,
-                policy: stored_policy(json, policy_version)?,
-            })
-        })
-        .transpose()
+    found.map(head_with_policy).transpose()
+}
+
+/// (state version, wake-up, next full tick, retention failures, policy envelope, policy version).
+type HeadWithPolicy = (i64, Option<i64>, i64, i32, Option<Value>, i64);
+
+fn head_with_policy(row: HeadWithPolicy) -> Result<Head, RepoError> {
+    let (version, wakeup, full_tick_at, failures, json, policy_version) = row;
+    Ok(Head {
+        version,
+        wakeup,
+        full_tick_at,
+        retention_failures: streak_of(failures),
+        policy: stored_policy(json, policy_version)?,
+    })
 }
 
 /// Runs `query` and puts the rows it finds in `slice`.
@@ -637,11 +660,11 @@ async fn apply_change(
     Ok(CommitOutcome::Committed { version })
 }
 
-/// When the next full tick is after a commit that says it ran one: a day away, or only
-/// [`RETENTION_RETRY_SECS`] when its retention pass left rows behind.
+/// When the next full tick is after a commit that says it ran one: a day away, or sooner
+/// ([`retention_retry_secs`] of the failure streak) when its retention pass left rows behind.
 fn next_full_tick(change: &StateChange) -> Secs {
     let after = if change.retention_unfinished {
-        RETENTION_RETRY_SECS
+        retention_retry_secs(change.retention_failures)
     } else {
         FULL_TICK_PERIOD_SECS
     };
@@ -679,6 +702,7 @@ async fn bump_version(
             .set((
                 clusters::state_version.eq(clusters::state_version + 1),
                 clusters::full_tick_at.eq(next_tick),
+                clusters::retention_failures.eq(streak_column(change.retention_failures)),
             ))
             .returning(clusters::state_version)
             .get_result::<i64>(tx)
@@ -917,54 +941,68 @@ async fn log_newest(
         .collect()
 }
 
+/// One prune call: the rows of each kind are TAKEN (selected `FOR UPDATE SKIP LOCKED`) and then deleted by id, inside
+/// the one transaction. A row a concurrent call has taken is skipped, so two evaluators that prune one cluster at once
+/// take different rows and neither deletes nothing for having been second (S9b-2 QA F-12); `more` is whether either
+/// selection was a full batch, whatever was deleted.
 async fn prune_rows(
     tx: &mut AsyncPgConnection,
     cluster: Uuid,
     before: (Secs, Secs),
     limit: usize,
-) -> Result<Pruned, RepoError> {
-    let decisions = prune_log(tx, cluster, before.0, limit).await?;
-    let sent = prune_sent(tx, cluster, before.1, limit).await?;
-    Ok(Pruned {
-        decisions: decisions as u64,
-        outbox: sent as u64,
+) -> Result<PruneBatch, RepoError> {
+    let (taken_log, decisions) = prune_log(tx, cluster, before.0, limit).await?;
+    let (taken_sent, sent) = prune_sent(tx, cluster, before.1, limit).await?;
+    let full = |taken: usize| limit > 0 && taken >= limit;
+    Ok(PruneBatch {
+        removed: Pruned {
+            decisions: decisions as u64,
+            outbox: sent as u64,
+        },
+        more: full(taken_log) || full(taken_sent),
     })
 }
 
-/// Deletes the oldest `limit` log rows of the cluster logged before `before`; how many.
+/// Takes and deletes the oldest `limit` log rows of the cluster logged before `before` that no other call holds;
+/// (how many were taken, how many were deleted).
 async fn prune_log(
     tx: &mut AsyncPgConnection,
     cluster: Uuid,
     before: Secs,
     limit: usize,
-) -> Result<usize, RepoError> {
+) -> Result<(usize, usize), RepoError> {
     let old: Vec<i64> = log::table
         .filter(log::cluster_id.eq(cluster))
         .filter(log::logged_at.lt(before))
         .order((log::logged_at.asc(), log::id.asc()))
         .limit(limit_of(limit))
+        .for_update()
+        .skip_locked()
         .select(log::id)
         .load(tx)
         .await?;
     let gone = diesel::delete(log::table.filter(log::id.eq_any(&old)));
-    Ok(gone.execute(tx).await?)
+    Ok((old.len(), gone.execute(tx).await?))
 }
 
-/// Deletes the oldest `limit` SENT notices of the cluster marked sent before `before`; how many.
+/// Takes and deletes the oldest `limit` SENT notices of the cluster marked sent before `before` that no other call
+/// holds; (how many were taken, how many were deleted).
 async fn prune_sent(
     tx: &mut AsyncPgConnection,
     cluster: Uuid,
     before: Secs,
     limit: usize,
-) -> Result<usize, RepoError> {
+) -> Result<(usize, usize), RepoError> {
     let old: Vec<i64> = outbox::table
         .filter(outbox::cluster_id.eq(cluster))
         .filter(outbox::sent_at.lt(before))
         .order((outbox::sent_at.asc(), outbox::id.asc()))
         .limit(limit_of(limit))
+        .for_update()
+        .skip_locked()
         .select(outbox::id)
         .load(tx)
         .await?;
     let gone = diesel::delete(outbox::table.filter(outbox::id.eq_any(&old)));
-    Ok(gone.execute(tx).await?)
+    Ok((old.len(), gone.execute(tx).await?))
 }

@@ -340,7 +340,10 @@
         "required": ["otp", "expiresAt"],
         "properties": {
           "otp": {"type": "string"},
-          "expiresAt": {"type": "string", "format": "date-time"}
+          "expiresAt": {"type": "string", "format": "date-time"},
+          "replacedPrevious": {"type": "boolean", "description": "Join code only: true when a code that was still valid (unexpired) was voided by this one. A cluster holds one outstanding join code."},
+          "previousExpiresAt": {"type": "string", "format": "date-time", "description": "Join code only, with replacedPrevious: when the voided code would have expired. Never the voided code itself."},
+          "serverId": {"type": "string", "format": "uuid", "description": "Reconnect code only: the server the code is for. Absent on a join code."}
         }
       },
       "ServerLicenseAssignmentResponse": {
@@ -474,7 +477,8 @@
           "ingestMode": {"type": "string", "enum": ["Active", "Paused"]},
           "alias": {"type": "string", "nullable": true},
           "createdAt": {"type": "string", "format": "date-time"},
-          "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]}
+          "effectiveLicenseLevel": {"type": "string", "nullable": true, "enum": ["360", "720", "Total"]},
+          "ingestBlockedReason": {"type": "string", "enum": ["ownerBlocked", "licenceRequired", "licenceUnknown", "platformPaused", "ignoreMode"], "description": "Why the agent of this server is told to ignore its telemetry (or is refused, for ownerBlocked: the cluster's owner is blocked, deleted or paused) although the server is online; licenceUnknown: the licence lookup failed and nothing else blocks the server, so it is not known whether it ingests. Absent while the server ingests. Geo rules and the address check are decided per connection and are not reflected."}
         }
       },
       "UpdateServerRequest": {
@@ -1224,7 +1228,7 @@
         "tags": ["Alert Rule Groups"],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/CreateAlertRuleGroupRequest"}}}},
         "responses": {
-          "201": {"description": "Group created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+          "201": {"description": "Group created", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}, "400": {"description": "Invalid group: name is longer than 200 characters, or holds a NUL character (code 0x00050028 for both; the characters of the text are counted, not its bytes). A caller who may not create groups never gets this answer. The name is part of the subject and the body of every notice of the group, which shows at most 256 characters of a name", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       }
     },
@@ -1244,7 +1248,7 @@
         "parameters": [{"$ref": "#/components/parameters/groupId"}],
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/UpdateAlertRuleGroupRequest"}}}},
         "responses": {
-          "200": {"description": "Group updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}
+          "200": {"description": "Group updated", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AlertRuleGroupResponse"}}}}, "400": {"description": "Invalid group: name holds a NUL character, or is longer than 200 characters and is not the name the group already has (code 0x00050028 for both; answered after the 403 and the 404, never before them). A group whose stored name is longer than 200 characters (made before this check) can still be updated: without a name, with its own name sent back, or with a shorter one; its notices show at most 256 characters of it", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}}
         }
       },
       "delete": {

@@ -16,6 +16,7 @@ content-type: application/json
   "hasGui": false,
   "hostname": "web-01.example.test",
   "id": "<server-web>",
+  "ingestBlockedReason": "platformPaused",
   "ingestMode": "Active",
   "ipStickMode": true,
   "lastIp": "203.0.113.10",

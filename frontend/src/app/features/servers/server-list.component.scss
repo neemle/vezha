@@ -18,6 +18,18 @@
   color: var(--vzh-text-secondary);
 }
 
+.otp-voided {
+  margin: 8px 0;
+  text-align: center;
+  font-size: 13px;
+  color: var(--vzh-text);
+
+  [nz-icon] {
+    color: #faad14;
+    margin-right: 4px;
+  }
+}
+
 .otp-help {
   text-align: center;
   font-size: 13px;
@@ -66,16 +78,40 @@
   margin-bottom: 16px;
 }
 
+// VEZHA-208 E-UX2 (F-3): the wider ingest and status columns of E-UX1 made the table 1012 px wide at
+// an 800 px window (the old page: 800). A table wider than the screen scrolls INSIDE this box; the page
+// itself never gets a horizontal scrollbar. `min-width: 0` lets the box shrink when a flex parent sizes
+// the page.
+:host {
+  display: block;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.table-scroll {
+  max-width: 100%;
+  overflow-x: auto;
+}
+
 .data-table {
   width: 100%;
 }
 
-.active-mode {
-  color: #4caf50;
+// Secondary columns step aside as the window narrows, so that the table needs less than the box it
+// scrolls in: the status column repeats what the ingest tag says (E-UX1), OS, address and age come
+// from the server page. Below 900 px the hostname goes too (the name column shows it when there is no
+// name). Everything stays reachable: it is on the server page.
+@media (max-width: 1100px) {
+  .col-status,
+  .col-secondary {
+    display: none;
+  }
 }
 
-.ignore-mode {
-  color: #ff9800;
+@media (max-width: 900px) {
+  .col-hostname {
+    display: none;
+  }
 }
 
 .license-warn {
@@ -91,4 +127,14 @@
 .upgrade-tag {
   margin-left: 8px;
   cursor: pointer;
+}
+
+// the light theme's orange tag text (3.3:1) is darkened to the same 6.5:1 as the ingest tag
+:host-context(html[data-theme='light']) nz-tag[data-testid='not-ingesting-status'] {
+  color: #8a4600;
+}
+
+// the red "Paused" status tag in the dark theme: 4.54:1 by default, 7.47:1 with this red (E-UX2, F-11)
+:host-context(html[data-theme='dark']) nz-tag.ant-tag-red {
+  color: #ff8583;
 }

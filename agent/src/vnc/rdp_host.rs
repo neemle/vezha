@@ -37,8 +37,9 @@
 //!
 //! # Hardening of the restore (VEZHA-26 R4a-2)
 //!
-//! * The start-up restore only ever writes 1 ([`RESTORE_TO`]); a marker naming anything else, or a
-//!   file that is not text, is consumed or set aside without touching the host (F1, F5).
+//! * The start-up restore only ever writes 1 ([`RESTORE_TO`]); a marker naming anything else is
+//!   consumed without touching the host (F1). (A file that is not text was set aside in R4a-2;
+//!   R4a-3 reads it lossily instead, see below.)
 //! * A restore that fails inside the process keeps the flip and is retried: by the next last guard
 //!   and by a retry thread with doubling pauses (1 s up to 60 s) until it works ([`RestoreRetry`],
 //!   F2). The restore at START is still tried once per start (no retry: a retry thread there would
@@ -46,6 +47,29 @@
 //! * The setting is read under the state lock, so a guard is never returned over a host that an
 //!   ending guard has just refused again (F3).
 //! * `reg` and `sc` are killed after [`COMMAND_TIMEOUT`] (F8).
+//!
+//! # Hardening, third round (VEZHA-26 R4a-3)
+//!
+//! * A marker file is read as bytes and decoded lossily ([`FileMarkerStore::load`]): a rotted or
+//!   binary file restores to 1 and is consumed, like any other garbage (F5, F5b). Nothing is set
+//!   aside any more.
+//! * [`run_within`] is bounded also when the child exits and leaves a grandchild holding the pipe,
+//!   and keeps at most [`COMMAND_OUTPUT_MAX`] bytes of output (F8b, F8c).
+//! * A `reg query` of the setting that fails or runs out of time is [`DenySetting::Unknown`], not
+//!   "refused": the guard leaves the setting alone instead of flipping it and later switching off
+//!   a Remote Desktop an administrator had enabled (F9, the slow-read variant).
+//!
+//! # Hardening, fourth round (VEZHA-26 R4a-4)
+//!
+//! * An enable that reports a failure may still have landed (a `reg add` killed at its limit after
+//!   the registry took it): the guard writes 1 back at once, and when that fails too keeps the
+//!   marker and the flip so that the retry and the next start restore it ([`settle_failed_enable`],
+//!   F12).
+//! * The marker file is read up to [`MARKER_MAX_BYTES`] only; a bigger file reads as a rotted
+//!   one (restore to 1, consumed).
+//! * `sc start TermService` is not run when the setting could not be read.
+//! * The reader thread of a finished [`run_within`] call ends at its next read, also past the
+//!   output cap (F8d).
 
 // Off Windows this module is compiled for the tests only; the Windows
 // implementation and its entry point are cfg(windows).
@@ -75,6 +99,28 @@ pub trait HostOps: Send + Sync {
     fn wait_listening(&self, port: u16) -> bool;
     /// `rdp_auto_enable` of agent.toml (true when the file cannot be read).
     fn rdp_auto_enable(&self) -> bool;
+    /// What the registry says about `fDenyTSConnections` (VEZHA-26 R4a-3, F9): a value, no value,
+    /// or that it could not be read. The default asks [`HostOps::read_dword`], where `None` is
+    /// "no value"; a host whose read can fail or be slow (`WindowsHost`) answers
+    /// [`DenySetting::Unknown`] for that, so the guard does not take a failed read for "refused".
+    fn read_deny(&self) -> DenySetting {
+        match self.read_dword(TS_KEY, DENY_VALUE) {
+            Some(value) => DenySetting::Value(value),
+            None => DenySetting::Absent,
+        }
+    }
+}
+
+/// What the guard knows about the Remote Desktop setting `fDenyTSConnections`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DenySetting {
+    /// The registry holds this number (0 = Remote Desktop allowed, anything else = refused).
+    Value(u32),
+    /// The registry has no such value: the Windows default is refused.
+    Absent,
+    /// The read did not work: `reg query` failed, was killed at its limit, or answered something
+    /// that is no number. The setting may be on or off: the guard must not act as if it were off.
+    Unknown,
 }
 
 /// The one value the agent ever puts `fDenyTSConnections` back to: 1, Remote Desktop refused. The
@@ -123,14 +169,14 @@ impl Marker {
     }
 }
 
-/// What a marker store found.
+/// What a marker store found. Whatever the bytes of the file are, they read as a marker (a torn,
+/// foreign or rotted file reads as the refused marker, see [`Marker`]): the agent only ever writes
+/// the one value, so there is no "corrupt" case to treat apart (VEZHA-26 R4a-3, F5). The enum keeps
+/// the shape of the answer of [`MarkerStore::load`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Stored {
-    /// Text: the marker (a torn or foreign text reads as the refused marker, see [`Marker`]).
+    /// The marker.
     Marker(Marker),
-    /// Bytes that are not text (a damaged or foreign file): not a marker of the agent, which only
-    /// ever writes ASCII JSON.
-    Corrupt,
 }
 
 /// Where the marker lives. All calls are blocking.
@@ -141,15 +187,24 @@ pub trait MarkerStore: Send + Sync {
     fn load(&self) -> Result<Option<Stored>, String>;
     /// Remove the marker (no marker is not an error).
     fn clear(&self) -> Result<(), String>;
-    /// Move a [`Stored::Corrupt`] marker out of the way, for a human to look at, so that the next
-    /// start does not meet it again (no marker is not an error).
-    fn set_aside(&self) -> Result<(), String>;
 }
 
 /// The name of the marker file in the agent's data directory.
 const MARKER_FILE: &str = "rdp-restore.json";
-/// Appended to the marker's name when a corrupt marker is set aside (replacing an older one).
-const CORRUPT_SUFFIX: &str = ".corrupt";
+
+/// The most bytes of a marker file that are read (VEZHA-26 R4a-4). The agent writes about forty;
+/// a file over this size is not its marker and counts as a rotted one: it restores to 1 and is
+/// consumed (the R4a-3 rule), without the whole file being read into memory first.
+const MARKER_MAX_BYTES: usize = 64 * 1024;
+
+/// All of `reader` when it holds at most `max` bytes; `None` when it holds more (at most
+/// `max + 1` bytes are read).
+fn read_capped(reader: impl std::io::Read, max: usize) -> std::io::Result<Option<Vec<u8>>> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader.take(max as u64 + 1).read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= max).then_some(bytes))
+}
 
 /// The marker as a file, written through the agent's one private-file writer
 /// (`tls::write_atomic`: a private temporary file, flushed, renamed over the target; mode 0600
@@ -174,30 +229,28 @@ impl MarkerStore for FileMarkerStore {
     }
 
     fn load(&self) -> Result<Option<Stored>, String> {
-        // Bytes, not `read_to_string`: a file that is not UTF-8 is a corrupt marker the restore can
-        // deal with, not a read error that every start would answer with `Failed` for ever.
-        match std::fs::read(&self.path) {
-            Ok(bytes) => Ok(Some(match String::from_utf8(bytes) {
-                Ok(text) => Stored::Marker(Marker::parse(&text)),
-                Err(_) => Stored::Corrupt,
-            })),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // Bytes, not `read_to_string`, and read lossily: a file that is not UTF-8 (a rotted or
+        // foreign one) is not a read error that every start would answer with `Failed` for ever,
+        // and not a file to keep aside either: it parses as "not a 0" like any other garbage and
+        // the restore puts the setting back to 1, the one value the agent ever writes (F5).
+        // At most [`MARKER_MAX_BYTES`] are read (R4a-4): a file that is bigger is no marker the
+        // agent wrote, and reads as the refused one without being read into memory.
+        let file = match std::fs::File::open(&self.path) {
+            Ok(f) => f,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.to_string()),
+        };
+        match read_capped(file, MARKER_MAX_BYTES) {
+            Ok(Some(bytes)) => Ok(Some(Stored::Marker(Marker::parse(
+                &String::from_utf8_lossy(&bytes),
+            )))),
+            Ok(None) => Ok(Some(Stored::Marker(Marker::ORIGINALLY_DENIED))),
             Err(e) => Err(e.to_string()),
         }
     }
 
     fn clear(&self) -> Result<(), String> {
         match std::fs::remove_file(&self.path) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e.to_string()),
-        }
-    }
-
-    fn set_aside(&self) -> Result<(), String> {
-        let mut aside = self.path.clone().into_os_string();
-        aside.push(CORRUPT_SUFFIX);
-        match std::fs::rename(&self.path, PathBuf::from(aside)) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
             Err(e) => Err(e.to_string()),
@@ -271,9 +324,9 @@ impl ThreadRetry {
 impl RestoreRetry for ThreadRetry {
     fn start(&self, attempt: Box<dyn FnMut() -> bool + Send>) -> bool {
         let sleep = self.sleep;
-        let spawned = std::thread::Builder::new()
-            .name("vezha-rdp-restore".to_owned())
-            .spawn(move || retry_loop(sleep, attempt));
+        let spawned = crate::thread_heap::spawn_named("vezha-rdp-restore", move || {
+            retry_loop(sleep, attempt)
+        });
         if let Err(e) = &spawned {
             tracing::warn!("RDP bridge: could not start the restore retry: {e}");
         }
@@ -390,7 +443,23 @@ impl HostGuard {
         // Read UNDER the lock (VEZHA-26 R4a-2, F3): read before it, a viewer that reconnects while
         // the old bridge ends could see the setting still enabled, then wait for the lock while the
         // old guard restored it, and return an `Ok` guard over a refused host.
-        let denied = ops.read_dword(TS_KEY, DENY_VALUE).unwrap_or(1) != 0;
+        // An unreadable setting (a `reg query` that failed or ran out of time) is NOT "refused"
+        // (VEZHA-26 R4a-3, F9): taken for refused, the guard would write its marker, flip a setting
+        // an administrator had enabled (a no-op) and, at the end, switch Remote Desktop OFF for
+        // good. Unknown leaves the setting alone: no marker, no flip, nothing to restore; the
+        // session goes on as on an enabled host and, if the service is not accepting connections
+        // after all, ends with the error of the port wait.
+        let setting = ops.read_deny();
+        let denied = match setting {
+            DenySetting::Value(value) => value != 0,
+            DenySetting::Absent => true,
+            DenySetting::Unknown => {
+                tracing::warn!(
+                    "RDP bridge: the Remote Desktop setting could not be read; leaving it as it is"
+                );
+                false
+            }
+        };
         if denied {
             if !ops.rdp_auto_enable() {
                 return Err(
@@ -408,7 +477,9 @@ impl HostGuard {
                 })?;
             }
             if let Err(e) = ops.set_deny_ts_connections(0) {
-                clear_marker(&state, "the enable failed");
+                // An error is not "nothing was written" (VEZHA-26 R4a-4, F12): a `reg add` that
+                // ran out of its limit and was killed may have been taken by the registry first.
+                settle_failed_enable(&ops, &state, &mut st);
                 return Err(format!("Could not enable Remote Desktop: {e}"));
             }
             st.flipped = true;
@@ -419,14 +490,25 @@ impl HostGuard {
         st.active += 1;
         drop(st);
 
-        // The service is start-on-demand by default; make sure it runs and
-        // is listening before the client connects.
-        ops.start_term_service();
+        // The service is start-on-demand by default; make sure it runs and is listening before
+        // the client connects. NOT when the setting could not be read (VEZHA-26 R4a-4): the
+        // service manager is then not asked to start a service on a host whose Remote Desktop
+        // may be off on purpose; the session waits for the port as it is, and ends with the error
+        // of that wait if nothing listens.
+        if setting != DenySetting::Unknown {
+            ops.start_term_service();
+        }
         let up = ops.wait_listening(port);
         let guard = HostGuard { port, ops, state };
         if !up {
             // Dropping `guard` restores the setting we just changed.
-            return Err(format!("Remote Desktop is not listening on port {port}"));
+            return Err(if setting == DenySetting::Unknown {
+                format!(
+                    "Remote Desktop is not listening on port {port} (its setting could not be read)"
+                )
+            } else {
+                format!("Remote Desktop is not listening on port {port}")
+            });
         }
         Ok(guard)
     }
@@ -461,6 +543,48 @@ fn restore_flip(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts)
             start_retry(ops, state, st);
             false
         }
+    }
+}
+
+/// The enable (`fDenyTSConnections` to 0) reported a failure after the marker was written. The
+/// failure does not say whether the registry took the value (a `reg add` killed at its limit may
+/// have), so the setting is put back to [`RESTORE_TO`] where that is possible (F12):
+///
+/// * the write of 1 works: the setting is refused, the marker is removed, nothing is owned;
+/// * it fails too, and the setting then reads as refused (or absent): the enable did not land;
+///   the marker is removed, nothing is owned (a host that refuses every write does not get a
+///   retry thread that tries for ever);
+/// * it fails and the setting reads 0, or cannot be read: it may be ON because of us. The flip is
+///   recorded ([`Counts::flipped`]) with the marker kept, so that the next last guard, the retry
+///   and the next start put it back (the same machinery as a restore that failed: F2).
+///
+/// The caller holds the lock. The cost is up to two more calls to the host under it, only on this
+/// path.
+fn settle_failed_enable(ops: &Arc<dyn HostOps>, state: &Arc<HostState>, st: &mut Counts) {
+    match ops.set_deny_ts_connections(RESTORE_TO) {
+        Ok(()) => {
+            clear_marker(state, "the enable failed and the setting was put back");
+            // nothing is owned now: a flip that was already on record (an older restore that failed,
+            // its retry waiting for its next turn) is settled by this write of 1 too, and its marker
+            // went with the one above. Left set, the waiting retry would later write 1 over a
+            // setting an administrator enabled in the meantime (QA R4a-4, F14).
+            st.flipped = false;
+        }
+        Err(e) => match ops.read_deny() {
+            DenySetting::Value(0) | DenySetting::Unknown => {
+                tracing::warn!(
+                    "RDP bridge: the enable failed and the setting could not be put back ({e}); it may be on, keeping the marker and retrying"
+                );
+                st.flipped = true;
+                start_retry(ops, state, st);
+            }
+            DenySetting::Value(_) | DenySetting::Absent => {
+                clear_marker(state, "the enable failed and did not land");
+                // the same settlement as above: the setting reads refused (or is absent), so an
+                // older flip on record has nothing left to put back
+                st.flipped = false;
+            }
+        },
     }
 }
 
@@ -522,9 +646,6 @@ pub enum RestoreOutcome {
     /// The marker named a value the agent never writes (0, "enabled"): it was not the agent's, so
     /// it was consumed and the host was NOT touched (F1).
     Ignored,
-    /// The marker was not text (a damaged or foreign file): it was moved aside and the host was
-    /// NOT touched (F5).
-    SetAside,
     /// The marker could not be read, or the setting could not be written: nothing was changed
     /// and the marker, if any, stays for the next start.
     Failed,
@@ -540,18 +661,6 @@ pub fn restore_pending(ops: &dyn HostOps, store: &dyn MarkerStore) -> RestoreOut
     let marker = match store.load() {
         Ok(None) => return RestoreOutcome::NoMarker,
         Ok(Some(Stored::Marker(marker))) => marker,
-        Ok(Some(Stored::Corrupt)) => {
-            tracing::warn!(
-                "RDP restore marker is not text (a damaged or foreign file): set aside, host setting not touched"
-            );
-            return match store.set_aside() {
-                Ok(()) => RestoreOutcome::SetAside,
-                Err(e) => {
-                    tracing::warn!("RDP restore marker could not be set aside: {e}");
-                    RestoreOutcome::Failed
-                }
-            };
-        }
         Err(e) => {
             tracing::warn!("RDP restore marker could not be read, host setting not touched: {e}");
             return RestoreOutcome::Failed;
@@ -638,15 +747,26 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often a running child is looked at while it is waited for.
 const COMMAND_POLL: Duration = Duration::from_millis(20);
 
+/// The most output of a child that [`run_within`] keeps (VEZHA-26 R4a-3, F8c). `reg query` and
+/// `sc` write a few hundred bytes; the rest of a chattier child is read and thrown away (not left
+/// in the pipe: a child that cannot write would hang until the limit, or die of the broken pipe).
+const COMMAND_OUTPUT_MAX: usize = 1 << 20;
+
 /// Run `cmd` (stdin closed, stderr dropped, stdout captured) and wait for it at most `limit`,
-/// looking at it every `poll`. A child that is still running then is killed and the call fails;
-/// the pipe is read on a thread of its own so that a chatty child never blocks on a full pipe.
+/// looking at it every `poll`. A child that is still running then is killed and the call fails.
+///
+/// The pipe is read on a thread of its own, so that a chatty child never blocks on a full pipe, and
+/// the thread hands what it reads over a channel in pieces: the caller never waits for the end of
+/// the pipe past the limit (F8b). A child that EXITS but leaves a grandchild holding the pipe is
+/// answered (`Ok`, its status and what it wrote) when the pipe's end does not come within the
+/// limit; the reader ends at its next read after the call is over, so a grandchild that keeps
+/// writing no longer keeps it spinning (F8d: [`read_pipe`]). At most [`COMMAND_OUTPUT_MAX`] bytes
+/// of output are kept (F8c).
 fn run_within(
     mut cmd: std::process::Command,
     limit: Duration,
     poll: Duration,
 ) -> Result<(std::process::ExitStatus, Vec<u8>), String> {
-    use std::io::Read;
     use std::process::Stdio;
     let mut child = cmd
         .stdin(Stdio::null())
@@ -654,16 +774,26 @@ fn run_within(
         .stderr(Stdio::null())
         .spawn()
         .map_err(|e| e.to_string())?;
-    let mut pipe = child.stdout.take().ok_or("no output pipe")?;
-    let reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = pipe.read_to_end(&mut buf);
-        buf
-    });
+    let pipe = child.stdout.take().ok_or("no output pipe")?;
+    let (pieces, arrive) = std::sync::mpsc::channel::<Vec<u8>>();
+    // Set when this call is over, whichever way it ends: the reader then lets the pipe go (F8d)
+    let over = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _over_on_return = SetOnDrop(over.clone());
+    crate::thread_heap::spawn(move || read_pipe(pipe, &pieces, &over));
     let deadline = std::time::Instant::now() + limit;
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok((status, reader.join().unwrap_or_default())),
+            Ok(Some(status)) => {
+                // everything the child wrote is in the pipe: collect it until the pipe ends (the
+                // reader's end of the channel) or the limit, whichever comes first
+                let mut out = Vec::new();
+                while let Ok(piece) = arrive
+                    .recv_timeout(deadline.saturating_duration_since(std::time::Instant::now()))
+                {
+                    out.extend_from_slice(&piece);
+                }
+                return Ok((status, out));
+            }
             Ok(None) if std::time::Instant::now() < deadline => std::thread::sleep(poll),
             Ok(None) => {
                 // the reader is left to end by itself when the pipe closes
@@ -674,6 +804,50 @@ fn run_within(
             Err(e) => {
                 let _ = child.kill();
                 return Err(e.to_string());
+            }
+        }
+    }
+}
+
+/// Sets its flag when dropped: [`run_within`] holds one for the length of the call, so that every
+/// way out of it (an answer, the kill, an error) tells the reader that the caller has gone.
+struct SetOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for SetOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+    }
+}
+
+/// The reader thread of [`run_within`]: reads `pipe` to its end, hands the first
+/// [`COMMAND_OUTPUT_MAX`] bytes over `pieces`, reads and drops the rest (a child that cannot write
+/// would hang, or die of the broken pipe). It ends at the end of the pipe, when the caller's end of
+/// the channel is gone, and (VEZHA-26 R4a-4, F8d) at the first read that returns after `over` was
+/// set: a grandchild that keeps a finished call's pipe busy is no longer read at full speed for as
+/// long as it lives, and gets a broken pipe at its next write. A pipe that is quiet keeps the
+/// thread parked in `read` until the writer writes or ends, which costs no CPU.
+fn read_pipe(
+    mut pipe: impl std::io::Read,
+    pieces: &std::sync::mpsc::Sender<Vec<u8>>,
+    over: &std::sync::atomic::AtomicBool,
+) {
+    let mut chunk = [0u8; 8192];
+    let mut kept = 0usize;
+    loop {
+        match pipe.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                if over.load(std::sync::atomic::Ordering::Acquire) {
+                    break; // the call is over: let the pipe go
+                }
+                // beyond the cap the bytes are read and dropped, so the child keeps writing
+                let take = n.min(COMMAND_OUTPUT_MAX.saturating_sub(kept));
+                if take > 0 {
+                    kept += take;
+                    if pieces.send(chunk[..take].to_vec()).is_err() {
+                        break; // the caller has gone: let the pipe go
+                    }
+                }
             }
         }
     }
@@ -761,6 +935,18 @@ impl<S: System> HostOps for WindowsHost<S> {
 
     fn rdp_auto_enable(&self) -> bool {
         self.0.rdp_auto_enable()
+    }
+
+    /// A `reg query` that failed, ran out of time or answered no number is [`DenySetting::Unknown`],
+    /// never "refused" (F9). `reg.exe` answers a value that does not exist with the same failure
+    /// (and a message in the language of the host), so "no value" is not told apart here: the
+    /// value exists on every Windows with Remote Desktop, and on a host without it the session goes
+    /// on untouched and ends with the error of the port wait.
+    fn read_deny(&self) -> DenySetting {
+        match self.0.run("reg", &reg_query_args(TS_KEY, DENY_VALUE)) {
+            Ok(text) => parse_reg_dword(&text).map_or(DenySetting::Unknown, DenySetting::Value),
+            Err(_) => DenySetting::Unknown,
+        }
     }
 }
 
@@ -1096,3 +1282,23 @@ mod r4a2_tests;
 #[cfg(test)]
 #[path = "rdp_host_r4a2qa_tests.rs"]
 mod r4a2qa_tests;
+
+// VEZHA-26 R4a-3: a rotted marker restores to 1 (F5), the bounded call (F8b, F8c), an unreadable setting is not a refused one (F9).
+#[cfg(test)]
+#[path = "rdp_host_r4a3_tests.rs"]
+mod r4a3_tests;
+
+// VEZHA-26 R4a-3 QA: forged markers, every transition of the guard, the bounded call under a thousand calls.
+#[cfg(test)]
+#[path = "rdp_host_r4a3qa_tests.rs"]
+mod r4a3qa_tests;
+
+// VEZHA-26 R4a-4: an enable that reports a failure may have landed (F12), the marker read cap, the service start on an unread setting, the reader of a finished call (F8d).
+#[cfg(test)]
+#[path = "rdp_host_r4a4_tests.rs"]
+mod r4a4_tests;
+
+// VEZHA-26 R4a-4 QA: attacks on the failed-enable settlement, the marker cap and the reader of a finished call.
+#[cfg(test)]
+#[path = "rdp_host_r4a4qa_tests.rs"]
+mod r4a4qa_tests;

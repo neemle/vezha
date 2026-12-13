@@ -24,6 +24,10 @@ pub use mailer::{DisabledMailer, SmtpMailer};
 #[cfg(test)]
 mod address_tests;
 #[cfg(test)]
+mod audit3_tests;
+#[cfg(test)]
+mod audit4_tests;
+#[cfg(test)]
 mod classify_tests;
 #[cfg(test)]
 mod config_tests;
@@ -31,3 +35,11 @@ mod config_tests;
 mod golden_tests;
 #[cfg(test)]
 mod mailer_tests;
+#[cfg(test)]
+mod qa_audit2_tests;
+#[cfg(test)]
+mod qa_audit3_mime_tests;
+#[cfg(test)]
+mod qa_audit3_tests;
+#[cfg(test)]
+mod qa_audit4_tests;

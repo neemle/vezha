@@ -30,7 +30,6 @@ describe('ServerService', () => {
   const mockOtp: OtpResponse = {
     otp: '123456',
     expiresAt: '2024-01-01T01:00:00Z',
-    serverId: null,
   };
 
   beforeEach(() => {

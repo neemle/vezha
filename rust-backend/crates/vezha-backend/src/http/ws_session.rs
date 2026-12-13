@@ -13,7 +13,11 @@ use vezha_domain::access::cluster_role_rank;
 ///
 /// 1. the account status of the captured user id (`read_account_standing`, the statement of
 ///    `reject_if_blocked_or_deleted`, which also returns the STORED platform-admin flag of the
-///    row): a 403 (blocked, deleted) ends the session;
+///    row; VEZHA-35 PG2c-3: through the access port, ONE checkout of the directory pool, like
+///    every read of the gate below it, so a tick of a remote-control session makes eight checkouts
+///    one after the other: the account, the cluster of the server, the owner and the member row
+///    twice (the Admin gate asks the membership and the role), the pause and the licence): a 403
+///    (blocked, deleted) ends the session;
 /// 2. only when that passed, the SAME gate the route used at its upgrade
 ///    (`SessionRecheck`): the Admin gate `verify_server_admin_access` for the three remote
 ///    control tunnels (terminal, VNC, docker exec), the membership gate
@@ -278,16 +282,31 @@ pub(crate) async fn session_tick_outcome_within(
     // the connection the tick asked last is the one to condemn, and one the tick's future drops
     // when the bound runs out is closed, not put back in the pool (see `TICK_CONNECTION`)
     let scope = pg_pool::TickScope::session_tick(limit);
+    // (VEZHA-35 PG2c-3: every read of a tick is a call of the access port on the directory pool; as `own_attempt` of the in-tree
+    // scope above does for the in-tree pool, `as_session_tick` makes the adapter's pool take its connections as the third caller
+    // class: a tick that queued behind another caller's failed connect makes an attempt of its own instead of adopting the
+    // failure: the first tick after a database that dropped packets is reachable again ends the sessions it must end)
     let tick = TICK_CONNECTION.scope(
         scope.clone(),
-        ask_the_session_gates(state, user_id, recheck),
+        vezha_adapter_postgres::as_session_tick(ask_the_session_gates(state, user_id, recheck)),
     );
     match tokio::time::timeout(limit, tick).await {
         Ok(outcome) => outcome,
         Err(_elapsed) => {
             // (the tick future is gone, the connection it held with it: closed)
             let asked = scope.asked();
-            let first_report = state.business_db.mark_stalled(asked);
+            // VEZHA-35 PG2c-4 (the F-1 of the PG2c-3 QA): every read of a tick is a call of the access port (the account's included),
+            // whose connection is one of the DIRECTORY pool and is closed by the adapter when the call is dropped under it (`checkout`
+            // hands it out condemned until the call ends). What a tick that gave up used to tell the IN-TREE pool (PG2c-3: every
+            // connection that existed when it began, the generation report) is not told any more: the in-tree pool verifies an idle
+            // connection when it hands it out (`PgPool::take_idle_verified`), so a connection a black hole swallowed is found by the
+            // first caller that would use it, whatever asked first. Only a tick that DID put a statement on an in-tree connection (`asked`
+            // is its id) still reports that one, as before PG2c-3 (`mark_stalled`).
+            let first_report = if asked != 0 {
+                state.business_db.mark_stalled(asked)
+            } else {
+                state.business_db.admit_stalled_tick_log().is_some()
+            };
             if first_report {
                 tracing::warn!(
                     user_id = %user_id,
@@ -505,6 +524,8 @@ pub(crate) async fn session_watchdog_within(
     recheck: SessionRecheck,
     tick_limit: StdDuration,
 ) -> abuse_limits::SessionEnd {
+    #[cfg(test)]
+    let _live = tick_probe::Live::start();
     let mut interval = tokio::time::interval(WS_REAUTH_INTERVAL);
     interval.tick().await; // skip immediate first tick
     let mut grace = UnansweredTicks::default();
@@ -523,7 +544,11 @@ pub(crate) async fn session_watchdog_within(
     loop {
         let tick = async {
             interval.tick().await;
+            #[cfg(test)]
+            let mut probe = tick_probe::Tick::begin();
             let outcome = session_tick_outcome_within(&state, user_id, &recheck, tick_limit).await;
+            #[cfg(test)]
+            probe.outcome(outcome.answered);
             grace.learn(&outcome);
             let verdict = grace.after_tick(
                 outcome,
@@ -572,6 +597,223 @@ pub(crate) async fn session_watchdog_within(
                     return abuse_limits::SessionEnd::Withdrawn;
                 }
             }
+        }
+    }
+}
+
+/// What a test can see of the session watchdogs of ITS runtime (VEZHA-36 O6e, F-3 of the O6d QA):
+/// how many watchdogs are alive, how many ticks have begun, how many are still running and how many
+/// of the ticks could not be answered. Test-only (`#[cfg(test)]`): the production watchdog is the
+/// same code without it. The counters are THREAD-LOCAL, so every test (the streaming tier runs each
+/// on its own current-thread runtime, the watchdogs are tasks of that thread) reads its own
+/// watchdogs only. A test that moved the watchdogs to other threads would see none of them, and a round with
+/// no counted watchdog reads as over AND answered at once (`a_round_with_no_watchdog_is_over_at_once_and_answered`):
+/// the test would give up after `STEP` ("still open ... after every tick was answered"), it would not wait.
+/// Not reachable today: the helpers that read a round call `tokio::time::pause`, which needs a current-thread
+/// runtime, so every watchdog is a task of the test's own thread.
+///
+/// Why: a test that revoked a session and jumped the clock could not tell a tick that was never
+/// answered (the database was too slow: the session is kept BY DESIGN and the next tick asks again)
+/// from a tick that was answered and did not end the session (a defect); it had to wait for the
+/// next tick in both cases, so a revocation that came one, two or three ticks late passed.
+#[cfg(test)]
+pub(crate) mod tick_probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WATCHDOGS: Cell<usize> = const { Cell::new(0) };
+        static BEGUN: Cell<u64> = const { Cell::new(0) };
+        static RUNNING: Cell<usize> = const { Cell::new(0) };
+        static UNANSWERED: Cell<u64> = const { Cell::new(0) };
+    }
+
+    fn bump(counter: &'static std::thread::LocalKey<Cell<u64>>) {
+        counter.with(|n| n.set(n.get() + 1));
+    }
+
+    fn adjust(counter: &'static std::thread::LocalKey<Cell<usize>>, up: bool) {
+        counter.with(|n| {
+            n.set(if up {
+                n.get() + 1
+            } else {
+                n.get().saturating_sub(1)
+            })
+        });
+    }
+
+    /// A watchdog is alive from its first poll to its end (or to the drop of its future).
+    pub(super) struct Live;
+
+    impl Live {
+        pub(super) fn start() -> Self {
+            adjust(&WATCHDOGS, true);
+            Self
+        }
+    }
+
+    impl Drop for Live {
+        fn drop(&mut self) {
+            adjust(&WATCHDOGS, false);
+        }
+    }
+
+    /// One tick, from the moment the interval fired to the end of everything the tick does (the
+    /// gate, the identity provider's standing): a tick whose future is dropped before it was
+    /// answered counts as unanswered.
+    pub(super) struct Tick {
+        answered: bool,
+    }
+
+    impl Tick {
+        pub(super) fn begin() -> Self {
+            bump(&BEGUN);
+            adjust(&RUNNING, true);
+            Self { answered: false }
+        }
+
+        pub(super) fn outcome(&mut self, answered: bool) {
+            self.answered = answered;
+        }
+    }
+
+    impl Drop for Tick {
+        fn drop(&mut self) {
+            adjust(&RUNNING, false);
+            if !self.answered {
+                bump(&UNANSWERED);
+            }
+        }
+    }
+
+    /// The state of the watchdogs when a test is about to jump the clock: the jump makes EVERY live
+    /// watchdog tick once (a jump of 61 s over an interval of 60 s: one missed tick, `Burst`).
+    #[derive(Clone, Copy, Debug)]
+    pub(crate) struct Round {
+        watchdogs: usize,
+        begun: u64,
+        unanswered: u64,
+    }
+
+    /// Call right before the jump.
+    pub(crate) fn round_begins() -> Round {
+        Round {
+            watchdogs: WATCHDOGS.with(Cell::get),
+            begun: BEGUN.with(Cell::get),
+            unanswered: UNANSWERED.with(Cell::get),
+        }
+    }
+
+    impl Round {
+        /// Every watchdog that was alive at the jump has begun its tick, and no tick is running:
+        /// the round is over (a tick that began before the jump keeps it open until it is done).
+        fn is_over(&self) -> bool {
+            let begun = BEGUN.with(Cell::get) - self.begun;
+            begun >= self.watchdogs as u64 && RUNNING.with(Cell::get) == 0
+        }
+
+        /// The round is over and every tick of it got an answer from the database: a session that is
+        /// still open now was kept by an ANSWER, not for want of one, so it will not be ended by
+        /// waiting for a later tick. Reads false while any tick of the round is unanswered, however
+        /// late, and while the round is not over.
+        pub(crate) fn every_tick_was_answered(&self) -> bool {
+            self.is_over() && UNANSWERED.with(Cell::get) == self.unanswered
+        }
+    }
+
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_round_with_no_watchdog_is_over_at_once_and_answered() {
+            let round = round_begins();
+            assert!(round.every_tick_was_answered());
+        }
+
+        #[test]
+        fn a_round_is_over_when_every_live_watchdog_has_ticked_and_none_is_running() {
+            let (first, second) = (Live::start(), Live::start());
+            let round = round_begins();
+            assert!(!round.every_tick_was_answered(), "no tick has begun");
+            let mut tick = Tick::begin();
+            tick.outcome(true);
+            assert!(
+                !round.every_tick_was_answered(),
+                "one tick is running and one has not begun"
+            );
+            drop(tick);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the second watchdog has not ticked"
+            );
+            let mut tick = Tick::begin();
+            tick.outcome(true);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the second tick is running"
+            );
+            drop(tick);
+            assert!(round.every_tick_was_answered());
+            drop((first, second));
+        }
+
+        #[test]
+        fn one_unanswered_tick_keeps_the_round_from_ever_reading_answered() {
+            let watchdog = Live::start();
+            let round = round_begins();
+            let mut tick = Tick::begin();
+            tick.outcome(false);
+            drop(tick);
+            assert!(!round.every_tick_was_answered());
+            drop(watchdog);
+            assert!(!round.every_tick_was_answered(), "the count stays");
+        }
+
+        #[test]
+        fn a_tick_dropped_before_its_outcome_is_unanswered() {
+            let watchdog = Live::start();
+            let round = round_begins();
+            drop(Tick::begin());
+            assert!(!round.every_tick_was_answered());
+            drop(watchdog);
+        }
+
+        #[test]
+        fn a_tick_that_began_before_the_jump_keeps_the_round_open_but_is_not_its_tick() {
+            let watchdog = Live::start();
+            let earlier = Tick::begin();
+            let round = round_begins();
+            let mut mine = Tick::begin();
+            mine.outcome(true);
+            drop(mine);
+            assert!(
+                !round.every_tick_was_answered(),
+                "the earlier tick is still running"
+            );
+            let mut earlier = earlier;
+            earlier.outcome(true);
+            drop(earlier);
+            assert!(round.every_tick_was_answered());
+            drop(watchdog);
+        }
+
+        #[test]
+        fn the_counters_belong_to_the_thread() {
+            let _watchdog = Live::start();
+            let round = round_begins();
+            std::thread::spawn(|| {
+                let _other = Live::start();
+                let other = round_begins();
+                let mut tick = Tick::begin();
+                tick.outcome(true);
+                drop(tick);
+                assert!(other.every_tick_was_answered());
+            })
+            .join()
+            .expect("the other thread");
+            assert!(
+                !round.every_tick_was_answered(),
+                "this thread's watchdog has not ticked"
+            );
         }
     }
 }

@@ -279,7 +279,8 @@ fn a_migration_error_keeps_the_words_the_start_up_always_used() {
 #[test]
 fn the_template_database_hash_of_the_business_schema_is_the_one_before_the_facility() {
     let name = crate::pg_test_harness::business_template_name();
-    assert!(name.ends_with("a8580fc29e1ea4ee"), "{name}");
-    assert_eq!(crate::BUSINESS_SCHEMA_SQL.len(), 62_582);
+    // S-RAW-1b (QF-4): the baseline of the merged tree (62 582 B / `a8580fc29e1ea4ee` before batch 14's S9b-3 block was merged in)
+    assert!(name.ends_with("913d183360c01d7e"), "{name}");
+    assert_eq!(crate::BUSINESS_SCHEMA_SQL.len(), 64_322);
     assert_eq!(crate::METRICS_SCHEMA_SQL.len(), 6_652);
 }

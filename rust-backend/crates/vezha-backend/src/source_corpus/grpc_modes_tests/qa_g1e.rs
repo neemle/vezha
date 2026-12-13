@@ -1185,9 +1185,12 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// cleanup touch nothing outside the hub but the audited effects below. The table is the whole truth: a word that is not in
 /// a file's row is a hit, and a word of a row at another count is a hit. `hub_tunnels.rs` (32 methods since G1j) holds six
 /// `std::time::Instant::now` (the monotonic clock the log throttles `permit` is given: `route_agent_tunnel_frame` once,
-/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word; `hub_config.rs` holds two `tokio::spawn` (the
-/// cancel watcher of `set_nats_for_config`, the relay listener of `ensure_nats_relay`) and two deliberate `let _ =` (the
-/// bounded send of a config update, whose error is the caller's to ignore, and the NATS config publish); `hub_registration.rs`
+/// `admit_tunnel_out` four times, `classify_tunnel_out` once), no other word;
+/// `hub_config.rs` holds ONE `tokio::spawn` (the relay listener of `ensure_nats_relay`; the stop debounce that was its
+/// second moved to `viewer_join_guard.rs` in VEZHA-36 O6c, where the audit row has the debounce timer's `tokio::spawn`
+/// and the `.spawn(` of the guard's drop, one of each; the "cancel watcher of `set_nats_for_config`" this comment used
+/// to name does not exist) and two deliberate `let _ =` (the bounded send of a config update, whose error is the
+/// caller's to ignore, and the NATS config publish); `hub_registration.rs`
 /// two `tokio::spawn` (the notice to a replaced stream whose channel is full, the closed-batch publisher of `publish_closed`)
 /// and one `tokio::time::Instant::now` (the flap window of `flap_verdict`, a paused clock in the tests); `cleanup.rs` one
 /// `.spawn(` (the cleanup run on the stream's runtime handle). Since G1k (step d8) the two files of the last cut are read the
@@ -1196,7 +1199,7 @@ fn ambient_effects(text: &str) -> Vec<(&'static str, usize)> {
 /// `std::process::Command`, `eprintln!`, `unsafe`) passed every other scan.
 #[test]
 fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
-    let audited: [(&str, &[(&str, usize)]); 6] = [
+    let audited: [(&str, &[(&str, usize)]); 7] = [
         // VEZHA-37 G1k (step d8): `runtime_state.rs`: one `.spawn(` (the drop guard `TakenToken` puts the bootstrap token back on
         // the runtime's handle: a drop cannot wait for the database), two `.expect(` (both of the test-only
         // `age_bootstrap_tokens`) and two `format!(` (the two token builders: `issue_bootstrap_token`,
@@ -1209,9 +1212,17 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
         ("grpc_modes/agent_hub.rs", &[]),
         ("grpc_modes/hub_tunnels.rs", &[("Instant::now", 6)]),
+        // VEZHA-36 O6c: the stop debounce that `decrement_viewers` spawned (one of the two `tokio::spawn` of this file) lives in
+        // `viewer_join_guard.rs` now (`arm_stop_debounce`); what stays is the relay listener of `ensure_nats_relay`
         (
             "grpc_modes/hub_config.rs",
-            &[("tokio::spawn", 2), ("let _ =", 2)],
+            &[("tokio::spawn", 1), ("let _ =", 2)],
+        ),
+        // VEZHA-36 O6c: the debounce (one `tokio::spawn`) and the guard's drop, which arms it on the runtime handle it finds
+        // (`.spawn(`, none at all when there is no runtime): one of each, no other word
+        (
+            "grpc_modes/viewer_join_guard.rs",
+            &[("tokio::spawn", 1), (".spawn(", 1)],
         ),
         (
             "grpc_modes/hub_registration.rs",

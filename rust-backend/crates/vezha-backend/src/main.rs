@@ -43,6 +43,10 @@ mod agent_directory_handlers_tests;
 #[cfg(test)]
 mod agent_directory_scan_tests;
 #[cfg(test)]
+mod agent_download_manifest_qa_tests;
+#[cfg(test)]
+mod agent_download_manifest_tests;
+#[cfg(test)]
 mod agent_download_tests;
 #[cfg(test)]
 mod agent_gateway_differential_tests;
@@ -321,6 +325,9 @@ mod pg2b_small_fixes_tests;
 mod pg2c2_connection_order_tests;
 #[cfg(test)]
 mod pg2c2_read_failure_tests;
+#[cfg(test)]
+mod pg2c3_standing_tests;
+mod pg_bounds_warning;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -335,6 +342,8 @@ mod qa_o3b_wiring_tests;
 #[cfg(test)]
 mod qa_o6_tests;
 #[cfg(test)]
+mod qa_o6e_tests;
+#[cfg(test)]
 mod qa_pg2b_scan_tests;
 #[cfg(test)]
 mod qa_pg2c1b_matrix_tests;
@@ -348,6 +357,22 @@ pub(crate) use pg_pool::{CallerClass, PgConn, PgPool, TICK_CONNECTION, connect_p
 // VEZHA-29 S-RAW-1: the plain connect (the pool's own default bound) is only used by test code since the start-up connects through the migrator
 #[cfg(test)]
 pub(crate) use pg_pool::connect_postgres;
+#[cfg(test)]
+mod pg2c4_bounds_tests;
+#[cfg(test)]
+mod pg2c4_channel_read_tests;
+#[cfg(test)]
+mod pg2c4_pool_verify_tests;
+#[cfg(test)]
+mod pg2c5_netfault_tests;
+#[cfg(test)]
+mod pg2c5_tests;
+#[cfg(test)]
+mod pg2c6_tests;
+#[cfg(test)]
+mod pg2c7_tests;
+#[cfg(test)]
+mod pg2c8_tests;
 #[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
@@ -372,6 +397,20 @@ mod proto;
 mod qa_d4_differential_tests;
 #[cfg(test)]
 mod qa_d5_entity_sync_tests;
+#[cfg(test)]
+mod qa_pg2c4qa_tests;
+#[cfg(test)]
+mod qa_pg2c5_tests;
+#[cfg(test)]
+mod qa_pg2c6_netfault_tests;
+#[cfg(test)]
+mod qa_pg2c6_tests;
+#[cfg(test)]
+mod qa_pg2c7_tests;
+#[cfg(test)]
+mod qa_pg2c8_ssl_tests;
+#[cfg(test)]
+mod qa_pg2c8_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
@@ -404,6 +443,8 @@ mod snapshot;
 mod socket_harness;
 #[cfg(test)]
 mod source_corpus;
+#[cfg(test)]
+mod spa_i18n_cache_tests;
 mod startup;
 #[cfg(test)]
 mod startup_qa_tests;

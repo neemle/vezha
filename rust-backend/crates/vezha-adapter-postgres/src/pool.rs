@@ -5,9 +5,10 @@
 //! |---|---|
 //! | bounded, lazily grown pool, LIFO reuse | deadpool `max_size`; a sequential caller keeps one connection |
 //! | one deadline per caller for the place and the connect | `get_as(class)`: the wait for a place is bounded by the class's limit and the attempt takes what is left |
-//! | caller-class bounds (VEZHA-251) | [`CallerClass`]: `Standard` / `Unauthenticated`, an argument of `get_as`, not state of the pool |
+//! | caller-class bounds (VEZHA-251) | [`CallerClass`]: `Standard` / `Unauthenticated`, an argument of `get_as`, not state of the pool; `SessionTick` (the third, VEZHA-35 PG2c-3) is ambient, set by `as_session_tick`, and does not adopt another caller's failed connect |
 //! | single-flight reconnect, shared failure, hold-off (VEZHA-214, 251) | [`GatedManager`] puts every CONNECT of the pool through a [`ConnectGate`] |
 //! | a dead or stalled idle connection is not handed out (VEZHA-218) | `RecyclingMethod::Verified` (a `SELECT 1`) bounded by `recycle_timeout`; a connection that is dropped after the deadline of an enclosing bound, or condemned, is REMOVED from the pool ([`PooledConn`]) |
+//! | the caller's wait is bounded by its rung (VEZHA-35 PG2c-7, F-5) | `get_within`: the whole checkout, the checks of the idle connections included, is cut at the caller's deadline plus [`ACQUIRE_GRACE`] |
 //! | maximum lifetime | the manager refuses a connection older than `max_lifetime` when it is handed out again |
 //! | per-connection `statement_timeout` | the `options` parameter of the connection string ([`PgConfig::dial_string`]): no SQL |
 //! | per-transaction timeouts | [`crate::set_local_timeouts`] inside `conn.transaction(..)` |
@@ -28,9 +29,10 @@ use diesel::sql_types::Integer;
 use diesel_async::pooled_connection::{
     AsyncDieselConnectionManager, ManagerConfig, RecyclingMethod,
 };
-use diesel_async::{AsyncPgConnection, RunQueryDsl};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use tokio::time::Instant as TokioInstant;
 
+use crate::activity::PoolActivity;
 use crate::config::PgConfig;
 use crate::error::{RepoError, Unavailable};
 use crate::gate::{CallerClass, ConnectGate, GateError, GateLimits};
@@ -134,6 +136,9 @@ pub struct PgPool {
     gate: std::sync::Arc<ConnectGate>,
     limits: GateLimits,
     recycle: Duration,
+    /// What this pool's connections were asked to do (VEZHA-35 PG2c-8): the pool's own counters, `PgConfig::activity` if the caller
+    /// brought some.
+    activity: std::sync::Arc<PoolActivity>,
 }
 
 impl fmt::Debug for PgPool {
@@ -159,10 +164,22 @@ impl PgPool {
     /// tests that start against a database that is down.
     pub fn build(config: &PgConfig) -> Result<Self, RepoError> {
         let url = config
-            .dial_string()
+            .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
+        let activity = config.activity.clone().unwrap_or_default();
         let mut manager_config = ManagerConfig::<Conn>::default();
         manager_config.recycling_method = RecyclingMethod::Verified;
+        // every connection of the pool counts what it is asked to do on the pool's own counters (VEZHA-35 PG2c-8): the default setup, plus
+        // the instrumentation
+        let counters = activity.clone();
+        manager_config.custom_setup = Box::new(move |url| {
+            let counters = counters.clone();
+            Box::pin(async move {
+                let mut connection = Conn::establish(url).await?;
+                connection.set_instrumentation(counters.instrumentation());
+                Ok(connection)
+            })
+        });
         let inner = InnerManager::new_with_config(url, manager_config);
         let limits = GateLimits {
             connect: config.connect_timeout,
@@ -187,7 +204,14 @@ impl PgPool {
             gate,
             limits,
             recycle: config.recycle_timeout,
+            activity,
         })
+    }
+
+    /// The counters of this pool's connections (statements started, top-level transactions begun, committed, rolled back): the pool's
+    /// OWN, shared by nothing else (see [`PoolActivity`]). A test reads them before and after a request and compares exact numbers.
+    pub fn activity(&self) -> std::sync::Arc<PoolActivity> {
+        self.activity.clone()
     }
 
     /// A connection for a standard caller.
@@ -200,17 +224,7 @@ impl PgPool {
     /// answer at once. The refusal is a [`RepoError`], never the pool library's error (QA F6: nothing of the drivers'
     /// own error types leaves this crate).
     pub async fn get_as(&self, class: CallerClass) -> Result<PooledConn, RepoError> {
-        let limit = self.limits.limit_for(class);
-        let deadline = TokioInstant::now() + limit;
-        let timeouts = Timeouts {
-            wait: Some(limit),
-            create: Some(self.limits.connect),
-            recycle: Some(self.recycle),
-        };
-        let object = CALL
-            .scope(Call { class, deadline }, self.pool.timeout_get(&timeouts))
-            .await
-            .map_err(|e| pool_error(e, self.gate.last_failure()))?;
+        let object = get_within(&self.pool, &self.gate, &self.limits, self.recycle, class).await?;
         Ok(PooledConn {
             object: Some(object),
             condemned: false,
@@ -264,6 +278,49 @@ impl PgPool {
     /// Stops the pool: every waiting and later caller is refused, idle connections are closed.
     pub fn close(&self) {
         self.pool.close();
+    }
+}
+
+/// How much later than its deadline a caller may be told that no connection can be had (VEZHA-35 PG2c-7, F-5 of the PG2c-6 QA): the
+/// wait for a place and the connect have the caller's deadline exactly (the gate and deadpool's `wait` read it), this constant is the
+/// margin of the ONE bound that was missing, the checks of the idle connections, which runs on top of them so that the gate's and the
+/// pool's own, more precise, refusals come first when they fire at the deadline. A request is refused within
+/// `acquire bound + ACQUIRE_GRACE` whatever the number of idle connections that do not answer (it was `bound + 1 s per idle
+/// connection`: 4.01 s for 4 and 8.03 s for 8 against a bound of 3 s).
+pub(crate) const ACQUIRE_GRACE: Duration = Duration::from_millis(100);
+
+/// The checkout of a connection for a caller of `class`, with the caller's ONE deadline on everything it may wait for, the checks of
+/// the idle connections included (deadpool takes a free place within `wait` and hands the connect to the gate, which reads the deadline;
+/// the liveness check of each idle connection that it then tries, one after the other, has only its own `recycle` bound, so `n` idle
+/// connections that do not answer cost `n x recycle` on top of the deadline). The whole checkout is cut at the deadline plus
+/// [`ACQUIRE_GRACE`]: dropping it drops the connection under check, which the pool then discards (its place is free at once), and the
+/// caller gets a retryable refusal. A hole that swallowed `k` idle connections costs the callers that meet them `k` checks in all (each
+/// refused caller discards the ones it checked), never more than the rung says. Generic over the manager so that a test with a fake
+/// one can hold it to the clock.
+async fn get_within<M>(
+    pool: &managed::Pool<GatedManager<M>>,
+    gate: &ConnectGate,
+    limits: &GateLimits,
+    recycle: Duration,
+    class: CallerClass,
+) -> Result<Object<GatedManager<M>>, RepoError>
+where
+    M: managed::Manager,
+    M::Error: fmt::Display + Send,
+{
+    let limit = limits.limit_for(class);
+    let deadline = TokioInstant::now() + limit;
+    let timeouts = Timeouts {
+        wait: Some(limit),
+        create: Some(limits.connect),
+        recycle: Some(recycle),
+    };
+    let checkout = CALL.scope(Call { class, deadline }, pool.timeout_get(&timeouts));
+    match tokio::time::timeout_at(deadline + ACQUIRE_GRACE, checkout).await {
+        Ok(checked_out) => checked_out.map_err(|e| pool_error(e, gate.last_failure())),
+        Err(_) => Err(RepoError::Unavailable(Unavailable::Connect(Some(
+            "the idle connections did not answer their checks within the acquire bound".to_string(),
+        )))),
     }
 }
 
@@ -379,6 +436,8 @@ mod tests {
         created: AtomicUsize,
         fail: AtomicBool,
         delay: Duration,
+        /// The liveness check of an idle connection never answers (a network black hole: the socket looks open).
+        hang_recycle: AtomicBool,
     }
 
     #[derive(Debug)]
@@ -400,6 +459,9 @@ mod tests {
             Ok(self.created.fetch_add(1, Ordering::SeqCst))
         }
         async fn recycle(&self, _obj: &mut usize, _m: &Metrics) -> RecycleResult<Refused> {
+            if self.hang_recycle.load(Ordering::SeqCst) {
+                std::future::pending::<()>().await;
+            }
             Ok(())
         }
     }
@@ -420,6 +482,7 @@ mod tests {
             created: AtomicUsize::new(0),
             fail: AtomicBool::new(fail),
             delay: Duration::from_millis(50),
+            hang_recycle: AtomicBool::new(false),
         };
         let pool = managed::Pool::builder(GatedManager::new(manager, gate.clone(), max_lifetime))
             .max_size(max)
@@ -491,6 +554,94 @@ mod tests {
         assert_eq!(pool.status().size, 0, "a taken connection leaves the pool");
         let _next = pool.get().await.unwrap();
         assert_eq!(gate.attempts(), 2);
+    }
+
+    /// VEZHA-35 PG2c-7 (F-5 of the PG2c-6 QA), on the PAUSED clock (no wall-clock threshold): eight idle connections whose liveness checks
+    /// never answer (the state of a pool in the first 30 s of a black hole, while the kernel still believes the sockets are alive). The
+    /// checks run one after the other, 1 s each (`recycle`); the caller's acquire bound is 2 s. The caller is refused at the bound
+    /// (plus [`ACQUIRE_GRACE`]), not after eight seconds (the QA measured 4.01 s for 4 idle connections and 8.03 s for 8 against a bound
+    /// of 3 s). Killed by the plant that removes the cut in `get_within` (`checkout` with no `timeout_at`: 8 s).
+    #[tokio::test(start_paused = true)]
+    async fn the_checks_of_idle_connections_that_do_not_answer_are_bounded_by_the_acquire_deadline()
+    {
+        let (pool, gate) = fake_pool(8, false, Duration::from_secs(60), Duration::from_secs(1));
+        let mut warm = Vec::new();
+        for _ in 0..8 {
+            warm.push(pool.get().await.unwrap());
+        }
+        drop(warm);
+        assert_eq!(pool.status().available, 8, "eight idle connections");
+        pool.manager()
+            .inner
+            .hang_recycle
+            .store(true, Ordering::SeqCst);
+
+        let limits = gate.limits();
+        assert_eq!(limits.standard, Duration::from_secs(2));
+        // the margin is a small constant, documented and pinned: a tenth of a second (the QA saw one second per idle connection)
+        assert_eq!(ACQUIRE_GRACE, Duration::from_millis(100));
+        let started = TokioInstant::now();
+        let refused = get_within(
+            &pool,
+            &gate,
+            &limits,
+            Duration::from_secs(1),
+            CallerClass::Standard,
+        )
+        .await;
+        let waited = started.elapsed();
+        assert!(
+            matches!(
+                &refused,
+                Err(RepoError::Unavailable(Unavailable::Connect(Some(_))))
+            ),
+            "{:?}",
+            refused.as_ref().err()
+        );
+        assert!(
+            waited >= limits.standard && waited <= limits.standard + ACQUIRE_GRACE,
+            "refused after {waited:?}, the bound is {:?} (+ {ACQUIRE_GRACE:?})",
+            limits.standard
+        );
+        // the connections that were checked were discarded (their places are free), the rest is for the next callers
+        assert!(pool.status().size < 8, "{:?}", pool.status());
+
+        // the class changes the bound the same way: an unauthenticated caller (1 s) is refused at ITS bound
+        let started = TokioInstant::now();
+        let refused = get_within(
+            &pool,
+            &gate,
+            &limits,
+            Duration::from_secs(1),
+            CallerClass::Unauthenticated,
+        )
+        .await;
+        assert!(refused.is_err());
+        assert!(
+            started.elapsed() <= limits.unauthenticated + ACQUIRE_GRACE,
+            "{:?}",
+            started.elapsed()
+        );
+    }
+
+    /// The bound does not touch a pool whose idle connections answer: the checkout is the same connection, at once, on the paused clock.
+    #[tokio::test(start_paused = true)]
+    async fn idle_connections_that_answer_their_checks_are_not_affected_by_the_bound() {
+        let (pool, gate) = fake_pool(4, false, Duration::from_secs(60), Duration::from_secs(1));
+        let first = { *pool.get().await.unwrap() };
+        let limits = gate.limits();
+        let started = TokioInstant::now();
+        let again = get_within(
+            &pool,
+            &gate,
+            &limits,
+            Duration::from_secs(1),
+            CallerClass::Standard,
+        )
+        .await
+        .expect("an idle connection that answers");
+        assert_eq!(*again, first, "LIFO reuse is unchanged");
+        assert_eq!(started.elapsed(), Duration::ZERO, "no time passed");
     }
 
     #[test]

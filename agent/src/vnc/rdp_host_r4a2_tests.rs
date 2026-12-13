@@ -21,7 +21,6 @@ struct World {
     log: Mutex<Vec<String>>,
     /// how many of the next `set_deny_ts_connections` calls fail
     set_failures: Mutex<usize>,
-    set_aside_fails: bool,
     /// notified on every change, for the test that runs the real retry thread
     changed: (Mutex<()>, Condvar),
 }
@@ -37,7 +36,6 @@ impl World {
             stored: Mutex::new(None),
             log: Mutex::new(Vec::new()),
             set_failures: Mutex::new(0),
-            set_aside_fails: false,
             changed: (Mutex::new(()), Condvar::new()),
         }
     }
@@ -131,15 +129,6 @@ impl MarkerStore for World {
     fn clear(&self) -> Result<(), String> {
         *self.stored.lock().unwrap() = None;
         self.note("clear");
-        Ok(())
-    }
-    fn set_aside(&self) -> Result<(), String> {
-        if self.set_aside_fails {
-            self.note("set_aside (fails)");
-            return Err("locked".to_owned());
-        }
-        *self.stored.lock().unwrap() = None;
-        self.note("set_aside");
         Ok(())
     }
 }
@@ -393,23 +382,23 @@ fn what_is_said_about_a_marker_carries_none_of_its_text() {
         "only the control line of this test carries the canary: {said}"
     );
 
-    // bytes that are not text, with the canary inside
+    // bytes that are not text, with the canary inside (R4a-3: they restore to 1 like any garbage;
+    // what is said about it carries none of the bytes)
     let mut bytes = vec![0xFF, 0xFE];
     bytes.extend_from_slice(CANARY.as_bytes());
     std::fs::write(&path, bytes).expect("plant");
-    assert_eq!(
-        restore_pending(&Untouchable, &store),
-        RestoreOutcome::SetAside
-    );
+    let world = World::plain(Some(0));
+    assert_eq!(restore_pending(&world, &store), RestoreOutcome::PutBack);
     let said = logs.text();
-    assert!(said.contains("set aside"), "{said}");
+    assert!(said.contains("left Remote Desktop enabled"), "{said}");
     assert_eq!(said.matches(CANARY).count(), 1, "{said}");
 }
 
 // ===== F5: a marker that is not text ============================================================
+// (R4a-3: such a marker is read lossily, restores to 1 and is consumed; nothing is set aside)
 
 #[test]
-fn a_marker_that_is_not_text_is_set_aside_and_the_next_start_is_clean() {
+fn a_marker_that_is_not_text_restores_to_one_is_consumed_and_the_next_start_is_clean() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join(MARKER_FILE);
     let aside = dir.path().join(format!("{MARKER_FILE}.corrupt"));
@@ -417,68 +406,64 @@ fn a_marker_that_is_not_text_is_set_aside_and_the_next_start_is_clean() {
 
     let junk: Vec<u8> = vec![0xFF, 0xFE, 0x00, 0x80, b'{', 0xC3];
     std::fs::write(&path, &junk).expect("plant");
-    assert_eq!(store.load(), Ok(Some(Stored::Corrupt)));
-    // the host is not touched in any way (Untouchable panics on every call)
-    assert_eq!(
-        restore_pending(&Untouchable, &store),
-        RestoreOutcome::SetAside
-    );
+    assert_eq!(store.load(), Ok(Some(Stored::Marker(DENIED))));
+    // a host the crash left enabled is put back to refused: the one write is `set 1`
+    let world = World::plain(Some(0));
+    assert_eq!(restore_pending(&world, &store), RestoreOutcome::PutBack);
+    assert_eq!(world.writes(), ["set 1"]);
+    assert_eq!(world.deny(), Some(1));
     assert!(
         !path.exists(),
-        "it no longer stands in the next start's way"
+        "consumed: nothing stands in the next start's way"
     );
-    assert_eq!(std::fs::read(&aside).unwrap(), junk, "kept for a human");
+    assert!(!aside.exists(), "nothing is set aside");
     assert_eq!(
         restore_pending(&Untouchable, &store),
         RestoreOutcome::NoMarker,
         "the start after that is clean (it used to be `Failed` for ever)"
     );
 
-    // a second corrupt marker replaces the first one aside
+    // a second one, on a host that is already refused: consumed without a write
     let other: Vec<u8> = vec![0x80, 0x81, 0x82];
     std::fs::write(&path, &other).expect("plant again");
+    let world = World::plain(Some(1));
     assert_eq!(
-        restore_pending(&Untouchable, &store),
-        RestoreOutcome::SetAside
+        restore_pending(&world, &store),
+        RestoreOutcome::AlreadyRight
     );
-    assert_eq!(std::fs::read(&aside).unwrap(), other);
+    assert_eq!(world.writes(), Vec::<String>::new());
+    assert!(!path.exists() && !aside.exists());
 }
 
 #[test]
-fn only_bytes_that_are_not_utf8_are_corrupt_text_of_any_kind_is_a_marker() {
+fn any_bytes_load_as_a_marker_and_only_a_well_formed_zero_names_zero() {
     let dir = tempfile::tempdir().expect("dir");
     let path = dir.path().join(MARKER_FILE);
     let store = FileMarkerStore::new(path.clone());
     for (bytes, expected) in [
         (&b"{\"deny_"[..], Some(Stored::Marker(DENIED))),
         (&b""[..], Some(Stored::Marker(DENIED))),
-        (&b"\xE2\x82"[..], Some(Stored::Corrupt)), // a cut multi-byte character
-        (&b"\xFF"[..], Some(Stored::Corrupt)),
+        (&b"\xE2\x82"[..], Some(Stored::Marker(DENIED))), // a cut multi-byte character
+        (&b"\xFF"[..], Some(Stored::Marker(DENIED))),
         (
             &b"{\"deny_ts_connections\":0}"[..],
             Some(Stored::Marker(names(0))),
+        ),
+        // a bad byte inside a string of an otherwise well-formed zero: the lossy text still parses,
+        // and a zero is refused by the restore, never written
+        (
+            &b"{\"deny_ts_connections\":0,\"note\":\"\xFF\"}"[..],
+            Some(Stored::Marker(names(0))),
+        ),
+        // a bad byte in the structure: not JSON, so not a zero
+        (
+            &b"{\"deny_ts_connections\":0\xFF}"[..],
+            Some(Stored::Marker(DENIED)),
         ),
     ] {
         std::fs::write(&path, bytes).expect("plant");
         assert_eq!(store.load(), Ok(expected), "{bytes:?}");
     }
-}
-
-#[test]
-fn setting_aside_nothing_is_not_an_error_and_a_marker_that_cannot_be_moved_is_failed() {
-    let dir = tempfile::tempdir().expect("dir");
-    let store = FileMarkerStore::new(dir.path().join(MARKER_FILE));
-    assert_eq!(store.set_aside(), Ok(()));
-
-    // the store that cannot move it: the outcome is Failed (it stays for a human), the host untouched
-    let mut world = World::with_stored(Some(0), Stored::Corrupt);
-    world.set_aside_fails = true;
-    assert_eq!(
-        restore_pending(&Untouchable, &world),
-        RestoreOutcome::Failed
-    );
-    assert_eq!(world.stored(), Some(Stored::Corrupt));
-    assert_eq!(world.writes(), ["set_aside (fails)"]);
 }
 
 // ===== F3: the setting is read under the state lock ============================================

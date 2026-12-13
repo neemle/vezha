@@ -65,14 +65,15 @@ async fn the_data_section_is_todays_bytes() {
     assert_eq!(got.len(), 1);
     assert_eq!(
         normalised(&got[0].data),
-        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: Your code\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nDate: <DATE>\r\n\r\n123456\r\n"
+        "From: Vezha <noreply@vezha.test>\r\nTo: a@example.test\r\nSubject: Your code\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Transfer-Encoding: 7bit\r\nMIME-Version: 1.0\r\nDate: <DATE>\r\n\r\n123456\r\n"
     );
 }
 
 #[tokio::test]
 #[ignore = "opens a loopback socket: scripts/ci/adapter-smtp-tests.sh"]
-async fn the_verification_mail_has_no_message_id_and_no_mime_version() {
-    // the relay assigns the Message-ID today; the adapter does not invent one (and the message is not MIME multipart)
+async fn the_verification_mail_has_no_message_id_and_the_one_mime_version_of_lettre_0_11_26() {
+    // the relay assigns the Message-ID today; the adapter does not invent one (and the message is not MIME multipart). AUDIT-2 (701.1 change):
+    // this test said "no MIME-Version" for lettre 0.11.24; lettre >= 0.11.25 writes `MIME-Version: 1.0` for every message built with `body`.
     let server = Server::start(Script::open()).await;
     mailer(plain_settings(&server))
         .send(
@@ -94,9 +95,12 @@ async fn the_verification_mail_has_no_message_id_and_no_mime_version() {
             "subject",
             "content-type",
             "content-transfer-encoding",
+            "mime-version",
             "date"
         ]
     );
+    assert_eq!(parsed.count("Message-ID"), 0);
+    assert_eq!(parsed.count("MIME-Version"), 1);
     assert_eq!(
         parsed.body_text(),
         "Your Vezha verification code is: 123456\r\n\r\nThis code expires in 10 minutes.\r\n",

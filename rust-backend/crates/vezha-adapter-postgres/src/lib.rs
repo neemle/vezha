@@ -14,11 +14,14 @@
 //! port's error.
 
 pub mod access;
+pub mod activity;
+pub mod bounds;
 mod call;
 mod channel_json;
 pub mod channels;
 pub mod clusters;
 pub mod config;
+mod conn_url;
 mod deliveries;
 pub mod error;
 pub mod favorites;
@@ -33,16 +36,19 @@ pub mod schema;
 pub mod tx;
 
 pub use access::PgClusterAccess;
+pub use activity::{ActivityCounts, PoolActivity};
+pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds};
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, normalize_connection_string,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, ServerKeepalive, SocketGuard,
+    names_connection_parameter, normalize_connection_string, refuse_ssl_negotiation_in_url,
     refuse_tls_requirement_in, resolve_max_size,
 };
 pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
-pub use gate::{CallerClass, ConnectGate, GateError, GateLimits};
+pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
 pub use migrator::{
     BUSINESS_LOCK_NAME, METRICS_LOCK_NAME, MigrateError, MigrationLimits, MigrationOutcome,

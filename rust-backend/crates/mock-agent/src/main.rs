@@ -32,6 +32,7 @@ mod proto {
     tonic::include_proto!("vezha.v1");
 }
 
+mod frame_cadence;
 mod rdp_inband;
 mod rdp_sim;
 
@@ -103,6 +104,29 @@ struct Cli {
     /// 0xFF), `rdp_login` ignored, no status messages.
     #[arg(long)]
     rdp_legacy: bool,
+    /// Play the bridge agent of a USER session (VEZHA-26 E-VIEW): raw capture frames until the
+    /// login, and a hello that says `capture: legacy`. Without it `--rdp-sim` is the service
+    /// (session 0): silent until the login, hello says `capture: none`.
+    #[arg(long)]
+    rdp_interactive: bool,
+    /// With `--rdp-sim` / `--rdp-interactive`: a bridge agent from before the hello, which never
+    /// answers the viewer's capability probe (every deployed build up to this slice).
+    #[arg(long)]
+    rdp_no_hello: bool,
+    /// With `--rdp-interactive`: the capture frames are black (a locked console).
+    #[arg(long)]
+    rdp_black: bool,
+    /// With `--rdp-interactive`: an agent from before VEZHA-26 E-VIEW-2 (QA F3): once a sign-in has
+    /// stopped the capture loop it never comes back, however the bridge ended. The default plays
+    /// the current agent, whose capture loop restarts when the bridge ends.
+    #[arg(long)]
+    rdp_no_resume: bool,
+    /// With `--rdp-interactive`: the desktop never changes, so the capture loop sends its first
+    /// frame and then only the keep-frame every 5 s, as the real loop does on a still screen
+    /// (VEZHA-26 E-VIEW-3, QA F-QA-4). The default sends a frame every 500 ms for ever, which can
+    /// not tell a viewer with the right 15 s stall deadline from one whose deadline is too short.
+    #[arg(long)]
+    static_desktop: bool,
     /// With `--rdp-sim`: append what the viewer sent to this file, one JSON object per line.
     #[arg(long)]
     rdp_log: Option<std::path::PathBuf>,
@@ -110,7 +134,18 @@ struct Cli {
 
 impl Cli {
     fn sim_on(&self) -> bool {
-        self.rdp_sim || self.rdp_legacy
+        self.rdp_sim || self.rdp_legacy || self.rdp_interactive
+    }
+
+    fn sim_options(&self) -> rdp_sim::SimOptions {
+        rdp_sim::SimOptions {
+            legacy: self.rdp_legacy,
+            interactive: self.rdp_interactive,
+            no_hello: self.rdp_no_hello,
+            black: self.rdp_black,
+            no_resume: self.rdp_no_resume,
+            static_desktop: self.static_desktop,
+        }
     }
 
     fn os_name(&self) -> String {
@@ -273,7 +308,7 @@ async fn run_stream(cli: &Cli, mint: &EnrolResult) -> Result<()> {
     // served by the Windows RDP bridge simulator (`rdp_sim.rs`) and the standard input is the
     // test's remote control of the live session.
     if cli.sim_on() {
-        let sim = rdp_sim::Sim::new(cli.rdp_legacy, tx.clone(), cli.rdp_log.as_deref())
+        let sim = rdp_sim::Sim::new(cli.sim_options(), tx.clone(), cli.rdp_log.as_deref())
             .context("open --rdp-log")?;
         let on_stdin = sim.clone();
         tokio::spawn(async move {
@@ -417,4 +452,39 @@ fn random_hex(n_bytes: usize) -> String {
     let mut buf = vec![0u8; n_bytes];
     rand::rng().fill_bytes(&mut buf);
     hex::encode(buf)
+}
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+
+    fn parse(extra: &[&str]) -> Cli {
+        let mut args = vec![
+            "mock-agent",
+            "--endpoint",
+            "http://localhost:1",
+            "--otp",
+            "x",
+            "--cluster-id",
+            "c",
+        ];
+        args.extend_from_slice(extra);
+        Cli::try_parse_from(args).expect("the arguments parse")
+    }
+
+    #[test]
+    fn static_desktop_reaches_the_simulator_and_is_off_by_default() {
+        assert!(
+            parse(&["--rdp-interactive", "--static-desktop"])
+                .sim_options()
+                .static_desktop
+        );
+        assert!(!parse(&["--rdp-interactive"]).sim_options().static_desktop);
+    }
+
+    #[test]
+    fn the_other_simulator_flags_still_reach_the_options() {
+        let o = parse(&["--rdp-interactive", "--rdp-no-resume", "--rdp-black"]).sim_options();
+        assert!(o.interactive && o.no_resume && o.black && !o.static_desktop);
+    }
 }

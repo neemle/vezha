@@ -40,12 +40,10 @@ pub(crate) async fn list_process_favorites(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     let favorites = &state.ports.favorites;
-    let owner_id = state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // the cluster read is a READ before every side effect of the request: a connection cut under it is the retryable 503, not the
+    // fixed 500 (PG2c-3, PG2c-2 QA F-2: `cluster_owner_for_route`, the mapping of every other gate read)
+    let owner_id = cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .ok_or_else(|| ApiError::not_found(0x000F0001, "cluster not found"))?;
 
     // the access gates read through the access port (PG2b), on the same pool as the repositories: the route holds no connection of the
@@ -127,12 +125,9 @@ pub(crate) async fn create_process_favorite(
     let cluster_id = parse_uuid(&cluster_id)?;
 
     let favorites = &state.ports.favorites;
-    if state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // (a READ before every side effect: the retryable 503 for a cut connection, PG2c-3, PG2c-2 QA F-2)
+    if cluster_owner_for_route(&state, cluster_id, "failed to load cluster")
+        .await?
         .is_none()
     {
         return Err(ApiError::not_found(0x000F0004, "cluster not found"));
@@ -188,10 +183,12 @@ pub(crate) async fn delete_process_favorite(
     let favorite_id = parse_uuid(&favorite_id)?;
 
     let favorites = &state.ports.favorites;
+    // (the ownership read is the READ the delete's gate stands on, before its side effect: the retryable 503 for a cut connection like
+    // the cluster reads above, PG2c-3)
     let meta = favorites
         .ownership(favorite_id)
         .await
-        .map_err(|e| repo_api_error("failed to load favorite", e))?
+        .map_err(|e| repo_read_api_error("failed to load favorite", e))?
         .ok_or_else(|| ApiError::not_found(0x000F0008, "favorite not found"))?;
 
     let fav_user_id = meta.user_id;

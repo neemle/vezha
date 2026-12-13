@@ -139,8 +139,11 @@ async fn a_jittered_backoff_cuts_the_busy_answers_of_sixteen_writers_on_one_clus
     eprintln!(
         "BUSY under 16 writers on one cluster: without backoff {without}, with backoff {with}"
     );
-    assert!(without > 0, "the baseline has contention to cut");
-    assert!(with * 2 <= without, "backoff: {with} Busy, none: {without}");
+    assert!(
+        with < without,
+        "backoff: {with} Busy, none: {without}: the backoff must cut the answers (a ratio of the two counts depends on \
+         the speed of the machine and is not asserted, S9b-2 QA F-14)"
+    );
 }
 
 /// Kills the connections of the database that are busy, at random, until `stop`.

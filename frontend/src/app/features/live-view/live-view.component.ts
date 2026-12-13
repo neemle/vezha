@@ -10,6 +10,7 @@ import {
   NgZone,
   viewChildren,
   effect,
+  computed,
 } from '@angular/core';
 import { NzCardModule } from 'ng-zorro-antd/card';
 import { NzButtonModule } from 'ng-zorro-antd/button';
@@ -19,7 +20,8 @@ import { HttpErrorResponse } from '@angular/common/http';
 import { TranslateModule } from '@ngx-translate/core';
 import { Chart, ChartConfiguration, ChartDataset, registerables } from 'chart.js';
 import { LoadingSpinnerComponent } from '../../shared/components';
-import { EmptyStateComponent } from '../../shared/components';
+import { EmptyStateComponent, IngestStateComponent } from '../../shared/components';
+import { ingestKindOf, isIngesting } from '../../core/utils/server-ingest';
 import { ServerService } from '../../core/api/server.service';
 import { ClusterService } from '../../core/api/cluster.service';
 import { ThemeService } from '../../core/services/theme.service';
@@ -70,6 +72,7 @@ interface SslCertEntry {
     TranslateModule,
     LoadingSpinnerComponent,
     EmptyStateComponent,
+    IngestStateComponent,
   ],
   templateUrl: './live-view.component.html',
   styleUrl: './live-view.component.scss',
@@ -92,6 +95,15 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly connected = signal(false);
   readonly activeGroups = signal<ChartGroupDef[]>([]);
   readonly maxPoints = signal(600);
+  /** The server's telemetry is taken (not licence-less, paused or ignored): only then are there data to draw. */
+  readonly ingesting = computed(() => {
+    const s = this.server();
+    return s !== null && isIngesting(s);
+  });
+  readonly licenceRequired = computed(() => {
+    const s = this.server();
+    return s !== null && ingestKindOf(s) === 'licenceRequired';
+  });
 
   private charts = new Map<string, Chart>();
   private eventSource: EventSource | null = null;
@@ -151,7 +163,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
 
             setTimeout(() => {
               this.initCharts();
-              if (server.ingestMode === 'Active') {
+              if (isIngesting(server)) {
                 this.connectSSE();
               }
             }, 0);
@@ -161,7 +173,7 @@ export class LiveViewComponent implements OnInit, AfterViewInit, OnDestroy {
             this.activeGroups.set(this.catalog.resolveChartGroups(null));
             setTimeout(() => {
               this.initCharts();
-              if (server.ingestMode === 'Active') {
+              if (isIngesting(server)) {
                 this.connectSSE();
               }
             }, 0);

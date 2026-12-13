@@ -581,7 +581,8 @@ describe('NotificationChannelsComponent: accessible confirms, the save in flight
 
     it('a notice that is up goes with a cluster change (the other cluster has nothing unknown)', async () => {
       await boot([]);
-      component.saveUnknown.set(true);
+      component.unknownSaves.set(new Set([7])); // one save of the first cluster is unknown (S7c-5: the notice is kept per save)
+      expect(component.saveUnknown()).toBe(true);
       fixture.componentRef.setInput('clusterId', OTHER);
       fixture.detectChanges();
       await settle();

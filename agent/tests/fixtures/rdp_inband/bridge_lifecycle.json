@@ -1,0 +1,33 @@
+{
+  "about": "VEZHA-26 E-VIEW-2 (QA F3, F6): what the capture loop of a session does around an RDP bridge. Read by the agent's tests (agent/src/vnc/bridge_resume_tests.rs, against the real VncManager and a scripted bridge) AND by the simulator's tests (rust-backend/crates/mock-agent, rdp_inband.rs, against SimSession), so the simulator cannot drift from the agent. machine: screen = the agent runs in a session that has a screen (the capture loop streams raw frames), none = a Windows service (session 0, no capture loop). bridge_end: never_connected = the login failed, was cancelled or timed out (the bridge said rdp_error and ended without rdp_connected); connected_then_ended = rdp_connected, then the server closed the connection. capture_during_bridge: a login stops the capture loop at once (the bridge owns the picture). capture_after_bridge: a capture loop runs again once the bridge has ended.",
+  "cases": [
+    {
+      "name": "a failed login on a machine with a screen",
+      "machine": "screen",
+      "bridge_end": "never_connected",
+      "capture_during_bridge": false,
+      "capture_after_bridge": true
+    },
+    {
+      "name": "a connected bridge that ends on a machine with a screen",
+      "machine": "screen",
+      "bridge_end": "connected_then_ended",
+      "capture_during_bridge": false,
+      "capture_after_bridge": true
+    },
+    {
+      "name": "a failed login of a service",
+      "machine": "none",
+      "bridge_end": "never_connected",
+      "capture_during_bridge": false,
+      "capture_after_bridge": false
+    },
+    {
+      "name": "a connected bridge of a service that ends",
+      "machine": "none",
+      "bridge_end": "connected_then_ended",
+      "capture_during_bridge": false,
+      "capture_after_bridge": false
+    }
+  ]
+}

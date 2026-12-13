@@ -6,161 +6,102 @@
     </p>
   </div>
 
-  @if (recommended()) {
-    <nz-alert
-      nzType="info"
-      [nzMessage]="('agent.detectedPlatform' | translate) + ' ' + recommended()!.label"
-      nzShowIcon
-      class="platform-alert">
-    </nz-alert>
-  }
+  @switch (state()) {
+    @case ('loading') {
+      <app-loading-spinner [message]="'agent.checkingDownloads' | translate" />
+    }
+    @case ('failed') {
+      <nz-alert
+        nzType="error"
+        nzShowIcon
+        class="platform-alert"
+        data-testid="downloads-failed"
+        [nzMessage]="'agent.downloadsFailed' | translate"
+        [nzDescription]="retryTpl" />
+      <ng-template #retryTpl>
+        <button nz-button nzSize="small" data-testid="downloads-retry" (click)="load()">
+          {{ 'agent.retry' | translate }}
+        </button>
+      </ng-template>
+    }
+    @default {
+      @if (noneAtAll()) {
+        <nz-alert
+          nzType="warning"
+          nzShowIcon
+          class="platform-alert"
+          data-testid="no-downloads"
+          [nzMessage]="'agent.noDownloads' | translate"
+          [nzDescription]="'agent.noDownloadsHint' | translate" />
+      } @else if (detected(); as d) {
+        @if (d.releases.length > 0) {
+          <nz-alert
+            nzType="info"
+            [nzMessage]="('agent.detectedPlatform' | translate) + ' ' + d.releases[0].label"
+            nzShowIcon
+            class="platform-alert">
+          </nz-alert>
+        } @else {
+          <nz-alert
+            nzType="warning"
+            [nzMessage]="('agent.detectedPlatform' | translate) + ' ' + d.name + ' - ' + ('agent.notAvailable' | translate)"
+            nzShowIcon
+            class="platform-alert"
+            data-testid="detected-unavailable">
+          </nz-alert>
+        }
+      }
 
-  <!-- Download cards -->
-  <div class="download-grid">
-    @for (dl of downloads(); track dl.filename) {
-      <nz-card
-        class="download-card"
-        [class.recommended]="dl.platform === detectedPlatform()">
-        <div class="download-card-content">
-          <span nz-icon [nzType]="dl.icon" class="platform-icon"></span>
-          <h3>{{ dl.label }}</h3>
-          <nz-tag [nzColor]="dl.platform === detectedPlatform() ? 'blue' : 'default'">
-            {{ dl.arch }}
-          </nz-tag>
-          <a [href]="downloadUrl(dl)"
-             nz-button nzType="primary" nzSize="large"
-             class="download-btn">
-            <span nz-icon nzType="download"></span>
-            {{ 'agent.download' | translate }}
-          </a>
-        </div>
+      <!-- Download cards: one per release the server has; a platform without one says so -->
+      <div class="download-grid">
+        @for (group of groups(); track group.platform) {
+          @for (dl of group.releases; track dl.filename) {
+            <nz-card
+              class="download-card"
+              data-testid="download-card"
+              [class.recommended]="dl.platform === detectedPlatform()">
+              <div class="download-card-content">
+                <span nz-icon [nzType]="group.icon" class="platform-icon"></span>
+                <h3>{{ dl.label }}</h3>
+                <nz-tag [nzColor]="dl.platform === detectedPlatform() ? 'blue' : 'default'">
+                  {{ dl.arch }}
+                </nz-tag>
+                <a [href]="dl.url"
+                   nz-button nzType="primary" nzSize="large"
+                   class="download-btn">
+                  <span nz-icon nzType="download"></span>
+                  {{ 'agent.download' | translate }}
+                </a>
+              </div>
+            </nz-card>
+          } @empty {
+            <nz-card
+              class="download-card unavailable"
+              data-testid="unavailable-card"
+              [attr.data-platform]="group.platform">
+              <div class="download-card-content">
+                <span nz-icon [nzType]="group.icon" class="platform-icon"></span>
+                <h3>{{ group.name }}</h3>
+                <nz-tag>{{ 'agent.notAvailable' | translate }}</nz-tag>
+              </div>
+            </nz-card>
+          }
+        }
+      </div>
+
+      <!-- Installation instructions: one tab per platform, built from the releases -->
+      <nz-card [nzTitle]="'agent.installInstructions' | translate" class="instructions-card">
+        <nz-tabs>
+          @for (group of groups(); track group.platform) {
+            <nz-tab [nzTitle]="group.name">
+              <app-agent-platform-panel
+                [platform]="group.platform"
+                [releases]="group.releases"
+                [endpoint]="grpcEndpoint()" />
+            </nz-tab>
+          }
+        </nz-tabs>
       </nz-card>
     }
-  </div>
-
-  <!-- Installation instructions -->
-  <nz-card [nzTitle]="'agent.installInstructions' | translate" class="instructions-card">
-    <nz-tabs>
-      <nz-tab [nzTitle]="'agent.linux' | translate">
-        <div class="step">
-          <h4>{{ 'agent.downloadInstall' | translate }}</h4>
-          <div class="code-block">
-            <pre>{{ linuxInstallCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(linuxInstallCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
-          <p>{{ 'agent.enrollHint' | translate }}</p>
-          <div class="code-block">
-            <pre>{{ enrollCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(enrollCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.installService' | translate }}</h4>
-          <div class="code-block">
-            <pre>{{ serviceCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(serviceCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-      </nz-tab>
-
-      <nz-tab [nzTitle]="'agent.macos' | translate">
-        <div class="step">
-          <h4>{{ 'agent.downloadInstall' | translate }}</h4>
-          <div class="code-block">
-            <pre>{{ macosInstallCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(macosInstallCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
-          <p>{{ 'agent.enrollHint' | translate }}</p>
-          <div class="code-block">
-            <pre>{{ enrollCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(enrollCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.installService' | translate }}</h4>
-          <div class="code-block">
-            <pre>{{ serviceCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(serviceCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-      </nz-tab>
-
-      <nz-tab [nzTitle]="'agent.windows' | translate">
-        <div class="step">
-          <h4>{{ 'agent.downloadPowershell' | translate }}</h4>
-          <div class="code-block">
-            <pre>{{ windowsInstallCmd() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard(windowsInstallCmd())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.enrollAgent' | translate }}</h4>
-          <p>{{ 'agent.enrollHint' | translate }}</p>
-          <div class="code-block">
-            <pre>.\vezha-agent.exe join `
-  --cluster-id &lt;CLUSTER_ID&gt; `
-  --otp &lt;OTP&gt; `
-  --endpoint {{ grpcEndpoint() }} `
-  --ingress-endpoint {{ grpcEndpoint() }}</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard('vezha-agent.exe join --cluster-id <CLUSTER_ID> --otp <OTP> --endpoint ' + grpcEndpoint() + ' --ingress-endpoint ' + grpcEndpoint())">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-
-        <div class="step">
-          <h4>{{ 'agent.installService' | translate }}</h4>
-          <div class="code-block">
-            <pre>.\vezha-agent.exe install</pre>
-            <button nz-button nzType="text" nzSize="small"
-                    class="copy-btn"
-                    (click)="copyToClipboard('vezha-agent.exe install')">
-              <span nz-icon nzType="copy"></span>
-            </button>
-          </div>
-        </div>
-      </nz-tab>
-    </nz-tabs>
-  </nz-card>
+  }
 </div>

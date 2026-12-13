@@ -79,6 +79,28 @@ export const RDP_FIRST_FRAME_TIMEOUT_MS = 12_000;
  */
 export const LEGACY_FIRST_FRAME_TIMEOUT_MS = 10_000;
 
+/**
+ * VEZHA-26 E-VIEW-2 (QA F3): how long a desktop stream that the agent said it has (`capture:
+ * legacy`) may deliver no frame before the viewer reconnects. The agent's capture loop sends a frame
+ * at least every 5 s even when the screen does not change, and its own empty heartbeat (every 15 s
+ * on a session that was taken over by the bridge) keeps the socket's 120 s stall watchdog fed, so
+ * only a frame counts here. A stream that was alive and went silent is a dead capture loop, which a
+ * reconnect (a new agent-side session, a new loop) repairs.
+ */
+export const DESKTOP_STALL_RECONNECT_MS = 15_000;
+
+/**
+ * VEZHA-26 E-VIEW-3 (QA F-QA-5): how long after a sign-in ended the viewer gives the agent's
+ * restarted capture loop to send its first raw frame before "Back to the screen" asks for a new
+ * session. The restarted loop's first frame follows the `rdp_error` by 0.55-0.6 s on a release
+ * agent (3.2 s in a debug build); a click inside that time reconnected for nothing, so the click
+ * waits for the frame (a frame drawn meanwhile ends the wait) up to this deadline counted from the
+ * END of the sign-in. An agent that never restarts its stream (every agent from before E-VIEW-2)
+ * costs the user that wait once, then gets the new session as before. A click later than this
+ * after the end asks at once.
+ */
+export const BACK_RESUME_WAIT_MS = 2_000;
+
 /** VEZHA-26 R4v-2: cadence of the status monitor (frame age, black-frame sampling). */
 export const VNC_MONITOR_TICK_MS = 1_000;
 
@@ -87,6 +109,59 @@ export const BLACK_SAMPLE_INTERVAL_MS = 2_000;
 
 /** VEZHA-26 R4v-2 (G4d): consecutive black samples (each of a newer frame) before the hint shows. */
 export const BLACK_SAMPLES_FOR_HINT = 3;
+
+/** VEZHA-26 E-VIEW: the viewer's capability probe (an input message) and the agent's answer (a `0x03` status). */
+export const VNC_PROBE_TYPE = 'vnc_probe';
+export const VNC_HELLO_TYPE = 'vnc_hello';
+
+/**
+ * VEZHA-26 E-VIEW: the probe is sent when the socket opens and again after each of these delays
+ * until the agent answers. The first one can reach the agent before its session is registered
+ * (the agent drops it), and an agent from before the hello never answers: three small messages are
+ * all it costs, then the viewer goes by what it knows without the hello.
+ */
+export const VNC_PROBE_RETRY_MS: readonly number[] = [1_500, 4_000];
+
+/**
+ * VEZHA-26 E-VIEW: the first agent version that is known to carry the Windows RDP bridge (0.8.36 is
+ * the release after the bridge landed). Only a hint for an agent that sends no hello: the version of
+ * the bridge's first builds (0.8.35) is shared with agents from before it, so a version below this
+ * is "probably before the bridge", never a proof, and it only decides whether the sign-in is OFFERED
+ * next to a console picture the agent really sends; a server whose agent stays silent is not
+ * judged by it.
+ */
+export const BRIDGE_MIN_AGENT_VERSION = '0.8.36';
+
+/**
+ * Whether `version` (`1.2.3`, `v1.2.3-rc1`) is a release before `min`. An empty, missing or
+ * unparsable version is NOT before anything (nothing is claimed about an agent that did not say).
+ */
+export function agentVersionBefore(version: string | null | undefined, min: string): boolean {
+  const parse = (v: string): number[] | null => {
+    const m = /^v?(\d+)\.(\d+)\.(\d+)/.exec(v.trim());
+    return m ? [Number(m[1]), Number(m[2]), Number(m[3])] : null;
+  };
+  const have = parse(version ?? '');
+  const want = parse(min);
+  if (!have || !want) return false;
+  for (let i = 0; i < 3; i++) {
+    if (have[i] !== want[i]) return have[i] < want[i];
+  }
+  return false;
+}
+
+/**
+ * What the agent said about its session in the `vnc_hello` (VEZHA-26 E-VIEW): `capture` is
+ * `legacy` when it streams the desktop of the machine as raw JPEG frames and `none` when the
+ * machine has no desktop for it (a Windows service); `rdpBridge` is whether a Windows sign-in is
+ * understood. Documented at the top of `agent/src/vnc/hello.rs`.
+ */
+export interface AgentCapabilities {
+  capture: 'legacy' | 'none';
+  rdpBridge: boolean;
+  version: string;
+  os: string;
+}
 
 /** Side of the square the canvas is shrunk to for the black test (1024 pixels, never stored or sent). */
 const BLACK_SAMPLE_SIDE = 32;
@@ -134,19 +209,25 @@ type RdpState = 'idle' | 'connecting' | 'connected' | 'error';
 
 /**
  * Why a Windows session cannot start although the socket is up:
- * `legacy` = raw JPEG frames arrived (pre-bridge agent), `no_ack` = no login
- * acknowledgement and no frames in time for the FIRST login (the agent may be too old),
- * `no_ack_retry` = no acknowledgement for a login sent on a connection whose bridge already
- * answered (it is alive but busy or hung: a second `rdp_login` is ignored, so "too old" would
- * be wrong), `timeout` = acknowledged but no desktop in time.
+ * `no_ack` = no login acknowledgement and no frames in time for the FIRST login (the agent may be
+ * too old), `no_ack_retry` = no acknowledgement for a login sent on a connection whose bridge
+ * already answered (it is alive but busy or hung: a second `rdp_login` is ignored, so "too old"
+ * would be wrong), `timeout` = acknowledged but no desktop in time.
+ *
+ * (Before VEZHA-26 E-VIEW a `legacy` member said "raw JPEG frames arrived, so the agent predates the
+ * bridge". That was wrong for the agent of a user session, whose capture loop sends raw frames
+ * and which has the bridge: raw frames are now drawn, see {@link ViewerPath}.)
  */
-export type RdpProblem = 'none' | 'legacy' | 'no_ack' | 'no_ack_retry' | 'timeout';
+export type RdpProblem = 'none' | 'no_ack' | 'no_ack_retry' | 'timeout';
 
 /**
- * Which stream the viewer reads (VEZHA-26 R4v-2, G4c). `rdp` = the Windows bridge (tagged
- * messages), `legacy` = raw JPEG frames. It comes from the server's `os` when that is filled in;
- * otherwise from the first message the agent sends (a raw frame starts with 0xFF, a bridge
- * message with 0x01..0x03), and until then it is `unknown`: both modes are offered.
+ * Which stream the viewer reads (VEZHA-26 R4v-2, G4c; E-VIEW). `rdp` = the Windows bridge (tagged
+ * messages; nothing to see until a login), `legacy` = raw JPEG frames of the desktop of the
+ * machine (the sign-in may be offered next to it, see `bridgeOffered`). The agent's own `vnc_hello`
+ * decides when it came. Without one it comes from the server's `os` when that is filled in, and a
+ * raw frame from an agent whose server is Windows moves it to `legacy` (the agent of a user
+ * session); otherwise from the first message the agent sends (a raw frame starts with 0xFF, a
+ * bridge message with 0x01..0x03), and until then it is `unknown`: both modes are offered.
  */
 export type ViewerPath = 'rdp' | 'legacy' | 'unknown';
 
@@ -222,6 +303,11 @@ interface RdpStatus {
   rate?: unknown;
   channels?: unknown;
   packet_size?: unknown;
+  /** `vnc_hello` (E-VIEW) */
+  capture?: unknown;
+  rdp_bridge?: unknown;
+  agent_version?: unknown;
+  os?: unknown;
 }
 
 @Component({
@@ -260,22 +346,69 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   /** VEZHA-26 R4v-2 (G4c): what the first message of the agent showed (`null` until one arrives). */
   readonly detectedPath = signal<'rdp' | 'legacy' | null>(null);
   /**
-   * Windows agents use the RDP bridge; everything else the legacy stream. When the server does
-   * not report an `os` the path is decided by the first message of the agent (G4c), and until
-   * then it is `unknown` (both modes are offered), never silently "legacy".
+   * VEZHA-26 E-VIEW: what the agent said about its session in the `vnc_hello` (`null` until it
+   * answers the probe, and for ever for an agent from before the hello). It is the explicit
+   * signal: when it is there nothing is inferred from the first frame or from `os`.
+   */
+  readonly agentCaps = signal<AgentCapabilities | null>(null);
+  /**
+   * What to show. The agent's hello decides: `legacy` capture = the desktop frames, `none` = the
+   * login (a service has no desktop). Without a hello: Windows agents use the RDP bridge; everything
+   * else the legacy stream, and an agent that streams raw frames to a Windows server is the
+   * agent of a user session, whose desktop is drawn (it used to be mistaken for an agent from
+   * before the bridge). When the server does not report an `os` the path is decided by the first
+   * message of the agent (G4c), and until then it is `unknown` (both modes are offered), never
+   * silently "legacy".
    */
   readonly viewerPath = computed<ViewerPath>(() => {
+    const caps = this.agentCaps();
+    if (caps) return caps.capture === 'legacy' ? 'legacy' : 'rdp';
+    if (this.detectedPath() === 'legacy') return 'legacy';
     if ((this.server()?.os ?? '').trim() !== '') return this.isWindows() ? 'rdp' : 'legacy';
     return this.detectedPath() ?? 'unknown';
   });
   readonly isRdp = computed(() => this.viewerPath() === 'rdp');
+  /**
+   * A genuinely pre-bridge agent, by version: no hello, a Windows server whose agent streams the
+   * desktop, and a version below the first bridge release (an unknown version claims nothing).
+   * Its sign-in is not offered: the desktop picture is shown with a note.
+   */
+  readonly preBridgeAgent = computed(
+    () =>
+      !this.agentCaps() &&
+      this.isWindows() &&
+      this.viewerPath() === 'legacy' &&
+      agentVersionBefore(this.server()?.agentVersion, BRIDGE_MIN_AGENT_VERSION),
+  );
+  /**
+   * Whether a Windows sign-in (`rdp_login`) is worth offering: the hello says so; without one,
+   * on the bridge path it is the only way in, and next to a desktop picture it is offered
+   * unless the agent is pre-bridge by version. An `unknown` path has its own rule (`showLogin`).
+   */
+  readonly bridgeOffered = computed(() => {
+    const caps = this.agentCaps();
+    if (caps) return caps.rdpBridge;
+    const path = this.viewerPath();
+    if (path === 'rdp') return true;
+    return path === 'legacy' && this.isWindows() && !this.preBridgeAgent();
+  });
+  /** The agent says it has neither a desktop to stream nor a bridge: there is nothing to show here. */
+  readonly nothingToShow = computed(() => {
+    const caps = this.agentCaps();
+    return !!caps && caps.capture === 'none' && !caps.rdpBridge;
+  });
+  /** The user opened the sign-in form next to the desktop picture (only a `legacy` path has this choice). */
+  readonly loginOpen = signal(false);
   /** Translation key of the path name in the diagnostic line (flat keys: the locale files keep `vnc` one level deep). */
   readonly pathLabelKey = computed(() => {
     const path = this.viewerPath();
+    if (path === 'legacy' && this.bridgeOffered()) return 'vnc.pathLegacyBridge';
     return path === 'rdp' ? 'vnc.pathRdp' : path === 'legacy' ? 'vnc.pathLegacy' : 'vnc.pathUnknown';
   });
-  /** Where the path came from, for the diagnostic line: the server's `os`, the agent's first message, or nothing yet. */
-  readonly pathSource = computed<'os' | 'detected' | 'none'>(() => {
+  /** Where the path came from, for the diagnostic line: the agent's hello, the server's `os`, the agent's first message, or nothing yet. */
+  readonly pathSource = computed<'agent' | 'os' | 'detected' | 'none'>(() => {
+    if (this.agentCaps()) return 'agent';
+    if (this.detectedPath() === 'legacy') return 'detected';
     if ((this.server()?.os ?? '').trim() !== '') return 'os';
     return this.detectedPath() ? 'detected' : 'none';
   });
@@ -293,14 +426,34 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   readonly decodeErrors = signal(0);
   /** VEZHA-26 R4v-2 (G4d): frames arrive but are uniformly black (locked or not capturable). */
   readonly blackScreen = signal(false);
-  /** The login form is shown while the session is not up (the RDP path, or an unknown path that got no picture). */
+  /**
+   * The login form is shown while the session is not up: on the RDP path (when a sign-in is offered
+   * at all), on an unknown path that got no picture, and next to a desktop picture when the user
+   * opened it (or a login is under way or failed).
+   */
   readonly showLogin = computed(() => {
     if (this.rdpState() === 'connected') return false;
     const path = this.viewerPath();
-    if (path === 'rdp') return true;
+    if (path === 'rdp') return this.bridgeOffered();
+    if (path === 'legacy') return this.bridgeOffered() && (this.loginOpen() || this.rdpState() !== 'idle');
     // unknown: offer the login once the agent stayed silent (a Windows service agent waits for it),
     // and keep it while a login is under way or has failed
-    return path === 'unknown' && (this.frameProblem() === 'no_frame_unknown' || this.rdpState() !== 'idle');
+    return this.frameProblem() === 'no_frame_unknown' || this.rdpState() !== 'idle';
+  });
+  /** The sign-in is offered beside the desktop picture and is not open yet (the button that opens it). */
+  readonly canOpenLogin = computed(
+    () => this.viewerPath() === 'legacy' && this.bridgeOffered() && !this.showLogin() && this.rdpState() !== 'connected',
+  );
+  /**
+   * The canvas is hidden while its picture is not the one to look at: the bridge path before the
+   * session is up, the login form over the desktop picture, and a bridge session that took over
+   * from the desktop stream before its own first frame (the canvas still holds the last desktop
+   * frame, which is not the session).
+   */
+  readonly canvasHidden = computed(() => {
+    if (this.isRdp()) return this.rdpState() !== 'connected';
+    if (this.rdpState() === 'connected') return !this.hasFrame();
+    return this.showLogin();
   });
   /** The one short message of the persistent status region (`null` = nothing to say). */
   readonly liveState = computed<'black' | 'waiting' | null>(() => {
@@ -317,7 +470,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     }
     return null;
   });
-  /** VEZHA-26 R4v: legacy agent / no acknowledgement / connect timeout (see {@link RdpProblem}). */
+  /** VEZHA-26 R4v: no acknowledgement / connect timeout (see {@link RdpProblem}). */
   readonly rdpProblem = signal<RdpProblem>('none');
   /** True after a reconnect dropped a live login: the password is gone, ask again. */
   readonly reloginNeeded = signal(false);
@@ -346,6 +499,31 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   /** True once the agent sent any bridge status on the CURRENT socket connection. */
   private bridgeAnswered = false;
   private connectTimer: ReturnType<typeof setTimeout> | null = null;
+  /** VEZHA-26 E-VIEW: the pending re-sends of the capability probe (cleared by the answer and on destroy). */
+  private probeTimers: ReturnType<typeof setTimeout>[] = [];
+  /** VEZHA-26 E-VIEW-2: the deadline of the next desktop frame (see {@link DESKTOP_STALL_RECONNECT_MS}). */
+  private desktopStallTimer: ReturnType<typeof setTimeout> | null = null;
+  /**
+   * VEZHA-26 E-VIEW-2: a raw desktop frame arrived since the last sign-in ended (a bridge that
+   * ended, or a sign-in that failed here). The picture on the canvas is only live when it did: an
+   * agent from before the capture restart sends none, and "Back to the screen" would show the last
+   * frame frozen.
+   */
+  private desktopFrameSinceSignInEnded = true;
+  /**
+   * VEZHA-26 E-VIEW-3: when the last sign-in ended, for the wait of "Back to the screen". A MONOTONIC
+   * reading (`performance.now()`, E-VIEW-4, QA F-QA-8): a wall clock that steps back (an NTP step, a
+   * manual change) between the end and the click would stretch the wait by the size of the step.
+   */
+  private signInEndedAtMs = 0;
+  /**
+   * VEZHA-26 E-VIEW-4 (QA F-QA-9): the form was opened INSIDE the wait of a Back click (that ends the
+   * wait, by design), so the picture on the canvas is still the stale one and the next Back, which
+   * finds the state `idle` and no error, must start the wait again. Cleared when a sign-in ends.
+   */
+  private backWaitCancelledByForm = false;
+  /** VEZHA-26 E-VIEW-3: the pending "no stream came back, ask for a new session" of a Back click that came early. */
+  private backResumeTimer: ReturnType<typeof setTimeout> | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private resizeTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -391,10 +569,177 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     if (this.resizeTimer) clearTimeout(this.resizeTimer);
     this.password.set('');
     this.clearLoginTimers();
+    this.clearProbeTimers();
     this.clearFirstFrameTimer();
+    this.clearDesktopStallTimer();
+    this.clearBackResumeTimer();
     this.stopMonitor();
     void this.audioCtx?.close().catch(() => undefined);
     this.wsConn?.close();
+  }
+
+  // ───────────────────── capability probe (E-VIEW) ─────────────────────
+
+  private clearProbeTimers(): void {
+    for (const t of this.probeTimers) clearTimeout(t);
+    this.probeTimers = [];
+  }
+
+  /**
+   * Ask the agent what its session can show: now, and again after each of {@link VNC_PROBE_RETRY_MS}
+   * until the hello arrives. Asked only where the answer decides something: a server whose `os`
+   * names another system than Windows is a plain screen stream whatever the agent says, and
+   * an agent from before the hello gets no extra traffic.
+   */
+  private startProbing(): void {
+    this.clearProbeTimers();
+    const os = (this.server()?.os ?? '').trim();
+    if (os !== '' && !this.isWindows()) return;
+    this.sendInputEvent({ type: VNC_PROBE_TYPE, v: 1 });
+    for (const ms of VNC_PROBE_RETRY_MS) {
+      this.probeTimers.push(
+        setTimeout(() => {
+          if (this.destroyed) return;
+          this.sendInputEvent({ type: VNC_PROBE_TYPE, v: 1 });
+        }, ms),
+      );
+    }
+  }
+
+  /** True when `data` (a `0x03` message) is a `vnc_hello`, handled here; false for every other status. */
+  private tryHello(data: ArrayBuffer): boolean {
+    let status: unknown;
+    try {
+      status = JSON.parse(new TextDecoder().decode(new Uint8Array(data, 1)));
+    } catch {
+      return false;
+    }
+    if (status === null || typeof status !== 'object' || Array.isArray(status)) return false;
+    if ((status as RdpStatus).type !== VNC_HELLO_TYPE) return false;
+    this.onHello(status as RdpStatus);
+    return true;
+  }
+
+  /** The agent's `vnc_hello`: its capabilities are known, the path follows from them (see `viewerPath`). */
+  private onHello(status: RdpStatus): void {
+    const { capture, rdp_bridge: bridge } = status;
+    // a value this viewer does not know decides nothing: the viewer goes by what it knew before
+    if ((capture !== 'legacy' && capture !== 'none') || (bridge !== 'available' && bridge !== 'unavailable')) return;
+    this.clearProbeTimers();
+    // a hello proves a bridge-era agent: a login that goes unanswered is a busy bridge, not an old agent
+    this.bridgeAnswered = true;
+    this.agentCaps.set({
+      capture,
+      rdpBridge: bridge === 'available',
+      version: agentText(status.agent_version),
+      os: agentText(status.os),
+    });
+    // a login that is under way, or a session that is up, keeps its own deadlines: a late answer to a
+    // re-sent probe must not touch them
+    if (this.rdpState() !== 'idle') return;
+    if (this.viewerPath() === 'legacy') {
+      // the desktop stream is what this session shows: it owes a picture soon
+      this.frameProblem.set('none');
+      this.armFirstFrameWatchdog(LEGACY_FIRST_FRAME_TIMEOUT_MS);
+    } else {
+      // the bridge path needs no picture before its login (`rdp_connected` arms its own deadline)
+      this.clearFirstFrameTimer();
+      this.frameProblem.set('none');
+    }
+  }
+
+  /** "Sign in with a Windows account" beside the desktop picture: open the form. */
+  openLogin(): void {
+    // the form ends a pending Back wait (it is the form that is shown now); remember it (QA F-QA-9)
+    if (this.backResumeTimer) {
+      this.clearBackResumeTimer();
+      this.backWaitCancelledByForm = true;
+    }
+    this.loginOpen.set(true);
+  }
+
+  /** Back from the form to the desktop picture (only possible while no login is under way). */
+  closeLogin(): void {
+    if (this.rdpState() === 'connecting') return;
+    const afterFailure = this.rdpState() === 'error';
+    const resumeWaitOwed = afterFailure || this.backWaitCancelledByForm;
+    this.backWaitCancelledByForm = false;
+    this.loginOpen.set(false);
+    this.rdpError.set('');
+    this.rdpProblem.set('none');
+    if (afterFailure) this.rdpState.set('idle');
+    // VEZHA-26 E-VIEW-2 (QA F3): a sign-in took the session over and stopped its desktop stream;
+    // the agent starts it again when the bridge ends. An agent that does not (one from before that
+    // fix) leaves the canvas holding the last frame of the stream, which is not a live picture:
+    // ask for a new session instead of showing it, and the stall watch (below) guards the rest.
+    if (resumeWaitOwed && this.viewerPath() === 'legacy' && this.bridgeOffered() && !this.desktopFrameSinceSignInEnded) {
+      // E-VIEW-3 (QA F-QA-5): the restarted loop's first frame follows the error by about half a
+      // second; a click inside that time waits for it, a click later asks at once
+      const wait = BACK_RESUME_WAIT_MS - (performance.now() - this.signInEndedAtMs);
+      if (wait <= 0) {
+        this.wsConn?.reconnectNow();
+        return;
+      }
+      this.clearBackResumeTimer();
+      this.backResumeTimer = setTimeout(() => {
+        this.backResumeTimer = null;
+        // a frame, a new sign-in, a new connection or a destroyed view since: nothing to ask for.
+        // The form opened again is not a case here: `openLogin` cancels this timer (QA F-QA-9), so
+        // a timer that fires has the form closed (E-VIEW-5: the dead `loginOpen()` guard is gone)
+        if (this.destroyed || this.desktopFrameSinceSignInEnded || this.rdpState() !== 'idle') return;
+        this.wsConn?.reconnectNow();
+      }, wait);
+    }
+  }
+
+  private clearBackResumeTimer(): void {
+    if (this.backResumeTimer) clearTimeout(this.backResumeTimer);
+    this.backResumeTimer = null;
+  }
+
+  /**
+   * A sign-in ended (the agent's `rdp_error`, or the viewer's own deadline): a raw frame must follow
+   * for the picture to be live, and "Back to the screen" is judged against this moment.
+   */
+  private markSignInEnded(): void {
+    this.clearBackResumeTimer();
+    this.desktopFrameSinceSignInEnded = false;
+    this.signInEndedAtMs = performance.now();
+    this.backWaitCancelledByForm = false;
+  }
+
+  // ───────────────────── the desktop stream goes silent (E-VIEW-2) ─────────────────────
+
+  private clearDesktopStallTimer(): void {
+    if (this.desktopStallTimer) clearTimeout(this.desktopStallTimer);
+    this.desktopStallTimer = null;
+  }
+
+  /** The agent said it streams the desktop and nothing has taken the picture over: raw frames are owed. */
+  private expectsDesktopFrames(): boolean {
+    return (
+      !this.destroyed &&
+      this.connected() &&
+      this.agentCaps()?.capture === 'legacy' &&
+      this.rdpState() !== 'connecting' &&
+      this.rdpState() !== 'connected'
+    );
+  }
+
+  /**
+   * Reconnect when no frame arrives for {@link DESKTOP_STALL_RECONNECT_MS} on a desktop stream the
+   * agent said it has (re-armed by every drawn frame). A stream that never started has its own
+   * notice ({@link armFirstFrameWatchdog}); this one is for a stream that WAS alive and went
+   * silent, which the socket's own watchdog cannot see because the agent's heartbeat feeds it.
+   */
+  private armDesktopStallWatch(): void {
+    this.clearDesktopStallTimer();
+    if (!this.expectsDesktopFrames()) return;
+    this.desktopStallTimer = setTimeout(() => {
+      this.desktopStallTimer = null;
+      if (!this.expectsDesktopFrames()) return;
+      this.wsConn?.reconnectNow();
+    }, DESKTOP_STALL_RECONNECT_MS);
   }
 
   // ───────────────────────── login ─────────────────────────
@@ -462,6 +807,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private failLogin(problem: Exclude<RdpProblem, 'none'>): void {
     this.clearLoginTimers();
     this.clearFirstFrameTimer();
+    this.markSignInEnded();
     this.rdpProblem.set(problem);
     this.rdpError.set('');
     this.rdpState.set('error');
@@ -485,15 +831,17 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.firstFrameTimer = setTimeout(() => {
       this.firstFrameTimer = null;
       const path = this.viewerPath();
-      this.frameProblem.set(
-        path === 'rdp' ? 'no_frame_rdp' : path === 'legacy' ? 'no_frame_legacy' : 'no_frame_unknown',
-      );
+      // a bridge session that took over from the desktop stream is judged as a bridge session
+      const bridge = path === 'rdp' || this.rdpState() === 'connected';
+      this.frameProblem.set(bridge ? 'no_frame_rdp' : path === 'legacy' ? 'no_frame_legacy' : 'no_frame_unknown');
     }, ms);
   }
 
   /** A new socket connection is a new agent-side session: forget what the last one showed. */
   private resetFrameWatch(): void {
     this.clearFirstFrameTimer();
+    this.clearDesktopStallTimer();
+    this.clearBackResumeTimer(); // a new sign-in or a new session ends a pending Back wait
     this.stopMonitor();
     this.frameProblem.set('none');
     this.hasFrame.set(false);
@@ -521,6 +869,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.framesTotal += 1;
     this.frameSeq += 1;
     this.lastFrameMs = now;
+    // a frame arrived on a desktop stream the agent said it has: the next one is due (E-VIEW-2)
+    this.armDesktopStallWatch();
     if (!this.hasFrame()) {
       this.hasFrame.set(true);
       this.lastFrameAgeS.set(0);
@@ -722,6 +1072,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           this.connected.set(true);
           // a new connection is a new tunnel session: the bridge has not answered on it yet
           this.bridgeAnswered = false;
+          // a new agent-side session has no sign-in behind it (E-VIEW-2)
+          this.desktopFrameSinceSignInEnded = true;
           // After a reconnect the agent has a fresh session and the password
           // is gone (not kept past the login frame, VEZHA-26 R4v): show the
           // login form again with the user name filled in.
@@ -738,6 +1090,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           // notice must not flicker away and come back): the first frame clears it.
           const unanswered = this.viewerPath() !== 'rdp' && !this.hasFrame() ? this.frameProblem() : 'none';
           this.resetFrameWatch();
+          // E-VIEW: ask the agent what it can show (answered by a `vnc_hello`, see `onHello`)
+          this.startProbing();
           if (this.viewerPath() === 'rdp') return;
           if (unanswered !== 'none') this.frameProblem.set(unanswered);
           else this.armFirstFrameWatchdog(LEGACY_FIRST_FRAME_TIMEOUT_MS);
@@ -746,6 +1100,7 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
           this.connected.set(false);
           // no socket, no picture expected: the message must not blame the agent for the outage
           this.clearFirstFrameTimer();
+          this.clearDesktopStallTimer();
         },
         onMessage: (ev) => this.onSocketMessage(ev.data as ArrayBuffer),
       },
@@ -755,6 +1110,9 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
   private onSocketMessage(data: ArrayBuffer): void {
     if (!data || data.byteLength === 0) return;
     const tag = new Uint8Array(data, 0, 1)[0];
+    // the agent's hello comes first on every path: it is not a picture and not a login answer, and
+    // on an `unknown` path it must not be taken for the first message of a bridge
+    if (tag === TAG_STATUS && this.tryHello(data)) return;
     if (this.viewerPath() === 'unknown') {
       // G4c: the server did not report its `os`: the first message decides the path
       if (tag === LEGACY_JPEG_BYTE) this.detectedPath.set('legacy');
@@ -762,15 +1120,57 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
       else return; // not a message of either protocol: it decides nothing
       this.onPathDetected();
     }
+    if (tag === LEGACY_JPEG_BYTE && this.viewerPath() === 'rdp' && !this.agentCaps() && this.rdpState() !== 'connected') {
+      // E-VIEW: raw frames from an agent whose server is Windows and that sent no hello. It is the
+      // agent of a user session (its capture loop streams the console, its bridge waits for a
+      // login), or one from before the bridge: either way there is a desktop to show, not an
+      // error. The version decides only whether the sign-in is offered next to it.
+      this.onConsoleFrames();
+    }
     if (this.viewerPath() === 'legacy') {
+      if (this.bridgeOffered()) {
+        this.onDesktopOrBridgeMessage(tag, data);
+        return;
+      }
       this.awaitingFrame.set(false);
       this.drawJpeg(data);
       return;
     }
+    this.onBridgeMessage(tag, data);
+  }
+
+  /**
+   * One message on a `legacy` path that also offers the bridge: raw frames are the desktop, tagged
+   * messages are the bridge session that took over (after a sign-in the agent stops its capture
+   * loop and speaks the bridge protocol on the same socket).
+   */
+  private onDesktopOrBridgeMessage(tag: number, data: ArrayBuffer): void {
     if (tag === LEGACY_JPEG_BYTE) {
-      this.onLegacyFrame();
+      // a bridge session owns the picture: a frame that was still in flight is stale
+      if (this.rdpState() === 'connected') return;
+      this.desktopFrameSinceSignInEnded = true;
+      this.clearBackResumeTimer(); // the restarted stream arrived: the wait of an early Back is over
+      this.awaitingFrame.set(false);
+      this.drawJpeg(data);
       return;
     }
+    this.onBridgeMessage(tag, data);
+  }
+
+  /** The agent streams raw frames to a server the path took for a bridge-only one: switch to the desktop. */
+  private onConsoleFrames(): void {
+    const loginUnderWay = this.rdpState() === 'connecting';
+    this.detectedPath.set('legacy');
+    this.frameProblem.set('none');
+    if (loginUnderWay) {
+      // the agent ignored the sign-in (it never answers one it does not know): say so beside the
+      // picture instead of leaving the spinner
+      this.failLogin(this.bridgeAnswered ? 'no_ack_retry' : 'no_ack');
+    }
+  }
+
+  private onBridgeMessage(tag: number, data: ArrayBuffer): void {
+    if (tag === LEGACY_JPEG_BYTE) return; // the hello says this agent streams no desktop: not drawn
     switch (tag) {
       case TAG_FRAME:
         this.awaitingFrame.set(false);
@@ -808,16 +1208,6 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
     this.armFirstFrameWatchdog(LEGACY_FIRST_FRAME_TIMEOUT_MS);
   }
 
-  /**
-   * A raw JPEG (first byte 0xFF) on a Windows server: the agent predates the RDP
-   * bridge and will never answer `rdp_login`. It is not drawn (this view is the
-   * bridge viewer); the user is told what to do instead of seeing a blank page.
-   */
-  private onLegacyFrame(): void {
-    if (this.rdpState() === 'connected') return;
-    if (this.rdpProblem() !== 'legacy') this.failLogin('legacy');
-  }
-
   private onStatus(data: ArrayBuffer): void {
     let status: RdpStatus;
     try {
@@ -851,6 +1241,13 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.rdpProblem.set('none');
         this.rdpState.set('connected');
         this.rdpError.set('');
+        // E-VIEW: a bridge session that took over from the desktop stream starts a new picture: the
+        // canvas still holds the last desktop frame, the frame counters and the black test belong to
+        // the stream that ended
+        if (this.viewerPath() === 'legacy') {
+          this.resetFrameWatch();
+          this.loginOpen.set(false);
+        }
         // G4b: connected is not painted: the first frame is due soon
         this.armFirstFrameWatchdog(RDP_FIRST_FRAME_TIMEOUT_MS);
         this.watchResize();
@@ -861,6 +1258,8 @@ export class VncComponent implements OnInit, AfterViewInit, OnDestroy {
         this.clearLoginTimers();
         this.clearFirstFrameTimer();
         this.frameProblem.set('none');
+        // E-VIEW-2: the bridge ended; a raw frame must follow it for the picture to be live
+        this.markSignInEnded();
         // QA R4v-2: the session is over: its black hint must not stay beside the login form
         this.blackRun = 0;
         this.blackScreen.set(false);

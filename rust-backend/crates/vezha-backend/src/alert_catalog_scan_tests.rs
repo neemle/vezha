@@ -329,6 +329,24 @@ fn agent_src(relative: &str) -> Option<String> {
     std::fs::read_to_string(root.join(relative)).ok()
 }
 
+/// The production part of a source file: what comes before its INLINE test module (`#[cfg(test)]` and `mod name {`).
+/// A `#[cfg(test)]` line over `mod name;` only declares a test file and ends nothing (E-CONT: `process/mod.rs` declares
+/// its sweep test files before its code, so cutting there left the scan an empty text).
+fn production_part(source: &str) -> &str {
+    const ATTRIBUTE: &str = "\n#[cfg(test)]\nmod ";
+    let mut from = 0;
+    while let Some(found) = source[from..].find(ATTRIBUTE) {
+        let at = from + found;
+        let line = at + "\n#[cfg(test)]\n".len();
+        let end = source[line..].find('\n').map_or(source.len(), |e| line + e);
+        if source[line..end].trim_end().ends_with('{') {
+            return &source[..at];
+        }
+        from = end;
+    }
+    source
+}
+
 /// What the agent's descriptor table says of a key: `Some(class)` once the table carries the S1c classification, `None`
 /// for a row that does not (the table before S1c).
 fn descriptor_rows(source: &str) -> BTreeMap<String, Option<DefaultClass>> {
@@ -467,7 +485,7 @@ fn the_other_one_second_keys_are_sent_by_the_collectors_the_catalog_says() {
         agent_src("metrics/ssl.rs"),
         agent_src("adapters/collectors/web.rs"),
         agent_src("process/mod.rs"),
-        agent_src("process/docker.rs"),
+        agent_src("process/container_sweep.rs"),
     ) else {
         eprintln!(
             "the agent tree is not next to the backend (a standalone export): nothing to compare"
@@ -486,10 +504,7 @@ fn the_other_one_second_keys_are_sent_by_the_collectors_the_catalog_says() {
         ("docker", &docker, "proc."),
     ] {
         // the production part of the file: what a test module of the file names is not what the agent sends
-        let production = source
-            .split("\n#[cfg(test)]\nmod ")
-            .next()
-            .unwrap_or(source);
+        let production = production_part(source);
         let found = literals_with_prefix(production, prefix);
         assert!(!found.is_empty(), "{what}: the scan found no key");
         for key in found {

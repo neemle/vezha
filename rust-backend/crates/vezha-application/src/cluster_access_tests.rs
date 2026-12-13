@@ -491,6 +491,13 @@ impl ClusterAccess for Flawed {
     ) -> Result<Option<bool>, RepoError> {
         self.inner.licence_of_server_owner(server, licence).await
     }
+
+    async fn account_standing(
+        &self,
+        user: Uuid,
+    ) -> Result<Option<vezha_domain::access::OwnerStanding>, RepoError> {
+        self.inner.account_standing(user).await
+    }
 }
 
 #[async_trait]
@@ -546,6 +553,14 @@ impl AccessFixture for Flawed {
             self.marked_members.lock().unwrap().push(user);
         }
         self.inner.set_standing(user, state);
+    }
+
+    async fn set_marks(&self, user: Uuid, deleted: bool, blocked: bool, paused: bool) {
+        AccessFixture::set_marks(&self.inner, user, deleted, blocked, paused).await;
+    }
+
+    async fn set_stored_admin(&self, user: Uuid, admin: bool) {
+        self.inner.set_stored_admin(user, admin);
     }
 
     async fn grants_table(&self, present: bool) {

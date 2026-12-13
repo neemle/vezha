@@ -34,7 +34,11 @@
 
 .license-warn { color: #faad14; margin-left: 4px; font-size: 12px; }
 
-.status-tags { display: flex; gap: 4px; }
+.status-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; }
+
+.ingest-label { color: var(--vzh-text-secondary); }
+
+.licence-alert { display: block; margin-top: 12px; }
 
 .alias-display { display: flex; align-items: center; gap: 4px; }
 

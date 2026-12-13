@@ -9,7 +9,6 @@ import {
 } from './channel-kind-catalog';
 import {
   DEFAULT_KIND_ICON,
-  GENERIC_PATTERN_HINT_KEY,
   HINTED_FIELDS,
   KINDS_WITH_HELP,
   KIND_ICONS,
@@ -104,10 +103,13 @@ describe('the recorded catalog answer', () => {
     // length + visible ASCII
     expect(checkField(field('webhook', 'secret'), 'a'.repeat(15))?.key).toBe('channels.rule.tooShort');
     expect(checkField(field('webhook', 'secret'), 'a b '.repeat(5))?.key).toBe('channels.rule.visibleAscii');
-    // a pattern, with the page's own words for the kinds it knows
-    expect(checkField(field('matrix', 'room_id'), 'room')?.key).toBe('channels.rule.matrixRoomId');
+    // S7c-5: a pattern is TEXT for the form (the page's own words for the kinds it knows), never a check: the page does not
+    // refuse a value for it (the server does), so these three values pass the page's own rules
+    expect(checkField(field('matrix', 'room_id'), 'room')).toBeNull();
+    expect(field('matrix', 'room_id').pattern?.hintKey).toBe('channels.rule.matrixRoomId');
     expect(checkField(field('twilio', 'account_sid'), 'AC12')?.key).toBe('channels.rule.tooShort');
-    expect(checkField(field('twilio', 'to'), '12345678')?.key).toBe('channels.rule.e164');
+    expect(checkField(field('twilio', 'to'), '12345678')).toBeNull();
+    expect(field('twilio', 'to').pattern?.hintKey).toBe('channels.rule.e164');
   });
 });
 
@@ -228,8 +230,7 @@ describe('decodeChannelCatalog: a kind or a field the page cannot draw safely is
     expect(odd.icon).toBe(DEFAULT_KIND_ICON);
     expect(odd.help).toBe(false);
     expect(odd.fields[0].hint).toBeUndefined();
-    const rule = odd.fields[0].rules!.find((r) => r.type === 'pattern')!;
-    expect(rule.type === 'pattern' && rule.hintKey).toBe(GENERIC_PATTERN_HINT_KEY);
+    expect(odd.fields[0].pattern).toEqual({ text: '^[a-z]+$', hintKey: null });
     expect(findKind(catalog, 'valueof')).not.toBeNull();
     expect(catalog.kinds.length).toBe(16);
   });
@@ -336,24 +337,25 @@ describe('decodeChannelCatalog: the safe side', () => {
     expect(findKind(decodeChannelCatalog(ok), 'slack')!.docsUrl).toBe('https://docs.slack.dev/x');
   });
 
-  it('skips a pattern this browser cannot build, keeps the field and its other rules', () => {
+  it('keeps a pattern as TEXT whatever it is (S7c-5): an expression this browser could not build is no problem, the field and its other rules stay, and no value is refused for it', () => {
     const wire = withField('ntfy', 'topic', (f) => { f.pattern = '^(unclosed'; });
     const field = findKind(decodeChannelCatalog(wire), 'ntfy')!.fields[1];
-    expect(field.rules?.some((r) => r.type === 'pattern')).toBe(false);
+    expect(field.pattern?.text).toBe('^(unclosed');
+    expect(field.rules?.some((r) => (r.type as string) === 'pattern')).toBeFalsy();
     expect(field.secret).toBe(true);
     expect(checkField(field, 'any topic at all')).toBeNull();
-    // an over-long pattern is skipped too
+    // an over-long pattern text is not kept (it would only be drawn), the field stays
     const long = withField('ntfy', 'topic', (f) => { f.pattern = '^' + 'a'.repeat(600) + '$'; });
-    expect(findKind(decodeChannelCatalog(long), 'ntfy')!.fields[1].rules?.some((r) => r.type === 'pattern')).toBe(false);
+    expect(findKind(decodeChannelCatalog(long), 'ntfy')!.fields[1].pattern).toBeUndefined();
   });
 
-  it('says what a pattern expects in the page\'s own words for the kinds it knows, and generically for the others', () => {
-    const topic = catalogKind('ntfy')!.fields[1].rules!.find((r) => r.type === 'pattern')!;
-    expect(topic.type === 'pattern' && topic.hintKey).toBe('channels.rule.ntfyTopic');
+  it('says what a pattern expects in the page\'s own words for the kinds it knows, and shows the text itself for the others', () => {
+    expect(catalogKind('ntfy')!.fields[1].pattern?.hintKey).toBe('channels.rule.ntfyTopic');
     const wire = withField('pagerduty', 'source', (f) => { f.pattern = '^[a-z]+$'; });
-    const source = findKind(decodeChannelCatalog(wire), 'pagerduty')!.fields[1].rules!.find((r) => r.type === 'pattern')!;
-    expect(source.type === 'pattern' && source.hintKey).toBe(GENERIC_PATTERN_HINT_KEY);
-    expect(checkField(findKind(decodeChannelCatalog(wire), 'pagerduty')!.fields[1], 'UPPER')?.key).toBe(GENERIC_PATTERN_HINT_KEY);
+    const source = findKind(decodeChannelCatalog(wire), 'pagerduty')!.fields[1];
+    expect(source.pattern).toEqual({ text: '^[a-z]+$', hintKey: null });
+    // text only: UPPER does not match the pattern and the page does not care
+    expect(checkField(source, 'UPPER')).toBeNull();
   });
 
   it('draws a select only when it has options', () => {
@@ -422,17 +424,28 @@ describe('the presentation tables', () => {
       expect(typeof text(key), key).toBe('string');
       const [kind, name] = pair.split('.');
       const field = catalogKind(kind)?.fields.find((f) => f.name === name);
-      expect(field?.rules?.some((r) => r.type === 'pattern'), pair).toBe(true);
+      expect(field?.pattern, pair).toBeDefined();
     }
-    expect(typeof text(GENERIC_PATTERN_HINT_KEY)).toBe('string');
+    // every pattern field of the catalog has the page's words, and the others none
     for (const kind of TEST_CATALOG.kinds) {
       for (const f of kind.fields) {
-        const pattern = f.rules?.find((r) => r.type === 'pattern');
-        if (pattern?.type === 'pattern') {
-          expect(pattern.hintKey, `${kind.kind}.${f.name}`).toBe(PATTERN_HINT_KEYS[`${kind.kind}.${f.name}`]);
+        if (f.pattern) {
+          expect(f.pattern.hintKey, `${kind.kind}.${f.name}`).toBe(PATTERN_HINT_KEYS[`${kind.kind}.${f.name}`] ?? null);
         }
       }
     }
+  });
+
+  it('read every pattern of the recorded backend catalog as text, equal to the server\'s own string and never as an expression (replaces the grammar drift guard of S7c-3)', () => {
+    let seen = 0;
+    for (const wireKind of GOLDEN_CATALOG_WIRE.kinds) {
+      for (const wireField of wireKind.fields) {
+        if (wireField.pattern === undefined) continue;
+        seen++;
+        expect(catalogKind(wireKind.kind)!.fields.find((f) => f.name === wireField.name)!.pattern?.text, `${wireKind.kind}.${wireField.name}`).toBe(wireField.pattern);
+      }
+    }
+    expect(seen, 'the golden catalog has 11 patterns').toBe(11);
   });
 });
 

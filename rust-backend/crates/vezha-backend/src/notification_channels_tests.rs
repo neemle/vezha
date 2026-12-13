@@ -640,10 +640,13 @@ fn the_notification_pool_is_two_connections_and_a_replica_holds_twenty_two() {
     // the accounting of rust-backend/TESTING.md: the in-tree pool of a business-api replica (10), the directory pool (8 since VEZHA-35
     // PG2c-1b; it was 4 when S7b-2 was written, and this test pinned 18 and 22 for the two), the favourites (2) and the notification
     // pool (2): 22 per replica on the merged tree
+    // (VEZHA-35 PG2c-4: the directory pool is 6 and the account standing has a pool of 2 of its own: the 8 are carved, the 22 stay)
     let in_tree = 10;
-    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 8);
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE, 6);
+    assert_eq!(crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE, 2);
     let per_replica = in_tree
         + REPOSITORY_POOL_MAX_SIZE
+        + crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE;
     assert_eq!(per_replica, 22);

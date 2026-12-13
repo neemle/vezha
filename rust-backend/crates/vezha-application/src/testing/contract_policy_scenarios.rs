@@ -746,13 +746,13 @@ pub(super) async fn retention_removes_old_log_and_sent_notices_only(
     let other = fixture.cluster().await;
     let none = repo.prune(cluster, T0 - 1, T0 - 1, 100).await.unwrap();
     assert_eq!(
-        (none.decisions, none.outbox),
-        (0, 0),
+        (none.removed.decisions, none.removed.outbox, none.more),
+        (0, 0, false),
         "nothing is old enough"
     );
     let elsewhere = repo.prune(other, T0 + 100, T0 + 100, 100).await.unwrap();
     assert_eq!(
-        (elsewhere.decisions, elsewhere.outbox),
+        (elsewhere.removed.decisions, elsewhere.removed.outbox),
         (0, 0),
         "another cluster's rows are not ours"
     );
@@ -762,16 +762,148 @@ pub(super) async fn retention_removes_old_log_and_sent_notices_only(
 async fn retention_stops_at_the_limit_and_at_a_notice_that_waits(repo: Repo<'_>, cluster: Uuid) {
     let first = repo.prune(cluster, T0 + 20, T0 + 15, 1).await.unwrap();
     let held = "the limit holds, oldest first; the notices were sent AT the bound, not before it";
-    assert_eq!((first.decisions, first.outbox), (1, 0), "{held}");
+    assert_eq!(
+        (first.removed.decisions, first.removed.outbox),
+        (1, 0),
+        "{held}"
+    );
+    assert!(first.more, "it took a full batch of one: rows may be left");
     let rest = repo.prune(cluster, T0 + 20, T0 + 16, 100).await.unwrap();
-    assert_eq!(rest.decisions, 1, "the entry at T0 + 10 was left");
-    assert_eq!(rest.outbox, 3, "the three that were sent");
+    assert_eq!(rest.removed.decisions, 1, "the entry at T0 + 10 was left");
+    assert_eq!(rest.removed.outbox, 3, "the three that were sent");
+    assert!(!rest.more, "a batch far below its limit is the end");
     assert_eq!(
         repo.pending_outbox(cluster, 10).await.unwrap().len(),
         1,
         "a notice that waits is never removed"
     );
     assert_eq!(repo.decision_log(cluster, 10).await.unwrap().len(), 2);
+}
+
+/// S9b-3 (S9b-2 QA F-12): a prune is judged by the rows it SELECTED. A full batch of either kind says `more`, a short
+/// one and an empty one do not.
+pub(super) async fn a_prune_says_whether_it_took_a_full_batch_of_either_kind(
+    repo: Repo<'_>,
+    fixture: Fixture<'_>,
+) {
+    let cluster = fixture.cluster().await;
+    four_old_entries_and_notices(repo, cluster).await;
+    let log_only = prune_of(repo, cluster, (T0 + 25, T0), 3).await;
+    assert_eq!(
+        log_only,
+        (3, 0, true),
+        "three log rows, a full batch of three"
+    );
+    let nothing = prune_of(repo, cluster, (T0 + 25, T0), 3).await;
+    assert_eq!(nothing, (0, 0, false), "the log is drained");
+    let outbox_only = prune_of(repo, cluster, (T0 - 1, T0 + 16), 3).await;
+    assert_eq!(
+        outbox_only,
+        (0, 3, true),
+        "three sent notices, a full batch of three"
+    );
+    let short = prune_of(repo, cluster, (T0 + 100, T0 + 100), 3).await;
+    assert_eq!(
+        short,
+        (1, 0, false),
+        "one log row left, the notice that waits stays"
+    );
+}
+
+/// (decision rows removed, notices removed, `more`) of one prune of `cluster` before `(decisions, sent)`.
+async fn prune_of(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    before: (Secs, Secs),
+    limit: usize,
+) -> (u64, u64, bool) {
+    let batch = repo
+        .prune(cluster, before.0, before.1, limit)
+        .await
+        .unwrap();
+    (batch.removed.decisions, batch.removed.outbox, batch.more)
+}
+
+/// S9b-3 (S9b-2 QA F-17): the streak of failed retention passes is stored with the full tick, read back with the next
+/// slice, doubles the delay to the next full tick and is reset by a pass that did not fail; a commit that is not a
+/// full tick leaves it alone.
+pub(super) async fn a_failing_retention_backs_off_and_a_clean_pass_resets_it(
+    repo: Repo<'_>,
+    fixture: Fixture<'_>,
+) {
+    let cluster = fixture.cluster().await;
+    repo.save_policy(cluster, &rich_policy(), 0, T0)
+        .await
+        .unwrap();
+    let mut at = T0;
+    let mut full = slice_of(repo, cluster, full_request(at)).await;
+    assert_eq!(full.retention_failures, 0, "a cluster that never failed");
+    for (failures, wait) in [(1, 300), (2, 600), (3, 1_200), (4, 2_400)] {
+        let mut failed = StateChange::empty(full.version, at);
+        failed.full_tick_done = true;
+        failed.retention_unfinished = true;
+        failed.retention_failures = failures;
+        committed(repo, cluster, failed).await;
+        the_cluster_is_due_after(repo, cluster, at, wait).await;
+        at += wait;
+        full = slice_of(repo, cluster, full_request(at)).await;
+        assert!(full.full, "failure {failures}: the retry is a full tick");
+        assert_eq!(full.retention_failures, failures);
+        the_slice_with_the_policy_carries_the_streak(repo, cluster, at, failures).await;
+    }
+    a_commit_that_is_no_full_tick_keeps_the_streak_and_a_clean_pass_resets_it(repo, cluster, at)
+        .await;
+}
+
+/// The slice that also carries the policy (the evaluator's tick asks for it) carries the streak as well.
+async fn the_slice_with_the_policy_carries_the_streak(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    at: Secs,
+    failures: u32,
+) {
+    let with_policy = crate::policy_repo::SliceRequest {
+        policy: true,
+        ..full_request(at)
+    };
+    let carried = slice_of(repo, cluster, with_policy).await;
+    assert_eq!(
+        carried.retention_failures, failures,
+        "the streak rides with the policy"
+    );
+}
+
+/// The cluster is due `wait` seconds after `at` and not one second before.
+async fn the_cluster_is_due_after(repo: Repo<'_>, cluster: Uuid, at: Secs, wait: Secs) {
+    let early = repo.due_clusters(at + wait - 1, 100).await.unwrap();
+    assert!(!early.contains(&cluster), "not before {wait} s");
+    let due = repo.due_clusters(at + wait, 100).await.unwrap();
+    assert!(due.contains(&cluster), "due after {wait} s");
+}
+
+async fn a_commit_that_is_no_full_tick_keeps_the_streak_and_a_clean_pass_resets_it(
+    repo: Repo<'_>,
+    cluster: Uuid,
+    at: Secs,
+) {
+    let full = slice_of(repo, cluster, full_request(at)).await;
+    committed(repo, cluster, StateChange::empty(full.version, at)).await;
+    let kept = slice_of(repo, cluster, keys_request(at, Vec::new())).await;
+    assert_eq!(
+        kept.retention_failures, 4,
+        "an ordinary commit keeps the streak"
+    );
+    let mut clean = StateChange::empty(kept.version, at);
+    clean.full_tick_done = true;
+    committed(repo, cluster, clean).await;
+    let after = slice_of(repo, cluster, keys_request(at, Vec::new())).await;
+    assert_eq!(
+        after.retention_failures, 0,
+        "a pass that did not fail ends the streak"
+    );
+    let day = at + FULL_TICK_PERIOD_SECS;
+    assert!(slice_of(repo, cluster, full_request(day)).await.full);
+    assert!(!slice_of(repo, cluster, full_request(day - 1)).await.full);
 }
 
 pub(super) async fn extreme_times_and_hostile_text_survive(repo: Repo<'_>, fixture: Fixture<'_>) {

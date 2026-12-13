@@ -331,3 +331,67 @@ async fn text_of_on(conn: &mut diesel_async::AsyncPgConnection, sql: &str) -> St
         .map(|row| row.text)
         .unwrap_or_default()
 }
+
+/// S9b-3 (S9b-2 QA F-17): the retention failure streak is one more column of `notification_policy_clusters`, added by
+/// the start-up block to a table that has none (a deployment of S9b or S9b-2), with the rows kept and a default of 0.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_start_up_block_adds_the_retention_streak_column_to_an_older_table_and_keeps_its_rows()
+{
+    let _ = NEEDS_DATABASE;
+    let (db, _fixture, cluster) = world().await;
+    let mut conn = db.connection().await;
+    conn.batch_execute(&format!(
+        "INSERT INTO notification_policy_clusters (cluster_id, full_tick_at, state_version) \
+         VALUES ('{cluster}', 7, 3); \
+         ALTER TABLE notification_policy_clusters DROP COLUMN retention_failures"
+    ))
+    .await
+    .unwrap();
+    for pass in ["the first run", "the second run"] {
+        conn.batch_execute(&the_block())
+            .await
+            .unwrap_or_else(|e| panic!("{pass}: {e}"));
+    }
+    the_older_table_has_the_column_and_its_row(&mut conn, cluster).await;
+}
+
+async fn the_older_table_has_the_column_and_its_row(
+    conn: &mut diesel_async::AsyncPgConnection,
+    cluster: Uuid,
+) {
+    let shape = "SELECT data_type || ' ' || is_nullable || ' ' || column_default AS text \
+                 FROM information_schema.columns \
+                 WHERE table_name = 'notification_policy_clusters' AND column_name = 'retention_failures'";
+    assert_eq!(text_of_on(conn, shape).await, "integer NO 0");
+    let row = format!(
+        "SELECT full_tick_at || ' ' || state_version || ' ' || retention_failures AS text \
+         FROM notification_policy_clusters WHERE cluster_id = '{cluster}'"
+    );
+    assert_eq!(text_of_on(conn, &row).await, "7 3 0", "the row is kept");
+    let negative = conn
+        .batch_execute(&format!(
+            "UPDATE notification_policy_clusters SET retention_failures = -1 WHERE cluster_id = '{cluster}'"
+        ))
+        .await;
+    assert!(negative.is_err(), "a streak is never negative");
+}
+
+/// S9b-3: a re-run of the block takes no lock stronger than the SHARE lock of its `CREATE INDEX IF NOT EXISTS` on the
+/// clusters table: the column is added by a block that reads the catalogue first, so a restart does not take the
+/// ACCESS EXCLUSIVE lock that `ALTER TABLE .. ADD COLUMN IF NOT EXISTS` takes even when the column is there.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_start_up_block_run_again_takes_no_exclusive_lock_on_the_clusters_table() {
+    let _ = NEEDS_DATABASE;
+    let (db, _fixture, _cluster) = world().await;
+    let mut conn = db.connection().await;
+    conn.batch_execute("BEGIN").await.unwrap();
+    conn.batch_execute(&the_block()).await.unwrap();
+    let modes = "SELECT string_agg(mode, ',' ORDER BY mode) AS text FROM pg_locks \
+                 WHERE relation = 'notification_policy_clusters'::regclass AND pid = pg_backend_pid() AND granted";
+    let held = text_of_on(&mut conn, modes).await;
+    conn.batch_execute("ROLLBACK").await.unwrap();
+    assert!(held.contains("ShareLock"), "{held}");
+    assert!(!held.contains("Exclusive"), "{held}");
+}

@@ -18,7 +18,7 @@ use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncC
 use uuid::Uuid;
 use vezha_application::SaveOutcome;
 use vezha_application::testing::{POLICY_T0, PolicyFixture};
-use vezha_application::{Backoff, PolicyError, PolicyEvaluator, Pruned, RepoError, RulePolicy};
+use vezha_application::{Backoff, PolicyError, PolicyEvaluator, PruneBatch, RepoError, RulePolicy};
 use vezha_application::{CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry};
 use vezha_application::{RowWrite, SliceRequest, StateChange, StateSlice, StoredPolicy};
 use vezha_domain::notification_policy::{Alert, AlertKey, Decision, Event, HeldClear, Notified};
@@ -111,7 +111,7 @@ impl NotificationPolicyRepo for RaceRepo {
         decisions: Secs,
         sent: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError> {
+    ) -> Result<PruneBatch, RepoError> {
         self.inner.prune(c, decisions, sent, limit).await
     }
 }
@@ -521,7 +521,8 @@ async fn other_cluster_calls_find_nothing(
     assert!(store.pending_outbox(b, 10).await.unwrap().is_empty());
     assert!(store.decision_log(b, 10).await.unwrap().is_empty());
     let pruned = store.prune(b, i64::MAX, i64::MAX, 1_000).await.unwrap();
-    assert_eq!((pruned.decisions, pruned.outbox), (0, 0));
+    assert_eq!((pruned.removed.decisions, pruned.removed.outbox), (0, 0));
+    assert!(!pruned.more);
     assert_eq!(store.decision_log(a, 10).await.unwrap().len(), 1);
 }
 

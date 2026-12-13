@@ -23,7 +23,9 @@
 //! * `[0x01] + JPEG`: a frame.
 //! * `[0x02] + u32le rate + u8 channels + PCM s16le`: desktop audio.
 //! * `[0x03] + JSON`: status (`rdp_connecting|rdp_connected|rdp_error|
-//!   mic_open|mic_close`).
+//!   mic_open|mic_close`), and the capability hello `vnc_hello` the viewer asks for with a
+//!   `{"type":"vnc_probe"}` input message (what the session shows: `capture`, `rdp_bridge`; see
+//!   `hello.rs`, VEZHA-26 E-VIEW).
 //! * an EMPTY message (no tag, no bytes): the session's heartbeat, sent by the
 //!   VNC manager every 15 s whatever the session is doing (`heartbeat.rs`); a
 //!   viewer ignores it, its only job is to prove the pipeline is alive.
@@ -32,6 +34,31 @@
 //! dropped (wiped from memory, `secret.rs`); it is never logged or stored, and
 //! the failure texts of the connect are scrubbed of the login's values before
 //! they reach the log or the viewer (`scrub_credentials`).
+//!
+//! # The viewer's input is bounded (VEZHA-26 E-STALL-2)
+//!
+//! A bridge parked in a write to a server that stopped reading takes no input, and the input of
+//! the viewer waits in the bridge's queue (`input_queue.rs`). The queue never drops an event (a
+//! dropped key-up leaves a key held on the remote machine); it ENDS the session instead, with the
+//! whole `stop_session` teardown (the host setting is put back, the socket is closed), and the
+//! viewer is told with `{"type":"rdp_error","code":<class>,"message":...}` (the class is the
+//! `code` the viewer shows as `[code] message`) before the `Stopped`: `input_stalled` (a non-empty
+//! queue and nothing taken for 30 s), `input_backlog` (more than 65 536 messages or 8 MiB
+//! waiting), `input_too_large` (a single message over 64 KiB). While the queue is deep (256
+//! messages), a mouse move that follows a mouse move replaces it; nothing else is merged.
+//! A session that ends because a write to the server FAILED says `Remote Desktop connection
+//! closed`, as a failed read does (a cancelled session ends in silence).
+//!
+//! # The desktop stream around a bridge (VEZHA-26 E-VIEW-2)
+//!
+//! An agent in a user session streams raw desktop frames (the legacy capture loop) until a login
+//! arrives; the manager stops that loop when it accepts the login, before the host is asked. When
+//! the bridge ENDS, whether it never connected (`rdp_error`: the login failed, was cancelled or
+//! timed out) or connected and then ended (`rdp_error`: the connection closed), the manager starts
+//! the capture loop again (`bridge_ended` in `mod.rs`), so the viewer's "Back to the screen" finds
+//! a live picture. A machine with no screen (a Windows service) has no loop to restart and stays a
+//! bridge-only session. The table in `tests/fixtures/rdp_inband/bridge_lifecycle.json` pins this
+//! for the agent's tests and for the simulator of `mock-agent`.
 //!
 //! # Off-Windows tests (VEZHA-26 R1)
 //!
@@ -78,6 +105,8 @@ use tokio_util::sync::CancellationToken;
 
 use crate::grpc::proto::{agent_to_server, AgentToServer, VncAction, VncData};
 
+use super::heartbeat::BridgeStamp;
+use super::input_queue::{self, InputRx};
 use super::rdp_host::HostProvider;
 use super::secret::Secret;
 
@@ -150,9 +179,17 @@ fn clamp_size(w: u64, h: u64) -> (u16, u16) {
 struct Out {
     tx: mpsc::Sender<AgentToServer>,
     sid: String,
+    /// The session's cancel: an awaited send that is waiting for room ends with it (VEZHA-26
+    /// R4a-4, F4c), so a stuck gRPC stream cannot keep the bridge (and its host guard) alive past
+    /// `stop_session` or the reaper.
+    cancel: CancellationToken,
 }
 
 impl Out {
+    fn new(tx: mpsc::Sender<AgentToServer>, sid: String, cancel: CancellationToken) -> Self {
+        Self { tx, sid, cancel }
+    }
+
     fn msg(&self, bytes: Vec<u8>) -> AgentToServer {
         AgentToServer {
             payload: Some(agent_to_server::Payload::VncData(VncData {
@@ -163,9 +200,20 @@ impl Out {
         }
     }
 
-    /// Awaited send, for frames and status (back-pressure is fine).
+    /// Awaited send, for frames and status (back-pressure is fine). False when the stream is gone
+    /// or the session was cancelled while it waited for room. A message that finds room is sent
+    /// even after the cancel (the last status of an ending session still reaches the viewer); only
+    /// the WAIT for room ends with the cancel (F4c).
     async fn send(&self, bytes: Vec<u8>) -> bool {
-        self.tx.send(self.msg(bytes)).await.is_ok()
+        use mpsc::error::TrySendError;
+        match self.tx.try_send(self.msg(bytes)) {
+            Ok(()) => true,
+            Err(TrySendError::Closed(_)) => false,
+            Err(TrySendError::Full(msg)) => matches!(
+                until_cancelled(&self.cancel, self.tx.send(msg)).await,
+                Some(Ok(()))
+            ),
+        }
     }
 
     /// Non-blocking send for callbacks running inside the session loop
@@ -215,8 +263,73 @@ fn build_connection_closed() -> Vec<u8> {
     build_error(MSG_CONNECTION_CLOSED)
 }
 
+/// Why the manager ended a session because of the input queue of its bridge (VEZHA-26 E-STALL-2).
+/// The viewer is told with an `rdp_error` that carries the class as `code` ([`build_input_ended`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InputEnd {
+    /// The bridge took nothing from a non-empty queue for [`input_queue::STALL_LIMIT`].
+    Stalled,
+    /// More input was waiting than the backstop allows (messages or bytes).
+    Backlog,
+    /// One viewer message was over [`input_queue::MESSAGE_LIMIT`] and was refused.
+    TooLarge,
+}
+
+impl InputEnd {
+    /// The error class, as the viewer's `code`.
+    pub(super) fn code(self) -> &'static str {
+        match self {
+            Self::Stalled => "input_stalled",
+            Self::Backlog => "input_backlog",
+            Self::TooLarge => "input_too_large",
+        }
+    }
+
+    fn message(self) -> String {
+        match self {
+            Self::Stalled => format!(
+                "The Remote Desktop connection took no input for {} seconds, so the session was ended",
+                input_queue::STALL_LIMIT.as_secs()
+            ),
+            Self::Backlog => {
+                "Too much input was waiting for the Remote Desktop connection, so the session was ended"
+                    .to_owned()
+            }
+            Self::TooLarge => format!(
+                "A message from the viewer was larger than {} KiB and was refused, so the session was ended",
+                input_queue::MESSAGE_LIMIT / 1024
+            ),
+        }
+    }
+}
+
+/// The `rdp_error` frame for a session that ended because of its input queue: the class is the
+/// `code` field the viewer shows as `[code] message`.
+pub(super) fn build_input_ended(end: InputEnd) -> Vec<u8> {
+    Out::status_bytes(serde_json::json!({
+        "type": "rdp_error",
+        "code": end.code(),
+        "message": end.message(),
+    }))
+}
+
 fn build_protocol_error(e: &dyn std::fmt::Display) -> Vec<u8> {
     build_error(&format!("RDP protocol error: {e}"))
+}
+
+/// The largest PCM chunk the viewer is asked to send in ONE message (VEZHA-26 E-VIEW-5, E-STALL-2
+/// QA F5). The viewer sends `1 + packet_size` bytes per message (the audio tag, then the PCM) and
+/// the input queue refuses a message over [`input_queue::MESSAGE_LIMIT`], which ends the session
+/// (`input_too_large`). The packet size is announced by the RDP SERVER (rdpeai), and the viewer
+/// accepts up to 65 536: such a session would end on its first microphone chunk. The chunk is
+/// capped here, to a whole number of stereo samples (a multiple of 4 bytes) that fits the limit with
+/// its tag; [`MicState`] already re-chunks whatever the viewer sends into the packets the server
+/// asked for, so the server still gets its own packet size.
+pub(super) const MIC_CHUNK_MAX: usize = (input_queue::MESSAGE_LIMIT - 1) / 4 * 4;
+
+/// The chunk size the viewer is told in `mic_open`: the server's, capped to [`MIC_CHUNK_MAX`].
+fn viewer_mic_chunk(server_packet_size: usize) -> usize {
+    server_packet_size.min(MIC_CHUNK_MAX)
 }
 
 fn build_mic_open(rate: u32, channels: u16, packet_size: usize) -> Vec<u8> {
@@ -290,30 +403,185 @@ impl RdpsndClientHandler for SoundOut {
     fn close(&mut self) {}
 }
 
+/// The packet size the microphone BACKLOG is sized by (VEZHA-26 E-VIEW-6, E5-3): the server's packet
+/// size, capped to this. The server announces it (rdpeai) and a hostile or broken one can say
+/// `u32::MAX`; the buffer must not follow it. The cap decides how much the agent is willing to hold
+/// while it waits for a packet; the server still receives its own packet size, as announced, up to
+/// [`MIC_PACKET_DELIVER_MAX`] (a real Remote Desktop service asks for a few KiB).
+pub(super) const MIC_BACKLOG_PACKET_CAP: usize = 64 * 1024;
+
+/// The largest server packet the agent assembles and delivers whole: 1 MiB. A server that announces
+/// more is not served (its packet is never completed: the backlog is dropped, counted and logged),
+/// so that what it announces never decides how much the agent holds.
+pub(super) const MIC_PACKET_DELIVER_MAX: usize = 1 << 20;
+
+/// The most `MicState::pending` can ever hold, for any announced packet size: a deliverable packet
+/// and the viewer chunk that completes it.
+pub(super) const MIC_HOLD_MAX: usize = MIC_PACKET_DELIVER_MAX + MIC_CHUNK_MAX;
+
+/// How many packets of the (capped) size the microphone backlog holds: about 0.3 s of 48 kHz stereo
+/// at the usual packet size, the same 16 as before the cap.
+const MIC_BACKLOG_PACKETS: usize = 16;
+
+/// The most bytes the agent holds of microphone audio that the server has not been given yet
+/// (`MicState::pending`), whatever packet size the server announces: 1 MiB.
+pub(super) const MIC_BACKLOG_MAX: usize = MIC_BACKLOG_PACKET_CAP * MIC_BACKLOG_PACKETS;
+
+/// The most microphone PAYLOAD the uplink queue may hold (VEZHA-26 E-VIEW-7, F4): 1 MiB, the same
+/// number of bytes as the backlog. Every packet handed to the uplink is exactly the server's packet
+/// size, so this is a limit of `MIC_UPLINK_MAX_BYTES / packet size` packets.
+///
+/// "1 MiB" holds for the queue as a WHOLE, not per packet size (VEZHA-26 E-VIEW-8, E7-QA-7): the packet
+/// size is constant for one Open of the server, but the client accepts a second Open (it stops the capture
+/// and starts another with a new size) while packets of the first still wait, and the E-VIEW-7 limit
+/// followed the CURRENT size only: a server that Opens 1316 times with ever smaller packets queued
+/// 4096 packets and 7.5 MiB. The limit now follows the LARGEST size announced since the queue was last
+/// empty (`MicState::queue_packet_size`), so the packets that wait are at most `limit` of at most that
+/// size: at most this many bytes (or one packet, when a packet is larger), however the Opens went.
+pub(super) const MIC_UPLINK_MAX_BYTES: usize = MIC_BACKLOG_MAX;
+
+/// The most packets the uplink queue may hold, whatever their size (VEZHA-26 E-VIEW-7, F4). The byte
+/// limit alone is a limit of 524 288 queued messages for the smallest packet a server can announce
+/// (2 bytes); each queued message is a `Vec<SvcMessage>` of two encoded PDUs behind an unbounded
+/// channel, measured at 333 bytes resident: about 167 MiB for 1 MiB of payload. The item limit
+/// only bites for a packet under 256 bytes (1 MiB / 4096; 1.3 ms of 48 kHz stereo), which no real
+/// service asks for: a packet of the usual 3840 bytes (20 ms) is held 273 at a time by the byte limit.
+pub(super) const MIC_UPLINK_MAX_ITEMS: usize = 4096;
+
+/// What the microphone drops, counted (never silent): the audio that was thrown away and how often.
+#[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
+struct MicDrops {
+    /// Times audio was dropped (a backlog cleared, or a packet refused by a full uplink).
+    events: u64,
+    /// The bytes of PCM that were dropped.
+    bytes: u64,
+}
+
+impl MicDrops {
+    /// Count a drop; true when this one is to be logged (the 1st, 2nd, 4th, 8th, ... : a viewer that
+    /// keeps flooding must not flood the log).
+    fn count(&mut self, bytes: usize) -> bool {
+        self.events += 1;
+        self.bytes += bytes as u64;
+        self.events.is_power_of_two()
+    }
+}
+
+/// One off the uplink count, never below zero.
+fn take_one(counter: &std::sync::atomic::AtomicUsize) {
+    use std::sync::atomic::Ordering;
+    let _ = counter.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1));
+}
+
 #[derive(Default)]
 struct MicState {
     sink: Option<AudioPacketSink>,
     packet_size: usize,
     pending: Vec<u8>,
+    /// Packets handed to the sink that the bridge loop has not taken yet: the uplink closure of
+    /// `connect` adds one per message it queues, the loop takes one per message it encodes.
+    queued: Arc<std::sync::atomic::AtomicUsize>,
+    /// The largest packet size announced since the uplink queue was last empty (VEZHA-26 E-VIEW-8,
+    /// E7-QA-7): the packets that wait in the queue were cut to the size of the Open that made them, and
+    /// a second Open changes `packet_size` while they still wait. The payload limit is computed from
+    /// the LARGER of the two, so that `queued` packets of at most this size are at most
+    /// [`MIC_UPLINK_MAX_BYTES`] whatever the server's Opens did in between. Set by `push`.
+    queue_packet_size: usize,
+    drops: MicDrops,
 }
 
 impl MicState {
+    /// The most bytes `pending` may hold: 16 packets of the server's size, the size capped to
+    /// [`MIC_BACKLOG_PACKET_CAP`] (at most [`MIC_BACKLOG_MAX`]); and for a packet over that cap that
+    /// is still deliverable (up to [`MIC_PACKET_DELIVER_MAX`]) the packet and the chunk that
+    /// completes it, so that the server gets what it asked for. A packet over
+    /// [`MIC_PACKET_DELIVER_MAX`] gets the plain backlog and is never completed. Never more than
+    /// [`MIC_HOLD_MAX`].
+    fn backlog_limit(&self) -> usize {
+        let backlog = self.packet_size.min(MIC_BACKLOG_PACKET_CAP) * MIC_BACKLOG_PACKETS;
+        if self.packet_size > MIC_BACKLOG_PACKET_CAP && self.packet_size <= MIC_PACKET_DELIVER_MAX {
+            return backlog.max(self.packet_size + MIC_CHUNK_MAX);
+        }
+        backlog
+    }
+
+    /// The most packets that may wait in the uplink queue, at least one: bounded by PAYLOAD
+    /// ([`MIC_UPLINK_MAX_BYTES`] in packets of the server's size) and by COUNT
+    /// ([`MIC_UPLINK_MAX_ITEMS`], what a queued message costs in memory whatever it carries; E-VIEW-7, F4).
+    fn uplink_limit(&self) -> usize {
+        self.uplink_limit_by_bytes().min(MIC_UPLINK_MAX_ITEMS)
+    }
+
+    /// The payload limit of the uplink queue in packets (at least one). It is computed from the largest
+    /// packet size that a waiting packet can have (`queue_packet_size`: the sizes of every Open since the
+    /// queue was last empty), so `limit` packets of that size are at most [`MIC_UPLINK_MAX_BYTES`] of
+    /// payload for the queue as a whole, also across the second and third Open of a server that changes
+    /// the packet size (E-VIEW-8, E7-QA-7). With one Open (the usual case) it is `1 MiB / packet size`.
+    fn uplink_limit_by_bytes(&self) -> usize {
+        (MIC_UPLINK_MAX_BYTES / self.packet_size.max(self.queue_packet_size).max(1)).max(1)
+    }
+
+    /// Keep `queue_packet_size` right before a packet is checked against the limit: the queue is empty
+    /// (or counted so by the loop) now: only the current size can be waiting in it; otherwise the larger
+    /// of what waits and what is announced now.
+    fn track_queue_packet_size(&mut self) {
+        if self.queued.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            self.queue_packet_size = self.packet_size;
+        } else {
+            self.queue_packet_size = self.queue_packet_size.max(self.packet_size);
+        }
+    }
+
     /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
+    ///
+    /// Memory is bounded whatever the server announces and however fast the viewer sends: `pending`
+    /// never exceeds [`Self::backlog_limit`] and the uplink queue never exceeds [`Self::uplink_limit`]
+    /// packets: at most [`MIC_UPLINK_MAX_BYTES`] of payload AND [`MIC_UPLINK_MAX_ITEMS`] packets (E5-3,
+    /// E-VIEW-7). Audio that does not fit is DROPPED, counted in `drops` and logged (on the 1st, 2nd,
+    /// 4th ... drop).
     fn push(&mut self, pcm: &[u8]) {
         if self.sink.is_none() || self.packet_size == 0 {
             return;
         }
-        self.pending.extend_from_slice(pcm);
-        // Don't let a stalled uplink build an unbounded backlog (> ~0.5 s).
-        if self.pending.len() > self.packet_size * 16 {
+        // Don't let a stalled uplink build an unbounded backlog (> ~0.5 s). Checked BEFORE the data
+        // is appended, so that a message never makes the buffer grow past the limit.
+        if self.pending.len() + pcm.len() > self.backlog_limit() {
+            let lost = self.pending.len() + pcm.len();
             self.pending.clear();
+            self.dropped(lost, "backlog");
             return;
         }
+        self.pending.extend_from_slice(pcm);
+        self.track_queue_packet_size();
         while self.pending.len() >= self.packet_size {
             let packet: Vec<u8> = self.pending.drain(..self.packet_size).collect();
+            // the bridge loop has not caught up with the packets already handed over: this one is
+            // dropped instead of queued behind them
+            if self.queued.load(std::sync::atomic::Ordering::Acquire) >= self.uplink_limit() {
+                let lost = packet.len();
+                self.dropped(lost, "uplink");
+                continue;
+            }
             if let Some(sink) = self.sink.as_mut() {
                 sink(packet);
             }
+        }
+    }
+
+    /// The loop took one message of the uplink queue.
+    fn uplink_taken(&self) {
+        take_one(&self.queued);
+    }
+
+    fn dropped(&mut self, bytes: usize, why: &str) {
+        if self.drops.count(bytes) {
+            tracing::warn!(
+                reason = why,
+                dropped_events = self.drops.events,
+                dropped_bytes = self.drops.bytes,
+                packet_size = self.packet_size,
+                "RDP microphone: audio from the viewer was dropped because the server does not take it fast enough"
+            );
         }
     }
 }
@@ -343,7 +611,9 @@ impl RdpeaiCaptureHandler for MicIn {
         self.out.try_send(build_mic_open(
             capture_format.n_samples_per_sec,
             capture_format.n_channels,
-            packet_size,
+            // the viewer's chunk, not the server's packet (F5); `st.packet_size` above is the
+            // server's and what the sink gets
+            viewer_mic_chunk(packet_size),
         ));
         0
     }
@@ -504,6 +774,9 @@ async fn connect(
 ) -> Result<Connected, String> {
     let config = build_config(login)?;
 
+    // the uplink counts what it queues for the bridge loop, so that `MicState::push` can stop
+    // handing over audio that the loop is not taking (E5-3)
+    let queued = mic.lock().map(|st| st.queued.clone()).unwrap_or_default();
     let mic_client = RdpeaiClient::new(
         Box::new(MicIn {
             formats: pcm_formats(),
@@ -511,7 +784,11 @@ async fn connect(
             out: out.clone(),
         }),
         Box::new(move |_channel_id, messages| {
-            let _ = cmd_tx.send(Cmd::Dvc(messages));
+            queued.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+            if cmd_tx.send(Cmd::Dvc(messages)).is_err() {
+                // the loop is gone: nothing will take it
+                take_one(&queued);
+            }
             Ok(())
         }),
     );
@@ -789,12 +1066,14 @@ pub async fn run(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: InputRx,
     host: Arc<dyn HostProvider>,
+    progress: Arc<BridgeStamp>,
 ) {
     // Make sure the host's RDP service is on (and put it back afterwards). `host` is the one
     // seam to the machine: the agent passes the real provider, a test a fake (vnc/platform.rs).
-    run_with_host(
+    // `progress` is the stamp the heartbeat of the session reads (VEZHA-26 R4a-3, F4b).
+    run_bridge(
         host.acquire(),
         sid,
         tx,
@@ -803,13 +1082,13 @@ pub async fn run(
         fps,
         cancel,
         input_rx,
+        progress,
     )
     .await
 }
 
-/// [`run`] with the host guard supplied as a future, so the session logic runs
-/// against any host (the tests use a fake one). The guard is awaited after the
-/// `rdp_connecting` status, as it always was, and dropped when the session ends.
+/// [`run_bridge`] with a stamp nobody reads (the tests of the session that do not look at it).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn run_with_host<H>(
     acquire_host: H,
@@ -819,17 +1098,114 @@ async fn run_with_host<H>(
     quality: u8,
     fps: u32,
     cancel: CancellationToken,
-    mut input_rx: mpsc::UnboundedReceiver<Vec<u8>>,
+    input_rx: InputRx,
 ) where
     H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
 {
-    let out = Out {
+    run_bridge(
+        acquire_host,
+        sid,
         tx,
-        sid: sid.clone(),
-    };
+        login,
+        quality,
+        fps,
+        cancel,
+        input_rx,
+        BridgeStamp::new(),
+    )
+    .await
+}
+
+/// Resolve `work`, or `None` the moment `cancel` fires (checked first). The awaits of the session
+/// that wait for the SERVER outside its main `select!` go through this, so that a stop is never
+/// held up by a server that stopped answering (VEZHA-26 R4a-3, F4b).
+async fn until_cancelled<T>(
+    cancel: &CancellationToken,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.cancelled() => None,
+        out = work => Some(out),
+    }
+}
+
+/// How long the goodbye frames of a cancelled session may take to be written to the server
+/// (VEZHA-26 R4a-4, F4c). They are a courtesy: the connection is closed right after.
+const GOODBYE_WRITE_LIMIT: Duration = Duration::from_secs(2);
+
+/// Write one frame to the server; false when the write failed or the session was cancelled while
+/// it waited (F4c). A write cut short by the cancel may leave a partial frame on the connection,
+/// which the session closes right after.
+async fn write_to_server<W: FramedWrite>(
+    cancel: &CancellationToken,
+    writer: &mut W,
+    frame: &[u8],
+) -> bool {
+    matches!(
+        until_cancelled(cancel, writer.write_all(frame)).await,
+        Some(Ok(()))
+    )
+}
+
+/// The frames to put on the wire among the `outputs` of a graceful shutdown (anything else is of no
+/// use to a session that is ending), in order.
+fn response_frames(outputs: Vec<ActiveStageOutput>) -> Vec<Vec<u8>> {
+    outputs
+        .into_iter()
+        .filter_map(|item| match item {
+            ActiveStageOutput::ResponseFrame(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Write the goodbye `frames` of a cancelled session, all within `limit` (the cancel has already
+/// fired, so the bound is a clock). False when the write failed or did not finish in time (F4c).
+async fn write_goodbye<W: FramedWrite>(
+    writer: &mut W,
+    frames: &[Vec<u8>],
+    limit: Duration,
+) -> bool {
+    tokio::time::timeout(limit, async {
+        for frame in frames {
+            if writer.write_all(frame).await.is_err() {
+                return false;
+            }
+        }
+        true
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// [`run`] with the host guard supplied as a future, so the session logic runs
+/// against any host (the tests use a fake one). The guard is awaited after the
+/// `rdp_connecting` status, as it always was, and dropped when the session ends.
+///
+/// `progress` is stamped when the bridge gets past each phase of its start, on every 20 ms tick of
+/// its main loop and after each step of a reactivation: the heartbeat of the session goes quiet
+/// when the stamp of a running bridge is old (F4b).
+#[allow(clippy::too_many_arguments)]
+async fn run_bridge<H>(
+    acquire_host: H,
+    sid: String,
+    tx: mpsc::Sender<AgentToServer>,
+    login: Login,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
+    input_rx: InputRx,
+    progress: Arc<BridgeStamp>,
+) where
+    H: std::future::Future<Output = Result<super::rdp_host::HostGuard, String>>,
+{
+    let out = Out::new(tx, sid.clone(), cancel.clone());
     out.status(build_connecting()).await;
+    progress.stamp();
 
     let host = acquire_host.await;
+    progress.stamp();
     let port = match &host {
         Ok(g) => g.port(),
         Err(e) => {
@@ -839,7 +1215,7 @@ async fn run_with_host<H>(
     };
 
     let mic = Arc::new(Mutex::new(MicState::default()));
-    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<Cmd>();
+    let (cmd_tx, cmd_rx) = mpsc::unbounded_channel::<Cmd>();
 
     let connected = tokio::select! {
         r = tokio::time::timeout(
@@ -851,6 +1227,7 @@ async fn run_with_host<H>(
         },
         _ = cancel.cancelled() => return,
     };
+    progress.stamp();
     // The login is MOVED into `finish_connect`: whichever way the connect went, it ends there.
     let Connected { result, framed } = match finish_connect(connected, &sid, login) {
         Ok(c) => c,
@@ -860,6 +1237,36 @@ async fn run_with_host<H>(
         }
     };
 
+    run_session(
+        framed, result, &sid, &out, quality, fps, cancel, input_rx, cmd_rx, mic, progress,
+    )
+    .await;
+
+    tracing::info!("RDP bridge {} ended", sid);
+    drop(host);
+}
+
+/// The session loop of a connected bridge, over any stream (VEZHA-26 E-STALL): everything
+/// `run_bridge` did after the connect, moved out unchanged so that a test can run it over a
+/// real loopback socket whose peer stops reading. `framed` and `result` are what the connect
+/// produced; the stream (and so the socket) is dropped when this returns, BEFORE `run_bridge`
+/// drops the host guard that puts the Remote Desktop setting back.
+#[allow(clippy::too_many_arguments)]
+async fn run_session<S>(
+    framed: ironrdp_tokio::TokioFramed<S>,
+    result: ironrdp_connector::ConnectionResult,
+    sid: &str,
+    out: &Out,
+    quality: u8,
+    fps: u32,
+    cancel: CancellationToken,
+    mut input_rx: InputRx,
+    mut cmd_rx: mpsc::UnboundedReceiver<Cmd>,
+    mic: Arc<Mutex<MicState>>,
+    progress: Arc<BridgeStamp>,
+) where
+    S: Send + Sync + Unpin + AsyncRead + AsyncWrite,
+{
     let (mut reader, mut writer) = split_tokio_framed(framed);
     let mut image = DecodedImage::new(
         PixelFormat::RgbA32,
@@ -901,12 +1308,11 @@ async fn run_with_host<H>(
     'session: loop {
         let outputs: Vec<ActiveStageOutput> = tokio::select! {
             _ = cancel.cancelled() => {
+                // The goodbye to the server is best effort and bounded (F4c): a server that does
+                // not read must not keep the session, and its host guard, from ending.
                 if let Ok(o) = stage.graceful_shutdown() {
-                    for item in o {
-                        if let ActiveStageOutput::ResponseFrame(f) = item {
-                            let _ = writer.write_all(&f).await;
-                        }
-                    }
+                    let frames = response_frames(o);
+                    let _ = write_goodbye(&mut writer, &frames, GOODBYE_WRITE_LIMIT).await;
                 }
                 break 'session;
             }
@@ -928,10 +1334,15 @@ async fn run_with_host<H>(
                 }
             }
             cmd = cmd_rx.recv() => match cmd {
-                Some(Cmd::Dvc(messages)) => match stage.encode_dvc_messages(messages) {
-                    Ok(f) => vec![ActiveStageOutput::ResponseFrame(f)],
-                    Err(_) => Vec::new(),
-                },
+                Some(Cmd::Dvc(messages)) => {
+                    if let Ok(st) = mic.lock() {
+                        st.uplink_taken();
+                    }
+                    match stage.encode_dvc_messages(messages) {
+                        Ok(f) => vec![ActiveStageOutput::ResponseFrame(f)],
+                        Err(_) => Vec::new(),
+                    }
+                }
                 None => Vec::new(),
             },
             data = input_rx.recv() => {
@@ -957,6 +1368,8 @@ async fn run_with_host<H>(
                 }
             }
             _ = tick.tick() => {
+                // the proof that this task is not stuck outside the `select!` (F4b)
+                progress.stamp();
                 if dirty && last_sent.elapsed() >= frame_interval {
                     dirty = false;
                     last_sent = Instant::now();
@@ -973,7 +1386,14 @@ async fn run_with_host<H>(
         for item in outputs {
             match item {
                 ActiveStageOutput::ResponseFrame(f) => {
-                    if writer.write_all(&f).await.is_err() {
+                    // ends with the cancel too (F4c): a write the server does not take must not
+                    // outlive `stop_session`. F1 (E-STALL QA): a write that FAILED by itself (the
+                    // server reset or closed the connection) is an end the viewer must hear
+                    // about, as it does for a failed read; a cancelled session ends in silence
+                    if !write_to_server(&cancel, &mut writer, &f).await {
+                        if !cancel.is_cancelled() {
+                            out.status(build_connection_closed()).await;
+                        }
                         break 'session;
                     }
                 }
@@ -983,18 +1403,40 @@ async fn run_with_host<H>(
                     let mut act = activation_factory.create();
                     let mut buf = WriteBuf::new();
                     loop {
-                        let written = match single_sequence_step_read(
-                            &mut reader,
-                            &mut act,
-                            &mut buf,
+                        // Every wait for the server here ends when the session is cancelled
+                        // (F4b): a server that never finishes the reactivation must not keep
+                        // `stop_session` from ending the bridge.
+                        let written = match until_cancelled(
+                            &cancel,
+                            single_sequence_step_read(&mut reader, &mut act, &mut buf),
                         )
                         .await
                         {
-                            Ok(w) => w,
-                            Err(_) => break 'session,
+                            Some(Ok(w)) => w,
+                            // F1 (E-STALL-2 QA, E-VIEW-5): a read that FAILED by itself or a PDU
+                            // that does not decode ends the session, and the viewer is told, as for
+                            // a failed read or write of the main loop; a cancelled session ends in
+                            // silence (the `None`)
+                            Some(Err(e)) => {
+                                tracing::info!("RDP bridge {} reactivation ended: {}", sid, e);
+                                if !cancel.is_cancelled() {
+                                    out.status(build_connection_closed()).await;
+                                }
+                                break 'session;
+                            }
+                            None => break 'session,
                         };
-                        if written.size().is_some() && writer.write_all(buf.filled()).await.is_err()
+                        progress.stamp();
+                        // F1: as above, only a write that failed by itself is told to the viewer
+                        if written.size().is_some()
+                            && !matches!(
+                                until_cancelled(&cancel, writer.write_all(buf.filled())).await,
+                                Some(Ok(()))
+                            )
                         {
+                            if !cancel.is_cancelled() {
+                                out.status(build_connection_closed()).await;
+                            }
                             break 'session;
                         }
                         if let ConnectionActivationState::Finalized {
@@ -1034,9 +1476,6 @@ async fn run_with_host<H>(
             }
         }
     }
-
-    tracing::info!("RDP bridge {} ended", sid);
-    drop(host);
 }
 
 #[cfg(test)]
@@ -1111,6 +1550,7 @@ mod tests {
             sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
             packet_size: 8,
             pending: Vec::new(),
+            ..Default::default()
         };
         st.push(&[0u8; 5]);
         assert!(got.lock().unwrap().is_empty());
@@ -1295,10 +1735,7 @@ mod wire_tests {
     #[test]
     fn the_wire_envelope_of_a_status_is_a_frame_action_vnc_data() {
         let (tx, mut rx) = mpsc::channel(4);
-        let out = Out {
-            tx,
-            sid: "sess-1".to_owned(),
-        };
+        let out = Out::new(tx, "sess-1".to_owned(), CancellationToken::new());
         out.try_send(Out::status_bytes(
             serde_json::json!({ "type": "mic_close" }),
         ));
@@ -1646,10 +2083,7 @@ mod wire_tests {
     #[test]
     fn desktop_audio_reaches_the_viewer_as_the_golden_packet() {
         let (tx, mut rx) = mpsc::channel(4);
-        let out = Out {
-            tx,
-            sid: "s".to_owned(),
-        };
+        let out = Out::new(tx, "s".to_owned(), CancellationToken::new());
         let mut sound = SoundOut {
             formats: pcm_formats(),
             out,
@@ -1668,10 +2102,7 @@ mod wire_tests {
     #[test]
     fn microphone_open_and_close_announce_themselves_to_the_viewer() {
         let (tx, mut rx) = mpsc::channel(8);
-        let out = Out {
-            tx,
-            sid: "s".to_owned(),
-        };
+        let out = Out::new(tx, "s".to_owned(), CancellationToken::new());
         let state = Arc::new(Mutex::new(MicState::default()));
         let mut mic = MicIn {
             formats: pcm_formats(),
@@ -1719,6 +2150,7 @@ mod wire_tests {
             sink: Some(Box::new(move |p| g.lock().unwrap().push(p.len()))),
             packet_size: 8,
             pending: Vec::new(),
+            ..Default::default()
         };
         // Exactly 16 packets' worth is delivered; one byte more than that is dropped whole.
         st.push(&[0u8; 8 * 16]);
@@ -1800,7 +2232,7 @@ mod wire_tests {
         host: Arc<TestHost>,
         pub(super) rx: mpsc::Receiver<AgentToServer>,
         cancel: CancellationToken,
-        input_tx: mpsc::UnboundedSender<Vec<u8>>,
+        input_tx: input_queue::InputTx,
         pub(super) done: std::pin::Pin<Box<dyn std::future::Future<Output = ()>>>,
     }
 
@@ -1818,7 +2250,7 @@ mod wire_tests {
         });
         let (tx, rx) = mpsc::channel(64);
         let cancel = CancellationToken::new();
-        let (input_tx, input_rx) = mpsc::unbounded_channel();
+        let (input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = host.clone();
         let done = Box::pin(run_with_host(
             async move { HostGuard::acquire_with(ops, Arc::new(HostState::default())) },
@@ -1887,7 +2319,7 @@ mod wire_tests {
     #[tokio::test]
     async fn a_host_that_cannot_enable_rdp_is_reported_as_rdp_error() {
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let login = login(fixture!("login_viewer.json")).expect("login");
         within(
             5,
@@ -2257,7 +2689,7 @@ mod wire_tests {
         // 1. the host refuses
         {
             let (tx, mut rx) = mpsc::channel(8);
-            let (_input_tx, input_rx) = mpsc::unbounded_channel();
+            let (_input_tx, input_rx) = input_queue::channel();
             within(
                 5,
                 run_with_host(
@@ -2442,7 +2874,7 @@ mod wire_tests {
             log: log.clone(),
         };
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
         within(
             10,
@@ -2489,7 +2921,7 @@ mod wire_tests {
             log: log.clone(),
         };
         let (tx, mut rx) = mpsc::channel(8);
-        let (_input_tx, input_rx) = mpsc::unbounded_channel();
+        let (_input_tx, input_rx) = input_queue::channel();
         let ops: Arc<dyn HostOps> = Arc::new(WindowsHost(sys));
         within(
             5,
@@ -2543,3 +2975,63 @@ mod r4aqa_tests;
 #[cfg(test)]
 #[path = "rdp_r4a2_tests.rs"]
 mod r4a2_tests;
+
+// VEZHA-26 R4a-3: every wait for the server outside the main select ends with the session (F4b), and the pins of the bridge's progress stamp.
+#[cfg(test)]
+#[path = "rdp_r4a3_tests.rs"]
+mod r4a3_tests;
+
+// VEZHA-26 R4a-3 QA: two pins of the bridge loop that the slice's own pins let through (the tick stamps unconditionally, a failed reactivation write ends the session).
+#[cfg(test)]
+#[path = "rdp_r4a3qa_tests.rs"]
+mod r4a3qa_tests;
+
+// VEZHA-26 R4a-4 (F4c): the sends and writes of the bridge end with the session.
+#[cfg(test)]
+#[path = "rdp_r4a4_tests.rs"]
+mod r4a4_tests;
+
+// VEZHA-26 R4a-4 QA: a cut-short write, the send raced with the cancel, the text after the loop.
+#[cfg(test)]
+#[path = "rdp_r4a4qa_tests.rs"]
+mod r4a4qa_tests;
+
+// VEZHA-26 E-STALL: the session loop over a real loopback socket whose peer stops reading (F4c).
+#[cfg(test)]
+#[path = "rdp_estall_tests.rs"]
+mod estall_tests;
+
+// VEZHA-26 E-VIEW-5: the microphone chunk the viewer is told (E-STALL-2 QA F5), the early classification of a queued message (F4), the watchdog's one-lock decision (F2).
+#[cfg(test)]
+#[path = "rdp_eview5_tests.rs"]
+mod eview5_tests;
+
+// VEZHA-26 E-VIEW-5 QA: the microphone announcement for the sizes a server can say (0, 1, odd, u32::MAX), the viewer's accepted range, the buffer a huge server packet lets grow.
+#[cfg(test)]
+#[path = "rdp_eview5_qa_tests.rs"]
+mod eview5_qa_tests;
+
+// VEZHA-26 E-VIEW-6 (E5-3): the microphone backlog is sized by a capped packet size, the uplink queue is limited, and what does not fit is dropped, counted and logged.
+#[cfg(test)]
+#[path = "rdp_eview6_tests.rs"]
+mod eview6_tests;
+
+// VEZHA-26 E-VIEW-6 QA: attacks on the microphone bound (E5-3, E6-2): boundaries, bursts, conservation of bytes, the log, the item count of the uplink queue.
+#[cfg(test)]
+#[path = "rdp_eview6_qa_tests.rs"]
+mod eview6_qa_tests;
+
+// VEZHA-26 E-VIEW-7 (F4 of the E-VIEW-6 QA): the uplink queue is bounded by payload (1 MiB) and by count (4096 packets).
+#[cfg(test)]
+#[path = "rdp_eview7_tests.rs"]
+mod eview7_tests;
+
+// VEZHA-26 E-VIEW-7 QA: attacks on the uplink bound (order and counts across a stall, the reopen walk, the stages together).
+#[cfg(test)]
+#[path = "rdp_eview7_qa_tests.rs"]
+mod eview7_qa_tests;
+
+// VEZHA-26 E-VIEW-8 QA: hostile Open sequences against the byte bound, the real client's re-Open storm, two threads, the books.
+#[cfg(test)]
+#[path = "rdp_eview8_qa_tests.rs"]
+mod eview8_qa_tests;

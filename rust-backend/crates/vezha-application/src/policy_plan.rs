@@ -92,6 +92,7 @@ impl Run<'_> {
             now,
             full_tick_done: self.full,
             retention_unfinished: false,
+            retention_failures: 0,
             alerts: diff(&slice.alerts, &after.alerts, |alert| {
                 alert_wakeup(policy, &after, alert, now)
             }),

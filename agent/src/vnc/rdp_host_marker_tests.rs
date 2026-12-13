@@ -95,11 +95,6 @@ impl MarkerStore for World {
         }
         Ok(self.marker().map(Stored::Marker))
     }
-    fn set_aside(&self) -> Result<(), String> {
-        self.push("set_aside");
-        *self.marker.lock().unwrap() = None;
-        Ok(())
-    }
     fn clear(&self) -> Result<(), String> {
         self.push("clear");
         if self.fail_clear {
@@ -202,7 +197,10 @@ fn a_failed_enable_removes_the_marker_it_wrote() {
         None,
         "nothing was changed, so nothing to restore"
     );
-    assert_eq!(world.writes(), ["save", "set 0", "clear"]);
+    // R4a-4 (F12): a failed enable may have landed, so the guard writes 1 back before it lets go
+    // (here that write is refused too, and the setting reads refused: nothing was changed, the
+    // marker goes). Until R4a-3 the sequence was ["save", "set 0", "clear"].
+    assert_eq!(world.writes(), ["save", "set 0", "set 1", "clear"]);
 }
 
 #[test]

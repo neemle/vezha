@@ -4,8 +4,9 @@
 //! directory in the place of the log, a reset storm broken by idle reads, a stop in a reset storm, a random
 //! script of receive results, and the Windows-only structure sizes, case-insensitive and verbatim paths.
 //!
-//! Two tests are `#[ignore]`d on purpose: each reproduces a finding of the QA with the behaviour it
-//! should have (run them with `--ignored`); they fail today and are not part of the floor.
+//! Two tests were `#[ignore]`d while they reproduced a finding of the QA with the behaviour it should have
+//! (`qa_f1_...`, `qa_f2_...`); S4c-2 fixed both findings and they are ordinary tests now. Two probes without
+//! an assertion stay `#[ignore]`d.
 
 use std::collections::VecDeque;
 use std::io::{self, Write};
@@ -236,8 +237,9 @@ fn qa_the_budget_of_a_run_is_shared_by_the_old_file_and_the_new_one() {
     assert_eq!(t.run(2), Some(2.0));
 }
 
+// S4c-2: the QA's repro of finding F-1, an ordinary test now (it was `#[ignore]`d while the end of the old
+// file over the budget of a run was dropped at a rotation)
 #[test]
-#[ignore = "QA S4c finding F-1: at a rotation the unread rest of the old file over the budget of the run is dropped"]
 fn qa_f1_the_end_of_an_old_file_over_the_budget_is_not_lost_at_a_rotation() {
     let t = Tail::new();
     t.try_run(0).unwrap();
@@ -634,7 +636,13 @@ fn qa_a_random_script_of_receive_results_is_counted_exactly() {
     }
     let s = serve_script(script);
     assert_eq!(s.datagrams, ok);
-    assert_eq!(s.dropped, over);
+    // every oversize is one drop; since S4c-2 the lines that a cut leaves out of a datagram over 8 KiB are
+    // counted as well (their number is held by `s4c2_tests`), so the drops are at least the oversizes
+    assert!(
+        s.dropped >= over,
+        "{} drops for {over} oversizes",
+        s.dropped
+    );
 }
 
 #[test]
@@ -649,14 +657,20 @@ fn qa_a_datagram_of_exactly_the_policy_size_and_one_byte_over_it() {
         hits.counter_total, 7.0,
         "the line that ends at the limit is read"
     );
-    exact.push(b'0'); // `app.hits:4|c0`: the byte over the limit is not read, the line is still 4
+    // S4c-2 (F-2): `app.hits:4|c0` with the `0` over the limit is a line that the cut leaves incomplete: it
+    // is not read as far as it goes (it used to be counted as 4), it is dropped and counted
+    exact.push(b'0');
     let s = serve_script(vec![Ok(exact)]);
     let hits = s.views.iter().find(|v| v.name == "app.hits").unwrap();
-    assert_eq!(hits.counter_total, 7.0);
+    assert_eq!(
+        hits.counter_total, 3.0,
+        "only the line that ends inside the limit"
+    );
+    assert_eq!(s.dropped, 1, "the cut line is counted");
 }
 
+// S4c-2: the QA's repro of finding F-2, an ordinary test now (a line the size limit cuts is dropped and counted)
 #[test]
-#[ignore = "QA S4c finding F-2: a line that straddles the size limit is parsed as far as it goes and can carry a wrong rate or tag"]
 fn qa_f2_a_line_cut_by_the_size_limit_is_not_counted_with_a_wrong_sample_rate() {
     // `app.hits:1|c|@0.25` cut after `@0.2` is a counter of 1 at rate 0.2: 5, where the sender meant 4;
     // a cut line should be dropped, not guessed

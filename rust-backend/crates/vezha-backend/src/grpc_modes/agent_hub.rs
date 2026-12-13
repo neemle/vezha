@@ -101,7 +101,7 @@ pub struct AgentHub {
     pub(super) viewer_counts: RwLock<HashMap<Uuid, Arc<ViewerCounts>>>,
     /// Debounce timers for stopping collectors (cancel if viewer reconnects within 5s).
     pub(super) stop_debounce:
-        RwLock<HashMap<(Uuid, &'static str), tokio_util::sync::CancellationToken>>,
+        RwLock<HashMap<(Uuid, &'static str), Arc<tokio_util::sync::CancellationToken>>>,
     /// Optional NATS client for config relay in business-api mode.
     pub(super) nats_for_config: RwLock<Option<crate::SharedBus>>,
     /// Per-server cluster-level enabled collectors (updated by policy loop).

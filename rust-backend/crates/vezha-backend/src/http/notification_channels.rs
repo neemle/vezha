@@ -316,6 +316,20 @@ pub(crate) fn channel_error(error: ChannelServiceError) -> ApiError {
     }
 }
 
+/// [`channel_error`] for a READ of the channel store that comes before every side effect of its request (`get`, `list`, `deliveries`
+/// and the read that stands before an update, a delete and a test send), VEZHA-35 PG2c-4 (PG2c-3 QA F-9). The one difference is the class a
+/// write keeps as the fixed 500: a connection CUT under the statement (`ConnectionLost`: a failover, a restart, a killed backend) is the
+/// retryable 503 `0x00090001` with `Retry-After: 1` for a read (nothing was written by it, so the retry cannot do anything twice), exactly
+/// as every read of a gate answers it (`repo_read_api_error`). Every other failure is [`channel_error`]'s.
+pub(crate) fn channel_read_error(error: ChannelServiceError) -> ApiError {
+    match error {
+        ChannelServiceError::Store(ChannelStoreError::Repo(
+            repo @ vezha_application::RepoError::ConnectionLost,
+        )) => repo_read_api_error("notification channel store failed", repo),
+        other => channel_error(other),
+    }
+}
+
 // ---------------------------------------------------------------------------------------------------------------------
 // the gates
 // ---------------------------------------------------------------------------------------------------------------------
@@ -327,12 +341,9 @@ pub(crate) async fn require_channel_access(
     auth: &AuthContext,
     cluster_id: Uuid,
 ) -> Result<Option<u8>, ApiError> {
-    if state
-        .ports
-        .clusters
-        .owner(cluster_id)
-        .await
-        .map_err(|e| repo_api_error("failed to load cluster", e))?
+    // (a READ before every side effect: the retryable 503 for a cut connection, PG2c-3, PG2c-2 QA F-2)
+    if cluster_owner_for_route(state, cluster_id, "failed to load cluster")
+        .await?
         .is_none()
     {
         return Err(ApiError::not_found(
@@ -367,7 +378,7 @@ async fn require_may_modify_channel(
         .channels
         .get(cluster_id, channel_id)
         .await
-        .map_err(channel_error)?;
+        .map_err(channel_read_error)?;
     if !caller_may_modify_cluster_object(rank, view.created_by == Some(auth.user_id)) {
         return Err(ApiError::forbidden(
             codes::ERR_CHANNEL_MODIFY_DENIED,
@@ -570,7 +581,7 @@ pub(crate) async fn list_cluster_notification_channels(
         .channels
         .list_with_last_delivery(cluster_id)
         .await
-        .map_err(channel_error)?;
+        .map_err(channel_read_error)?;
     Ok(Json(channels.into_iter().map(list_item).collect()))
 }
 
@@ -628,7 +639,7 @@ pub(crate) async fn get_cluster_notification_channel(
         .channels
         .get(cluster_id, channel_id)
         .await
-        .map_err(channel_error)?;
+        .map_err(channel_read_error)?;
     Ok(Json(channel_response(view)))
 }
 
@@ -794,7 +805,7 @@ pub(crate) async fn list_cluster_notification_channel_deliveries(
         .channels
         .deliveries(cluster_id, channel_id, before, limit)
         .await
-        .map_err(channel_error)?;
+        .map_err(channel_read_error)?;
     Ok(Json(rows.into_iter().map(delivery_response).collect()))
 }
 
@@ -913,6 +924,6 @@ pub(crate) async fn list_cluster_notification_deliveries(
         .channels
         .deliveries_of_cluster(cluster_id, channel, cursor, limit)
         .await
-        .map_err(channel_error)?;
+        .map_err(channel_read_error)?;
     Ok(Json(rows.into_iter().map(delivery_response).collect()))
 }

@@ -2046,7 +2046,7 @@ clusters-table-missing | tick admin-history | deleted | End
 clusters-table-missing | tick server-access | deleted | End
 maker-deleted-at-infinity | rest my-role | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest my-role | platform-admin | 200 ok
-maker-deleted-at-infinity | rest my-role | owner | PANIC
+maker-deleted-at-infinity | rest my-role | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest my-role | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest my-role | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest my-role | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2055,7 +2055,7 @@ maker-deleted-at-infinity | rest my-role | blocked | 403 0x00010017 "account has
 maker-deleted-at-infinity | rest my-role | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest members | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest members | platform-admin | 200 ok
-maker-deleted-at-infinity | rest members | owner | PANIC
+maker-deleted-at-infinity | rest members | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest members | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest members | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest members | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2064,7 +2064,7 @@ maker-deleted-at-infinity | rest members | blocked | 403 0x00010017 "account has
 maker-deleted-at-infinity | rest members | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest cluster | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest cluster | platform-admin | 200 ok
-maker-deleted-at-infinity | rest cluster | owner | PANIC
+maker-deleted-at-infinity | rest cluster | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest cluster | cluster-admin | 403 0x00020001 "cluster access denied" retry-after=-
 maker-deleted-at-infinity | rest cluster | manager | 403 0x00020001 "cluster access denied" retry-after=-
 maker-deleted-at-infinity | rest cluster | viewer | 403 0x00020001 "cluster access denied" retry-after=-
@@ -2073,7 +2073,7 @@ maker-deleted-at-infinity | rest cluster | blocked | 403 0x00010017 "account has
 maker-deleted-at-infinity | rest cluster | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest stats | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest stats | platform-admin | 200 ok
-maker-deleted-at-infinity | rest stats | owner | PANIC
+maker-deleted-at-infinity | rest stats | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest stats | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest stats | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest stats | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2082,7 +2082,7 @@ maker-deleted-at-infinity | rest stats | blocked | 403 0x00010017 "account has b
 maker-deleted-at-infinity | rest stats | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest servers | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest servers | platform-admin | 200 ok
-maker-deleted-at-infinity | rest servers | owner | PANIC
+maker-deleted-at-infinity | rest servers | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest servers | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest servers | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest servers | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2091,7 +2091,7 @@ maker-deleted-at-infinity | rest servers | blocked | 403 0x00010017 "account has
 maker-deleted-at-infinity | rest servers | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest server | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest server | platform-admin | 200 ok
-maker-deleted-at-infinity | rest server | owner | PANIC
+maker-deleted-at-infinity | rest server | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest server | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest server | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest server | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2100,7 +2100,7 @@ maker-deleted-at-infinity | rest server | blocked | 403 0x00010017 "account has 
 maker-deleted-at-infinity | rest server | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest server-update | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest server-update | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest server-update | owner | PANIC
+maker-deleted-at-infinity | rest server-update | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest server-update | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest server-update | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest server-update | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2109,7 +2109,7 @@ maker-deleted-at-infinity | rest server-update | blocked | 403 0x00010017 "accou
 maker-deleted-at-infinity | rest server-update | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest server-pause | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest server-pause | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest server-pause | owner | PANIC
+maker-deleted-at-infinity | rest server-pause | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest server-pause | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest server-pause | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest server-pause | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2118,7 +2118,7 @@ maker-deleted-at-infinity | rest server-pause | blocked | 403 0x00010017 "accoun
 maker-deleted-at-infinity | rest server-pause | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest reconnect-otp | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest reconnect-otp | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest reconnect-otp | owner | PANIC
+maker-deleted-at-infinity | rest reconnect-otp | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest reconnect-otp | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest reconnect-otp | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest reconnect-otp | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2127,7 +2127,7 @@ maker-deleted-at-infinity | rest reconnect-otp | blocked | 403 0x00010017 "accou
 maker-deleted-at-infinity | rest reconnect-otp | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest licence-list | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest licence-list | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest licence-list | owner | PANIC
+maker-deleted-at-infinity | rest licence-list | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest licence-list | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest licence-list | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest licence-list | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2136,7 +2136,7 @@ maker-deleted-at-infinity | rest licence-list | blocked | 403 0x00010017 "accoun
 maker-deleted-at-infinity | rest licence-list | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest licence-log | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest licence-log | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest licence-log | owner | PANIC
+maker-deleted-at-infinity | rest licence-log | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest licence-log | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest licence-log | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest licence-log | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2145,7 +2145,7 @@ maker-deleted-at-infinity | rest licence-log | blocked | 403 0x00010017 "account
 maker-deleted-at-infinity | rest licence-log | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest metrics-range | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest metrics-range | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest metrics-range | owner | PANIC
+maker-deleted-at-infinity | rest metrics-range | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest metrics-range | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest metrics-range | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest metrics-range | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2154,7 +2154,7 @@ maker-deleted-at-infinity | rest metrics-range | blocked | 403 0x00010017 "accou
 maker-deleted-at-infinity | rest metrics-range | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest upgrade | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest upgrade | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest upgrade | owner | PANIC
+maker-deleted-at-infinity | rest upgrade | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest upgrade | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest upgrade | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-deleted-at-infinity | rest upgrade | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2163,7 +2163,7 @@ maker-deleted-at-infinity | rest upgrade | blocked | 403 0x00010017 "account has
 maker-deleted-at-infinity | rest upgrade | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | rest audit | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-deleted-at-infinity | rest audit | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-deleted-at-infinity | rest audit | owner | PANIC
+maker-deleted-at-infinity | rest audit | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-deleted-at-infinity | rest audit | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest audit | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-deleted-at-infinity | rest audit | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2172,7 +2172,7 @@ maker-deleted-at-infinity | rest audit | blocked | 403 0x00010017 "account has b
 maker-deleted-at-infinity | rest audit | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-deleted-at-infinity | ws terminal | anonymous | 401 0x000B0001 "missing token"
 maker-deleted-at-infinity | ws terminal | platform-admin | 101 then close (no body)
-maker-deleted-at-infinity | ws terminal | owner | NO-HTTP-ANSWER
+maker-deleted-at-infinity | ws terminal | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-deleted-at-infinity | ws terminal | cluster-admin | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws terminal | manager | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws terminal | viewer | 500 0x00030026 "database error"
@@ -2181,7 +2181,7 @@ maker-deleted-at-infinity | ws terminal | blocked | 403 0x00010017 "account has 
 maker-deleted-at-infinity | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws vnc | anonymous | 401 0x000B0002 "missing token"
 maker-deleted-at-infinity | ws vnc | platform-admin | 101 then close (no body)
-maker-deleted-at-infinity | ws vnc | owner | NO-HTTP-ANSWER
+maker-deleted-at-infinity | ws vnc | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-deleted-at-infinity | ws vnc | cluster-admin | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws vnc | manager | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws vnc | viewer | 500 0x00030026 "database error"
@@ -2190,7 +2190,7 @@ maker-deleted-at-infinity | ws vnc | blocked | 403 0x00010017 "account has been 
 maker-deleted-at-infinity | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws exec | anonymous | 401 0x000B0003 "missing token"
 maker-deleted-at-infinity | ws exec | platform-admin | 101 then close (no body)
-maker-deleted-at-infinity | ws exec | owner | NO-HTTP-ANSWER
+maker-deleted-at-infinity | ws exec | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-deleted-at-infinity | ws exec | cluster-admin | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws exec | manager | 500 0x00030026 "database error"
 maker-deleted-at-infinity | ws exec | viewer | 500 0x00030026 "database error"
@@ -2199,7 +2199,7 @@ maker-deleted-at-infinity | ws exec | blocked | 403 0x00010017 "account has been
 maker-deleted-at-infinity | ws exec | deleted | 403 0x00010016 "account has been deleted"
 maker-deleted-at-infinity | ws live-telemetry | anonymous | 401 body ""
 maker-deleted-at-infinity | ws live-telemetry | platform-admin | 200 stream open
-maker-deleted-at-infinity | ws live-telemetry | owner | NO-HTTP-ANSWER
+maker-deleted-at-infinity | ws live-telemetry | owner | 503 body ""
 maker-deleted-at-infinity | ws live-telemetry | cluster-admin | 500 body ""
 maker-deleted-at-infinity | ws live-telemetry | manager | 500 body ""
 maker-deleted-at-infinity | ws live-telemetry | viewer | 500 body ""
@@ -2209,9 +2209,9 @@ maker-deleted-at-infinity | ws live-telemetry | deleted | 403 body ""
 maker-deleted-at-infinity | tick remote-control | platform-admin | Keep
 maker-deleted-at-infinity | tick admin-history | platform-admin | Keep
 maker-deleted-at-infinity | tick server-access | platform-admin | Keep
-maker-deleted-at-infinity | tick remote-control | owner | PANIC
-maker-deleted-at-infinity | tick admin-history | owner | PANIC
-maker-deleted-at-infinity | tick server-access | owner | PANIC
+maker-deleted-at-infinity | tick remote-control | owner | Keep
+maker-deleted-at-infinity | tick admin-history | owner | Keep
+maker-deleted-at-infinity | tick server-access | owner | Keep
 maker-deleted-at-infinity | tick remote-control | cluster-admin | Keep
 maker-deleted-at-infinity | tick admin-history | cluster-admin | Keep
 maker-deleted-at-infinity | tick server-access | cluster-admin | Keep
@@ -2232,7 +2232,7 @@ maker-deleted-at-infinity | tick admin-history | deleted | End
 maker-deleted-at-infinity | tick server-access | deleted | End
 maker-blocked-at-infinity | rest my-role | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest my-role | platform-admin | 200 ok
-maker-blocked-at-infinity | rest my-role | owner | PANIC
+maker-blocked-at-infinity | rest my-role | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest my-role | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest my-role | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest my-role | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2241,7 +2241,7 @@ maker-blocked-at-infinity | rest my-role | blocked | 403 0x00010017 "account has
 maker-blocked-at-infinity | rest my-role | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest members | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest members | platform-admin | 200 ok
-maker-blocked-at-infinity | rest members | owner | PANIC
+maker-blocked-at-infinity | rest members | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest members | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest members | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest members | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2250,7 +2250,7 @@ maker-blocked-at-infinity | rest members | blocked | 403 0x00010017 "account has
 maker-blocked-at-infinity | rest members | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest cluster | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest cluster | platform-admin | 200 ok
-maker-blocked-at-infinity | rest cluster | owner | PANIC
+maker-blocked-at-infinity | rest cluster | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest cluster | cluster-admin | 200 ok
 maker-blocked-at-infinity | rest cluster | manager | 200 ok
 maker-blocked-at-infinity | rest cluster | viewer | 200 ok
@@ -2259,7 +2259,7 @@ maker-blocked-at-infinity | rest cluster | blocked | 403 0x00010017 "account has
 maker-blocked-at-infinity | rest cluster | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest stats | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest stats | platform-admin | 200 ok
-maker-blocked-at-infinity | rest stats | owner | PANIC
+maker-blocked-at-infinity | rest stats | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest stats | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest stats | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest stats | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2268,7 +2268,7 @@ maker-blocked-at-infinity | rest stats | blocked | 403 0x00010017 "account has b
 maker-blocked-at-infinity | rest stats | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest servers | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest servers | platform-admin | 200 ok
-maker-blocked-at-infinity | rest servers | owner | PANIC
+maker-blocked-at-infinity | rest servers | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest servers | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest servers | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest servers | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2277,7 +2277,7 @@ maker-blocked-at-infinity | rest servers | blocked | 403 0x00010017 "account has
 maker-blocked-at-infinity | rest servers | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest server | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest server | platform-admin | 200 ok
-maker-blocked-at-infinity | rest server | owner | PANIC
+maker-blocked-at-infinity | rest server | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest server | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest server | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest server | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2286,7 +2286,7 @@ maker-blocked-at-infinity | rest server | blocked | 403 0x00010017 "account has 
 maker-blocked-at-infinity | rest server | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest server-update | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest server-update | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest server-update | owner | PANIC
+maker-blocked-at-infinity | rest server-update | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest server-update | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest server-update | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest server-update | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2295,7 +2295,7 @@ maker-blocked-at-infinity | rest server-update | blocked | 403 0x00010017 "accou
 maker-blocked-at-infinity | rest server-update | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest server-pause | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest server-pause | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest server-pause | owner | PANIC
+maker-blocked-at-infinity | rest server-pause | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest server-pause | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest server-pause | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest server-pause | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2304,7 +2304,7 @@ maker-blocked-at-infinity | rest server-pause | blocked | 403 0x00010017 "accoun
 maker-blocked-at-infinity | rest server-pause | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest reconnect-otp | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest reconnect-otp | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest reconnect-otp | owner | PANIC
+maker-blocked-at-infinity | rest reconnect-otp | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest reconnect-otp | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest reconnect-otp | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest reconnect-otp | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2313,7 +2313,7 @@ maker-blocked-at-infinity | rest reconnect-otp | blocked | 403 0x00010017 "accou
 maker-blocked-at-infinity | rest reconnect-otp | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest licence-list | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest licence-list | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest licence-list | owner | PANIC
+maker-blocked-at-infinity | rest licence-list | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest licence-list | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest licence-list | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest licence-list | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2322,7 +2322,7 @@ maker-blocked-at-infinity | rest licence-list | blocked | 403 0x00010017 "accoun
 maker-blocked-at-infinity | rest licence-list | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest licence-log | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest licence-log | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest licence-log | owner | PANIC
+maker-blocked-at-infinity | rest licence-log | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest licence-log | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest licence-log | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest licence-log | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2331,7 +2331,7 @@ maker-blocked-at-infinity | rest licence-log | blocked | 403 0x00010017 "account
 maker-blocked-at-infinity | rest licence-log | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest metrics-range | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest metrics-range | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest metrics-range | owner | PANIC
+maker-blocked-at-infinity | rest metrics-range | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest metrics-range | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest metrics-range | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest metrics-range | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2340,7 +2340,7 @@ maker-blocked-at-infinity | rest metrics-range | blocked | 403 0x00010017 "accou
 maker-blocked-at-infinity | rest metrics-range | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest upgrade | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest upgrade | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest upgrade | owner | PANIC
+maker-blocked-at-infinity | rest upgrade | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest upgrade | cluster-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest upgrade | manager | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
 maker-blocked-at-infinity | rest upgrade | viewer | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
@@ -2349,7 +2349,7 @@ maker-blocked-at-infinity | rest upgrade | blocked | 403 0x00010017 "account has
 maker-blocked-at-infinity | rest upgrade | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | rest audit | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
 maker-blocked-at-infinity | rest audit | platform-admin | 500 0x00FF0002 "failed to load cluster for role check" retry-after=-
-maker-blocked-at-infinity | rest audit | owner | PANIC
+maker-blocked-at-infinity | rest audit | owner | 503 0x00010028 "account status temporarily unavailable" retry-after=5
 maker-blocked-at-infinity | rest audit | cluster-admin | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest audit | manager | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
 maker-blocked-at-infinity | rest audit | viewer | 500 0x00FF0002 "failed to check cluster owner standing" retry-after=-
@@ -2358,7 +2358,7 @@ maker-blocked-at-infinity | rest audit | blocked | 403 0x00010017 "account has b
 maker-blocked-at-infinity | rest audit | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 maker-blocked-at-infinity | ws terminal | anonymous | 401 0x000B0001 "missing token"
 maker-blocked-at-infinity | ws terminal | platform-admin | 101 then close (no body)
-maker-blocked-at-infinity | ws terminal | owner | NO-HTTP-ANSWER
+maker-blocked-at-infinity | ws terminal | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-blocked-at-infinity | ws terminal | cluster-admin | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws terminal | manager | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws terminal | viewer | 500 0x00030026 "database error"
@@ -2367,7 +2367,7 @@ maker-blocked-at-infinity | ws terminal | blocked | 403 0x00010017 "account has 
 maker-blocked-at-infinity | ws terminal | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws vnc | anonymous | 401 0x000B0002 "missing token"
 maker-blocked-at-infinity | ws vnc | platform-admin | 101 then close (no body)
-maker-blocked-at-infinity | ws vnc | owner | NO-HTTP-ANSWER
+maker-blocked-at-infinity | ws vnc | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-blocked-at-infinity | ws vnc | cluster-admin | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws vnc | manager | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws vnc | viewer | 500 0x00030026 "database error"
@@ -2376,7 +2376,7 @@ maker-blocked-at-infinity | ws vnc | blocked | 403 0x00010017 "account has been 
 maker-blocked-at-infinity | ws vnc | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws exec | anonymous | 401 0x000B0003 "missing token"
 maker-blocked-at-infinity | ws exec | platform-admin | 101 then close (no body)
-maker-blocked-at-infinity | ws exec | owner | NO-HTTP-ANSWER
+maker-blocked-at-infinity | ws exec | owner | 503 0x00010028 "account status temporarily unavailable"
 maker-blocked-at-infinity | ws exec | cluster-admin | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws exec | manager | 500 0x00030026 "database error"
 maker-blocked-at-infinity | ws exec | viewer | 500 0x00030026 "database error"
@@ -2385,7 +2385,7 @@ maker-blocked-at-infinity | ws exec | blocked | 403 0x00010017 "account has been
 maker-blocked-at-infinity | ws exec | deleted | 403 0x00010016 "account has been deleted"
 maker-blocked-at-infinity | ws live-telemetry | anonymous | 401 body ""
 maker-blocked-at-infinity | ws live-telemetry | platform-admin | 200 stream open
-maker-blocked-at-infinity | ws live-telemetry | owner | NO-HTTP-ANSWER
+maker-blocked-at-infinity | ws live-telemetry | owner | 503 body ""
 maker-blocked-at-infinity | ws live-telemetry | cluster-admin | 500 body ""
 maker-blocked-at-infinity | ws live-telemetry | manager | 500 body ""
 maker-blocked-at-infinity | ws live-telemetry | viewer | 500 body ""
@@ -2395,9 +2395,9 @@ maker-blocked-at-infinity | ws live-telemetry | deleted | 403 body ""
 maker-blocked-at-infinity | tick remote-control | platform-admin | Keep
 maker-blocked-at-infinity | tick admin-history | platform-admin | Keep
 maker-blocked-at-infinity | tick server-access | platform-admin | Keep
-maker-blocked-at-infinity | tick remote-control | owner | PANIC
-maker-blocked-at-infinity | tick admin-history | owner | PANIC
-maker-blocked-at-infinity | tick server-access | owner | PANIC
+maker-blocked-at-infinity | tick remote-control | owner | Keep
+maker-blocked-at-infinity | tick admin-history | owner | Keep
+maker-blocked-at-infinity | tick server-access | owner | Keep
 maker-blocked-at-infinity | tick remote-control | cluster-admin | Keep
 maker-blocked-at-infinity | tick admin-history | cluster-admin | Keep
 maker-blocked-at-infinity | tick server-access | cluster-admin | Keep

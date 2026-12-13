@@ -502,7 +502,7 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
   'Notify HTTP adapter dependency guard self-test:test-adapter-notify-http-deps.sh' \
   'Crypto adapter dependency guard self-test:test-adapter-crypto-deps.sh' \
-  'Conformance guard self-test:test-conformance-changes.sh'; do
+  'Conformance guard self-test:test-conformance-changes.sh' 'Agent thread guard self-test:test-check-agent-thread-lint.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
   fresh; edit $ci "/^      - name: ${st_name}/,/^        run: bash scripts\/ci\/${st_esc}\$/d"; meta "item 15: the whole step of $st_script deleted from ci.yml" 1
   meta_says "no step of job lint-rust calls .bash scripts/ci/${st_esc}." "item 15: the deleted step of $st_script is named"
@@ -521,7 +521,21 @@ for st in 'rules 1 and 2:rules_1_2' 'rules 3 and 4:rules_3_4' 'rules 3b to 3e:ru
   meta_says "no step of job lint-rust calls .bash scripts/ci/test-agent-ports.sh ${st_group}." "item 15b: the deleted step of the group $st_group is named"
 done
 fresh; edit $ci 's|^        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e$|        run: bash scripts/ci/test-agent-ports.sh rules_3b_3e \|\| true|'; meta "item 15b: the step of an agent ports group made non-fatal with || true" 1
-fresh; meta "item 15: the tree as committed passes (fifteen split steps and the six case groups of the agent ports self-test, each with a limit of its own)" 0
+fresh; meta "item 15: the tree as committed passes (sixteen split steps and the six case groups of the agent ports self-test, each with a limit of its own)" 0
+# item 16 (VEZHA-26 E-VIEW-7 QA): the thread guard of the Windows-only code is a step of job test-agent-windows. Deleted in whole, commented
+# out, made non-fatal, conditional, or a decoy next to a neutered step: red and named. The job-level `if:` and the step's `shell: bash`
+# are what that job has by design: they pass.
+fresh; meta "item 16: the tree as committed passes (the thread guard step of the Windows job)" 0
+fresh; edit $ci '/^      - name: Agent thread guard (clippy disallowed-methods, Windows code)$/,/^        run: bash scripts\/ci\/check-agent-thread-lint\.sh$/d'; meta "item 16: the whole thread guard step of the Windows job deleted from ci.yml" 1
+meta_says 'no step of job test-agent-windows calls .bash scripts/ci/check-agent-thread-lint\.sh.' "item 16: the deleted step is named"
+fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|        run: # bash scripts/ci/check-agent-thread-lint.sh|'; meta "item 16: the call of the thread guard commented out" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|        run: bash scripts/ci/check-agent-thread-lint.sh \|\| true|'; meta "item 16: the thread guard step made non-fatal with || true" 1
+fresh; edit $ci 's|^      - name: Agent thread guard (clippy disallowed-methods, Windows code)$|&\n        continue-on-error: true|'; meta "item 16: the thread guard step continue-on-error" 1
+fresh; edit $ci 's|^      - name: Agent thread guard (clippy disallowed-methods, Windows code)$|&\n        if: false|'; meta "item 16: the thread guard step conditional (if: false)" 1
+fresh; edit $ci 's|^      - name: Agent thread guard (clippy disallowed-methods, Windows code)$|&\n        working-directory: agent|'; meta "item 16: the thread guard step moved to another working directory" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/check-agent-thread-lint.sh|'; meta "item 16: a second step calling the thread guard (a decoy next to the real one)" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|        run: bash scripts/ci/check-agent-thread-lint.sh --help|'; meta "item 16: the thread guard step called with an option (a plain call only, as item 15)" 1
+fresh; edit $ci 's|^        timeout-minutes: 15$|        timeout-minutes: 20|'; meta "item 16 control: a changed limit of the thread guard step passes" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1
 meta_says 'check-adapter-zzplant-deps.sh is a dependency-rule guard that item 14 does not list' "item 14: the unlisted guard is named"

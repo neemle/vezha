@@ -9,7 +9,7 @@
 //! * [`http_json`]: `http_json`, a JSON document read with restricted path expressions;
 //! * [`statsd`]: `statsd`, a UDP listener on 127.0.0.1;
 //! * [`log_parse`]: `log_parse`, regular expressions over the tail of a file ([`file_identity`] says which
-//!   file the tail holds, for the rotation);
+//!   file the tail holds, for the rotation; [`file_shape`] sees a file that was truncated and grew again);
 //! * [`file_parse`]: `file_parse`, regular expressions over a `/proc` or `/sys` file;
 //! * [`probe`]: `probe`, TCP connect, HTTP GET, DNS and TLS expiry checks of configured targets.
 //!
@@ -25,6 +25,7 @@
 
 pub mod file_identity;
 pub mod file_parse;
+pub mod file_shape;
 pub mod http_json;
 pub mod http_text;
 pub mod log_parse;

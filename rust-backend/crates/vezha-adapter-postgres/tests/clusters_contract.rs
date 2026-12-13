@@ -42,7 +42,7 @@ async fn the_postgres_adapter_passes_the_server_owner_contract() {
     )
     .await;
     // and on the directory of the shared pool, on a pool smaller than the crowd
-    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2), &db.config(2)).unwrap();
     vezha_application::testing::port_contract_cluster_directory_servers(
         &repositories.clusters,
         &fixture,
@@ -59,7 +59,7 @@ async fn the_directory_of_the_shared_pool_passes_the_contract_on_a_pool_of_four(
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let fixture = db.cluster_fixture().await;
-    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2)).unwrap();
+    let repositories = PgRepositories::lazy(&db.config(4), &db.config(2), &db.config(2)).unwrap();
     port_contract_cluster_directory(&repositories.clusters, &fixture).await;
     // the favourites repository answers over its own pool, and no pool grew past its size
     let user = fixture.user().await;

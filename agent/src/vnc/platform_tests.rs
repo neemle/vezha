@@ -160,7 +160,9 @@ async fn the_manager_in_this_file_is_never_built_on_the_real_machine() {
     mgr.start_session("s", 50, 10).await;
     mgr.handle_input("s", LOGIN).await;
     assert!(wait_route_freed(&mgr, "s").await);
-    assert_eq!((doubles.capture.starts(), doubles.host.asked()), (1, 1));
+    // two starts of the capture: the session's own, and the one that gives the desktop stream back
+    // when the refused login's bridge has ended (VEZHA-26 E-VIEW-2, QA F3; it was 1 before)
+    assert_eq!((doubles.capture.starts(), doubles.host.asked()), (2, 1));
 
     let (tx, _rx) = channel();
     let mgr = VncManager::for_test(tx);
@@ -194,6 +196,12 @@ fn building_the_production_platform_touches_nothing() {
     let _platform = VncPlatform::production();
 }
 
+/// `AS_SERVICE` is one flag of the whole test process: the tests that flip it must not overlap, or
+/// one restores the flag under the other (QA F2: the two tests below failed 94 times in 300 native
+/// runs with the E-VIEW test added; the lock is the only change to the older one).
+#[cfg(windows)]
+static AS_SERVICE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Windows: as a service the live capture starts nothing. The test has NO tokio runtime on
 /// purpose: if the service check were missing, `LiveCapture::start` would reach `tokio::spawn`
 /// and panic with "no reactor running" instead of starting the GDI grabber.
@@ -203,6 +211,7 @@ fn the_live_capture_as_a_service_starts_nothing() {
     use super::platform::{Capture, LiveCapture};
     use std::sync::atomic::Ordering;
 
+    let _lock = AS_SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     struct Restore(bool);
     impl Drop for Restore {
         fn drop(&mut self) {
@@ -220,4 +229,35 @@ fn the_live_capture_as_a_service_starts_nothing() {
         rx.try_recv().is_err(),
         "the service starts no capture and sends nothing"
     );
+}
+
+/// VEZHA-26 E-VIEW: what the capability hello says about the capture is `available()`, the same
+/// question `start` asks. As a Windows service it is no; in a process of a user session it is yes.
+#[cfg(windows)]
+#[test]
+fn the_live_capture_as_a_service_is_not_available() {
+    use super::platform::{Capture, LiveCapture};
+    use std::sync::atomic::Ordering;
+
+    let _lock = AS_SERVICE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            crate::service::AS_SERVICE.store(self.0, Ordering::Relaxed);
+        }
+    }
+    let _restore = Restore(crate::service::AS_SERVICE.swap(true, Ordering::Relaxed));
+    assert!(
+        !LiveCapture.available(),
+        "a service has no desktop to capture"
+    );
+    crate::service::AS_SERVICE.store(false, Ordering::Relaxed);
+    assert!(LiveCapture.available(), "a process of a user session has");
+}
+
+#[cfg(not(windows))]
+#[test]
+fn the_live_capture_off_windows_is_available() {
+    use super::platform::{Capture, LiveCapture};
+    assert!(LiveCapture.available());
 }

@@ -2,7 +2,7 @@
 
 use crate::*;
 use vezha_application::{IdentityErrorKind, Ports, TokenGrant};
-use vezha_domain::access::OwnerState;
+use vezha_domain::access::{OwnerStanding, OwnerState};
 use vezha_domain::entities::User;
 
 /// The uniform answer when the account status cannot be read: no cause in the
@@ -103,33 +103,42 @@ pub(crate) async fn read_account_standing(
     user_id: &Uuid,
     paused: PausedRule,
 ) -> Result<AccountRow, ApiError> {
-    // A pool that cannot give a connection fails the request CLOSED with its 503 `0x00090001`, as
-    // every route that needs the database does (VEZHA-33 F2: there is no other store to read).
-    let pool = &state.business_db;
-    let guard = pool.get().await.map_err(|err| {
-        warn!(
-            %user_id,
-            cause_code = format_args!("0x{:08X}", err.code),
-            cause = %err.message,
-            "account status lookup: no database connection; refusing the request"
-        );
-        account_status_unavailable()
-    })?;
-    let client: &tokio_postgres::Client = &*guard;
-    // The statement and the classification are the shared ones (`owner_standing`, VEZHA-163):
-    // the agent side asks the same question about the owner of a cluster. This side refuses
-    // deleted and blocked accounts, and (VEZHA-91, `PausedRule::Refuse`) a platform-paused one
-    // that is not a platform admin (the stored `is_admin` of the same row decides).
-    let standing = owner_standing::read_user(client, user_id)
+    // VEZHA-35 PG2c-3: the account is read through the access port, on the DIRECTORY pool (one checkout, a read in no transaction,
+    // the pool's `lock_timeout` and acquire bound), as every other read of a gate has since PG2c-1: no connection of the in-tree
+    // pool is held for it, and none across any other call. The classification is the domain's one rule (`OwnerState::classify`, the
+    // adapter applies it), the same one the agent side applies to the owner of a cluster (VEZHA-163). This side refuses deleted and
+    // blocked accounts, and (VEZHA-91, `PausedRule::Refuse`) a platform-paused one that is not a platform admin (the stored
+    // `is_admin` of the same row decides).
+    //
+    // EVERY failure of the read is the request's refusal, for everybody and every route, with the family's own code (the cause goes
+    // to the log, never to the body): a pool that cannot give a connection (it used to be the in-tree pool's refusal, answered with
+    // this same 503), a lock, a cut connection, any statement that fails. Never a pass, never a refusal that names the account.
+    let standing = state
+        .ports
+        .cluster_access
+        .account_standing(*user_id)
         .await
         .map_err(|err| {
-            warn!(
-                %user_id,
-                error = %error_chain(&err),
-                "account status lookup failed; refusing the request"
-            );
+            if matches!(err, vezha_application::RepoError::Unavailable(_)) {
+                warn!(
+                    %user_id,
+                    cause = %err,
+                    "account status lookup: no database connection; refusing the request"
+                );
+            } else {
+                warn!(
+                    %user_id,
+                    error = %err,
+                    "account status lookup failed; refusing the request"
+                );
+            }
             account_status_unavailable()
-        })?;
+        })?
+        // no row: `Missing`, which passes here (nothing marks the account blocked) and is "no platform authority" for the watchdog
+        .unwrap_or(OwnerStanding {
+            state: OwnerState::Missing,
+            is_admin: false,
+        });
     account_row_for(standing.state, standing.is_admin, paused)
 }
 

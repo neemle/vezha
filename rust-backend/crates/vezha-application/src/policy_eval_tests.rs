@@ -16,7 +16,7 @@ use vezha_domain::notification_policy::{
 use crate::policy_backoff::Backoff;
 use crate::policy_eval::{MAX_ATTEMPTS, PolicyError, PolicyEvaluator, RulePolicy};
 use crate::policy_repo::{
-    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, Pruned, SaveOutcome,
+    CommitOutcome, LoggedDecision, NotificationPolicyRepo, OutboxEntry, PruneBatch, SaveOutcome,
     SliceRequest, StateChange, StateSlice, StoredPolicy,
 };
 use crate::repo::RepoError;
@@ -402,7 +402,7 @@ impl NotificationPolicyRepo for Interfering {
         decisions_before: Secs,
         sent_before: Secs,
         limit: usize,
-    ) -> Result<Pruned, RepoError> {
+    ) -> Result<PruneBatch, RepoError> {
         self.inner
             .prune(cluster, decisions_before, sent_before, limit)
             .await
@@ -625,7 +625,7 @@ fn the_daily_full_tick_prunes_the_legacy_incidents_the_log_and_the_sent_notices(
     );
     let left = block_on(w.store.prune(w.cluster, i64::MAX, i64::MAX, 100)).unwrap();
     assert_eq!(
-        left.outbox, 0,
+        left.removed.outbox, 0,
         "the full tick had pruned the sent notices already"
     );
 }

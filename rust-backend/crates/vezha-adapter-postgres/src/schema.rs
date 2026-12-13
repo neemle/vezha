@@ -162,7 +162,8 @@ diesel::table! {
 diesel::table! {
     /// The bookkeeping of a cluster's notification policy store (VEZHA-208 S9b): the stored policy (an envelope), the
     /// two versions (the policy's, and the state's that every commit compares and bumps), the next full tick and the
-    /// earliest wake-up of the cluster's rows. Times are whole seconds since the epoch.
+    /// earliest wake-up of the cluster's rows, and how many retention passes failed in a row (S9b-3: the next full
+    /// tick backs off with it). Times are whole seconds since the epoch.
     notification_policy_clusters (cluster_id) {
         cluster_id -> Uuid,
         policy_json -> Nullable<Jsonb>,
@@ -170,6 +171,7 @@ diesel::table! {
         state_version -> Int8,
         full_tick_at -> Int8,
         next_wakeup -> Nullable<Int8>,
+        retention_failures -> Int4,
     }
 }
 

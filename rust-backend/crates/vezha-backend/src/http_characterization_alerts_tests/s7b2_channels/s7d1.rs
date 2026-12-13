@@ -298,21 +298,26 @@ async fn a_row_of_another_cluster_is_never_a_last_delivery_and_a_deleted_channel
     );
 }
 
-/// `xact_commit + xact_rollback` of the database: what a request costs in transactions, whatever it runs.
-async fn transactions(built: &Built) -> i64 {
-    scalar(
-        built,
-        "SELECT (xact_commit + xact_rollback)::text FROM pg_stat_database WHERE datname = current_database()",
-    )
-    .await
-    .parse()
-    .expect("a count")
+/// What one list request cost the NOTIFICATION pool, in the application's own counts (VEZHA-35 PG2c-8): the statements its connections started
+/// and the top-level transactions they began, committed and rolled back, read from the pool's per-pool counters before and after.
+async fn cost_of_a_list(built: &Built, activity: &PoolActivity) -> ActivityCounts {
+    let before = activity.counts();
+    expect(
+        &call(built, Some(Who::Manager), "GET", COLLECTION, None).await,
+        200,
+        None,
+        "list",
+    );
+    activity.counts().since(before)
 }
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
-    let (built, stub) = world(&random_key_text("k1")).await;
+    // the notification pool (the one the channel list reads on) reports to counters this test holds: the application's own count of
+    // what a request asks of the database, per pool, per test, no clock
+    let activity = PoolActivity::new();
+    let (built, stub) = world_counted(&random_key_text("k1"), activity.clone()).await;
     let cluster = id_of(&built, "cluster_id");
     let mut channels = Vec::new();
     for n in 0..2 {
@@ -330,22 +335,25 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     for id in &channels {
         log_rows(&built, cluster, *id, 3, "delivered", "alert").await;
     }
-    // a request costs the same number of transactions however many channels the cluster has (the probe itself is one per reading)
-    let measure = || async {
-        let mut least = i64::MAX;
-        for _ in 0..3 {
-            let before = transactions(&built).await;
-            expect(
-                &call(&built, Some(Who::Manager), "GET", COLLECTION, None).await,
-                200,
-                None,
-                "list",
-            );
-            least = least.min(transactions(&built).await - before);
-        }
-        least
-    };
-    let with_two = measure().await;
+    // a request costs the same number of statements and transactions however many channels the cluster has.
+    //
+    // THE COUNTER, replaced in PG2c-8 (rulebook 701.1, approved by the orchestrator; the property and the production code under test are
+    // unchanged): this test used to estimate the cost from `pg_stat_database` (`xact_commit + xact_rollback`), a counter that the server
+    // feeds from every backend at most once a second and that counts every client of the database. It needed 1.3 s pauses, a median of
+    // five readings and a tolerance of one transaction, and the PG2c-7 QA measured both of its failure directions: a real regression of two
+    // transactions read as green in 2 of 8 loaded runs (the noise is asymmetric), and one stray background write made it red without any
+    // regression. Now the pool that serves the list counts for itself (`PoolActivity`: the statements its connections start and the
+    // top-level transactions they begin, commit and roll back, per pool): the numbers are exact, nothing else writes to them, no clock is
+    // read, and the comparison is `==`.
+    //
+    // The first request on a pool opens its connection; every later one first runs the pool's own check of the idle connection (a
+    // `SELECT 1`). One request is made to get past that difference; the three after it must read the same number (the cost is steady) and
+    // the same as the three of the larger cluster.
+    let _ = cost_of_a_list(&built, &activity).await;
+    let mut with_two = Vec::new();
+    for _ in 0..3 {
+        with_two.push(cost_of_a_list(&built, &activity).await);
+    }
     for n in 2..50 {
         channels.push(
             made_by(
@@ -361,10 +369,28 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     for id in &channels[2..] {
         log_rows(&built, cluster, *id, 2, "delivered", "alert").await;
     }
-    let with_fifty = measure().await;
+    let mut with_fifty = Vec::new();
+    for _ in 0..3 {
+        with_fifty.push(cost_of_a_list(&built, &activity).await);
+    }
+    // (printed so that a run shows the counts: they are exact, there is no noise to show)
+    eprintln!("s7d1 counter | a list of 2 channels: {with_two:?}; a list of 50: {with_fifty:?}");
+    assert!(
+        with_two[0].statements > 0,
+        "the counter is alive: a list reads the database ({with_two:?})"
+    );
+    assert!(
+        with_two.iter().all(|c| *c == with_two[0]),
+        "the cost of a list of 2 channels is not steady: {with_two:?}"
+    );
+    assert!(
+        with_fifty.iter().all(|c| *c == with_fifty[0]),
+        "the cost of a list of 50 channels is not steady: {with_fifty:?}"
+    );
     assert_eq!(
-        with_fifty, with_two,
-        "a list of 50 channels ran {with_fifty} transactions, a list of 2 ran {with_two}: the cost grows with the channels (a read per channel)"
+        with_fifty[0], with_two[0],
+        "a list of 50 channels cost {:?}, a list of 2 cost {:?}: the cost grows with the channels (a read per channel)",
+        with_fifty[0], with_two[0]
     );
     let list = call(&built, Some(Who::Manager), "GET", COLLECTION, None)
         .await

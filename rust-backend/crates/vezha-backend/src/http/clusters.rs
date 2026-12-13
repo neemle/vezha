@@ -654,6 +654,31 @@ pub(crate) const JOIN_OTP_UNIFIED_UPSERT_SQL: &str = "INSERT INTO otps (otp_type
      ON CONFLICT (otp_type, subject_id) DO UPDATE \
      SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0";
 
+/// The legacy `cluster_join_otps` row of a join code, written with the guess count back at zero
+/// (VEZHA-165), and the expiry of the row it replaced (VEZHA-208 E-UX1). The CTE reads the table as
+/// the statement began, so the previous expiry is the one of the code this mint overwrote, or NULL
+/// when the cluster had none (a redeemed code is deleted, so a spent code is not "previous"). No row
+/// lock: the answer is advice for the operator, the upsert alone decides which code is current.
+pub(crate) const JOIN_OTP_UPSERT_SQL: &str = "WITH previous AS ( \
+       SELECT expires_at FROM cluster_join_otps WHERE cluster_id = $1 \
+     ), written AS ( \
+       INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
+       ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL \
+       RETURNING cluster_id \
+     ) \
+     SELECT (SELECT expires_at FROM previous) AS previous_expires_at, \
+            (SELECT count(*) FROM written) AS written";
+
+/// The expiry of the join code a mint voided, `None` when it voided nothing that was alive: no row
+/// before, or a row that had already expired (an expired code is dead whatever the mint does, so
+/// reporting it as "replaced" would cry wolf).
+pub(crate) fn voided_join_code_expiry(
+    previous_expires_at: Option<Timestamp>,
+    now: Timestamp,
+) -> Option<Timestamp> {
+    previous_expires_at.filter(|expires_at| *expires_at > now)
+}
+
 pub(crate) async fn generate_join_otp(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -693,15 +718,15 @@ pub(crate) async fn generate_join_otp(
     let expires_at = datetime::plus_minutes(datetime::now(), 10);
     // Write to legacy table for backwards compat with grpc_modes.rs. A new code starts
     // with no guesses taken (VEZHA-165): without `attempts = 0` a code minted over a
-    // locked one would stay locked.
-    client
-        .execute(
-            "INSERT INTO cluster_join_otps (cluster_id, otp, expires_at) VALUES ($1, $2, $3) \
-             ON CONFLICT (cluster_id) DO UPDATE SET otp = EXCLUDED.otp, expires_at = EXCLUDED.expires_at, attempts = 0, last_attempt_at = NULL",
-            &[&cluster_id, &otp, &expires_at],
-        )
+    // locked one would stay locked. The same statement reads the code it replaces (VEZHA-208
+    // E-UX1): a cluster holds ONE outstanding join code, so a second mint voids the first, and
+    // the answer says so (the old code's expiry, never the old code).
+    let previous_expires_at: Option<Timestamp> = client
+        .query_one(JOIN_OTP_UPSERT_SQL, &[&cluster_id, &otp, &expires_at])
         .await
-        .map_err(|err| db_error("failed to persist cluster join OTP", err))?;
+        .map_err(|err| db_error("failed to persist cluster join OTP", err))?
+        .get("previous_expires_at");
+    let voided = voided_join_code_expiry(previous_expires_at, datetime::now());
     // Write to unified otps table (enrolment reads only the legacy table; the count is
     // reset here too so the two rows never disagree). VEZHA-229: the row is only read back
     // by the start-up hydration, so a failure does not fail the mint (the legacy row, which
@@ -735,6 +760,9 @@ pub(crate) async fn generate_join_otp(
     Ok(Json(OtpResponse {
         otp,
         expires_at: to_rfc3339(expires_at),
+        replaced_previous: Some(voided.is_some()),
+        previous_expires_at: voided.map(to_rfc3339),
+        server_id: None,
     }))
 }
 
@@ -830,6 +858,11 @@ pub(crate) async fn generate_reconnect_otp(
     Ok(Json(OtpResponse {
         otp,
         expires_at: to_rfc3339(expires_at),
+        replaced_previous: None,
+        previous_expires_at: None,
+        // VEZHA-208 E-UX3 (Q2): the card of the page is chosen by this field; without it a reconnect code
+        // was drawn as a join code with a command the enrolment refused
+        server_id: Some(server_id.to_string()),
     }))
 }
 

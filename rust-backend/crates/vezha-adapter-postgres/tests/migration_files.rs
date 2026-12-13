@@ -41,8 +41,10 @@ fn the_three_baselines_are_the_old_schema_constants_byte_for_byte() {
     for (path, len, fnv) in [
         (
             "business/00000000000001_baseline/up.sql",
-            62_582usize,
-            0xa858_0fc2_9e1e_a4ee_u64,
+            // S-RAW-1b (QF-4): the old constant of the MERGED tree (the einc chain's constant and batch 14's S9b-2 QA F-15 comment and
+            // S9b-3 `retention_failures` block, a 3-way merge of the two constants): 62 582 B / `a8580fc29e1ea4ee` before the merge
+            64_322usize,
+            0x913d_1833_60c0_1d7e_u64,
         ),
         (
             "metrics/00000000000001_timescale_baseline/up.sql",

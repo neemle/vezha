@@ -7,6 +7,7 @@ import {
   VncComponent,
   VNC_CLIENT_KEEPALIVE_MS,
   RDP_LOGIN_ACK_TIMEOUT_MS,
+  VNC_PROBE_RETRY_MS,
   RDP_CONNECT_TIMEOUT_MS,
 } from './vnc.component';
 import { ServerService } from '../../core/api/server.service';
@@ -107,17 +108,17 @@ describe('VncComponent Windows RDP viewer (VEZHA-26 R4v)', () => {
   });
 
   describe('legacy agent (G4)', () => {
-    it('raw 0xFF JPEG frames show "agent too old" instead of a blank page, and are not drawn', () => {
+    it('raw 0xFF JPEG frames from a Windows server are the desktop of the agent of a user session: drawn, not "too old" (VEZHA-26 E-VIEW; R4v used to tell the user to update the agent)', () => {
       const createUrl = vi.fn(() => 'blob:x');
       (URL as unknown as Record<string, unknown>)['createObjectURL'] = createUrl;
       deliver(legacyJpeg());
-      expect(comp.rdpProblem()).toBe('legacy');
-      const alert = q('[data-testid="rdp-agent-too-old"]');
-      expect(alert).not.toBeNull();
-      expect(alert!.getAttribute('role')).toBe('alert');
-      expect(alert!.textContent).toContain('vnc.agentTooOld');
-      expect(q('form.rdp-login')).toBeNull(); // a login cannot work, so no form
-      expect(createUrl).not.toHaveBeenCalled();
+      expect(comp.rdpProblem()).toBe('none');
+      expect(comp.viewerPath()).toBe('legacy');
+      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull();
+      expect(q('[data-testid="agent-predates-bridge"]')).toBeNull(); // no version: nothing is claimed
+      expect(q('form.rdp-login')).toBeNull(); // the picture is what there is to see; the sign-in is one click away
+      expect(q('[data-testid="vnc-open-login"]')).not.toBeNull();
+      expect(createUrl).toHaveBeenCalled(); // drawn
     });
 
     it('a legacy agent that never answers the login: no_ack after the bounded timeout, then the form returns', () => {
@@ -139,10 +140,13 @@ describe('VncComponent Windows RDP viewer (VEZHA-26 R4v)', () => {
       expect(vi.getTimerCount()).toBe(0); // the connect deadline is cancelled too
     });
 
-    it('a legacy frame after the login ends the wait at once (before the ack timeout)', () => {
+    it('a legacy frame after the login ends the wait at once (before the ack timeout): the agent streams its desktop and ignored the login (VEZHA-26 E-VIEW)', () => {
+      (URL as unknown as Record<string, unknown>)['createObjectURL'] = vi.fn(() => 'blob:x');
       login();
       deliver(legacyJpeg());
-      expect(comp.rdpProblem()).toBe('legacy');
+      expect(comp.rdpProblem()).toBe('no_ack');
+      expect(comp.rdpState()).toBe('error');
+      expect(comp.viewerPath()).toBe('legacy');
       expect(vi.getTimerCount()).toBe(0);
     });
 
@@ -275,7 +279,7 @@ describe('VncComponent Windows RDP viewer (VEZHA-26 R4v)', () => {
       expect(q('form.rdp-login')).not.toBeNull();
       opts.onOpen?.({ reconnect: true, attempt: 1 });
       expect(sentMessages().filter((m) => m['type'] === 'rdp_login').length).toBe(before);
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(VNC_PROBE_RETRY_MS.length); // no deadline: only the re-sends of the capability probe of the new connection
     });
   });
 

@@ -3,7 +3,7 @@ import { provideHttpClient } from '@angular/common/http';
 import { provideHttpClientTesting } from '@angular/common/http/testing';
 import { TranslateModule } from '@ngx-translate/core';
 import { of } from 'rxjs';
-import { VncComponent, RDP_LOGIN_ACK_TIMEOUT_MS, RDP_CONNECT_TIMEOUT_MS } from './vnc.component';
+import { VncComponent, RDP_LOGIN_ACK_TIMEOUT_MS, RDP_CONNECT_TIMEOUT_MS, VNC_PROBE_RETRY_MS } from './vnc.component';
 import { ServerService } from '../../core/api/server.service';
 import { WebSocketService, ReconnectingOptions } from '../../core/services/websocket.service';
 import uk from '../../../../public/assets/i18n/uk.json';
@@ -148,7 +148,7 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       fixture.detectChanges();
       expect(comp.rdpState()).toBe('idle');
       expect(q('[data-testid="rdp-relogin"]')).not.toBeNull();
-      expect(vi.getTimerCount()).toBe(0);
+      expect(vi.getTimerCount()).toBe(VNC_PROBE_RETRY_MS.length); // no deadline: only the re-sends of the capability probe of the new connection
       vi.advanceTimersByTime(RDP_CONNECT_TIMEOUT_MS * 2);
       expect(comp.rdpState()).toBe('idle');
       expect(comp.rdpProblem()).toBe('none');
@@ -256,14 +256,21 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       }
     });
 
-    it('a legacy frame before any login shows the alert; later frames and a reconnect keep it (reload needed)', () => {
-      deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
-      expect(comp.rdpProblem()).toBe('legacy');
-      deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
-      opts.onOpen?.({ reconnect: true, attempt: 1 });
-      fixture.detectChanges();
-      expect(comp.rdpProblem()).toBe('legacy');
-      expect(q('[data-testid="rdp-agent-too-old"]')).not.toBeNull();
+    it('a legacy frame before any login is the desktop of a user-session agent: later frames and a reconnect keep it, no alert, no problem (VEZHA-26 E-VIEW)', () => {
+      (URL as unknown as Record<string, unknown>)['createObjectURL'] = vi.fn(() => 'blob:x');
+      try {
+        deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
+        expect(comp.rdpProblem()).toBe('none');
+        expect(comp.viewerPath()).toBe('legacy');
+        deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
+        opts.onOpen?.({ reconnect: true, attempt: 1 });
+        fixture.detectChanges();
+        expect(comp.rdpProblem()).toBe('none');
+        expect(comp.viewerPath()).toBe('legacy');
+        expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull();
+      } finally {
+        delete (URL as unknown as Record<string, unknown>)['createObjectURL'];
+      }
     });
 
     it('a zero-length frame (client keepalive echo) and a 1-byte status do not throw or ack', () => {
@@ -284,8 +291,10 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
 
   describe('accessibility and i18n', () => {
     it('alerts are role=alert; the relogin hint is a polite status', () => {
-      deliver(new Uint8Array([0xff, 0xd8]).buffer);
-      expect(q('[data-testid="rdp-agent-too-old"]')!.getAttribute('role')).toBe('alert');
+      login();
+      vi.advanceTimersByTime(RDP_LOGIN_ACK_TIMEOUT_MS);
+      fixture.detectChanges();
+      expect(q('[data-testid="rdp-no-ack"]')!.getAttribute('role')).toBe('alert');
     });
 
     it('the no_ack, timeout and relogin elements carry the right role', () => {
@@ -306,7 +315,7 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
     });
 
     it('the five new vnc keys exist in en AND uk, non-empty, with the same placeholders', () => {
-      const keys = ['agentTooOldTitle', 'agentTooOld', 'noLoginAck', 'connectTimeout', 'reloginNeeded'] as const;
+      const keys = ['agentTooOldTitle', 'agentPredatesBridge', 'noLoginAck', 'connectTimeout', 'reloginNeeded'] as const;
       const ph = (s: string) => (s.match(/\{\{[^}]+\}\}/g) ?? []).join('|');
       for (const k of keys) {
         const a = (en.vnc as Record<string, string>)[k];
@@ -469,7 +478,8 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(q('[data-testid="rdp-no-ack-retry"]')!.getAttribute('role')).toBe('alert');
       expect(q('[data-testid="rdp-no-ack-retry"]')!.textContent).toContain('vnc.noLoginAckRetry');
       expect(q('[data-testid="rdp-no-ack"]')).toBeNull();
-      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull(); // the too-old alert is for raw 0xFF frames only
+      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull(); // (the panel is gone: a raw frame is a desktop now)
+      expect(q('[data-testid="agent-predates-bridge"]')).toBeNull();
       expect(q('form.rdp-login')).not.toBeNull(); // the form stays usable
     });
 
@@ -491,10 +501,16 @@ describe('VncComponent Windows RDP viewer QA (VEZHA-26 R4v)', () => {
       expect(comp.rdpProblem()).toBe('no_ack');
     });
 
-    it('the legacy raw-0xFF alert is unchanged and keeps the too-old text', () => {
-      deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
-      expect(comp.rdpProblem()).toBe('legacy');
-      expect(q('[data-testid="rdp-agent-too-old"]')).not.toBeNull();
+    it('a raw 0xFF frame is no longer a too-old alert: the desktop is drawn (VEZHA-26 E-VIEW), the retired text is gone', () => {
+      (URL as unknown as Record<string, unknown>)['createObjectURL'] = vi.fn(() => 'blob:x');
+      try {
+        deliver(new Uint8Array([0xff, 0xd8, 0xff, 0xd9]).buffer);
+      } finally {
+        delete (URL as unknown as Record<string, unknown>)['createObjectURL'];
+      }
+      expect(comp.rdpProblem()).toBe('none');
+      expect(q('[data-testid="rdp-agent-too-old"]')).toBeNull();
+      expect((en.vnc as Record<string, string>)['agentTooOld']).toBeUndefined();
     });
 
     it('the retry text exists in en and uk with the same placeholders and does not say "too old" or tell to install', () => {

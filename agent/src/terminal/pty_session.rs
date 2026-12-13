@@ -166,7 +166,7 @@ impl PtySession {
 
         let sid = session_id.to_string();
         let read_gate = gate.clone();
-        let read_handle = std::thread::spawn(move || {
+        let read_handle = crate::thread_heap::spawn(move || {
             let mut buf = [0u8; 4096];
             loop {
                 match reader.read(&mut buf) {
@@ -203,7 +203,7 @@ impl PtySession {
             let ka_gate = gate.clone();
             let ka_alive = alive.clone();
             let ka_alive_cv = alive_cv.clone();
-            std::thread::spawn(move || {
+            crate::thread_heap::spawn(move || {
                 // Cancellable wait — Drop signals notify_all to wake
                 // us immediately instead of waiting up to 15 s for the
                 // next sleep tick. wait_timeout returns when either
@@ -221,7 +221,7 @@ impl PtySession {
             let sampler_gate = gate.clone();
             let sampler_alive = alive.clone();
             let sampler_alive_cv = alive_cv.clone();
-            std::thread::spawn(move || {
+            crate::thread_heap::spawn(move || {
                 echo_mode::run_sampler(&sampler_gate, &sampler_alive, &sampler_alive_cv, interval);
             });
         }

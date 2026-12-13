@@ -20,6 +20,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
 
+use crate::frame_cadence::{FrameCadence, POLL_EVERY};
 use crate::proto::{
     AgentToServer, CommandType, ServerToAgent, VncAction, VncData, agent_to_server, server_to_agent,
 };
@@ -28,17 +29,37 @@ use crate::rdp_inband::{Action, DEFAULT_FPS, SimSession};
 /// The agent's session loop ticks every 20 ms (`rdp.rs`): the frame rate limiter runs on it.
 const SESSION_TICK: Duration = Duration::from_millis(20);
 
-/// How often an old agent's capture loop sent a frame (roughly; the real one ran at about 10 fps).
-const LEGACY_FRAME_EVERY: Duration = Duration::from_millis(500);
-
 enum Msg {
     Input(Vec<u8>),
     Command(String),
     Stop,
 }
 
+/// What kind of Windows agent the simulator plays (VEZHA-26 E-VIEW). The default is the bridge
+/// agent as a SERVICE (session 0): silent until the login, answers the viewer's capability probe
+/// with `capture: none`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SimOptions {
+    /// An agent from before the bridge: raw frames, `rdp_login` ignored, no status, no hello.
+    pub legacy: bool,
+    /// A bridge agent in a user session: raw capture frames until a login; the hello says
+    /// `capture: legacy`.
+    pub interactive: bool,
+    /// A bridge agent from before the hello: it never answers the viewer's probe.
+    pub no_hello: bool,
+    /// The capture frames are black (a locked console).
+    pub black: bool,
+    /// An agent from before VEZHA-26 E-VIEW-2: the capture loop a sign-in stopped never comes
+    /// back when the bridge ends (QA F3).
+    pub no_resume: bool,
+    /// The desktop never changes: the capture loop sends its first frame and then only the 5 s
+    /// keep-frame, as the real loop does on a still screen (QA F-QA-4). Without it a frame goes out
+    /// every 500 ms for ever, which no real desktop does for long.
+    pub static_desktop: bool,
+}
+
 pub struct Sim {
-    legacy: bool,
+    opts: SimOptions,
     tx: mpsc::Sender<AgentToServer>,
     log: Option<Mutex<std::fs::File>>,
     started: Instant,
@@ -46,10 +67,10 @@ pub struct Sim {
 }
 
 impl Sim {
-    /// `legacy`: every session behaves as an agent from before the bridge. `log`: the JSON-lines
-    /// file of what the viewer sent (created or appended to).
+    /// `opts`: the kind of agent every session plays. `log`: the JSON-lines file of what the
+    /// viewer sent (created or appended to).
     pub fn new(
-        legacy: bool,
+        opts: SimOptions,
         tx: mpsc::Sender<AgentToServer>,
         log: Option<&Path>,
     ) -> std::io::Result<Arc<Self>> {
@@ -63,7 +84,7 @@ impl Sim {
             None => None,
         };
         Ok(Arc::new(Self {
-            legacy,
+            opts,
             tx,
             log,
             started: Instant::now(),
@@ -133,7 +154,7 @@ impl Sim {
                 let _ = old.send(Msg::Stop);
             }
         }
-        self.record(&sid, json!({"kind": "vnc_start", "legacy": self.legacy}));
+        self.record(&sid, json!({"kind": "vnc_start", "legacy": self.opts.legacy, "interactive": self.opts.interactive}));
         self.send(&sid, Vec::new(), VncAction::Started).await;
         let me = self.clone();
         tokio::spawn(async move { me.run_session(sid, rx, fps).await });
@@ -178,9 +199,17 @@ impl Sim {
         mut rx: mpsc::UnboundedReceiver<Msg>,
         fps: u32,
     ) {
-        let mut session = SimSession::new(self.legacy).with_fps(fps);
+        let mut session = SimSession::new(self.opts.legacy)
+            .with_interactive(self.opts.interactive)
+            .with_hello(!self.opts.no_hello)
+            .with_black(self.opts.black)
+            .with_resume(!self.opts.no_resume)
+            .with_fps(fps);
         let mut tick = tokio::time::interval(SESSION_TICK);
-        let mut legacy_tick = tokio::time::interval(LEGACY_FRAME_EVERY);
+        let mut legacy_tick = tokio::time::interval(POLL_EVERY);
+        // `tokio::time::Instant`, so a test with paused time drives the cadence deterministically
+        let began = tokio::time::Instant::now();
+        let mut cadence = FrameCadence::new(self.opts.static_desktop);
         loop {
             tokio::select! {
                 msg = rx.recv() => match msg {
@@ -190,6 +219,11 @@ impl Sim {
                     }
                     Some(Msg::Input(data)) => {
                         let (actions, rec) = session.on_input(&data);
+                        if rec["kind"] == "rdp_login" {
+                            // an accepted login stops the capture loop (and a bridge that fails at
+                            // once starts a new one in the same step): the next loop starts afresh
+                            cadence.stopped();
+                        }
                         self.record(&sid, rec);
                         if !self.exec(&sid, actions).await {
                             break;
@@ -209,10 +243,12 @@ impl Sim {
                         break;
                     }
                 }
-                _ = legacy_tick.tick(), if session.is_legacy() => {
-                    let frame = session.legacy_frame();
-                    if !self.send(&sid, frame, VncAction::Frame).await {
-                        break;
+                _ = legacy_tick.tick() => {
+                    if session.captures() && cadence.due(began.elapsed()) {
+                        let frame = session.legacy_frame();
+                        if !self.send(&sid, frame, VncAction::Frame).await {
+                            break;
+                        }
                     }
                 }
             }
@@ -227,3 +263,6 @@ impl Sim {
         }
     }
 }
+
+#[cfg(test)]
+mod cadence_tests;

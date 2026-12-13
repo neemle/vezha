@@ -88,15 +88,15 @@ pub use notification::{
 };
 pub use policy_backoff::{Backoff, Jitter, Pause};
 pub use policy_eval::{
-    DECISION_RETENTION_SECS, Evaluated, PolicyError, PolicyEvaluator, Retention, RulePolicy,
-    SENT_RETENTION_SECS, TickSummary,
+    DECISION_RETENTION_SECS, Evaluated, MAX_ERROR_TEXT_CHARS, MAX_REPORTED_FAILURES, PolicyError,
+    PolicyEvaluator, Retention, RetentionFailure, RulePolicy, SENT_RETENTION_SECS, TickSummary,
 };
 pub use policy_message::{MessageText, message_for};
 pub use policy_plan::{Plan, plan_event, plan_full_tick};
 pub use policy_repo::{
     CommitOutcome, LoggedDecision, NewLogEntry, NewOutbox, NotificationPolicyRepo, OutboxEntry,
-    Pruned, Row, RowWrite, SaveOutcome, SliceRequest, StateChange, StateSlice, StoredPolicy,
-    Writes,
+    PruneBatch, Pruned, RETENTION_RETRY_MAX_SECS, Row, RowWrite, SaveOutcome, SliceRequest,
+    StateChange, StateSlice, StoredPolicy, Writes, retention_retry_secs,
 };
 pub use ports::Ports;
 pub use repo::RepoError;
@@ -159,6 +159,8 @@ mod policy_repo_tests;
 mod policy_s7_tests;
 #[cfg(test)]
 mod policy_s9b2_tests;
+#[cfg(test)]
+mod policy_s9b3_tests;
 #[cfg(test)]
 mod ports_tests;
 #[cfg(test)]
