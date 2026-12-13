@@ -228,7 +228,9 @@ fn sql_lives_only_in_the_migrations_directory_of_the_adapter() {
     let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     // (an EMPTY leftover directory of a working tree is not tracked by git and holds nothing: only files count)
     assert!(
-        fs::read_dir(crate_dir.join("sql")).ok().is_none_or(|mut d| d.next().is_none()),
+        fs::read_dir(crate_dir.join("sql"))
+            .ok()
+            .is_none_or(|mut d| d.next().is_none()),
         "the old sql/ directory holds nothing any more"
     );
     fn walk(dir: &Path, found: &mut Vec<PathBuf>) {

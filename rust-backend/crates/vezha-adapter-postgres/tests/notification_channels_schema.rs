@@ -793,6 +793,9 @@ fn the_s7b2_down_script_is_one_transaction_that_deletes_nothing_and_removes_only
     let statements: String = DOWN2_SQL
         .lines()
         .filter(|line| !line.trim_start().starts_with("--"))
+        // VEZHA-29 S-RAW-1: the one guarded statement that forgets the baseline's record in the facility's bookkeeping table (no row of the
+        // application's data)
+        .filter(|line| !line.contains("__diesel_schema_migrations"))
         .collect::<Vec<_>>()
         .join("\n");
     for forbidden in ["DELETE FROM", "DROP COLUMN", "DROP TABLE", "TRUNCATE"] {
