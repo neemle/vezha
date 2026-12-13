@@ -77,6 +77,7 @@ mod qa_run8_be_permit;
 mod qa_vezha146;
 mod qa_vezha189;
 mod sraw13_audit_xdiff;
+mod sraw13_qa_xdiff2;
 
 const SUITE_NAME: &str = "streaming";
 
