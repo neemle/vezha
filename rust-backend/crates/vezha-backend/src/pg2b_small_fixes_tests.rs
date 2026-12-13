@@ -35,12 +35,12 @@ fn the_repository_pool_carries_a_statement_timeout_of_fifteen_seconds() {
     // bounds, so the string had ended with the lock bound and now ends with the four settings of `ServerKeepalive::production`)
     assert_eq!(
         url.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20lock_timeout%3D2000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000%20-c%20plan_cache_mode%3Dforce_custom_plan"
     );
     let key_value = repository_pool_config(&dotnet("SSL Mode=Disable"), 10).unwrap();
     let dialled = key_value.dial_string().unwrap();
     assert!(
-        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000'"),
+        dialled.ends_with(" options='-c statement_timeout=15000 -c lock_timeout=2000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000 -c plan_cache_mode=force_custom_plan'"),
         "{dialled}"
     );
     let short = repository_pool_config_with("postgres://u@h/d", 4, Duration::from_secs(1)).unwrap();
@@ -134,8 +134,8 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
     );
     assert_eq!(
         favorites.dial_string().unwrap(),
-        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000",
-        "the favourites' connections carry the statement bound alone (PG2c-7, flipped: and the server's dead-client detection, no lock bound)"
+        "postgres://u@h/d?options=-c%20statement_timeout%3D15000%20-c%20tcp_keepalives_idle%3D10%20-c%20tcp_keepalives_interval%3D5%20-c%20tcp_keepalives_count%3D3%20-c%20tcp_user_timeout%3D30000%20-c%20plan_cache_mode%3Dforce_custom_plan",
+        "the favourites' connections carry the statement bound alone (PG2c-7, flipped: and the server's dead-client detection, no lock bound; VEZHA-29 S-RAW-2c: and the plan cache mode, last)"
     );
     // `DB_POOL_MAX_SIZE` makes both smaller
     assert_eq!(

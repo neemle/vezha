@@ -460,6 +460,11 @@ layer = "adapters"
 note = "which bounds the pool would set an operator's connection string disables: names and causes, never a value (VEZHA-35 PG2c-8)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/plan_cache.rs"
+layer = "adapters"
+note = "the server's plan_cache_mode of the pools' connections (force_custom_plan: no generic plan for a typed statement from the sixth call on a connection), sent in the startup options with the other bounds (VEZHA-29 S-RAW-2c)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/conn_url.rs"
 layer = "adapters"
 note = "the structure of a postgres:// URL read the way the driver reads it (userinfo, host, path, query, decoded keys); what PgConfig needs to know about the operator's string (VEZHA-35 PG2c-7)"

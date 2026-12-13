@@ -650,9 +650,16 @@ fn qa_pg2c8_no_line_of_the_warn_holds_any_part_of_the_string() {
                 "{label}: the log holds {canary}: {text}"
             );
         }
+        // (VEZHA-29 S-RAW-2c: the check reads the MESSAGE of each line, not its timestamp: `…53.543262Z` holds the digits `5432`, and the
+        // loop writes hundreds of lines, so the test failed by chance in a full run of the plain tier)
+        let messages: String = text
+            .lines()
+            .map(|line| line.split_once(" WARN ").map_or(line, |(_, rest)| rest))
+            .collect::<Vec<_>>()
+            .join("\n");
         for forbidden in ["postgres://", "postgresql://", "options=", "5432"] {
             assert!(
-                !text.contains(forbidden),
+                !messages.contains(forbidden),
                 "{label}: the log holds {forbidden}: {text}"
             );
         }
