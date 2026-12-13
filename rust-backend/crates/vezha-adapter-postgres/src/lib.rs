@@ -35,6 +35,7 @@ mod policy_json;
 pub mod pool;
 pub mod repositories;
 pub mod schema;
+pub mod schema_partitioned;
 pub mod tx;
 
 pub use access::PgClusterAccess;

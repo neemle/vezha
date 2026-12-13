@@ -487,6 +487,8 @@ async fn an_upsert_on_the_fake_key_of_metric_samples_is_a_server_error_and_do_no
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_ninth_column_of_metric_samples_1m_is_generated_and_is_the_conflict_key_of_the_partitioned_form()
  {
+    // (S-RAW-2b: the nine-column declaration is `schema_partitioned`'s; the one imported above is the eight-column read table)
+    use vezha_adapter_postgres::schema_partitioned::metric_samples_1m;
     let _ = NEEDS_DATABASE;
     let (_db, mut conn) = metrics_database().await;
 
@@ -622,19 +624,27 @@ async fn on_a_timescaledb_server_the_declared_ninth_column_of_metric_samples_1m_
         .expect("the eight shared columns exist in the aggregate");
     assert!(eight.is_empty());
 
-    // the DEFAULT select of the declared table (`table.load()`, `table.select(all_columns)`) names `labels_key`: an error
-    // on the live aggregate, at run time, with a perfectly compiling statement
-    let all = metric_samples_1m::table
+    // S-RAW-2b: the READ table has no ninth column, so its DEFAULT select (`table.load()`) is a read of the aggregate as it is
+    let all: Vec<Row1mShared> = metric_samples_1m::table
+        .load(&mut conn)
+        .await
+        .expect("the read table's default select names only the eight columns of the aggregate");
+    assert!(all.is_empty());
+
+    // the DEFAULT select of the nine-column declaration (`table.load()`, `table.select(all_columns)`) names `labels_key`: an error on the
+    // live aggregate, at run time, with a perfectly compiling statement: that is why it is a table of its own, for S-RAW-16 only
+    use vezha_adapter_postgres::schema_partitioned::metric_samples_1m as nine;
+    let all = nine::table
         .load::<Row1m>(&mut conn)
         .await
         .expect_err("labels_key does not exist in the TimescaleDB aggregate");
     assert!(all.to_string().contains("labels_key"), "{all}");
-    let find = metric_samples_1m::table
+    let find = nine::table
         .find(("s1", instant(3, 10, 0), "cpu", "k"))
-        .select(metric_samples_1m::sample_count)
+        .select(nine::sample_count)
         .get_result::<i64>(&mut conn)
         .await
-        .expect_err("`find` on the declared key names labels_key");
+        .expect_err("`find` on the nine-column key names labels_key");
     assert!(find.to_string().contains("labels_key"), "{find}");
 }
 
