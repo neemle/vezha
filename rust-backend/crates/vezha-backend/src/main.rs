@@ -250,6 +250,8 @@ mod mcp_qa_tests;
 #[cfg(test)]
 mod mcp_routes_tests;
 #[cfg(test)]
+mod mcp_sraw3_xdiff_tests;
+#[cfg(test)]
 mod mcp_store_tests;
 #[cfg(test)]
 mod mcp_tl_tests;
