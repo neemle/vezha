@@ -1504,6 +1504,10 @@ fn qa_the_runtime_state_file_has_the_audited_visibility() {
             "pub(super) hello_replay: Arc<crate::nonce_cache::ReplayGuard>,",
             "pub(super) trusted_proxies: Arc<crate::client_ip::TrustedProxies>,",
             "pub(super) client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,",
+            // VEZHA-29 S-RAW-3: the MCP store of the Hello admission (the field, its setter and its reader)
+            "pub(super) mcp_store: Arc<dyn vezha_application::McpStore>,",
+            "pub(crate) fn with_mcp_store(mut self, store: Arc<dyn vezha_application::McpStore>) -> Self {",
+            "pub(crate) fn mcp_store(&self) -> &dyn vezha_application::McpStore {",
             "pub(super) async fn within_db_bound_on<T>(",
             "pub(super) struct BootstrapSession {",
             "pub(super) server_id: Uuid,",

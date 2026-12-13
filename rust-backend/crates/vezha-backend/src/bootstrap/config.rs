@@ -590,13 +590,23 @@ pub(crate) fn open_mcp_store(
     connection: &str,
     business_pool_size: usize,
 ) -> Result<Arc<dyn vezha_application::McpStore>> {
-    let repositories = vezha_adapter_postgres::PgRepositories::lazy(
+    let repositories = lazy_repositories(
         &repository_pool_config(connection, business_pool_size)?,
         &favorites_pool_config(connection, business_pool_size)?,
         &account_pool_config(connection, business_pool_size)?,
-    )
-    .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
+    )?;
     Ok(Arc::new(repositories.mcp))
+}
+
+/// The ONE place of the production source that builds `PgRepositories` (a source scan pins it: `qa_pg2a`): [`open_pg_adapters_on`] for the
+/// business API and [`open_mcp_store`] for a process that needs a single store both go through it.
+fn lazy_repositories(
+    directory: &vezha_adapter_postgres::PgConfig,
+    favorites: &vezha_adapter_postgres::PgConfig,
+    account: &vezha_adapter_postgres::PgConfig,
+) -> Result<vezha_adapter_postgres::PgRepositories> {
+    vezha_adapter_postgres::PgRepositories::lazy(directory, favorites, account)
+        .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))
 }
 
 /// The Postgres repositories on TWO pools (PG2c-1, the bulkhead of the PG2b QA's F-1: `PgRepositories` builds both and gives every
@@ -668,9 +678,7 @@ fn open_pg_adapters_on(
     account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
-    let repositories =
-        vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
-            .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))?;
+    let repositories = lazy_repositories(&directory, &favorites, &account)?;
     // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
     // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is
     // no CIDR) ends the start here, naming the problem and never a key.
