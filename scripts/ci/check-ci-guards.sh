@@ -63,6 +63,10 @@
 #      `continue-on-error` on the step or its job. A weakened level, a dropped flag or a deleted step
 #      was invisible to every other check.
 #
+#   16. (VEZHA-26 E-VIEW-7 QA) the thread guard of the Windows-only code: job test-agent-windows has exactly one step that runs
+#      `bash scripts/ci/check-agent-thread-lint.sh` (same rule as item 15, except that the step may carry `shell:` and the job its
+#      `if:`), and job lint-rust runs the script's self-test (test-check-agent-thread-lint.sh, in the item-15 list).
+#
 # What it cannot do (review, CODEOWNERS and the required status checks, see ci/README.md): stop one
 # commit that removes a guard and this script's own checks together; notice a step that runs a
 # guard script whose content was emptied (test-toolchain-pin.sh then fails, unless it was emptied
@@ -268,6 +272,9 @@ function flush() {
 BEGIN {
   SQ = "\047"
   allowed["name"] = 1; allowed["id"] = 1; allowed["timeout-minutes"] = 1; allowed["run"] = 1
+  # (VEZHA-26 E-VIEW-7 QA, item 16) a caller may allow more step keys (-v extra="shell") and a job-level `if` (-v jobif=1): the
+  # Windows job has both. Neither is set for any other caller.
+  nextra = split(extra, extras, " "); for (xi = 1; xi <= nextra; xi++) allowed[extras[xi]] = 1
   jobind = -1; jkind = -1; stepind = -1; keyind = -1
 }
 {
@@ -293,7 +300,7 @@ BEGIN {
   if (i == jkind && !(insteps && dash)) {
     flush(); insteps = 0; stepind = -1
     k = keyof($0)
-    if (k == "continue-on-error" || k == "if") jobbad = k
+    if (k == "continue-on-error" || (k == "if" && jobif != "1")) jobbad = k
     if (k == "steps") insteps = 1
     next
   }
@@ -336,6 +343,11 @@ END {
 
 call_ok() { # call_ok JOB SCRIPT [ARGS]: 0 when the workflow calls the script (with exactly the one word ARGS, when given) from the job, unconditionally and fatally
   call_why=$(awk -v job="$1" -v script="$2" -v args="${3:-}" "$call_awk" "$workflow") && return 0 || return 1
+}
+# (VEZHA-26 E-VIEW-7 QA, item 16) the same rule for a job that has a job-level `if` and a step with `shell:` (the Windows job runs `bash`
+# explicitly): call_ok_win JOB SCRIPT. The step may still carry no continue-on-error, no step-level `if`, no env, no working-directory.
+call_ok_win() {
+  call_why=$(awk -v job="$1" -v script="$2" -v args="" -v extra="shell" -v jobif=1 "$call_awk" "$workflow") && return 0 || return 1
 }
 
 # VEZHA-39 A2 QA fix (finding 1): nothing around the architecture gate may skip it or switch it off. The one-line
@@ -1307,10 +1319,11 @@ done
 # out or adding `continue-on-error` / `if` to it is red here, for the six that item 14 does not list as well. The list is the set of
 # self-tests that the one step carried before the split, none dropped.
 selftest_steps=0
+thread_lint_steps=0
 if [ -f "$workflow" ]; then
   for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
     test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
-    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-adapter-crypto-deps.sh test-conformance-changes.sh; do
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-adapter-crypto-deps.sh test-conformance-changes.sh test-check-agent-thread-lint.sh; do
     if call_ok lint-rust "$st"; then
       selftest_steps=$((selftest_steps + 1))
     else
@@ -1339,10 +1352,21 @@ if [ -f "$workflow" ]; then
       report "$workflow: $call_why [test-agent-ports.sh $ap_group in job lint-rust (item 15b): the step of the case group $ap_group must be there, without continue-on-error, if, || true or set +e]"
     fi
   done
+  # 16. (VEZHA-26 E-VIEW-7 QA) the thread guard of the Windows-only code: the step `bash scripts/ci/check-agent-thread-lint.sh` of job
+  # test-agent-windows. The Linux clippy gate does not compile the service, the RDP bridge or the wake lock, so this step is the only
+  # clippy run of them, and deleting it, commenting it out, making it non-fatal (|| true, continue-on-error), conditional (if:) or
+  # leaving only a decoy next to it was noticed by nothing (the step was not pinned when it was added). Same rule as item 15, with the
+  # two things that job has and lint-rust does not: a job-level `if` (it is skipped on pull requests) and `shell: bash` on the step.
+  thread_lint_steps=0
+  if call_ok_win test-agent-windows check-agent-thread-lint.sh; then
+    thread_lint_steps=1
+  else
+    report "$workflow: $call_why [check-agent-thread-lint.sh in job test-agent-windows (item 16): the thread guard of the Windows code must be a step there, without continue-on-error, a step-level if, || true or set +e]"
+  fi
 fi
 
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $thread_lint_steps thread-guard step of the Windows job (item 16) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"

@@ -444,7 +444,7 @@ pub(crate) const REPOSITORY_STATEMENT_TIMEOUT: std::time::Duration =
 ///
 /// A connection string that already sets `options` (the driver's way to pass a server setting) cannot take the bound too: the adapter
 /// refuses to add a second `options`. That must not stop a start that worked before the bound existed, so such a string is used as it
-/// is, with a warning that the repositories have no bound of their own then.
+/// is, and `open_pg_adapters` says once that the repositories have no bound of their own then (PG2c-8).
 pub(crate) fn repository_pool_config_with(
     connection: &str,
     business_pool_size: usize,
@@ -481,13 +481,13 @@ pub(crate) fn favorites_pool_config_with(
 
 /// The one place that builds the adapter's configuration of a repositories' pool: `size` connections at most, the statement bound (and
 /// the lock bound, when the pool has one) in the connection string, or, for a string that sets `options` itself, the string as it is and
-/// a warning naming the pool.
+/// no bound (the one WARN for the four pools is [`warn_repositories_disabled_bounds`]).
 fn pool_config_with(
     connection: &str,
     size: usize,
     statement_timeout: std::time::Duration,
     lock_timeout: Option<std::time::Duration>,
-    pool: &str,
+    _pool: &str,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
     // VEZHA-35 PG2c-5 (F-A of the PG2c-4 QA): every connection of every repositories' pool carries the kernel-level guard
     // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
@@ -501,11 +501,67 @@ fn pool_config_with(
     if bounded.dial_string().is_ok() {
         return Ok(bounded);
     }
-    warn!(
-        "the business database connection string sets `options`: the repositories' {pool} pool runs without its own statement_timeout \
-         and lock_timeout (a repository read waits for a table lock for as long as the lock is held)"
-    );
+    // (VEZHA-35 PG2c-8: the WARN for this string is ONE line for the four pools, written by `open_pg_adapters` through
+    // `warn_repositories_disabled_bounds`, and it names every bound that is lost, the server's dead-client detection included; it used to
+    // be one line per pool and named only the statement and lock bounds.)
     Ok(config)
+}
+
+/// The bounds the repositories' pools would set that the business connection string disables (VEZHA-35 PG2c-8): what a directory pool
+/// carries ([`REPOSITORY_STATEMENT_TIMEOUT`], [`DIRECTORY_LOCK_TIMEOUT`], the production [`vezha_adapter_postgres::SocketGuard`]) measured
+/// against the string. The favourites and the notification pool have no lock bound, so the lock bound is reported for the directory and
+/// the account pools only, as one line for all four. Names and causes, never a value. A string the adapter refuses has none (the pools'
+/// construction says so).
+pub(crate) fn repositories_disabled_bounds(
+    connection: &str,
+) -> Vec<vezha_adapter_postgres::DisabledBound> {
+    vezha_adapter_postgres::PgConfig::new(connection, 1)
+        .map(|config| {
+            config
+                .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+                .with_statement_timeout(REPOSITORY_STATEMENT_TIMEOUT)
+                .with_lock_timeout(DIRECTORY_LOCK_TIMEOUT)
+                .disabled_bounds()
+        })
+        .unwrap_or_default()
+}
+
+/// The ONE start-up WARN of the repositories' pools for `connection` (see [`crate::pg_bounds_warning`]); `gate` and `now` are the seam of the tests.
+pub(crate) fn warn_repositories_disabled_bounds(
+    connection: &str,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+    now: std::time::Instant,
+) -> bool {
+    crate::pg_bounds_warning::warn_disabled_bounds(
+        gate,
+        now,
+        "repositories' pools",
+        &repositories_disabled_bounds(connection),
+    )
+}
+
+/// The bounds the in-tree business pool would set (the kernel guard and the server's dead-client detection of
+/// [`vezha_adapter_postgres::SocketGuard::production`], no statement or lock bound) that its connection string disables, and the WARN for
+/// them (once per start, as for the repositories' pools). The string is read as the in-tree pool dials it (the .NET form converted).
+pub(crate) fn warn_in_tree_disabled_bounds(
+    connection: &str,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+    now: std::time::Instant,
+) -> bool {
+    let Ok(normalized) = normalize_pg_connection_string(connection) else {
+        return false;
+    };
+    crate::pg_bounds_warning::warn_disabled_bounds(
+        gate,
+        now,
+        "in-tree business pool",
+        &vezha_adapter_postgres::disabled_bounds(
+            &normalized,
+            Some(&vezha_adapter_postgres::SocketGuard::production()),
+            None,
+            None,
+        ),
+    )
 }
 
 /// The Postgres repositories of the business API, each held as the application's port (the composition root names the adapter here
@@ -551,12 +607,28 @@ pub(crate) fn open_mcp_store(
 /// (TLS) is still refused HERE, at construction, naming the key (QA F2): `repository_pool_config` is the adapter's own configuration
 /// check.
 pub(crate) fn open_pg_adapters(connection: &str, business_pool_size: usize) -> Result<PgPorts> {
-    open_pg_adapters_on(
+    open_pg_adapters_warning_to(
+        connection,
+        business_pool_size,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+    )
+}
+
+/// [`open_pg_adapters`] with the gate of the start-up WARN given (VEZHA-35 PG2c-8: a connection string that disables the pools' bounds is
+/// still accepted, and now says so once; the process's gate is the production one, a test brings its own).
+pub(crate) fn open_pg_adapters_warning_to(
+    connection: &str,
+    business_pool_size: usize,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+) -> Result<PgPorts> {
+    let configs = (
         repository_pool_config(connection, business_pool_size)?,
         favorites_pool_config(connection, business_pool_size)?,
         account_pool_config(connection, business_pool_size)?,
         notification_pool_config(connection, business_pool_size)?,
-    )
+    );
+    warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
+    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3)
 }
 
 /// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
@@ -640,6 +712,12 @@ fn open_pg_adapters_on(
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
+    // VEZHA-35 PG2c-8: a connection string that disables the pool's bounds is accepted, as before, and now says so (once per start)
+    warn_in_tree_disabled_bounds(
+        connection,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;
@@ -1137,6 +1215,11 @@ pub(crate) fn load_nats_settings() -> Result<nats_auth::NatsSettings> {
 
 pub(crate) fn normalize_pg_connection_string(raw: &str) -> Result<String> {
     if raw.starts_with("postgres://") || raw.starts_with("postgresql://") {
+        // VEZHA-35 PG2c-8 (F-2 of the PG2c-7 QA): a URL is the operator's as it is, except for the one setting the driver of this build
+        // runs IN CLEAR instead of refusing: `sslnegotiation=direct` (a TLS handshake this build cannot make). It is refused here,
+        // before any dial, by the adapter's rule (the same one the repositories' pools apply); the text names the key, never a value.
+        vezha_adapter_postgres::refuse_ssl_negotiation_in_url(raw)
+            .map_err(|e| anyhow!("the connection string cannot be used: {e}"))?;
         return Ok(raw.to_string());
     }
 

@@ -329,6 +329,7 @@ mod pg2c2_connection_order_tests;
 mod pg2c2_read_failure_tests;
 #[cfg(test)]
 mod pg2c3_standing_tests;
+mod pg_bounds_warning;
 mod pg_pool;
 #[cfg(test)]
 mod qa_o1b_mut_tests;
@@ -372,6 +373,8 @@ mod pg2c6_tests;
 #[cfg(test)]
 mod pg2c7_tests;
 #[cfg(test)]
+mod pg2c8_tests;
+#[cfg(test)]
 mod pg_pool_qa_tests;
 #[cfg(test)]
 mod pg_pool_tests;
@@ -405,6 +408,10 @@ mod qa_pg2c6_netfault_tests;
 mod qa_pg2c6_tests;
 #[cfg(test)]
 mod qa_pg2c7_tests;
+#[cfg(test)]
+mod qa_pg2c8_ssl_tests;
+#[cfg(test)]
+mod qa_pg2c8_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]

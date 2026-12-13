@@ -427,6 +427,27 @@ const MIC_BACKLOG_PACKETS: usize = 16;
 /// (`MicState::pending`), whatever packet size the server announces: 1 MiB.
 pub(super) const MIC_BACKLOG_MAX: usize = MIC_BACKLOG_PACKET_CAP * MIC_BACKLOG_PACKETS;
 
+/// The most microphone PAYLOAD the uplink queue may hold (VEZHA-26 E-VIEW-7, F4): 1 MiB, the same
+/// number of bytes as the backlog. Every packet handed to the uplink is exactly the server's packet
+/// size, so this is a limit of `MIC_UPLINK_MAX_BYTES / packet size` packets.
+///
+/// "1 MiB" holds for the queue as a WHOLE, not per packet size (VEZHA-26 E-VIEW-8, E7-QA-7): the packet
+/// size is constant for one Open of the server, but the client accepts a second Open (it stops the capture
+/// and starts another with a new size) while packets of the first still wait, and the E-VIEW-7 limit
+/// followed the CURRENT size only: a server that Opens 1316 times with ever smaller packets queued
+/// 4096 packets and 7.5 MiB. The limit now follows the LARGEST size announced since the queue was last
+/// empty (`MicState::queue_packet_size`), so the packets that wait are at most `limit` of at most that
+/// size: at most this many bytes (or one packet, when a packet is larger), however the Opens went.
+pub(super) const MIC_UPLINK_MAX_BYTES: usize = MIC_BACKLOG_MAX;
+
+/// The most packets the uplink queue may hold, whatever their size (VEZHA-26 E-VIEW-7, F4). The byte
+/// limit alone is a limit of 524 288 queued messages for the smallest packet a server can announce
+/// (2 bytes); each queued message is a `Vec<SvcMessage>` of two encoded PDUs behind an unbounded
+/// channel, measured at 333 bytes resident: about 167 MiB for 1 MiB of payload. The item limit
+/// only bites for a packet under 256 bytes (1 MiB / 4096; 1.3 ms of 48 kHz stereo), which no real
+/// service asks for: a packet of the usual 3840 bytes (20 ms) is held 273 at a time by the byte limit.
+pub(super) const MIC_UPLINK_MAX_ITEMS: usize = 4096;
+
 /// What the microphone drops, counted (never silent): the audio that was thrown away and how often.
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]
 struct MicDrops {
@@ -460,6 +481,12 @@ struct MicState {
     /// Packets handed to the sink that the bridge loop has not taken yet: the uplink closure of
     /// `connect` adds one per message it queues, the loop takes one per message it encodes.
     queued: Arc<std::sync::atomic::AtomicUsize>,
+    /// The largest packet size announced since the uplink queue was last empty (VEZHA-26 E-VIEW-8,
+    /// E7-QA-7): the packets that wait in the queue were cut to the size of the Open that made them, and
+    /// a second Open changes `packet_size` while they still wait. The payload limit is computed from
+    /// the LARGER of the two, so that `queued` packets of at most this size are at most
+    /// [`MIC_UPLINK_MAX_BYTES`] whatever the server's Opens did in between. Set by `push`.
+    queue_packet_size: usize,
     drops: MicDrops,
 }
 
@@ -478,17 +505,40 @@ impl MicState {
         backlog
     }
 
-    /// The most packets that may wait in the uplink queue: the same number of bytes as the backlog,
-    /// at least one.
+    /// The most packets that may wait in the uplink queue, at least one: bounded by PAYLOAD
+    /// ([`MIC_UPLINK_MAX_BYTES`] in packets of the server's size) and by COUNT
+    /// ([`MIC_UPLINK_MAX_ITEMS`], what a queued message costs in memory whatever it carries; E-VIEW-7, F4).
     fn uplink_limit(&self) -> usize {
-        (MIC_BACKLOG_MAX / self.packet_size.max(1)).max(1)
+        self.uplink_limit_by_bytes().min(MIC_UPLINK_MAX_ITEMS)
+    }
+
+    /// The payload limit of the uplink queue in packets (at least one). It is computed from the largest
+    /// packet size that a waiting packet can have (`queue_packet_size`: the sizes of every Open since the
+    /// queue was last empty), so `limit` packets of that size are at most [`MIC_UPLINK_MAX_BYTES`] of
+    /// payload for the queue as a whole, also across the second and third Open of a server that changes
+    /// the packet size (E-VIEW-8, E7-QA-7). With one Open (the usual case) it is `1 MiB / packet size`.
+    fn uplink_limit_by_bytes(&self) -> usize {
+        (MIC_UPLINK_MAX_BYTES / self.packet_size.max(self.queue_packet_size).max(1)).max(1)
+    }
+
+    /// Keep `queue_packet_size` right before a packet is checked against the limit: the queue is empty
+    /// (or counted so by the loop) now: only the current size can be waiting in it; otherwise the larger
+    /// of what waits and what is announced now.
+    fn track_queue_packet_size(&mut self) {
+        if self.queued.load(std::sync::atomic::Ordering::Acquire) == 0 {
+            self.queue_packet_size = self.packet_size;
+        } else {
+            self.queue_packet_size = self.queue_packet_size.max(self.packet_size);
+        }
     }
 
     /// Re-chunk viewer PCM into the fixed-size packets the server asked for.
     ///
     /// Memory is bounded whatever the server announces and however fast the viewer sends: `pending`
     /// never exceeds [`Self::backlog_limit`] and the uplink queue never exceeds [`Self::uplink_limit`]
-    /// packets (E5-3). Audio that does not fit is DROPPED, counted in `drops` and logged.
+    /// packets: at most [`MIC_UPLINK_MAX_BYTES`] of payload AND [`MIC_UPLINK_MAX_ITEMS`] packets (E5-3,
+    /// E-VIEW-7). Audio that does not fit is DROPPED, counted in `drops` and logged (on the 1st, 2nd,
+    /// 4th ... drop).
     fn push(&mut self, pcm: &[u8]) {
         if self.sink.is_none() || self.packet_size == 0 {
             return;
@@ -502,6 +552,7 @@ impl MicState {
             return;
         }
         self.pending.extend_from_slice(pcm);
+        self.track_queue_packet_size();
         while self.pending.len() >= self.packet_size {
             let packet: Vec<u8> = self.pending.drain(..self.packet_size).collect();
             // the bridge loop has not caught up with the packets already handed over: this one is
@@ -2969,3 +3020,18 @@ mod eview6_tests;
 #[cfg(test)]
 #[path = "rdp_eview6_qa_tests.rs"]
 mod eview6_qa_tests;
+
+// VEZHA-26 E-VIEW-7 (F4 of the E-VIEW-6 QA): the uplink queue is bounded by payload (1 MiB) and by count (4096 packets).
+#[cfg(test)]
+#[path = "rdp_eview7_tests.rs"]
+mod eview7_tests;
+
+// VEZHA-26 E-VIEW-7 QA: attacks on the uplink bound (order and counts across a stall, the reopen walk, the stages together).
+#[cfg(test)]
+#[path = "rdp_eview7_qa_tests.rs"]
+mod eview7_qa_tests;
+
+// VEZHA-26 E-VIEW-8 QA: hostile Open sequences against the byte bound, the real client's re-Open storm, two threads, the books.
+#[cfg(test)]
+#[path = "rdp_eview8_qa_tests.rs"]
+mod eview8_qa_tests;
