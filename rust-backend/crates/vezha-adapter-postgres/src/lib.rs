@@ -30,6 +30,7 @@ pub mod favorites;
 pub mod functions;
 pub mod gate;
 pub mod mcp_store;
+pub mod plan_cache;
 pub mod policy;
 mod policy_json;
 pub mod pool;

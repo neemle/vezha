@@ -100,7 +100,8 @@ fn the_composition_roots_configuration_builds_adapter_pools_in_one_place_and_set
         .collect::<Vec<_>>()
         .join("\n");
     assert_eq!(
-        code.matches("vezha_adapter_postgres::PgConfig::new(").count(),
+        code.matches("vezha_adapter_postgres::PgConfig::new(")
+            .count(),
         2,
         "`pool_config_with` and `repositories_disabled_bounds` are the only builders of an adapter pool's configuration"
     );
@@ -135,13 +136,28 @@ fn an_operators_options_without_the_mode_say_so_once_and_the_line_holds_nothing_
         "the line says what the lost setting costs: {}",
         lines[0]
     );
-    for forbidden in [SECRET, HOST, "app:", "5432", "/vezha", "search_path", "secret_schema", "postgres://"] {
-        assert!(!text.contains(forbidden), "the log must not hold `{forbidden}`: {text}");
+    for forbidden in [
+        SECRET,
+        HOST,
+        "app:",
+        "5432",
+        "/vezha",
+        "search_path",
+        "secret_schema",
+        "postgres://",
+    ] {
+        assert!(
+            !text.contains(forbidden),
+            "the log must not hold `{forbidden}`: {text}"
+        );
     }
     // the rate limit of the PG2c-8 line: the same line is not written twice inside the interval
     assert!(open_pg_adapters_warning_to(&url, 10, &gate).is_ok());
     assert_eq!(
-        log.text().lines().filter(|l| l.contains("disables")).count(),
+        log.text()
+            .lines()
+            .filter(|l| l.contains("disables"))
+            .count(),
         1
     );
 }
@@ -186,9 +202,11 @@ fn an_operators_auto_is_named_and_an_operators_force_custom_plan_is_not() {
     // a string that carries the pool's own value says nothing about the mode, and (the dead-client detection and the bounds being gone
     // with the pool's `options`) only about those
     assert!(
-        !repositories_disabled_bounds(&url_with("options=-c%20plan_cache_mode%3Dforce_custom_plan"))
-            .iter()
-            .any(|b| b.name == "plan_cache_mode")
+        !repositories_disabled_bounds(&url_with(
+            "options=-c%20plan_cache_mode%3Dforce_custom_plan"
+        ))
+        .iter()
+        .any(|b| b.name == "plan_cache_mode")
     );
 }
 

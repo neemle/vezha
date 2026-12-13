@@ -956,7 +956,11 @@ mod plan_cache_mode_tests {
         let bare = PgConfig::new(&options("-c work_mem=1MB"), 1)
             .unwrap()
             .with_socket_guard(SocketGuard::production());
-        assert!(bare.disabled_bounds().iter().all(|b| b.name != "plan_cache_mode"));
+        assert!(
+            bare.disabled_bounds()
+                .iter()
+                .all(|b| b.name != "plan_cache_mode")
+        );
     }
 
     #[test]
@@ -991,12 +995,7 @@ mod plan_cache_mode_tests {
     #[test]
     fn the_in_tree_pool_does_not_send_the_mode_and_is_never_told_it_lost_it() {
         let raw = options("-c work_mem=1MB");
-        let said = disabled_bounds(
-            &raw,
-            Some(&SocketGuard::production()),
-            None,
-            None,
-        );
+        let said = disabled_bounds(&raw, Some(&SocketGuard::production()), None, None);
         assert!(said.iter().all(|b| b.name != "plan_cache_mode"));
         assert_eq!(said.len(), 4);
     }

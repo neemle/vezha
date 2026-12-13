@@ -50,7 +50,8 @@ impl Arm {
 }
 
 fn arms() -> Vec<Arm> {
-    let text = std::env::var("SRAW2C_MODES").unwrap_or_else(|_| "auto,startup,nocache,setconfig".into());
+    let text =
+        std::env::var("SRAW2C_MODES").unwrap_or_else(|_| "auto,startup,nocache,setconfig".into());
     text.split(',')
         .filter_map(|name| match name.trim() {
             "auto" => Some(Arm::Auto),
@@ -71,7 +72,10 @@ fn env_usize(name: &str, default: usize) -> usize {
 
 fn pool_of(db: &FavoritesDb, arm: Arm, size: usize) -> PgPool {
     let url = match arm {
-        Arm::Startup => format!("{}?options=-c%20plan_cache_mode%3Dforce_custom_plan", db.url()),
+        Arm::Startup => format!(
+            "{}?options=-c%20plan_cache_mode%3Dforce_custom_plan",
+            db.url()
+        ),
         _ => db.url().to_string(),
     };
     PgPool::build(&common::config(&url, size)).expect("a pool")
@@ -328,7 +332,9 @@ async fn sraw2c_lab_hot_statements() {
     // the partitioned stand-in of the hypertable has no partition for "now" until its maintenance made one: a default partition takes the rows
     db.connection()
         .await
-        .batch_execute("CREATE TABLE metric_samples_lab_default PARTITION OF metric_samples DEFAULT")
+        .batch_execute(
+            "CREATE TABLE metric_samples_lab_default PARTITION OF metric_samples DEFAULT",
+        )
         .await
         .expect("a default partition");
     seed(&db, 3_000).await;
@@ -355,7 +361,12 @@ async fn sraw2c_lab_hot_statements() {
     let rounds_all = rounds;
     // `SRAW2C_ONLY=metrics,pk`: a subset of the statements (audit, lastseen, metrics, pk)
     let only = std::env::var("SRAW2C_ONLY").unwrap_or_else(|_| "audit,lastseen,metrics,pk".into());
-    for hot in [Hot::AuditInsert, Hot::LastSeen, Hot::MetricsBatch, Hot::PkLookup] {
+    for hot in [
+        Hot::AuditInsert,
+        Hot::LastSeen,
+        Hot::MetricsBatch,
+        Hot::PkLookup,
+    ] {
         let key = match hot {
             Hot::AuditInsert => "audit",
             Hot::LastSeen => "lastseen",
@@ -490,7 +501,12 @@ async fn sraw2c_lab_mcp_series() {
     for arm in arms() {
         let pool = pool_of(&db, arm, 1);
         let store = PgMcpStore::new(pool.clone());
-        let (token, cluster, user, server) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+        let (token, cluster, user, server) = (
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+            Uuid::new_v4(),
+        );
         let started = Instant::now();
         for call in 0..calls {
             let hash = [call as u8; 32];
@@ -500,8 +516,14 @@ async fn sraw2c_lab_mcp_series() {
             store.is_explicit_owner(cluster, user).await.expect("owner");
             store.explicit_role(cluster, user).await.expect("role");
             store.list_tokens(cluster).await.expect("tokens");
-            store.list_grants(cluster).await.expect("grants of the cluster");
-            store.touch_token(token, Some("10.0.0.1")).await.expect("touch");
+            store
+                .list_grants(cluster)
+                .await
+                .expect("grants of the cluster");
+            store
+                .touch_token(token, Some("10.0.0.1"))
+                .await
+                .expect("touch");
         }
         let total = started.elapsed().as_secs_f64() * 1000.0;
         let mut conn = pool.get().await.expect("the same session");
@@ -512,9 +534,15 @@ async fn sraw2c_lab_mcp_series() {
         .load::<StatementPlans>(&mut *conn)
         .await
         .expect("the prepared statements");
-        eprintln!("ARM {:<9} {calls} rounds of 8 port calls: {total:.0} ms", arm.name());
+        eprintln!(
+            "ARM {:<9} {calls} rounds of 8 port calls: {total:.0} ms",
+            arm.name()
+        );
         for row in rows {
-            eprintln!("    generic {:>3} custom {:>3} | {}", row.generic, row.custom, row.head);
+            eprintln!(
+                "    generic {:>3} custom {:>3} | {}",
+                row.generic, row.custom, row.head
+            );
         }
     }
 }

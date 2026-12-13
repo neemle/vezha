@@ -116,8 +116,11 @@ async fn plans_after_the_calls(pool: &PgPool, ids: &[Uuid]) -> (i64, i64) {
 async fn the_assignments_read_is_never_planned_generically_on_a_pool_with_force_custom_plan() {
     let _ = NEEDS_DATABASE;
     let (db, ids) = lab().await;
-    let pool = PgPool::build(&db.config(1).with_plan_cache_mode(PlanCacheMode::ForceCustomPlan))
-        .expect("a pool");
+    let pool = PgPool::build(
+        &db.config(1)
+            .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan),
+    )
+    .expect("a pool");
     assert_eq!(
         pool.setting("plan_cache_mode").await.expect("the setting"),
         "force_custom_plan"
@@ -147,7 +150,11 @@ async fn a_pool_that_sends_no_mode_plans_the_same_read_generically_from_the_sixt
         custom, 5,
         "the first five executions are planned with their values"
     );
-    assert_eq!(generic, CALLS - 5, "and then the server adopts the generic plan");
+    assert_eq!(
+        generic,
+        CALLS - 5,
+        "and then the server adopts the generic plan"
+    );
 }
 
 /// The setting is in force on EVERY connection of a pool, not on the first: a pool of four, four connections held at once.
@@ -156,7 +163,9 @@ async fn a_pool_that_sends_no_mode_plans_the_same_read_generically_from_the_sixt
 async fn every_connection_of_a_pool_carries_the_mode_and_a_replaced_one_too() {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
-    let mut config = db.config(4).with_plan_cache_mode(PlanCacheMode::ForceCustomPlan);
+    let mut config = db
+        .config(4)
+        .with_plan_cache_mode(PlanCacheMode::ForceCustomPlan);
     // a short life: the connection that replaces an old one is dialled with the same string
     config.max_lifetime = std::time::Duration::from_millis(50);
     let pool = PgPool::build(&config).expect("a pool");
