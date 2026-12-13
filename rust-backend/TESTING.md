@@ -73202,7 +73202,7 @@ The trial merge of `run8-sraw0b-qa` into the then-current main (`git rev-parse r
 
 **Trial merge**: section 5 (clean against main `65e46a5b`; conflicts only in TESTING.md and the shared files against the other S-RAW branches).
 
-**Scope**: one commit of mine on `run8-sraw0b-qa` for the tools / scripts / fixtures and one for this section; no production code, no config of the repository's map, no baseline changed. `git diff 77414f40..HEAD --name-only`: `rust-backend/TESTING.md`, `scripts/ci/test-arch-gate.sh`, `scripts/ci/test-arch-gate-qa.sh`, `scripts/ci/test-arch-gate-mutants.sh`, `tools/arch-check/qa/evasion2.py`, `tools/arch-check/fixtures/qa/**`.
+**Scope**: three commits of mine on `run8-sraw0b-qa` (the campaign, fixtures and mutants; section 19 of the self-test; this section); no production code, no config of the repository's map, no baseline changed. `git diff 77414f40..HEAD --name-only`: `rust-backend/TESTING.md`, `scripts/ci/test-arch-gate.sh`, `scripts/ci/test-arch-gate-qa.sh`, `scripts/ci/test-arch-gate-mutants.sh`, `tools/arch-check/qa/evasion2.py`, `tools/arch-check/fixtures/qa/**`.
 
 **What would close the verdict** (the order I would take): finding 1 (walk every `mod`, parse every included fragment, read the Cargo target paths) and finding 3 (the inventory check over the pinned dependency sources) first: they are the holes a future S-RAW slice can fall into without malice (a `begin_transaction_sql` for an isolation level, a `cfg_if!` module); then 2, 4, 6 (a few lines each); then 5 and 7 (a per-name list and the closed dependency allow-list are design changes: owner decisions D7 / D8). A rerun of `evasion2.py` and the 17 KNOWN-GAP cases is the acceptance test.
 
