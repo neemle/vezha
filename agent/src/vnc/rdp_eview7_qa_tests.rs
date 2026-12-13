@@ -778,6 +778,10 @@ fn measure_uplink_192000() {
 fn measure_the_log_of_a_ten_second_stall() {
     use std::sync::atomic::AtomicUsize;
     use tracing_subscriber::layer::{Context, SubscriberExt};
+    // the repo's one global subscriber first (batch 15 integration: the E-CONT-11 QA scan `econt11qa_every_scoped_capture_calls_the_global_install_and_does_not_just_name_it`
+    // found this scoped capture, which the E-VIEW-7 QA added after the E-CONT-11 chain was cut): no call site is cached as disabled for the
+    // capture below, and no global of its own takes the place of the capture that `grpc::renewal` reads
+    crate::config::install_global_log_capture();
     struct Count(Arc<AtomicUsize>);
     impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Count {
         fn on_event(&self, event: &tracing::Event<'_>, _ctx: Context<'_, S>) {
