@@ -70,6 +70,9 @@ struct Shared {
     /// A forwarding endpoint waits this long (milliseconds) before it relays a NEW connection: the
     /// connect of a loaded host ([`FaultyPostgres::delay_new_connections`]).
     connect_delay_ms: AtomicU64,
+    /// How many of the NEW connections the delay above still applies to (`usize::MAX`: every one, the default; VEZHA-35 PG2c-9:
+    /// [`FaultyPostgres::delay_first_connections`] sets a count, so that a stall can be ONE connect, as it is on a loaded host).
+    connect_delay_budget: AtomicUsize,
     /// Chunks of bytes read from a client (or a server) and dropped on purpose: by a
     /// blackhole, or by a fake server that never answers. A test reads it to know that a
     /// statement really reached the dead end.
@@ -161,6 +164,7 @@ impl FaultyPostgres {
             accepted: AtomicUsize::new(0),
             serve_limit: AtomicUsize::new(usize::MAX),
             connect_delay_ms: AtomicU64::new(0),
+            connect_delay_budget: AtomicUsize::new(usize::MAX),
             swallowed: AtomicUsize::new(0),
             relayed: AtomicUsize::new(0),
             release: tokio::sync::watch::channel(false).0,
@@ -217,6 +221,19 @@ impl FaultyPostgres {
     /// connect costs on a loaded host: the TCP accept, the authentication round trips); the live
     /// connections are not slowed.
     pub(crate) fn delay_new_connections(&self, delay: std::time::Duration) {
+        self.shared
+            .connect_delay_budget
+            .store(usize::MAX, Ordering::SeqCst);
+        self.shared
+            .connect_delay_ms
+            .store(delay.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    /// [`delay_new_connections`](Self::delay_new_connections) for the next `n` connections only: a stall of ONE connect (a checkpoint, a
+    /// paused VM, a starved host: the PG2c-8 QA's mechanism for the unattributed failure of the streaming snapshot test), after which
+    /// connects take what they always took. Deterministic: the count is taken at the moment the connection is relayed.
+    pub(crate) fn delay_first_connections(&self, n: usize, delay: std::time::Duration) {
+        self.shared.connect_delay_budget.store(n, Ordering::SeqCst);
         self.shared
             .connect_delay_ms
             .store(delay.as_millis() as u64, Ordering::SeqCst);
@@ -343,7 +360,19 @@ async fn forward(
 ) {
     // a loaded host: every new connection takes this long to be established (zero: no delay)
     let delay = shared.connect_delay_ms.load(Ordering::SeqCst);
-    if delay > 0 {
+    let delayed = delay > 0
+        && shared
+            .connect_delay_budget
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
+                // (`usize::MAX` is "every connection": it is never counted down)
+                match left {
+                    0 => None,
+                    usize::MAX => Some(usize::MAX),
+                    n => Some(n - 1),
+                }
+            })
+            .is_ok();
+    if delayed {
         tokio::time::sleep(std::time::Duration::from_millis(delay)).await;
     }
     let Ok(server) = tokio::net::TcpStream::connect(&upstream).await else {

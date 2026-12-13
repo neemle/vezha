@@ -97,31 +97,44 @@ fn server_settings(options: &str) -> Vec<(String, String)> {
     out
 }
 
-/// A value the SERVER reads as zero for a setting in seconds or milliseconds: a number (decimal, with an optional fraction, a sign, hex)
-/// followed by an optional unit, that rounds to zero. `None` for text the server would refuse.
-fn server_value_is_zero(value: &str) -> Option<bool> {
+/// A value the SERVER reads as zero for the setting `name` (seconds for the keepalive idle and interval, milliseconds for the others, no unit
+/// for the count): a number (decimal, with an optional fraction, a sign, hex) followed by an optional unit, converted to the setting's own
+/// unit and rounded half to even (PG2c-9, F-3 of the PG2c-8 QA: this oracle did not convert units, and read `0.5` as non-zero where the
+/// server's `rint` gives 0; the real server's own table is committed in `vezha-adapter-postgres` `bounds::tests::SERVER_TABLE`).
+/// `None` for text the server would refuse.
+fn server_value_is_zero(name: &str, value: &str) -> Option<bool> {
     let v = value.trim();
-    let (sign_free, _neg) = match v.strip_prefix('-') {
-        Some(r) => (r, true),
-        None => (v.strip_prefix('+').unwrap_or(v), false),
-    };
-    let end = sign_free
-        .find(|c: char| {
-            !(c.is_ascii_digit() || c == '.' || c == 'x' || c == 'X' || c.is_ascii_hexdigit())
-        })
-        .unwrap_or(sign_free.len());
-    let (num, unit) = sign_free.split_at(end);
-    let unit = unit.trim();
-    if !["", "us", "ms", "s", "min", "h", "d"].contains(&unit) {
-        return None;
-    }
+    let v = v.strip_prefix(['-', '+']).unwrap_or(v);
+    // the unit is a known word at the end (longest first), the number what is left
+    let (num, unit) = ["min", "ms", "us", "s", "h", "d"]
+        .iter()
+        .find_map(|u| v.strip_suffix(u).map(|n| (n.trim_end(), *u)))
+        .unwrap_or((v, ""));
     let parsed = if let Some(hex) = num.strip_prefix("0x").or_else(|| num.strip_prefix("0X")) {
         u64::from_str_radix(hex, 16).ok().map(|n| n as f64)
     } else {
         num.parse::<f64>().ok()
     }?;
-    // the server rounds a fraction to the nearest unit of the setting; "rounds to zero" is below one half
-    Some(parsed.abs() < 0.5)
+    let seconds = matches!(name, "tcp_keepalives_idle" | "tcp_keepalives_interval");
+    let factor = match (unit, seconds) {
+        ("", _) => 1.0,
+        _ if name == "tcp_keepalives_count" => return None, // a plain number takes no unit
+        ("us", false) => 1e-3,
+        ("us", true) => 1e-6,
+        ("ms", false) => 1.0,
+        ("ms", true) => 1e-3,
+        ("s", false) => 1e3,
+        ("s", true) => 1.0,
+        ("min", false) => 6e4,
+        ("min", true) => 60.0,
+        ("h", false) => 3.6e6,
+        ("h", true) => 3600.0,
+        ("d", false) => 8.64e7,
+        ("d", true) => 86400.0,
+        _ => return None,
+    };
+    // the server rounds to the nearest whole unit of the setting, a tie to the even one: exactly one half is 0, one and a half is 2
+    Some((parsed * factor).abs() <= 0.5)
 }
 
 /// The truth for a pool config: the dial string it dials, with the operator's `options` presence read from the operator's string by the
@@ -156,7 +169,7 @@ fn truth_of(operator: &str, config: &PgConfig) -> (Names, Names) {
         for name in wanted {
             let gone = match settings.iter().rev().find(|(n, _)| n == name) {
                 None => true,
-                Some((_, v)) => server_value_is_zero(v).unwrap_or(false),
+                Some((_, v)) => server_value_is_zero(name, v).unwrap_or(false),
             };
             if gone {
                 server.insert(name.to_string());
@@ -492,8 +505,44 @@ fn corpus() -> Vec<(String, String)> {
         "dotnet form",
         format!("Host={HOST};Database={DB};Username={USER};Password={PASS}"),
     );
+    // PG2c-9 (F-3): every spelling of the real-server table for a setting in seconds and one in milliseconds, the other settings in force
+    for spelling in VALUE_SPELLINGS {
+        let escaped = spelling.replace(' ', "\\ ");
+        for (name, default) in [
+            ("tcp_keepalives_idle", "10"),
+            ("statement_timeout", "15000"),
+        ] {
+            let others = ALL_SIX.replace(&format!("-c {name}={default}"), "");
+            add(
+                &format!("options {name}={spelling:?}"),
+                opt(&format!("{others} -c {name}={escaped}")),
+            );
+        }
+    }
+    // a repeated client key in every order of positive, zero and negative values
+    for values in [
+        ["5", "0", "-1"],
+        ["0", "-1", "5"],
+        ["-1", "5", "0"],
+        ["-1", "0", "-2"],
+        ["0", "0", "0"],
+        ["3", "4", "5"],
+    ] {
+        for key in ["tcp_user_timeout", "keepalives_idle", "keepalives_interval"] {
+            let query: Vec<String> = values.iter().map(|v| format!("{key}={v}")).collect();
+            add(&format!("{key} repeated {values:?}"), url(&query.join("&")));
+        }
+    }
     v
 }
+
+/// The spellings the PG2c-8 QA put to a real PostgreSQL 18.6 (`qapg8-values.sh`) and `vezha-adapter-postgres` `bounds::tests::SERVER_TABLE`
+/// records.
+const VALUE_SPELLINGS: [&str; 32] = [
+    "0", "00", "000", "0s", "0ms", "0 ms", "0min", "0h", " 0", "0 ", "+0", "-0", "0.0", "0.4",
+    "0.5", "0.6", "0e0", "0x0", "0X0", "0x10", "0b0", "1", "01", "010", "0.0s", "0us", "0d", "1us",
+    "499us", "500us", "0.4ms", "0.5ms",
+];
 
 /// The four repositories' pool configurations of the operator's string AS THE OPERATOR WROTE IT (the composition root hands them the raw
 /// string). A string the pools refuse (a libpq key/value string is read by the adapter as the .NET form and refused) has none.
@@ -551,6 +600,20 @@ fn qa_pg2c8_the_warn_names_what_the_dialled_connection_really_lacks() {
         false_positives.len()
     );
     assert!(checked >= 200, "{checked}");
+    // PG2c-9 (F-1 and F-3 of the PG2c-8 QA, flipped from "print": the differential is now a TABLE the WARN must match): for every shape
+    // and every pool the bounds named are exactly the bounds the dialled connection lacks, as the DRIVER and the corpus's server oracle
+    // read it, with no exception recorded. (Before: 12 shape x pool pairs of the repeated `options`, the F-3 value spellings and the
+    // non-positive client keys differed.)
+    assert!(
+        false_negatives.is_empty() && false_positives.is_empty(),
+        "the WARN disagrees with the driver:\n{}",
+        false_negatives
+            .iter()
+            .chain(false_positives.iter())
+            .cloned()
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 /// Every line the WARN writes, for every shape, for both pool kinds, holds none of the canaries, and a shape that disables a bound writes
@@ -678,9 +741,11 @@ fn qa_pg2c8_the_in_tree_warn_reads_the_string_the_in_tree_pool_dials() {
 
 /// For every value text: what the REAL server does with `-c <setting>=<value>` in the startup `options` (refuses the connection, or
 /// accepts and the setting is zero or not) against what `disabled_bounds` says about the same text (`SetToZero` or not). PRINTS every
-/// disagreement (the F-3 list of the QA section: `0.0`, `+0`, `-0` and sub-unit values the server reads as zero, `0x10`, which it reads as
-/// 16, and `0b0`, which it refuses); asserts that the common spellings (`0`, `00`, `0s`, `0ms`, `0 ms`) agree. The `tcp_keepalives_*`
-/// settings report the operating system's default for a 0, so "zero" is "0 or the value a connection with no `options` reports".
+/// disagreement and ASSERTS that there is none (VEZHA-35 PG2c-9, F-3 of the PG2c-8 QA: it printed the list, `0.0`, `+0`, `-0` and sub-unit
+/// values the server reads as zero, `0x10`, which it reads as 16, and `0b0`, which it refuses, and asserted only the common spellings;
+/// the reader now follows the server's own `parse_int`, and the SERVER_TABLE of `bounds::tests` is this test's recording). All five
+/// settings with a unit or a plain number the pools send are asked. The `tcp_keepalives_*` settings report the operating system's default
+/// for a 0, so "zero" is "0 or the value a connection with no `options` reports".
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_pg2c8_the_zero_reader_agrees_with_the_real_server_on_value_spellings() {
@@ -689,10 +754,13 @@ async fn qa_pg2c8_the_zero_reader_agrees_with_the_real_server_on_value_spellings
     let values = [
         "0", "00", "000", "0s", "0ms", "0 ms", "0min", "0h", " 0", "0 ", "+0", "-0", "0.0", "0.4",
         "0.5", "0.6", "0e0", "0x0", "0X0", "0x10", "0b0", "00x0", "1", "01", "010", "0.0s", "0us",
-        "0d", "1us", "499us", "500us", "0.4ms", "'0'", "\"0\"", "０",
+        "0d", "1us", "499us", "500us", "0.4ms", "0.5ms", "1.5", "2", "1000ms", "0.01min", "5s",
+        "'0'", "\"0\"", "０",
     ];
     let settings = [
         ("tcp_keepalives_idle", "tcp_keepalives_idle"),
+        ("tcp_keepalives_interval", "tcp_keepalives_interval"),
+        ("tcp_keepalives_count", "tcp_keepalives_count"),
         ("tcp_user_timeout", "tcp_user_timeout"),
         ("statement_timeout", "statement_timeout"),
         ("lock_timeout", "lock_timeout"),
@@ -785,14 +853,10 @@ async fn qa_pg2c8_the_zero_reader_agrees_with_the_real_server_on_value_spellings
         disagreements.len(),
         values.len() * settings.len()
     );
-    for common in ["0", "00", "0s", "0ms", "0 ms"] {
-        assert!(
-            !disagreements
-                .iter()
-                .any(|d| d.contains(&format!("= {common:?}:"))),
-            "a common spelling disagrees: {disagreements:#?}"
-        );
-    }
+    assert!(
+        disagreements.is_empty(),
+        "the reader disagrees with the real server: {disagreements:#?}"
+    );
 }
 
 /// "Before any dial": a listener that records what the log held at the moment of the FIRST connection it receives. The in-tree pool's start
@@ -859,12 +923,15 @@ async fn qa_pg2c8_the_warn_is_written_before_the_first_dial_of_either_pool() {
     accept.abort();
 }
 
-/// Every production start of an IN-TREE pool (`PgPool::new(` / `PgPool::with_config(`), and whether the start-up WARN is written on its
-/// path (`warn_in_tree_disabled_bounds(` within the few lines before the call). The set is pinned as it IS: the WARN is written for the
-/// business pool of the API process only. The pools of the other modes (the alert evaluator's two, the notification worker's one, the gRPC
-/// runtime of the enrolment ingress) and the API's own METRICS pool (a separate connection string) dial through the same guard
-/// (`connect_postgres_within`) and an operator's `options` or zero keys disable their bounds as silently as ever. A new pool start, or one
-/// that gains the WARN, is a decision: change the list.
+/// Every production start of an IN-TREE pool (`PgPool::new(` / `PgPool::with_config(` / `PgPool::with_config_warning_to(` outside the pool's
+/// own file and the tests) and the way the start-up WARN reaches it. VEZHA-35 PG2c-9 (F-2 of the PG2c-8 QA, FLIPPED): until PG2c-8 the WARN
+/// was written by `open_business_pool` and the set pinned here was "one of six writes it" (the API's metrics pool, the gRPC runtime's business
+/// pool and the pools of the alert-evaluator and notification modes dialled with the same guard and said nothing). It is now written by
+/// `PgPool::with_config_warning_to`, the one place where an in-tree pool is started (`new` calls `with_config`, which calls it), before
+/// `connect_postgres`: ALL SIX starts write it, by construction. This test pins the six (a seventh start, or one that goes round the pool's
+/// constructor, is a decision: change the list), the chain `new` -> `with_config` -> `with_config_warning_to`, the order (the line before the
+/// dial) and the one-shot connections that are NOT pools (a maintenance step's own connection: they are listed so that a pool-like use of
+/// `connect_postgres` cannot appear without somebody deciding).
 #[test]
 fn qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_it_warns() {
     use std::path::Path;
@@ -882,6 +949,8 @@ fn qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_
     let mut files = Vec::new();
     walk(&root, &mut files);
     let mut found: BTreeSet<String> = BTreeSet::new();
+    let mut one_shots: BTreeSet<String> = BTreeSet::new();
+    let mut pool_file = String::new();
     for file in files {
         let relative = file
             .strip_prefix(&root)
@@ -889,45 +958,123 @@ fn qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_
             .to_string_lossy()
             .replace(std::path::MAIN_SEPARATOR, "/");
         let name = file.file_name().unwrap().to_string_lossy().to_string();
+        let text = std::fs::read_to_string(&file).expect("source");
+        let production = text[..crate::source_corpus::production_end(&text)].to_string();
+        if name == "pg_pool.rs" {
+            pool_file = production;
+            continue;
+        }
         if relative.contains("test")
             || relative.contains("harness")
             || relative.contains("characterization")
             || relative.contains("fixture")
             || relative.starts_with("fake_")
             || name == "alert_pipeline.rs"
-            || name == "pg_pool.rs"
+            || name == "oidc_stub.rs"
         {
             continue;
         }
-        let text = std::fs::read_to_string(&file).expect("source");
-        let production = &text[..crate::source_corpus::production_end(&text)];
-        for (at, _) in production.match_indices("PgPool::new(") {
-            let before = &production[at.saturating_sub(500)..at];
-            let label_end = production[at..].find(')').map_or(at, |n| at + n);
-            let label = production[at..label_end]
-                .rsplit('"')
-                .nth(1)
-                .unwrap_or("?")
-                .to_string();
-            found.insert(format!(
-                "{relative} :: {label} :: warns={}",
-                before.contains("warn_in_tree_disabled_bounds(")
-            ));
+        for needle in [
+            "PgPool::new(",
+            "PgPool::with_config(",
+            "PgPool::with_config_warning_to(",
+        ] {
+            for (at, _) in production.match_indices(needle) {
+                let label_end = production[at..].find(')').map_or(at, |n| at + n);
+                let label = production[at..label_end]
+                    .rsplit('"')
+                    .nth(1)
+                    .unwrap_or("?")
+                    .to_string();
+                found.insert(format!("{relative} :: {label}"));
+            }
+        }
+        if production.contains("connect_postgres(")
+            || production.contains("connect_postgres_within(")
+        {
+            one_shots.insert(relative);
         }
     }
     let expected: BTreeSet<String> = [
-        "bootstrap/config.rs :: business :: warns=true",
-        "bootstrap/config.rs :: metrics :: warns=false",
-        "bootstrap/enrolment_ingress.rs :: business :: warns=false",
-        "bootstrap/modes.rs :: alert-business :: warns=false",
-        "bootstrap/modes.rs :: alert-metrics :: warns=false",
-        "bootstrap/modes.rs :: notify-business :: warns=false",
+        "bootstrap/config.rs :: business",
+        "bootstrap/config.rs :: metrics",
+        "bootstrap/enrolment_ingress.rs :: business",
+        "bootstrap/modes.rs :: alert-business",
+        "bootstrap/modes.rs :: alert-metrics",
+        "bootstrap/modes.rs :: notify-business",
     ]
     .into_iter()
     .map(str::to_string)
     .collect();
     assert_eq!(
         found, expected,
-        "a start of an in-tree pool appeared, went, or gained the WARN: update the list on purpose"
+        "a start of an in-tree pool appeared or went: update the list on purpose (and it writes the WARN only through `PgPool`)"
+    );
+    // the labels the line of each carries are the labels the behaviour test starts (`pg2c9_tests`)
+    let labels: BTreeSet<&str> = found
+        .iter()
+        .map(|entry| entry.rsplit(" :: ").next().unwrap())
+        .collect();
+    let tested: BTreeSet<&str> = crate::pg2c9_tests::PRODUCTION_POOL_LABELS
+        .into_iter()
+        .collect();
+    assert_eq!(
+        labels, tested,
+        "the behaviour test starts the labels production uses"
+    );
+    // the chain of constructors, and the WARN before the dial, in the pool's own production text
+    let body = |signature: &str| {
+        let at = pool_file
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature}"));
+        pool_file[at..]
+            .split("\n    }\n")
+            .next()
+            .expect("the end of the method")
+            .to_string()
+    };
+    assert!(
+        body("pub(crate) async fn new(conn_str: &str, label: &str)").contains("Self::with_config("),
+        "`PgPool::new` goes through `with_config`"
+    );
+    let with_config = body("pub(crate) async fn with_config(");
+    assert!(
+        with_config.contains("Self::with_config_warning_to(")
+            && with_config.contains("&crate::pg_bounds_warning::PROCESS_GATE"),
+        "{with_config}"
+    );
+    let start = body("pub(crate) async fn with_config_warning_to(");
+    let warned = start
+        .find("warn_in_tree_pool_disabled_bounds(")
+        .expect("the WARN is written by the pool's start");
+    let dialled = start
+        .find("connect_postgres(")
+        .expect("the pool's first connection");
+    assert!(
+        warned < dialled,
+        "the line is written before the first dial: {start}"
+    );
+    assert_eq!(
+        pool_file.matches("connect_postgres(").count()
+            - pool_file.matches("fn connect_postgres(").count(),
+        pool_file
+            .matches("connect_postgres(conn_str, label)")
+            .count(),
+        "the pool's file dials in the one place that warns first (or defines the function)"
+    );
+    // the one-shot connections of a maintenance step are not pools (they hold no bound of a pool's, and are not started by a service)
+    let expected_one_shots: BTreeSet<String> = [
+        "audit_retention.rs",
+        "bootstrap/utility.rs",
+        "http/platform_admin_ops.rs",
+        "metrics_retention.rs",
+        "startup.rs",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(
+        one_shots, expected_one_shots,
+        "a production file dials a connection of its own: a one-shot (listed) or a pool (which must start through `PgPool`)"
     );
 }

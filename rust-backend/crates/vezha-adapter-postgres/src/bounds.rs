@@ -24,11 +24,17 @@ pub enum BoundSide {
 /// Why a bound is not in force.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BoundCause {
-    /// The connection string sets `options` itself, and an operator's `options` replace the pool's whole set (a second `options`
-    /// parameter would leave the winner to the driver): the bound is not in the operator's text.
+    /// The connection string sets `options` itself, and an operator's `options` replace the pool's whole set (with two `options`
+    /// parameters the driver keeps the LAST one and only that one is read here too): the bound is not in the operator's text.
     NotInOperatorOptions,
-    /// The operator's own text sets it to zero, which every one of these settings reads as "off" (or "the system default").
+    /// The operator's own text sets it to a value the server (or the driver) reads as zero, which every one of these settings treats as
+    /// "off" (or "the system default"). On the server's side that is what the server's own reader gives zero for (`0`, `00`, `0s`, `0.0`,
+    /// `+0`, `-0`, `0.4`, `0e0`, `0x0`, `499us` ...: [`disabled_bounds`] documents the rule); on the client's side a `0`.
     SetToZero,
+    /// A client key that the DRIVER ignores because its value is not above zero (`tcp_user_timeout=-1`, `keepalives_idle=-5`: the driver
+    /// reads the number and sets the key only when it is positive), so the pool's own value is not used (the operator named the key)
+    /// and the kernel keeps its default.
+    NotPositive,
 }
 
 /// One bound the pool would set that the operator's connection string disables (VEZHA-35 PG2c-8, F-4 / owner recommendation of the PG2c-7
@@ -53,6 +59,9 @@ impl fmt::Display for DisabledBound {
         let cause = match self.cause {
             BoundCause::NotInOperatorOptions => "the connection string sets its own `options`",
             BoundCause::SetToZero => "the connection string sets it to 0",
+            BoundCause::NotPositive => {
+                "the connection string sets it to a value the driver ignores (not above 0)"
+            }
         };
         write!(f, "{} ({side}: {cause})", self.name)
     }
@@ -60,8 +69,22 @@ impl fmt::Display for DisabledBound {
 
 /// The bounds that `connection` DISABLES out of the ones the pool would set with `guard` (and, for a repositories' pool, the per-connection
 /// `statement` and `lock` bounds): the SERVER's `options` (the string sets `options` itself, so the pool's are not sent, and the operator's
-/// text does not set the name, or sets it to 0) and the CLIENT's kernel guard (a key of the string that sets one of the four to 0, or
+/// text does not set the name, or sets it to zero) and the CLIENT's kernel guard (a key of the string that the driver reads as off, or
 /// `keepalives=0`). An operator who sets a name to a value other than zero has taken the bound into their own hands: it is not reported.
+///
+/// **What "disabled" means is what the DRIVER and the SERVER do with the string** (VEZHA-35 PG2c-9, F-1 and F-3 of the PG2c-8 QA, held by
+/// `qa_pg2c8_tests` against `tokio_postgres::Config` and, for the values, by a table recorded from a real PostgreSQL 18):
+///
+/// * a string with TWO `options` parameters dials with the LAST one only (`tokio_postgres::Config::options` replaces): only the last is
+///   read, so `options=<all six>&options=-c work_mem=1MB` loses all six and says so;
+/// * on the server a value is zero when the SERVER's reader gives zero (`parse_int`: `strtol` base 0 so `0x10` is 16 and `010` is 8, a
+///   fraction or exponent re-read as a float, a sign, a unit, rounded half to even in the setting's own unit): `0.0`, `+0`, `-0`, `0.4`,
+///   `0.5`, `0e0`, `1us` for a setting in milliseconds are zero, `0.6` and `0x10` are not; text the server refuses (`0b0`, `5x`) is not
+///   reported, the connection fails at its first start with the server's own message;
+/// * on the client a key is off when the driver ends with no positive value for it: `tcp_user_timeout`, `keepalives_idle` and
+///   `keepalives_interval` are set by the driver only for a value above zero (the LAST positive one wins: `5` then `0` keeps 5, `-1` sets
+///   nothing); `keepalives` is the driver's last value as an unsigned number (`0` is off); `keepalives_retries` is the last value (`0` is
+///   reported).
 ///
 /// Pure, and independent of any logging: the composition root decides when and how often to say it (`pg_bounds_warning` of the backend).
 /// The order is the server's settings in the order the pool sends them, then the client's.
@@ -73,17 +96,15 @@ pub fn disabled_bounds(
 ) -> Vec<DisabledBound> {
     let pairs = parameter_pairs(connection);
     let mut found = Vec::new();
-    // the server's half: only an operator's `options` can stand in the way (the pool adds its own parameter otherwise)
-    let operator_options: Vec<&str> = pairs
+    // the server's half: only an operator's `options` can stand in the way (the pool adds its own parameter otherwise). The driver keeps
+    // the LAST `options` of the string and nothing of an earlier one (F-1 of the PG2c-8 QA)
+    let operator_options = pairs
         .iter()
-        .filter(|(key, _)| key.eq_ignore_ascii_case("options"))
-        .map(|(_, value)| value.as_str())
-        .collect();
-    if !operator_options.is_empty() {
-        let operator: Vec<(String, String)> = operator_options
-            .iter()
-            .flat_map(|text| options_settings(text))
-            .collect();
+        .rev()
+        .find(|(key, _)| key.eq_ignore_ascii_case("options"))
+        .map(|(_, value)| value.as_str());
+    if let Some(operator_options) = operator_options {
+        let operator = options_settings(operator_options);
         let mut wanted: Vec<&'static str> = Vec::new();
         if statement.is_some() {
             wanted.push("statement_timeout");
@@ -103,7 +124,7 @@ pub fn disabled_bounds(
             // the last setting of a name wins, as on the server
             let cause = match operator.iter().rev().find(|(set, _)| set == name) {
                 None => Some(BoundCause::NotInOperatorOptions),
-                Some((_, value)) if is_zero_setting(value) => Some(BoundCause::SetToZero),
+                Some((_, value)) if server_reads_zero(name, value) => Some(BoundCause::SetToZero),
                 Some(_) => None,
             };
             if let Some(cause) = cause {
@@ -115,28 +136,54 @@ pub fn disabled_bounds(
             }
         }
     }
-    // the client's half: a key the operator set to zero (the pool leaves an operator's key alone, so the zero stands)
-    let zero_value = |key: &str| {
-        pairs
-            .iter()
-            .rev()
-            .find(|(name, _)| name.eq_ignore_ascii_case(key))
-            .is_some_and(|(_, value)| is_zero_setting(value))
-    };
     let Some(guard) = guard else {
         return found;
     };
+    // the client's half: a key the operator named (the pool leaves an operator's key alone) that the driver ends up with no value for
     for (key, _) in guard.parameters() {
-        if zero_value(key) {
+        let values: Vec<&str> = pairs
+            .iter()
+            .filter(|(name, _)| name.eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.as_str())
+            .collect();
+        if values.is_empty() {
+            continue;
+        }
+        let cause = if key == "keepalives_retries" {
+            // the driver sets the last value as it is (an unsigned number); a zero is a zero
+            match values.last().and_then(|v| v.parse::<u32>().ok()) {
+                Some(0) => Some(BoundCause::SetToZero),
+                _ => None,
+            }
+        } else {
+            // the driver sets the key for a value above zero only; the last such value wins, so one positive value anywhere keeps it
+            let positive = values.iter().any(|v| v.parse::<i64>().is_ok_and(|n| n > 0));
+            let last_is_zero = values
+                .last()
+                .and_then(|v| v.parse::<i64>().ok())
+                .is_some_and(|n| n == 0);
+            match (positive, last_is_zero) {
+                (true, _) => None,
+                (false, true) => Some(BoundCause::SetToZero),
+                (false, false) => Some(BoundCause::NotPositive),
+            }
+        };
+        if let Some(cause) = cause {
             found.push(DisabledBound {
                 name: key,
                 side: BoundSide::Client,
-                cause: BoundCause::SetToZero,
+                cause,
             });
         }
     }
-    // `keepalives=0` switches TCP keepalive off whatever the three keepalive keys say
-    if zero_value("keepalives") {
+    // `keepalives=0` switches TCP keepalive off whatever the three keepalive keys say (the driver reads an unsigned number, the last
+    // value wins)
+    if pairs
+        .iter()
+        .rev()
+        .find(|(name, _)| name.eq_ignore_ascii_case("keepalives"))
+        .is_some_and(|(_, value)| value.parse::<u64>() == Ok(0))
+    {
         found.push(DisabledBound {
             name: "keepalives",
             side: BoundSide::Client,
@@ -146,17 +193,121 @@ pub fn disabled_bounds(
     found
 }
 
-/// A server setting's value that means "off" or "the default" (`0`, `0s`, `0ms`, `00`): a run of digits that are all zero, with or without
-/// a unit. A value that is not a number is not zero (the operator wrote something; the server will say if it is wrong).
-fn is_zero_setting(value: &str) -> bool {
-    let digits: String = value
-        .trim()
-        .chars()
-        .take_while(char::is_ascii_digit)
-        .collect();
-    // (`0.5` is not zero: the server refuses a fraction, it does not read it as an off switch)
-    let fraction = value.trim()[digits.len()..].starts_with('.');
-    !digits.is_empty() && !fraction && digits.chars().all(|c| c == '0')
+/// How the server counts a setting: the unit of a number with none written (`parse_int` of PostgreSQL: a setting in milliseconds or in
+/// seconds takes `us`, `ms`, `s`, `min`, `h`, `d`; a setting with no unit takes none).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SettingUnit {
+    Milliseconds,
+    Seconds,
+    None,
+}
+
+/// The unit of one of the settings the pools send: `statement_timeout`, `lock_timeout`, `tcp_user_timeout` are in milliseconds,
+/// `tcp_keepalives_idle` and `tcp_keepalives_interval` in seconds, `tcp_keepalives_count` is a plain number.
+fn unit_of(name: &str) -> SettingUnit {
+    match name {
+        "tcp_keepalives_idle" | "tcp_keepalives_interval" => SettingUnit::Seconds,
+        "tcp_keepalives_count" => SettingUnit::None,
+        _ => SettingUnit::Milliseconds,
+    }
+}
+
+/// Does the SERVER read `value` as zero for the setting `name` ("off" or "the system default")? The server's reader (`parse_int` of
+/// `guc.c`): leading blanks, a sign, an integer by `strtol` with base 0 (`0x` hex, a leading `0` octal), or, when the integer stops at
+/// `.`, `e` or `E`, the whole number again as a float; blanks; a unit (`us`, `ms`, `s`, `min`, `h`, `d`, case as written) that converts to
+/// the setting's own unit; the result rounded to the nearest integer, ties to even. Anything else is REFUSED by the server and is not zero
+/// here: a connection string with such a value does not start at all (the server's own message), so there is no silently disabled bound.
+fn server_reads_zero(name: &str, value: &str) -> bool {
+    let text = value.trim();
+    let Some((number, end)) = read_number(text) else {
+        return false;
+    };
+    // what follows the number: blanks, then at most one unit (a run of non-blanks), then nothing
+    let after = text[end..].trim_start();
+    let unit_text = after.split_whitespace().next().unwrap_or("");
+    if after.len() != unit_text.len() {
+        return false; // more than one word after the number
+    }
+    let number = if unit_text.is_empty() {
+        number
+    } else {
+        // (multiplier, divisor) from the unit written to the setting's own unit
+        let (multiplier, divisor) = match (unit_of(name), unit_text) {
+            (SettingUnit::Milliseconds, "us") => (1.0, 1000.0),
+            (SettingUnit::Milliseconds, "ms") | (SettingUnit::Seconds, "s") => (1.0, 1.0),
+            (SettingUnit::Milliseconds, "s") => (1000.0, 1.0),
+            (SettingUnit::Milliseconds, "min") => (60_000.0, 1.0),
+            (SettingUnit::Milliseconds, "h") => (3_600_000.0, 1.0),
+            (SettingUnit::Milliseconds, "d") => (86_400_000.0, 1.0),
+            (SettingUnit::Seconds, "us") => (1.0, 1_000_000.0),
+            (SettingUnit::Seconds, "ms") => (1.0, 1000.0),
+            (SettingUnit::Seconds, "min") => (60.0, 1.0),
+            (SettingUnit::Seconds, "h") => (3600.0, 1.0),
+            (SettingUnit::Seconds, "d") => (86_400.0, 1.0),
+            _ => return false, // a unit the setting does not take (or none exists): the server refuses it
+        };
+        number * multiplier / divisor
+    };
+    number.round_ties_even() == 0.0
+}
+
+/// The number at the start of `text` as the server reads it (`strtol` base 0, re-read by `strtod` when the integer stops at `.`, `e` or
+/// `E`) and where it ends. The sign is dropped: a number rounds to zero by its size, and a negative value is refused by the server
+/// whatever it is, which is not reported either way. `None` when there is no number.
+fn read_number(text: &str) -> Option<(f64, usize)> {
+    let bytes = text.as_bytes();
+    let start = usize::from(matches!(bytes.first(), Some(b'-' | b'+')));
+    let rest = &bytes[start..];
+    let count = |from: usize, accept: fn(&u8) -> bool| {
+        rest[from..].iter().take_while(|b| accept(b)).count()
+    };
+    // `strtol` with base 0: `0x` and a hex digit is hexadecimal, a leading `0` is octal, anything else decimal
+    let (radix, digits_from, digits) = if rest.len() >= 3
+        && rest[0] == b'0'
+        && matches!(rest[1], b'x' | b'X')
+        && rest[2].is_ascii_hexdigit()
+    {
+        (16, 2, count(2, u8::is_ascii_hexdigit))
+    } else if rest.first() == Some(&b'0') {
+        (8, 1, count(1, |b| (b'0'..=b'7').contains(b)))
+    } else {
+        (10, 0, count(0, u8::is_ascii_digit))
+    };
+    let integer_end = start + digits_from + digits;
+    if matches!(bytes.get(integer_end), Some(b'.' | b'e' | b'E')) {
+        // `strtod` from the start: digits, a fraction, an exponent that has digits
+        let whole = count(0, u8::is_ascii_digit);
+        let mut at = whole;
+        let mut fraction = 0;
+        if rest.get(at) == Some(&b'.') {
+            fraction = count(at + 1, u8::is_ascii_digit);
+            if whole > 0 || fraction > 0 {
+                at += 1 + fraction;
+            }
+        }
+        if whole == 0 && fraction == 0 {
+            return None;
+        }
+        if matches!(rest.get(at), Some(b'e' | b'E')) {
+            let sign = usize::from(matches!(rest.get(at + 1), Some(b'+' | b'-')));
+            let exponent = count(at + 1 + sign, u8::is_ascii_digit);
+            if exponent > 0 {
+                at += 1 + sign + exponent;
+            }
+        }
+        let number = text[start..start + at].parse::<f64>().ok()?;
+        return Some((number, start + at));
+    }
+    // (an octal prefix alone, `0`, is the number 0)
+    let literal = &text[start + digits_from..integer_end];
+    let number = if digits == 0 && radix == 8 {
+        0.0
+    } else if digits == 0 {
+        return None;
+    } else {
+        u64::from_str_radix(literal, radix).ok()? as f64
+    };
+    Some((number, integer_end))
 }
 
 /// The `(name, value)` settings of a startup `options` text as the server reads them: `-c name=value`, `-cname=value` and
@@ -397,6 +548,67 @@ mod tests {
         );
     }
 
+    /// PG2c-9, F-1 of the PG2c-8 QA: the reader MERGED every `options` of the string, the driver keeps the LAST one only
+    /// (`tokio_postgres::Config::options` replaces), so `options=<all six>&options=-c work_mem=1MB` dialled with no dead-client detection
+    /// and the WARN said nothing (12 of the QA's 236 shape x pool pairs).
+    #[test]
+    fn with_two_options_parameters_only_the_last_one_counts_as_the_driver_dials_it() {
+        const ALL_SIX: &str = "-c statement_timeout=15000 -c lock_timeout=2000 -c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000";
+        let two = |first: &str, second: &str| {
+            let enc = |t: &str| t.replace(' ', "%20").replace('=', "%3D");
+            bounded(&format!(
+                "postgres://u:pw@h/db?options={}&options={}",
+                enc(first),
+                enc(second)
+            ))
+            .disabled_bounds()
+            .into_iter()
+            .map(|b| b.name)
+            .collect::<Vec<_>>()
+        };
+        let all: Vec<&str> = [
+            &["statement_timeout", "lock_timeout"][..],
+            &SERVER_NAMES[..],
+        ]
+        .concat();
+        // the six, then an unrelated one: the six are gone
+        assert_eq!(two(ALL_SIX, "-c work_mem=1MB"), all);
+        // an unrelated one, then the six: nothing is gone
+        assert_eq!(two("-c work_mem=1MB", ALL_SIX), Vec::<&str>::new());
+        // the same text twice, the second with a zero: only that one
+        assert_eq!(
+            two(
+                ALL_SIX,
+                &ALL_SIX.replace("tcp_keepalives_idle=10", "tcp_keepalives_idle=0")
+            ),
+            vec!["tcp_keepalives_idle"]
+        );
+        // the six split over two parameters: the first half is not in force
+        assert_eq!(
+            two(
+                "-c statement_timeout=15000 -c lock_timeout=2000",
+                "-c tcp_keepalives_idle=10 -c tcp_keepalives_interval=5 -c tcp_keepalives_count=3 -c tcp_user_timeout=30000"
+            ),
+            vec!["statement_timeout", "lock_timeout"]
+        );
+        // an empty last `options` is the last
+        assert_eq!(two(ALL_SIX, ""), all);
+        // the key/value form: the same rule
+        assert_eq!(
+            direct(&format!(
+                "host=h options='{ALL_SIX}' options='-c work_mem=1MB'"
+            ))
+            .len(),
+            6
+        );
+        assert!(
+            direct(&format!(
+                "host=h options='-c work_mem=1MB' options='{ALL_SIX}'"
+            ))
+            .is_empty()
+        );
+    }
+
     #[test]
     fn the_options_text_is_read_like_the_server_reads_it() {
         assert_eq!(
@@ -413,12 +625,113 @@ mod tests {
         assert!(options_settings("").is_empty());
         assert!(options_settings("   ").is_empty());
         assert!(options_settings(r"-c a=b\").len() == 1);
-        for zero in ["0", "00", "0s", "0ms", " 0 ", "0 min"] {
-            assert!(is_zero_setting(zero), "{zero:?}");
+    }
+
+    /// What a real PostgreSQL 18.6 did with `-c <setting>=<spelling>` in the startup `options`, recorded by the PG2c-8 QA (`qapg8-values.sh`,
+    /// 32 spellings x `tcp_keepalives_idle`, `tcp_user_timeout`, `statement_timeout`, `lock_timeout`: the four agree on every spelling)
+    /// and re-run by the database-tier test `qa_pg2c8_the_zero_reader_agrees_with_the_real_server_on_value_spellings`: `Zero` is a
+    /// connection whose setting reads 0 (or, for the keepalive settings, the operating system's default), `NonZero` one that has a bound,
+    /// `Refused` a connection the server refuses at the start.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    enum Server {
+        Zero,
+        NonZero,
+        Refused,
+    }
+
+    const SERVER_TABLE: [(&str, Server); 32] = [
+        ("0", Server::Zero),
+        ("00", Server::Zero),
+        ("000", Server::Zero),
+        ("0s", Server::Zero),
+        ("0ms", Server::Zero),
+        ("0 ms", Server::Zero),
+        ("0min", Server::Zero),
+        ("0h", Server::Zero),
+        (" 0", Server::Zero),
+        ("0 ", Server::Zero),
+        ("+0", Server::Zero),
+        ("-0", Server::Zero),
+        ("0.0", Server::Zero),
+        ("0.4", Server::Zero),
+        ("0.5", Server::Zero),
+        ("0.6", Server::NonZero),
+        ("0e0", Server::Zero),
+        ("0x0", Server::Zero),
+        ("0X0", Server::Zero),
+        ("0x10", Server::NonZero),
+        ("0b0", Server::Refused),
+        ("1", Server::NonZero),
+        ("01", Server::NonZero),
+        ("010", Server::NonZero),
+        ("0.0s", Server::Zero),
+        ("0us", Server::Zero),
+        ("0d", Server::Zero),
+        ("1us", Server::Zero),
+        ("499us", Server::Zero),
+        ("500us", Server::Zero),
+        ("0.4ms", Server::Zero),
+        ("0.5ms", Server::Zero),
+    ];
+
+    #[test]
+    fn the_value_reader_gives_zero_exactly_where_the_real_server_does() {
+        // (PG2c-9, F-3 of the PG2c-8 QA: `0.0`, `0.4`, `+0`, `-0`, `0e0`, sub-unit values were NOT read as zero, `0x10` WAS, and `0.5` was
+        // pinned as non-zero by this very test; the server's own table is the authority)
+        for name in [
+            "statement_timeout",
+            "lock_timeout",
+            "tcp_user_timeout",
+            "tcp_keepalives_idle",
+            "tcp_keepalives_interval",
+        ] {
+            for (spelling, server) in SERVER_TABLE {
+                assert_eq!(
+                    server_reads_zero(name, spelling),
+                    server == Server::Zero,
+                    "{name} = {spelling:?}: the server says {server:?}"
+                );
+            }
         }
-        for nonzero in ["", "x", "10", "01", "0.5", "-0", "s0", "1000"] {
-            assert!(!is_zero_setting(nonzero), "{nonzero:?}");
+        // a count has no unit: the plain spellings, and a unit is refused (not reported: the connection does not start)
+        for (spelling, zero) in [
+            ("0", true),
+            ("00", true),
+            ("0.0", true),
+            ("+0", true),
+            ("0x0", true),
+            ("0e0", true),
+            ("0.6", false),
+            ("3", false),
+            ("0x10", false),
+            ("0s", false),
+            ("0ms", false),
+        ] {
+            assert_eq!(
+                server_reads_zero("tcp_keepalives_count", spelling),
+                zero,
+                "tcp_keepalives_count = {spelling:?}"
+            );
         }
+        // text the server refuses (or that is not a number) is not reported
+        for refused in [
+            "", " ", "x", "s0", "5x", "0 0", "0 s s", "-", "+", ".", "e5", "0x", "08", "0.5.5",
+            "NaN", "inf",
+        ] {
+            assert!(
+                !server_reads_zero("statement_timeout", refused),
+                "{refused:?}"
+            );
+        }
+        // the units convert to the setting's own unit and the rounding is half to even: 0.5 ms is 0, 1.5 ms is 2
+        assert!(server_reads_zero("statement_timeout", "0.5ms"));
+        assert!(!server_reads_zero("statement_timeout", "1.5ms"));
+        assert!(server_reads_zero("tcp_keepalives_idle", "499ms"));
+        assert!(server_reads_zero("tcp_keepalives_idle", "500ms"));
+        assert!(!server_reads_zero("tcp_keepalives_idle", "501ms"));
+        assert!(!server_reads_zero("tcp_keepalives_idle", "1000ms"));
+        assert!(server_reads_zero("tcp_keepalives_idle", "0.0001min"));
+        assert!(!server_reads_zero("tcp_keepalives_idle", "0.01min"));
     }
 
     #[test]
@@ -450,9 +763,56 @@ mod tests {
             client("postgres://u:pw@h/db?tcp_user_timeout=0&tcp_user_timeout=5"),
             vec![]
         );
+        // (PG2c-9, F-3 of the PG2c-8 QA: the driver sets `tcp_user_timeout` only for a value above zero and the last such value wins, so
+        // a zero AFTER a positive value changes nothing: this was reported as zero)
         assert_eq!(
             client("postgres://u:pw@h/db?tcp_user_timeout=5&tcp_user_timeout=0"),
+            vec![]
+        );
+        // a value that is not above zero is ignored by the driver and the pool leaves an operator's key alone: nothing is set
+        let not_positive = |name: &'static str| (name, BoundSide::Client, BoundCause::NotPositive);
+        assert_eq!(
+            client(
+                "postgres://u:pw@h/db?tcp_user_timeout=-1&keepalives_idle=-5&keepalives_interval=-0"
+            ),
+            vec![
+                not_positive("tcp_user_timeout"),
+                not_positive("keepalives_idle"),
+                zero("keepalives_interval"),
+            ]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?tcp_user_timeout=-1&tcp_user_timeout=7"),
+            vec![]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?tcp_user_timeout=0&tcp_user_timeout=-1"),
+            vec![not_positive("tcp_user_timeout")]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?tcp_user_timeout=%2B0"),
             vec![zero("tcp_user_timeout")]
+        );
+        // `keepalives` and `keepalives_retries` are the driver's LAST value as a number (an unsigned one, `+0` is 0)
+        assert_eq!(
+            client("postgres://u:pw@h/db?keepalives=1&keepalives=00"),
+            vec![zero("keepalives")]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?keepalives=0&keepalives=1"),
+            vec![]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?keepalives=%2B0"),
+            vec![zero("keepalives")]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?keepalives_retries=0&keepalives_retries=3"),
+            vec![]
+        );
+        assert_eq!(
+            client("postgres://u:pw@h/db?keepalives_retries=3&keepalives_retries=0"),
+            vec![zero("keepalives_retries")]
         );
         assert_eq!(
             client("postgres://u:pw@h/db?tcp_user_timeout=5&keepalives=1&keepalives_idle=100"),
