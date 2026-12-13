@@ -1892,15 +1892,47 @@ async fn an_agent_that_is_not_connected_is_its_own_word_and_the_call_still_leave
 async fn a_token_of_one_cluster_against_a_server_of_another_answers_like_an_unknown_server() {
     let rig = Rig::new().await;
     let world = &rig.world;
-    // a grant row on the other cluster's server cannot be written, whoever asks (the mint is refused whole, and the fixture's own
-    // statement, `World::mint_in`, writes no row for it)
-    let (_, other_token) = world.mint(&world.admin, &[world.other_server]).await;
+    // a grant row on the other cluster's server cannot be written, whoever asks (VEZHA-29 S-RAW-3: it was a direct call of the
+    // module's `insert_grant`, which answered 0 rows; grants are now written only inside `McpStore::mint_token`, which refuses the whole
+    // mint: no token, no grant, no audit row)
+    let other_token = Uuid::new_v4();
+    let generated = crate::mcp::token::generate().expect("a token");
+    let new_token = vezha_application::mcp_store::NewToken {
+        id: other_token,
+        cluster_id: world.cluster,
+        created_by: world.admin.id,
+        name: "foreign grant".to_string(),
+        prefix: generated.prefix.clone(),
+        hash: generated.hash.to_vec(),
+        ttl_secs: 3600,
+    };
+    let audit = World::admin_row(
+        world.cluster,
+        world.admin.id,
+        "McpTokenCreate",
+        Some(other_token),
+    );
+    let outcome = world
+        .store()
+        .mint_token(vezha_application::mcp_store::MintToken {
+            token: &new_token,
+            servers: &[world.other_server],
+            max_active: 20,
+            audit: &audit,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        outcome,
+        vezha_application::mcp_store::MintOutcome::ServerNotFound
+    );
     let written = world
         .scalar(&format!(
-            "SELECT count(*)::TEXT FROM mcp_token_grants WHERE token_id = '{other_token}'"
+            "SELECT (SELECT count(*) FROM mcp_token_grants WHERE token_id = '{other_token}')::TEXT || '/' || \
+                    (SELECT count(*) FROM mcp_tokens WHERE id = '{other_token}')::TEXT"
         ))
         .await;
-    assert_eq!(written, "0");
+    assert_eq!(written, "0/0");
     // and a row put there by hand (an old bug, a script), if the database lets it in, grants nothing
     let _ = world
         .client
