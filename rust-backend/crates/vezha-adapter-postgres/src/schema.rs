@@ -28,8 +28,9 @@
 //! `information_schema`, then patched by hand where a generator cannot know: the three array columns are `Array<Text>` /
 //! `Array<Timestamptz>` (the generator says `Array<Nullable<..>>`, the baseline has no NULL element), and `metric_samples`,
 //! which has NO primary key (a TimescaleDB hypertable in production), carries the key diesel insists on as a declaration only
-//! (its own comment says so). `incidents.type` is the keyword column, `type_` under `#[sql_name]`, as the generator writes it. `metric_samples_1m` is the partitioned form
-//! (its comment says what the live continuous aggregate lacks). The tables of the legacy `.NET` schema are still not here
+//! (its own comment says so). `incidents.type` is the keyword column, `type_` under `#[sql_name]`, as the generator writes it. `metric_samples_1m` is declared TWICE (VEZHA-29 S-RAW-2b, QA finding QF-2):
+//! here with the eight columns every form of the metrics database has (the live TimescaleDB aggregate included), and with the ninth
+//! generated `labels_key` of the partitioned plain form in [`crate::schema_partitioned`], which nothing imports until S-RAW-16. The tables of the legacy `.NET` schema are still not here
 //! (see above: each slice that reads one declares it privately), and the catalogue relations are in [`crate::catalog`].
 //! `tests/schema_reflection.rs` compares all 40 with the database, the partitioned and the key-less ones included.
 
@@ -568,7 +569,7 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The raw metric samples of a server (the server's id as TEXT, not a uuid). **The table has no primary key and the production one is a TimescaleDB hypertable on `recorded_at` (the partitioned plain-Postgres form of VEZHA-31 is `PARTITION BY RANGE (recorded_at)`): the key below is a declaration diesel's `table!` requires, NOT a constraint of the database, and no row is unique by it.** The metrics tables live in the metrics database, a separate one in production, and never in a query with a business table.
+    /// The raw metric samples of a server (the server's id as TEXT, not a uuid). **The table has no primary key and the production one is a TimescaleDB hypertable on `recorded_at` (the partitioned plain-Postgres form of VEZHA-31 is `PARTITION BY RANGE (recorded_at)`): the key below is a declaration diesel's `table!` requires, NOT a constraint of the database, and no row is unique by it.** (VEZHA-29 S-RAW-2b, QA finding QF-3: so `find(key)` is a four-column filter that reads EVERY duplicate, `update(&row)` / `delete(&row)` of an `Identifiable` act on every row of the key, `on_conflict(<the key>).do_update()` compiles and the server refuses it at run time (42P10), and `on_conflict_do_nothing()` dedupes nothing: write with a plain `INSERT`, filter with `.filter(..)`, and never rely on the key.) The metrics tables live in the metrics database, a separate one in production, and never in a query with a business table.
     metric_samples (server_id, metric_key, recorded_at, labels_json) {
         server_id -> Text,
         metric_key -> Text,
@@ -579,8 +580,8 @@ diesel::table! {
 }
 
 diesel::table! {
-    /// The one-minute aggregate of `metric_samples` (the historical charts read it). In production it is a TimescaleDB continuous aggregate with the eight columns up to `sample_count`; the plain partitioned form of VEZHA-31 (`PARTITION BY RANGE (bucket)`) adds `labels_key`, a STORED generated column (the hash of `labels_json`) that is part of its primary key. The declaration is the partitioned form and a statement on the live database must not name `labels_key`: diesel names the columns a statement selects, it never selects the table, so the live aggregate is read through the eight shared columns.
-    metric_samples_1m (server_id, bucket, metric_key, labels_key) {
+    /// The one-minute aggregate of `metric_samples` (the historical charts read it), as it is on EVERY form of the metrics database: the eight columns of the TimescaleDB continuous aggregate of production (the partitioned plain form of VEZHA-31, `PARTITION BY RANGE (bucket)`, has them and a ninth, `labels_key`, which is declared by [`crate::schema_partitioned`] and by nothing else: VEZHA-29 S-RAW-2b, the QA finding QF-2: a default read of a nine-column declaration names `labels_key` and fails with 42703 on the live aggregate, although it compiles). The key is the natural key of the rows, NOT a constraint of either form (the live aggregate has none, the partitioned form's primary key carries `labels_key` instead): `find(key)` is a four-column filter.
+    metric_samples_1m (server_id, bucket, metric_key, labels_json) {
         bucket -> Timestamptz,
         server_id -> Text,
         metric_key -> Text,
@@ -589,7 +590,6 @@ diesel::table! {
         min_val -> Float8,
         max_val -> Float8,
         sample_count -> Int8,
-        labels_key -> Text,
     }
 }
 

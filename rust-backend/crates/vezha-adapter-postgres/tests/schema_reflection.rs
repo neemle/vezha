@@ -25,6 +25,7 @@ use vezha_adapter_postgres::functions::to_regclass;
 
 const SCHEMA_SOURCE: &str = include_str!("../src/schema.rs");
 const CATALOG_SOURCE: &str = include_str!("../src/catalog.rs");
+const PARTITIONED_SOURCE: &str = include_str!("../src/schema_partitioned.rs");
 const BACKEND_SCHEMA_SOURCE: &str = include_str!("../../vezha-backend/src/bootstrap/schema.rs");
 
 /// A column as `src/schema.rs` declares it: (name, `information_schema` data type, nullable).
@@ -171,6 +172,15 @@ fn declared() -> Vec<Table> {
 fn declared_full() -> Vec<Declared> {
     parse(SCHEMA_SOURCE, business_sql_type)
 }
+
+/// The tables of `src/schema_partitioned.rs` (the nine-column `metric_samples_1m`), parsed from its text.
+fn declared_partitioned() -> Vec<Declared> {
+    parse(PARTITIONED_SOURCE, business_sql_type)
+}
+
+/// The declarations of `schema.rs` that read only a PREFIX of what the partitioned form has and whose key is the natural key, not the
+/// database's (VEZHA-29 S-RAW-2b): the read table of the one-minute aggregate has the eight columns every form has.
+const READ_FORM: [&str; 1] = ["metric_samples_1m"];
 
 /// The tables that have no primary key in the database: diesel's `table!` needs one, so the declaration carries a key that is
 /// not a constraint (its doc comment says so). Only the raw metrics samples (a TimescaleDB hypertable on `recorded_at`).
@@ -325,7 +335,8 @@ fn the_reader_reads_the_types_the_new_tables_use() {
     assert_eq!(table("mcp_tokens").len(), 13);
     // the three metrics tables
     assert_eq!(table("metric_samples").len(), 5);
-    assert_eq!(table("metric_samples_1m").len(), 9);
+    // (eight since S-RAW-2b: the read table has the columns of the live aggregate; the ninth is `schema_partitioned`'s)
+    assert_eq!(table("metric_samples_1m").len(), 8);
     assert_eq!(table("metric_maintenance_state").len(), 3);
 }
 
@@ -342,8 +353,16 @@ fn the_reader_reads_the_primary_key_of_each_header_and_the_catalogue_file() {
     assert_eq!(key("otps"), &["otp_type", "subject_id"]);
     assert_eq!(key("mcp_token_grants"), &["token_id", "server_id"]);
     assert_eq!(key("bootstrap_tokens"), &["token_hash"]);
+    // the READ table's key is the natural key (a filter, see READ_FORM); the partitioned declaration carries the real one
     assert_eq!(
         key("metric_samples_1m"),
+        &["server_id", "bucket", "metric_key", "labels_json"]
+    );
+    let partitioned = declared_partitioned();
+    assert_eq!(partitioned.len(), 1);
+    assert_eq!(partitioned[0].name, "metric_samples_1m");
+    assert_eq!(
+        partitioned[0].key,
         &["server_id", "bucket", "metric_key", "labels_key"]
     );
     // the key diesel needs for the key-less table is a declaration (see KEYLESS)
@@ -442,8 +461,17 @@ fn the_first_eight_columns_of_metric_samples_1m_are_the_live_aggregates() {
         first_eight,
         names.iter().map(String::as_str).collect::<Vec<_>>()
     );
+    // the partitioned declaration is these eight and the generated ninth, in that order
+    let partitioned = declared_partitioned();
+    let nine = &partitioned[0].columns;
+    assert_eq!(nine.len(), 9);
     assert_eq!(
-        declared_1m[8].0, "labels_key",
+        &nine[..8],
+        &declared_1m[..],
+        "the first eight are the read table's"
+    );
+    assert_eq!(
+        nine[8].0, "labels_key",
         "the ninth is the partitioned form's generated column"
     );
 }
@@ -505,9 +533,28 @@ async fn every_declared_table_matches_the_baseline_schema_column_for_column() {
             .map(|(_, column)| column)
             .collect();
         assert!(!actual.is_empty(), "the baseline has no table `{table}`");
+        // the read table of the one-minute aggregate has the eight columns every form has: a PREFIX of the partitioned form's nine
+        let actual = if READ_FORM.contains(&table.as_str()) {
+            actual[..expected.len()].to_vec()
+        } else {
+            actual
+        };
         assert_eq!(
             actual, expected,
             "`{table}` of the baseline schema against the `table!` declaration of src/schema.rs"
+        );
+    }
+    // the nine-column declaration is the whole relation, column for column
+    for partitioned in declared_partitioned() {
+        let actual: Vec<Column3> = database_columns(&mut conn, &partitioned.name)
+            .await
+            .into_iter()
+            .map(|(_, column)| column)
+            .collect();
+        assert_eq!(
+            actual, partitioned.columns,
+            "`{}` of the partitioned metrics schema against src/schema_partitioned.rs",
+            partitioned.name
         );
     }
 }
@@ -547,7 +594,15 @@ async fn every_declared_key_is_the_primary_key_of_the_database_and_the_keyless_t
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create_with_metrics().await;
     let mut conn = db.connection().await;
-    for table in declared_full() {
+    // the partitioned declaration carries the real key of `metric_samples_1m`; the read table's is the natural key (READ_FORM)
+    let mut every = declared_full();
+    every.extend(declared_partitioned());
+    for table in every {
+        if READ_FORM.contains(&table.name.as_str())
+            && table.key.last().map(String::as_str) == Some("labels_json")
+        {
+            continue;
+        }
         let database = database_columns(&mut conn, &table.name).await;
         let attnums: Option<Vec<i16>> = pg_index::table
             .filter(

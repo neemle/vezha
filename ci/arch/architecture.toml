@@ -505,6 +505,11 @@ layer = "adapters"
 note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs"
+layer = "adapters"
+note = "the nine-column form of metric_samples_1m (the partitioned plain form of VEZHA-31, with the generated labels_key): kept apart from the eight-column read table because the live TimescaleDB aggregate has no ninth column; only the rollup of S-RAW-16 imports it (VEZHA-29 S-RAW-2b, QA finding QF-2)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
 note = "the table! declarations of the business and the metrics schemas, 40 tables (VEZHA-35 PG1 .. S9b declared 11 of them as the repositories needed them; VEZHA-29 S-RAW-2 the other 26 business tables and the 3 metrics ones), reflected from the baseline schema and compared with it by a database-tier test"
