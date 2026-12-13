@@ -427,14 +427,10 @@ async fn the_adoption_reads_the_condition_the_way_the_migration_and_legacy_alert
         let domain = legacy_alert_key("MetricAlert", metadata.as_deref());
         for probe in &probes {
             // (E-INC-4: the lookup is two statements now; this is the whole of it, as `existing` runs it)
-            let found = find_open(
-                &w.biz,
-                (w.id("cluster_id"), w.id("server_id"), probe),
-                LegacyAdoption::Possible,
-                LEGACY_CANDIDATES_MAX,
-            )
-            .await
-            .unwrap();
+            let found = w
+                .find(probe, LegacyAdoption::Possible, LEGACY_CANDIDATES_MAX)
+                .await
+                .unwrap();
             assert_eq!(
                 found.as_ref().map(|open| open.legacy),
                 (domain.as_deref() == Some(probe.as_str())).then_some(true),
@@ -463,8 +459,7 @@ async fn lookup_plan(
 
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn the_hot_statement_is_the_keyed_lookup_alone_and_the_legacy_one_parses_only_rows_that_hold_the_id()
- {
+async fn the_hot_statement_is_the_keyed_lookup_alone_and_the_legacy_one_is_the_adapters() {
     // FLIPPED (E-INC-4, F-1 of the E-INC-3 QA review; 701.1): this test used to read the plan of ONE statement that
     // held both arms and assert that the legacy arm was "never executed" while a keyed incident is open. That is true
     // of the scan and not of the statement: the plan still held a `Gather` for the arm, and on a server with a long
@@ -503,28 +498,10 @@ async fn the_hot_statement_is_the_keyed_lookup_alone_and_the_legacy_one_parses_o
             "the hot statement holds no arm for legacy rows ({never}): {hot}"
         );
     }
-    // an offline key never looks at the legacy rows: the statement is cut off by the kind of the key
-    let offline = lookup_plan(
-        &w,
-        LEGACY_INCIDENT_SQL,
-        &[&cluster, &server, &"agent-offline", &LEGACY_CANDIDATES_MAX],
-    )
-    .await;
-    assert!(offline.contains("One-Time Filter: false"), "{offline}");
-    // a rule's key: the text match on the id (`~~*` is ILIKE in a plan) comes before the JSON parse of any row, and the
-    // rows taken are cut at the bound (a `Limit` over a sort, inside the candidate set)
-    let cold_key = rule_alert_key(uuid::Uuid::new_v4(), "default");
-    let cold = lookup_plan(
-        &w,
-        LEGACY_INCIDENT_SQL,
-        &[&cluster, &server, &cold_key, &LEGACY_CANDIDATES_MAX],
-    )
-    .await;
-    assert!(cold.contains("~~*"), "{cold}");
-    assert!(
-        cold.contains("CTE cand") && cold.contains("Limit"),
-        "{cold}"
-    );
+    // E-INC-8 (701.1): the plans of the LEGACY lookup (an offline key is cut off by a one-time filter, a rule's key
+    // matches the id as text before any row is parsed and the rows taken are cut at the bound) moved with the
+    // statement, which is the adapter's typed query now: the plan test of
+    // `vezha-adapter-postgres/tests/incident_reads_contract.rs` reads them through the query builder itself.
 }
 
 // ---------------------------------------------------------------------------

@@ -368,6 +368,30 @@ pub(crate) fn notification_pool_config_with(
     )
 }
 
+/// The most connections the INCIDENT READS pool may open (VEZHA-208 E-INC-8): the pool of the alert evaluator's reads that are not in its
+/// transaction (the lookup of an incident the release before the keys stored without a key, and the database's clock of the offline
+/// pass). Two: the reads are rare (one lookup per condition that has no incident yet, one clock reading per 15 s tick) and short, the
+/// evaluator is ONE process (VEZHA-21), and a call that finds both connections taken waits for the in-tree acquire bound and then fails
+/// as `Unavailable` (the evaluator keeps the incident quiet on a failed lookup and skips a tick on a failed clock). The pool is built
+/// lazily by the first read (`PgPool::incident_reads`) and is the in-tree pool's own, not a repository of the composition root: an
+/// evaluator process holds at most its in-tree pool + 2.
+pub(crate) const INCIDENT_READS_POOL_MAX_SIZE: usize = 2;
+
+/// The adapter's configuration of the INCIDENT READS pool from the business connection string: the in-tree string, the in-tree bounds,
+/// at most [`INCIDENT_READS_POOL_MAX_SIZE`] connections (and at most the in-tree pool's size), the repositories' statement bound.
+pub(crate) fn incident_reads_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(
+        connection,
+        business_pool_size.min(INCIDENT_READS_POOL_MAX_SIZE),
+        REPOSITORY_STATEMENT_TIMEOUT,
+        None,
+        "incident reads",
+    )
+}
+
 /// The server-side `statement_timeout` of EVERY connection of the repositories' pool (VEZHA-35 PG2b, PG2a QA F-1): the one bound of a
 /// repository READ, which runs in no transaction and so has no `lock_timeout` or `SET LOCAL` of its own. Without it a read waited for
 /// ever behind an `ACCESS EXCLUSIVE` lock on its table (a migration, a `TRUNCATE`), and four such reads held the whole pool of the

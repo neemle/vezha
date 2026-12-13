@@ -59,23 +59,29 @@ fn squeezed(text: &str) -> String {
 /// turned into the `;` that ends the statement before it. Any other backslash line is refused.
 pub(super) fn psql_code(script: &str) -> String {
     let mut code = String::new();
-    // one entry per open `\if`: (is this branch taken, is the enclosing code taken)
-    let mut open: Vec<(bool, bool)> = Vec::new();
+    // one entry per open `\if`: (is this branch taken, is the enclosing code taken, what the condition read)
+    let mut open: Vec<(bool, bool, bool)> = Vec::new();
     for line in script.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("--") {
             continue;
         }
-        let active = open.last().is_none_or(|&(taken, _)| taken);
+        let active = open.last().is_none_or(|&(taken, _, _)| taken);
         if let Some(condition) = trimmed.strip_prefix("\\if ") {
-            assert_eq!(condition.trim(), ":the_keys_collide", "an `\\if` not known");
-            open.push((false, active));
+            // E-INC-8: `true` (the gate of the first lines) and `:the_columns_are_missing` (the guard of the three
+            // `ALTER TABLE`s) are TAKEN, the retry passes (`:the_keys_collide`) are not
+            let read = match condition.trim() {
+                "true" | ":the_columns_are_missing" => true,
+                ":the_keys_collide" => false,
+                other => panic!("an `\\if` not known: {other}"),
+            };
+            open.push((active && read, active, read));
         } else if trimmed == "\\else" {
-            let (_, enclosing) = open.pop().expect("an `\\else` with no `\\if`");
-            open.push((enclosing, enclosing));
+            let (_, enclosing, read) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing && !read, enclosing, read));
         } else if trimmed == "\\endif" {
             open.pop().expect("an `\\endif` with no `\\if`");
-        } else if !active {
+        } else if !active || trimmed.starts_with("\\echo ") || trimmed == "\\set ON_ERROR_STOP on" {
             continue;
         } else if trimmed == "\\gset" {
             code.push_str(";\n");
@@ -108,43 +114,53 @@ fn script_statements() -> Vec<String> {
 fn a_rule_keys_candidates_leave_out_the_rows_with_a_group_id_and_the_group_key_is_untouched() {
     // F-QA5-1: the exclusion is in the EXISTING statement (no new literal), in the candidate set (before the cut), for
     // a rule key only, and as wide as the judge below it is narrow
-    let (candidates, judge) = LEGACY_INCIDENT_SQL
-        .split_once("SELECT c.id")
-        .expect("candidate set and judge");
+    // E-INC-8 (701.1): the statements are the adapter's typed ones; the facts are read from the text the query
+    // builder generates (the statement, and its bound values: the exclusion's pattern is a bound text, the operators
+    // are declared)
+    let (c, s) = (Uuid::nil(), Uuid::nil());
+    let candidates = vezha_adapter_postgres::legacy_candidates_statement(c, s, "rule:x:d1", 500);
+    let judge = vezha_adapter_postgres::legacy_judge_statement(vec![c], "rule:x:d1");
     let uuid = "[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}";
     // E-INC-7 (F-QA6-1): case-SENSITIVE over the key name (`!~`: a jsonb key is, and the judge reads `group_id` only),
     // the hex digits in both cases (the judge's `~*` takes either)
     let both_cases = uuid.replace("a-f", "a-fA-F");
-    let exclusion = format!(
-        "(split_part($3, ':', 1) <> 'rule' OR metadata_json !~ '\"group_id\"\\s*:\\s*\"{both_cases}\"')"
-    );
-    let candidates = squeezed(candidates);
+    let pattern = format!(r#""group_id"\s*:\s*"{both_cases}""#);
     let mut checks = Checks::default();
     checks.that(
-        candidates.contains(&exclusion),
-        "the candidate set holds the exclusion of the quoted uuid group id, for a rule key only",
+        candidates.contains(&format!("{pattern:?}"))
+            && candidates.contains(r#"OR "incidents"."metadata_json" !~ $39)"#)
+            && !candidates.contains("!~*"),
+        "the candidate set holds the exclusion of the quoted uuid group id, case-sensitive over the key name",
     );
     checks.that(
-        candidates.find(&exclusion) < candidates.find("ORDER BY t, id LIMIT $4"),
+        candidates.contains(
+            r#"(split_part($35, $36, $37) != $38) OR "incidents"."metadata_json" !~ $39"#,
+        ),
+        "the exclusion is for a rule key only",
+    );
+    checks.that(
+        candidates.find("!~ $39") < candidates.find("ORDER BY"),
         "the exclusion is applied BEFORE the cut",
     );
     checks.that(
-        candidates.find(&exclusion) > candidates.find("ILIKE '%\"' || split_part($3, ':', 3)"),
+        candidates.find("!~ $39") > candidates.find("ILIKE (((($30"),
         "the exclusion follows the dimension filter (one more predicate of the same WHERE)",
     );
     checks.that(
-        squeezed(judge).contains(&format!(
-            "COALESCE(m.meta ->> 'group_id', '') !~* '^{uuid}$'"
-        )),
-        "the judge refuses a rule key's row whose group id is a uuid: the exclusion takes out nothing it would accept",
+        judge.contains(&format!("{:?}", format!("^{uuid}$"))) && judge.contains(" !~* "),
+        "the judge refuses a rule key's row whose group id is a uuid: the exclusion takes out nothing it \
+         would accept",
+    );
+    let group_judged = concat!(
+        "lower((CASE WHEN (pg_input_is_valid(\"incidents\".\"metadata_json\", $6)) THEN ",
+        "(CAST(\"incidents\".\"metadata_json\" AS jsonb)) END ->> $7)) = split_part($8, $9, $10)"
     );
     checks.that(
-        squeezed(judge)
-            .contains("WHEN 'group' THEN lower(m.meta ->> 'group_id') = split_part($3, ':', 2)"),
+        judge.contains(group_judged),
         "a group key is judged by its group id (the exclusion leaves group keys alone)",
     );
     checks.that(
-        LEGACY_INCIDENT_SQL.matches("group_id").count() == 3,
+        format!("{candidates}{judge}").matches("group_id").count() == 3,
         "the group id is named three times: the exclusion and the judge's two readings, no more",
     );
     checks.all_hold();
@@ -152,13 +168,15 @@ fn a_rule_keys_candidates_leave_out_the_rows_with_a_group_id_and_the_group_key_i
 
 #[test]
 fn the_exclusion_adds_no_statement_and_no_call_site() {
-    // the architecture gate counts SQL literals and calls (1024 findings in 186 groups): this slice adds none
+    // the architecture gate counts SQL literals and calls: this slice adds none
     let source = production();
     let mut checks = Checks::default();
+    // E-INC-8 (701.1): the legacy statement is the adapter's typed query; the evaluator defines ONE statement of the
+    // lookup
     checks.that(
-        source.matches("const LEGACY_INCIDENT_SQL: &str").count() == 1
+        !source.contains("LEGACY_INCIDENT_SQL")
             && source.matches("const KEYED_INCIDENT_SQL: &str").count() == 1,
-        "the two statements of the lookup are defined once each",
+        "the evaluator defines the keyed statement once and holds no text of the legacy one",
     );
     let find = source
         .split("async fn find_open(")
@@ -167,7 +185,7 @@ fn the_exclusion_adds_no_statement_and_no_call_site() {
         .expect("find_open");
     checks.that(
         find.matches("query_opt(").count() == 1,
-        "ONE call site for the two statements",
+        "ONE call site for the keyed statement",
     );
     checks.that(
         include_str!("../../alert_eval.rs").lines().count() <= 2_000,
@@ -235,9 +253,10 @@ fn the_owner_run_script_ends_with_a_check_that_the_index_is_valid_and_it_is_one_
     let build = &statements[statements.len() - 2];
     let mut checks = Checks::default();
     checks.that(
-        statements.len() == 9
+        statements.len() == 10
             && build.starts_with("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS"),
-        "the build is the eighth statement and the check follows it (E-INC-7: the check of the keys is the sixth)",
+        "the build is the ninth statement and the check follows it (E-INC-7: the check of the keys is the seventh; \
+         E-INC-8: the check of the columns is the first)",
     );
     checks.that(
         last.starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid")
@@ -444,15 +463,10 @@ async fn group_pile(w: &World, n: i32, metadata: &str) {
 }
 
 async fn lookup(w: &World, key: &str, cap: i64) -> Option<Uuid> {
-    find_open(
-        &w.biz,
-        (w.id("cluster_id"), w.id("server_id"), key),
-        LegacyAdoption::Possible,
-        cap,
-    )
-    .await
-    .unwrap_or_else(|()| panic!("the statement failed for the key {key:?}"))
-    .map(|open| open.id)
+    w.find(key, LegacyAdoption::Possible, cap)
+        .await
+        .unwrap_or_else(|()| panic!("the statement failed for the key {key:?}"))
+        .map(|open| open.id)
 }
 
 /// The rule id of probe `n` (one rule per probe, so that one pile never hides another probe's rows).
@@ -815,29 +829,24 @@ async fn a_locked_incidents_table_costs_the_start_up_check_one_limit_and_both_us
 fn e_inc_7_the_exclusion_matches_the_key_name_case_sensitively_in_the_same_literal() {
     // F-QA6-1: a jsonb key is case-sensitive and the judge reads `group_id` only, so `GROUP_ID` is not a group's key;
     // the pattern is `!~` with the hex digits in both cases, and it is still ONE literal, no new one
-    let candidates = squeezed(
-        LEGACY_INCIDENT_SQL
-            .split_once("SELECT c.id")
-            .expect("candidate set and judge")
-            .0,
-    );
+    // E-INC-8 (701.1): the statement is the adapter's typed query now, with the same operator (`!~`, declared with
+    // `infix_operator!`)
+    let (c, s) = (Uuid::nil(), Uuid::nil());
+    let candidates = vezha_adapter_postgres::legacy_candidates_statement(c, s, "rule:x:d1", 500);
+    let judge = vezha_adapter_postgres::legacy_judge_statement(vec![c], "rule:x:d1");
     let mut checks = Checks::default();
     checks.that(
-        candidates.contains("metadata_json !~ '\"group_id\"")
-            && !candidates.contains("!~* '\"group_id\""),
+        candidates.contains(r#""incidents"."metadata_json" !~ $39"#) && !candidates.contains("!~*"),
         "the exclusion is case-sensitive over the key name",
     );
     checks.that(
-        candidates.contains("[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\"')"),
+        candidates.contains(r#"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\""#),
         "and spells the hex digits in both cases (the judge's `~*` takes either)",
     );
     checks.that(
-        production()
-            .matches("const LEGACY_INCIDENT_SQL: &str")
-            .count()
-            == 1
-            && LEGACY_INCIDENT_SQL.matches("group_id").count() == 3,
-        "the same literal, the group id named three times as before",
+        !production().contains("LEGACY_INCIDENT_SQL")
+            && format!("{candidates}{judge}").matches("group_id").count() == 3,
+        "no text of the statement in the evaluator, the group id named three times as before",
     );
     checks.that(
         include_str!("../../alert_eval.rs").lines().count() <= 2_000,

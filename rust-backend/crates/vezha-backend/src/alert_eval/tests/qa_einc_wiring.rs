@@ -73,7 +73,8 @@ fn qa_the_evaluator_starts_the_offline_watch_with_the_documented_grace_and_caden
         );
     }
     let clock = function_text(source, "async fn database_clock(");
-    assert!(clock.contains("SELECT NOW()"));
+    // E-INC-8 (701.1): the clock is the adapter's typed read of `now()` (a declared function), no statement text here
+    assert!(clock.contains("reads.database_time()") && !clock.contains("SELECT"));
     assert!(source.contains(
         "const OFFLINE_PASS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);"
     ));

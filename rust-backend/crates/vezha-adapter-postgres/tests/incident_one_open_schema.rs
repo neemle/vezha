@@ -64,24 +64,34 @@ fn every_statement_of_the_owner_run_script_is_in_the_start_up_block_word_for_wor
     // form's own (the start-up block builds the index inside its transaction, a failure there rolls everything back).
     // E-INC-7 (F-QA6-2): one more, after the keying: the check that no open key is held twice, which decides whether
     // the passes of the collapse and the keying are repeated (the statements of the passes are the same ones again)
-    assert_eq!(all.len(), 9, "{all:#?}");
+    // E-INC-8 (F-QA7-2, 701.1): one more, the FIRST: the check of the columns (a catalogue read, no lock), so that the three
+    // `ALTER TABLE`s, which need an ACCESS EXCLUSIVE lock even when the column exists, run only when one is missing; every
+    // index of the statements below moved by one
+    assert_eq!(all.len(), 10, "{all:#?}");
     assert!(
-        all[8].starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c")
-            && all[8].contains("x.indisvalid")
-            && all[8].contains("INVALID"),
+        all[0].starts_with("SELECT count(*) < 3 AS the_columns_are_missing FROM pg_attribute WHERE attrelid = 'incidents'::regclass")
+            && all[0].contains("AND attname IN ('alert_key', 'last_notified_at', 'repeat_count')"),
+        "the first statement asks the catalogue which of the three columns are there: {}",
+        all[0]
+    );
+    assert!(
+        all[9].starts_with("SELECT CASE WHEN EXISTS (SELECT 1 FROM pg_index x JOIN pg_class c")
+            && all[9].contains("x.indisvalid")
+            && all[9].contains("INVALID"),
         "the last statement of the script checks the index: {}",
-        all[8]
+        all[9]
     );
     assert!(
-        all[5].starts_with("SELECT EXISTS (SELECT 1 FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL")
-            && all[5].contains("AND cluster_id IS NOT NULL AND server_id IS NOT NULL GROUP BY")
-            && all[5].contains("GROUP BY cluster_id, server_id, alert_key HAVING count(*) > 1)")
-            && all[5].ends_with("AS the_keys_collide"),
+        all[6].starts_with("SELECT EXISTS (SELECT 1 FROM incidents WHERE ended_at IS NULL AND alert_key IS NOT NULL")
+            && all[6].contains("AND cluster_id IS NOT NULL AND server_id IS NOT NULL GROUP BY")
+            && all[6].contains("GROUP BY cluster_id, server_id, alert_key HAVING count(*) > 1)")
+            && all[6].ends_with("AS the_keys_collide"),
         "the statement after the keying asks whether a key is held twice, grouped as the index is: {}",
-        all[5]
+        all[6]
     );
-    // the check of the keys and the check of the index are the script's own; the other seven are the block's
-    let script: Vec<String> = [0, 1, 2, 3, 4, 6, 7]
+    // the check of the columns, the check of the keys and the check of the index are the script's own; the other seven
+    // are the block's
+    let script: Vec<String> = [1, 2, 3, 4, 5, 7, 8]
         .iter()
         .map(|&i| all[i].clone())
         .collect();
@@ -117,7 +127,7 @@ fn the_owner_run_script_repeats_the_collapse_and_the_keying_in_three_identical_p
     // branch that runs only when no key is held twice, and the failure that names the order of operations in the other
     let squeeze = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
     let all = statements(UP_SCRIPT);
-    let (collapse, keying) = (&all[3], &all[4]);
+    let (collapse, keying) = (&all[4], &all[5]);
     assert!(
         collapse.starts_with("WITH parsed AS")
             && keying.starts_with("UPDATE incidents i SET alert_key")
@@ -150,7 +160,9 @@ fn the_owner_run_script_repeats_the_collapse_and_the_keying_in_three_identical_p
         "two retry passes and the final branch"
     );
     assert_eq!(text.matches(r"\else").count(), 1);
-    assert_eq!(text.matches(r"\endif").count(), 3);
+    // (E-INC-8, 701.1: five, the two the three retry blocks had and the first lines' two: the gate `\if true` and the guard of
+    // the ALTERs `\if :the_columns_are_missing`)
+    assert_eq!(text.matches(r"\endif").count(), 5);
     // the build, the notice and the check of the index are after the `\else`: never sent while a key is held twice
     let (failure, after_else) = text.split_once(r"\else").expect("the final branch");
     assert!(
@@ -172,6 +184,88 @@ fn the_owner_run_script_repeats_the_collapse_and_the_keying_in_three_identical_p
             failure.contains(word),
             "the failure names `{word}`: {failure}"
         );
+    }
+}
+
+/// The code lines of the owner-run script (the `--` comment lines gone).
+fn script_code_lines() -> Vec<&'static str> {
+    UP_SCRIPT
+        .lines()
+        .filter(|line| !line.trim_start().starts_with("--"))
+        .collect()
+}
+
+#[test]
+fn e_inc_8_the_first_lines_gate_an_old_psql_set_the_stop_and_guard_the_three_alters() {
+    // F-QA7-3: nothing precedes the gate; an old psql stops at `\if true` (psql 9.6: `invalid command \if`, rc 3) having
+    // changed nothing, whether or not it was started with the flag, because the script sets ON_ERROR_STOP itself.
+    // F-QA7-2: the three `ALTER TABLE .. ADD COLUMN IF NOT EXISTS` (an ACCESS EXCLUSIVE lock even when the column exists)
+    // are inside `\if :the_columns_are_missing` and nowhere else
+    let code = script_code_lines();
+    assert!(
+        code[0]
+            .starts_with(r"\echo E-INC-8: this script needs psql 10 or later; an older psql stops"),
+        "the first line says why an old psql stops: {}",
+        code[0]
+    );
+    assert!(
+        !code[0][1..].contains('\\'),
+        "(no backslash inside the echo: psql would take it for a command)"
+    );
+    assert_eq!(
+        &code[1..4],
+        [r"\set ON_ERROR_STOP on", r"\if true", r"\endif"]
+    );
+    let text = code.join("\n");
+    let guard = text
+        .find(r"\if :the_columns_are_missing")
+        .expect("the guard");
+    let end = guard + text[guard..].find(r"\endif").expect("the end of the guard");
+    let alters: Vec<usize> = text
+        .match_indices("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS")
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(alters.len(), 3, "the three columns");
+    assert!(
+        alters.iter().all(|&at| guard < at && at < end),
+        "every ALTER is inside the guard: {guard} {alters:?} {end}"
+    );
+    let check = &text[text.find("SELECT count(*) < 3").expect("the check")..guard];
+    let check = check.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        check.contains("FROM pg_attribute WHERE attrelid = 'incidents'::regclass")
+            && check.contains("AND attname IN ('alert_key', 'last_notified_at', 'repeat_count')")
+            && check.ends_with(r"\gset"),
+        "the guard reads the catalogue (no lock on the table) for the three columns: {check}"
+    );
+}
+
+#[test]
+fn e_inc_8_the_header_says_what_the_qa_of_e_inc_7_found() {
+    // F-QA7-1, F-QA7-2, F-QA7-3 (documentation): the sentences are in the file, in the words the owner reads
+    let header: String = UP_SCRIPT
+        .lines()
+        .filter(|line| line.trim_start().starts_with("--"))
+        .map(|line| line.trim_start().trim_start_matches('-').trim())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let header = header.split_whitespace().collect::<Vec<_>>().join(" ");
+    for needed in [
+        // F-QA7-1: "never leaves an INVALID index" holds against the previous release only
+        "THIS HOLDS AGAINST THE PREVIOUS RELEASE ONLY",
+        "the new release's evaluator, started before this script has ended",
+        "the build then fails with `could not create unique index` (exit code 3) and leaves an INVALID index",
+        "do not start the new release's evaluator until this script has ended with exit code 0",
+        // F-QA7-2: the ALTERs, the idle sessions, lock_timeout in PGOPTIONS
+        "needs an ACCESS EXCLUSIVE lock even when the column exists",
+        "Look at `pg_stat_activity` for such sessions before the run",
+        "DO NOT put `lock_timeout` in `PGOPTIONS`",
+        "it applies to the build as well",
+        // F-QA7-3: the old psql
+        "a psql older than 10 stops there with `invalid command \\if`",
+        "set ON_ERROR_STOP themselves",
+    ] {
+        assert!(header.contains(needed), "the header says `{needed}`");
     }
 }
 
@@ -1585,7 +1679,7 @@ async fn e7_run_like_psql(
     let mut echoes = Vec::new();
     // per open `\if`: (the branch is taken, the enclosing code is taken, the condition the `\if` read)
     let mut open: Vec<(bool, bool, bool)> = Vec::new();
-    let mut collide = false;
+    let (mut collide, mut columns_missing) = (false, false);
     let mut buffer = String::new();
     for line in script.lines() {
         let trimmed = line.trim_start();
@@ -1594,8 +1688,15 @@ async fn e7_run_like_psql(
         }
         let active = open.last().is_none_or(|&(taken, _, _)| taken);
         if let Some(condition) = trimmed.strip_prefix("\\if ") {
-            assert_eq!(condition.trim(), ":the_keys_collide");
-            open.push((active && collide, active, collide));
+            // E-INC-8: `\if true` is the gate of the first lines (an older psql stops there), `:the_columns_are_missing` guards
+            // the three `ALTER TABLE`s, `:the_keys_collide` the retry passes
+            let read = match condition.trim() {
+                "true" => true,
+                ":the_columns_are_missing" => columns_missing,
+                ":the_keys_collide" => collide,
+                other => panic!("an `\\if` this emulation does not know: {other}"),
+            };
+            open.push((active && read, active, read));
         } else if trimmed == "\\else" {
             let (_, enclosing, condition) = open.pop().expect("an `\\else` with no `\\if`");
             open.push((enclosing && !condition, enclosing, condition));
@@ -1604,15 +1705,28 @@ async fn e7_run_like_psql(
         } else if !active {
             continue;
         } else if let Some(message) = trimmed.strip_prefix("\\echo ") {
-            echoes.push(message.to_string());
+            // (the note of the first lines about psql 10 is not a repeated pass: the tests count the passes)
+            if !message.starts_with("E-INC-8:") {
+                echoes.push(message.to_string());
+            }
+        } else if trimmed == "\\set ON_ERROR_STOP on" {
+            // the emulation stops at the first error, always
         } else if trimmed == "\\gset" {
             let query = std::mem::take(&mut buffer);
+            let variable = if query.contains("the_columns_are_missing") {
+                "the_columns_are_missing"
+            } else {
+                "the_keys_collide"
+            };
             let answer = text(
                 conn,
-                &format!("SELECT the_keys_collide::text AS text FROM ({query}) q"),
+                &format!("SELECT {variable}::text AS text FROM ({query}) q"),
             )
             .await;
-            collide = answer == "true";
+            match variable {
+                "the_columns_are_missing" => columns_missing = answer == "true",
+                _ => collide = answer == "true",
+            }
         } else if trimmed.starts_with('\\') {
             panic!("a meta-command this emulation does not know: {trimmed}");
         } else {
@@ -1722,6 +1836,14 @@ async fn e_inc_7_a_duplicate_the_previous_release_opens_after_each_collapse_is_f
             budget as usize,
             "one line per repeated pass: {echoes:?}"
         );
+        // E-INC-8 (F-QA7-5, QA plant M3: the second line said `pass 1 of 3`): the NUMBERS of the lines, in order
+        for (i, line) in echoes.iter().enumerate() {
+            assert!(
+                line.starts_with(&format!("E-INC-7 pass {} of 3:", i + 1)),
+                "the line of the repeated pass {} says so: {line}",
+                i + 1
+            );
+        }
         assert_eq!(
             text(&mut conn, E7_VALID).await,
             "1",
@@ -1834,12 +1956,14 @@ async fn e_inc_7_the_same_scenarios_in_the_real_psql_exit_0_and_3_and_say_so() {
         }
         drop_database(&name, &admin_url).await;
     }
-    // WITHOUT `-v ON_ERROR_STOP=1` psql goes on after the failure: the build must still not be sent behind it (the
-    // `\else` branch), so no index of any kind exists afterwards; the message is on the standard error all the same
+    // WITHOUT `-v ON_ERROR_STOP=1` (E-INC-8, 701.1, flipped from rc 0: the script sets ON_ERROR_STOP itself in its first
+    // lines now, F-QA7-3, so a run without the flag stops at the failure and ends 3 as well). Whatever psql does after an
+    // error, the build is not sent behind it (the `\else` branch), so no index of any kind exists afterwards; the message is
+    // on the standard error all the same
     let (mut conn, url, name, admin_url) = e7_database().await;
     e7_install_writer(&mut conn, 3).await;
     if let Some((code, _, stderr)) = e7_psql_with(&url, UP_SCRIPT, None, false) {
-        assert_eq!(code, 0, "psql without ON_ERROR_STOP ends 0: {stderr}");
+        assert_eq!(code, 3, "psql without the flag ends 3 as well: {stderr}");
         assert!(stderr.contains("ORDER OF OPERATIONS"), "{stderr}");
         assert_eq!(
             text(&mut conn, E7_INDEX).await,
@@ -2003,5 +2127,141 @@ async fn e_inc_7_the_check_of_the_keys_counts_what_the_index_counts_and_nothing_
     }
     let _ = url;
     drop_database(&name2, &admin2).await;
+    drop_database(&name, &admin_url).await;
+}
+
+// ---------------------------------------------------------------------------
+// E-INC-8 (F-QA7-2, F-QA7-3, F-QA7-4)
+// ---------------------------------------------------------------------------
+
+/// The first part of the owner-run script, up to its first collapse: the note, the stop, the gate, the check of the columns
+/// and the three `ALTER TABLE`s that it guards.
+fn script_prefix() -> String {
+    let at = UP_SCRIPT
+        .find("WITH parsed AS (")
+        .expect("the first collapse");
+    UP_SCRIPT[..at].to_string()
+}
+
+const E8_COLUMNS: &str = "SELECT count(*)::text AS text FROM information_schema.columns \
+    WHERE table_name = 'incidents' AND column_name IN ('alert_key', 'last_notified_at', 'repeat_count')";
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_8_the_script_sends_the_alters_only_when_a_column_is_missing() {
+    // F-QA7-2: `ALTER TABLE .. ADD COLUMN IF NOT EXISTS` needs an ACCESS EXCLUSIVE lock even when the column exists, so
+    // the script asks the catalogue and sends the three ALTERs only when one is missing
+    let _ = NEEDS_DATABASE;
+    // (a) a database before E-INC: the columns are missing, and the first lines of the script add them
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, &baseline_before()).await;
+    assert_eq!(text(&mut conn, E8_COLUMNS).await, "0");
+    e7_run_like_psql(&mut conn, &script_prefix())
+        .await
+        .expect("the first lines run");
+    assert_eq!(
+        text(&mut conn, E8_COLUMNS).await,
+        "3",
+        "the three columns are added"
+    );
+    // (b) ONE column missing is enough to send them (the other two are no-ops)
+    exec(&mut conn, "ALTER TABLE incidents DROP COLUMN repeat_count").await;
+    assert_eq!(text(&mut conn, E8_COLUMNS).await, "2");
+    e7_run_like_psql(&mut conn, &script_prefix())
+        .await
+        .expect("the first lines run");
+    assert_eq!(
+        text(&mut conn, E8_COLUMNS).await,
+        "3",
+        "the missing one is added"
+    );
+    // (c) with the three there, a session that has read the table and sits in its transaction (an ACCESS SHARE lock to
+    // its end) does not stop the first lines: no ALTER is sent, so nothing waits. The lock timeout is only the way to see
+    // that a request would not get the lock; nothing depends on its length
+    let mut reader = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut reader, "BEGIN").await;
+    exec(&mut reader, "SELECT count(*) FROM incidents").await;
+    exec(&mut conn, "SET lock_timeout = '300ms'").await;
+    e7_run_like_psql(&mut conn, &script_prefix())
+        .await
+        .expect("no ALTER is sent, so nothing waits for the open reader");
+    let refused = conn
+        .batch_execute("ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL")
+        .await
+        .expect_err("the ALTER itself would wait for the reader (why the script guards it)")
+        .to_string();
+    assert!(refused.contains("lock timeout"), "{refused}");
+    exec(&mut reader, "ROLLBACK").await;
+    drop(reader);
+    drop(conn);
+    drop_database(&name, &admin_url).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn e_inc_8_the_start_up_block_leaves_a_valid_index_alone_when_the_path_names_another_schema_first()
+ {
+    // F-QA7-4: the guard of the block asked for the index in `current_schema()`. With the tables and a VALID index in
+    // `public` and `search_path = other, public` (an existing empty schema first) it said "no valid index", and at or below
+    // 2 000 open incidents its unqualified `DROP INDEX IF EXISTS` resolved through the path to the VALID index of `public`
+    // and dropped it before it built the same index again. The table decides now, and what the block drops is only an
+    // INTERRUPTED index of that table, by its own name
+    let _ = NEEDS_DATABASE;
+    let (url, name, admin_url) = empty_database().await;
+    let mut conn = AsyncPgConnection::establish(&url).await.unwrap();
+    exec(&mut conn, baseline_schema_sql()).await;
+    exec(&mut conn, "CREATE SCHEMA other").await;
+    let oid = "SELECT 'public.idx_incidents_one_open_per_alert'::regclass::oid::text AS text";
+    let before = text(&mut conn, oid).await;
+    exec(&mut conn, "SET search_path = other, public").await;
+    assert_eq!(
+        text(&mut conn, "SELECT current_schema() AS text").await,
+        "other"
+    );
+    // (the block alone: the whole script under that path would create its tables in `other`, where `CREATE TABLE IF NOT
+    // EXISTS` finds none; the block names `incidents` and finds the table where the path says it is)
+    exec(&mut conn, &the_block()).await; // the start-up block, on a table that has its index
+    assert_eq!(
+        text(&mut conn, oid).await,
+        before,
+        "the valid index is the same object after the block: it was not dropped and built again"
+    );
+    // an INTERRUPTED index of the table is replaced, whatever the path says, and an index of that NAME on another table of
+    // another schema, which the path finds first, is nobody's business: the unqualified `DROP INDEX IF EXISTS` of the
+    // block used to resolve to it
+    exec(
+        &mut conn,
+        "CREATE TABLE other.t_other (a int); CREATE INDEX idx_incidents_one_open_per_alert ON other.t_other (a)",
+    )
+    .await;
+    let foreign = "SELECT 'other.idx_incidents_one_open_per_alert'::regclass::oid::text AS text";
+    let foreign_before = text(&mut conn, foreign).await;
+    exec(
+        &mut conn,
+        "UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'public.idx_incidents_one_open_per_alert'::regclass",
+    )
+    .await;
+    exec(&mut conn, &the_block()).await;
+    assert_ne!(
+        text(&mut conn, oid).await,
+        before,
+        "an invalid index is dropped and built again"
+    );
+    assert_eq!(
+        text(&mut conn, foreign).await,
+        foreign_before,
+        "the index of the same name on another table of another schema is still there, the same object"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT x.indisvalid::text AS text FROM pg_index x \
+             WHERE x.indexrelid = 'public.idx_incidents_one_open_per_alert'::regclass"
+        )
+        .await,
+        "true"
+    );
+    drop(conn);
     drop_database(&name, &admin_url).await;
 }

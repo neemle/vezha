@@ -123,6 +123,13 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode, start_up_read: StartUpR
             // the start-up read of the one-open index; E-INC-6 (N-1): the read the schema step of this mode made
             // (ONE bounded read, there is no second one here), and an unreadable one reads `Possible`
             let adoption = adoption_of(start_up_read);
+            // E-INC-8: the evaluator's reads that are not in its transaction (the legacy-incident lookup, the database's
+            // clock) are the adapter's, configured from the same string: a string the adapter cannot use (it asks for
+            // TLS) ENDS THE START, as it does for the repositories of the business API, rather than leave an evaluator
+            // that stays quiet for every new condition and reads no clock
+            business_db.incident_reads().context(
+                "AlertEvaluator: the incident reads cannot be configured from the business DB connection string",
+            )?;
             tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));
             info!("AlertEvaluator worker spawned");
         }

@@ -265,6 +265,9 @@ pub(crate) struct PgPool {
     /// The identity of the newest connection and whether one is known to be stalled (VEZHA-218), the
     /// single-flight reconnect and its hold-off.
     pub(crate) health: Arc<PoolHealth>,
+    /// The incident reads of the alert evaluator on a pool of the adapter's own (VEZHA-208 E-INC-8), built by the first
+    /// call of [`PgPool::incident_reads`] from `conn_str`; shared by the clones of this pool.
+    reads: Arc<std::sync::OnceLock<Option<Arc<dyn vezha_application::IncidentReads>>>>,
 }
 
 /// The identity of the newest connection a [`PgPool`] has opened, as a number that changes with
@@ -826,7 +829,33 @@ impl PgPool {
             conn_str: conn_str.to_string(),
             shared,
             health,
+            reads: Arc::default(),
         })
+    }
+
+    /// The incident reads of the alert evaluator (the lookup of an incident the release before the keys stored without a key, the
+    /// database's clock): the typed statements of the adapter (VEZHA-208 E-INC-8) on a lazily built pool of its own over this pool's
+    /// connection string, at most `INCIDENT_READS_POOL_MAX_SIZE` connections. `None` (logged once) when the adapter cannot be configured
+    /// from the string; the callers treat that as a failed read. The same handle for every clone of the pool.
+    pub(crate) fn incident_reads(&self) -> Option<Arc<dyn vezha_application::IncidentReads>> {
+        self.reads
+            .get_or_init(|| {
+                let config = crate::bootstrap::config::incident_reads_pool_config(
+                    &self.conn_str,
+                    self.shared.max_size,
+                )
+                .map_err(
+                    |e| warn!(error = %e, "the incident reads have no pool: lookups will fail"),
+                )
+                .ok()?;
+                let reads = vezha_adapter_postgres::PgIncidentReads::lazy(&config)
+                    .map_err(
+                        |e| warn!(error = %e, "the incident reads have no pool: lookups will fail"),
+                    )
+                    .ok()?;
+                Some(Arc::new(reads) as Arc<_>)
+            })
+            .clone()
     }
 
     /// Pre-opens connections until the pool holds `wanted` (at most `max_size`), so that a process
@@ -898,6 +927,7 @@ impl PgPool {
             conn_str: String::new(),
             shared: PoolShared::new(&PoolConfig::new(1)),
             health: PoolHealth::new(),
+            reads: Arc::default(),
         }
     }
 
@@ -941,6 +971,7 @@ impl PgPool {
             conn_str,
             shared: self.shared.clone(),
             health: self.health.clone(),
+            reads: Arc::default(),
         }
     }
 

@@ -15,9 +15,18 @@
 -- still running (step 2a below), but it is only a safety net: a quiet evaluator makes the run deterministic and
 -- spares it the lock timeouts that are described further down.
 --
--- The script needs psql 10 or later (it uses `\if`, `\gset` and `\echo`). Each statement is the start-up block's,
--- word for word (a test compares them), and does what it says there:
---   1. three additive columns (no table rewrite);
+-- The script needs psql 10 or later (it uses `\if`, `\gset` and `\echo`). E-INC-8 (F-QA7-3): the first lines of the code
+-- say so, set ON_ERROR_STOP themselves and open a harmless `\if true` / `\endif`, before any statement: a psql older
+-- than 10 stops there with `invalid command \if` (psql 9.6 prints that and ends with exit code 3, as the E-INC-7 QA
+-- measured) having changed nothing, and runs nothing past it even when it was started without `-v ON_ERROR_STOP=1`
+-- (without the flag such a client used to ignore every `\if`, `\else` and `\endif` and run the whole script as if it
+-- had no gate). Each statement is the start-up block's, word for word (a test compares them), and does what it says
+-- there:
+--   1. three additive columns (no table rewrite), added only when one is missing (E-INC-8, F-QA7-2): the script asks
+--      the catalogue first and takes no lock on `incidents` when the three are there, because an
+--      `ALTER TABLE .. ADD COLUMN IF NOT EXISTS` needs an ACCESS EXCLUSIVE lock even when the column exists, and that
+--      request, queued behind a session that sits idle in a transaction that has read the table, holds every other
+--      reader behind it (the E-INC-7 QA measured 9.6 s for a point select);
 --   2. every duplicate open incident of one key (the key of a keyless one is read from its metadata, as step 3 does)
 --      but ONE is closed with a `Superseded` event (no row is deleted; a closed one ends where it started, so it adds
 --      no duration). The survivor is the incident that ALREADY HAS the key, if there is one (E-INC-5, F-2: a keyless
@@ -35,7 +44,14 @@
 --      which would leave an INVALID index). So the script asks the table after step 3 (the same grouping as the
 --      index) and, when a key is held twice, prints a line, runs steps 2 and 3 again (they fold the straggler into
 --      the keyed incident) and asks again: at most THREE passes in all. The build is never sent while a key is held
---      twice, so a failed pass leaves no INVALID index, and the script drops nothing. If the third
+--      twice, so a failed pass leaves no INVALID index, and the script drops nothing. THIS HOLDS AGAINST THE PREVIOUS
+--      RELEASE ONLY (E-INC-8, F-QA7-1): it writes keyless rows, which the partial index does not contain and which
+--      nothing keys after the last pass. A writer that puts a KEY on a second open row of a held key between the
+--      last check and the build (the new release's evaluator, started before this script has ended; a hand-written
+--      update) is invisible to the check, and the build then fails with `could not create unique index` (exit
+--      code 3) and leaves an INVALID index, which the check at the end reports. The remedy is the one below: stop that
+--      writer, drop the INVALID index by name and run the script again. So: do not start the new release's evaluator
+--      until this script has ended with exit code 0. If the third
 --      pass still finds a key held twice (an evaluator that opens a keyless duplicate about once a pass), the script
 --      ends with an error (psql with ON_ERROR_STOP=1 exits with 3) that names the order of operations above, builds
 --      nothing and has changed nothing a re-run does not repeat: stop the previous release's evaluator and run it
@@ -51,7 +67,16 @@
 -- The start-up block REFUSES to do this itself above 2000 open incidents (it warns and names this script; E-INC-3,
 -- QF-3: the inline form blocks every read and write of `incidents` for 13 s at 2000 open incidents on a table of
 -- 500000 rows); on such a table this script is the only way to build the index. It blocks no read or write of the TABLE
--- (its worst write wait was 0.9 s), but the ROWS that a statement updates stay locked until that statement ends (a
+-- (its worst write wait was 0.9 s; since E-INC-8 not even the three `ALTER TABLE`s of a table that has the columns,
+-- see 1 above), with one exception the owner has to look for: the build waits, with no timeout, for every transaction
+-- that is open and older than it and holds or may take a lock on `incidents` (a `Lock/virtualxid` wait in
+-- `pg_stat_activity`; the QA measured 20 s for a session left idle in a transaction), and a session that is `idle in
+-- transaction` on `incidents` makes the first `ALTER TABLE` of a table that still has to get the columns wait too,
+-- with every reader of the table queued behind it. Look at `pg_stat_activity` for such sessions before the run. DO NOT
+-- put `lock_timeout` in `PGOPTIONS` to bound the wait: it applies to the build as well, and a build that runs out of
+-- it is cancelled and leaves an INVALID index (measured: `canceling statement due to lock timeout`, exit code 3, the
+-- remedy below). Likewise a `statement_timeout` of the role would cancel the first collapse (it takes 5 to 70 s): raise it
+-- for the run. The ROWS that a statement updates stay locked until that statement ends (a
 -- statement is one transaction): the collapse (step 2) locks the duplicates it closes and the survivors it changes, the
 -- keying (step 3) every open keyless incident it keys. An evaluator that touches such a row (a repeat, a raise) waits,
 -- and past its `lock_timeout` of 5 s it logs a lock timeout and repeats the touch with the next message; nothing is
@@ -73,8 +98,9 @@
 -- evaluation (E-INC-3, QF-1: they are keyed, not announced again), but the index is absent until this script has run.
 -- The start-up block then finds the index and does nothing (it runs only while the index does not exist or is INVALID).
 --
--- A build that was interrupted (this script's own statement is never sent while a key is held twice, so this is a
--- killed session, a restarted server, a cancelled statement) leaves an INVALID index under the same name, which
+-- A build that was interrupted or failed (this script's own statement is never sent while a key is held twice, so this
+-- is a killed session, a restarted server, a cancelled statement, a `lock_timeout` in PGOPTIONS, or a writer that put a
+-- key on a second open row after the last check: see 2a) leaves an INVALID index under the same name, which
 -- `IF NOT EXISTS` takes for present and which enforces nothing, so a run that ends here would otherwise look like a
 -- success (E-INC-6, N-2): the last statement of this script FAILS then (psql exits with 3), with the message that the
 -- index is INVALID. The owner drops the index (this script never drops anything, not even an INVALID index it finds)
@@ -86,9 +112,19 @@
 --     DROP INDEX CONCURRENTLY idx_incidents_one_open_per_alert;
 --
 -- The down script (incident-one-open-down.sql) takes the whole migration back, the index however it was built.
+\echo E-INC-8: this script needs psql 10 or later; an older psql stops on one of the next lines with the error invalid command, before it has changed anything.
+\set ON_ERROR_STOP on
+\if true
+\endif
+SELECT count(*) < 3 AS the_columns_are_missing FROM pg_attribute
+WHERE attrelid = 'incidents'::regclass AND attnum > 0 AND NOT attisdropped
+  AND attname IN ('alert_key', 'last_notified_at', 'repeat_count')
+\gset
+\if :the_columns_are_missing
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS alert_key TEXT NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS last_notified_at TIMESTAMPTZ NULL;
 ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEFAULT 0;
+\endif
 WITH parsed AS (
     SELECT i.id, i.cluster_id, i.alert_key, i.severity, i.title, i.acknowledged_at, i.acknowledged_by,
            i.server_id, COALESCE(i.started_at, i.created_at) AS t, i.repeat_count, i.metadata_json,

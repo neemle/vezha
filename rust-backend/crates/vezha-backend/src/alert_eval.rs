@@ -18,9 +18,11 @@
 //! whatever the replicas do; the check and the write of one key are also serialised by an advisory lock named after it
 //! (`lock_cooldown`). An agent that has not been seen for its cluster's offline threshold has its own incident
 //! (`offline_pass`, below), judged at the DATABASE's clock (`offline_tick`, E-INC-3). An open incident that the release
-//! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`LEGACY_INCIDENT_SQL`,
-//! `Touch::adopt`): keyed, given a last notice of now, and not announced again. Two statements (E-INC-4): the keyed one
-//! alone is the hot path; the legacy one is bounded and sent only while an adoption is possible (`LegacyAdoption`).
+//! before the keys stored without a key is ADOPTED at the first evaluation of its condition (`find_open`, `Touch::adopt`):
+//! keyed, given a last notice of now, and not announced again. Two reads (E-INC-4): the keyed statement alone is the hot
+//! path; the legacy lookup is bounded and made only while an adoption is possible (`LegacyAdoption`). E-INC-8 (the owner's
+//! decision of 2026-12-13: no raw SQL is added to application code): the legacy lookup, and the database's clock of the
+//! offline pass, are the typed query builder's, in the adapter (`vezha_application::IncidentReads`), not a text here.
 //!
 //! The database (VEZHA-33, the pooled connections of `pg_pool`): the evaluator takes a connection for ONE step and
 //! gives it back before the next, and never holds one across a NATS publish or another wait that is not the database's:
@@ -48,6 +50,7 @@ use tokio_postgres::GenericClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
 // the pure alerting rules live in the domain crate (VEZHA-34 D3a); named here directly, not through `compat`
+use vezha_application::IncidentReads;
 use vezha_domain::alerting::{
     CooldownKey, EvaluatorRule, ORPHAN_GRACE_SECS, RuleTrigger, Severity, cooldown_lock_name,
     effective_cooldown_secs,
@@ -100,37 +103,6 @@ const KEYED_INCIDENT_SQL: &str = "SELECT id, severity, acknowledged_at IS NOT NU
      AS since_notice FROM incidents \
      WHERE cluster_id = $1 AND server_id = $2 AND alert_key = $3 AND ended_at IS NULL LIMIT 1";
 
-/// The oldest open `MetricAlert` of the condition `$3` that the release before the keys stored WITHOUT a key (the
-/// rule or group and the dimension of its metadata, as `legacy_alert_key` reads them), to be ADOPTED (E-INC-3, QF-1):
-/// the SECOND statement, sent only when the keyed one found nothing, the key is a rule's or a group's and an adoption
-/// can still be needed. Bounded (E-INC-4): the rows that hold the id (a text match, before any row is parsed: `qa110`,
-/// 27 s without it) and, E-INC-5 F-1, the dimension as a quoted JSON string (`"hash"`, so `d1` is not found in `d10`;
-/// `default`, a group key and a token JSON could spell differently filter nothing) are taken OLDEST FIRST, at most `$4`
-/// are parsed and judged (a prefix of the survivor's order); a rule key skips quoted-uuid `group_id` rows (E-INC-6).
-const LEGACY_INCIDENT_SQL: &str = "WITH cand AS MATERIALIZED (SELECT id, severity, acknowledged_at, \
-         metadata_json, COALESCE(started_at, created_at) AS t FROM incidents \
-         WHERE cluster_id = $1 AND server_id = $2 AND ended_at IS NULL AND alert_key IS NULL \
-           AND type = 'MetricAlert' AND split_part($3, ':', 1) IN ('rule', 'group') \
-           AND metadata_json ILIKE '%' || split_part($3, ':', 2) || '%' \
-           AND (split_part($3, ':', 3) IN ('', 'default') OR split_part($3, ':', 3) !~ '^[ -~]+$' \
-                OR translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3) \
-                OR metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%') \
-           AND (split_part($3, ':', 1) <> 'rule' \
-                OR metadata_json !~ '\"group_id\"\\s*:\\s*\"[0-9a-fA-F]{8}(-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}\"') \
-         ORDER BY t, id LIMIT $4) \
-     SELECT c.id, c.severity, c.acknowledged_at IS NOT NULL AS acked, true AS legacy, \
-         0::DOUBLE PRECISION AS since_notice \
-     FROM cand c CROSS JOIN LATERAL (SELECT CASE WHEN pg_input_is_valid(c.metadata_json, 'jsonb') \
-          THEN c.metadata_json::JSONB END AS meta) m \
-     WHERE CASE split_part($3, ':', 1) \
-         WHEN 'group' THEN lower(m.meta ->> 'group_id') = split_part($3, ':', 2) \
-         WHEN 'rule' THEN lower(m.meta ->> 'rule_id') = split_part($3, ':', 2) \
-              AND COALESCE(m.meta ->> 'group_id', '') !~* '^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$' \
-              AND CASE WHEN jsonb_typeof(m.meta -> 'dim_hash') = 'string' THEN m.meta ->> 'dim_hash' \
-                       ELSE 'default' END = split_part($3, ':', 3) AND char_length(split_part($3, ':', 3)) <= 64 \
-         ELSE false END \
-     ORDER BY c.t, c.id LIMIT 1";
-
 /// One read of the lookup: the row, or the failure logged and `return Err(())` (the caller keeps the incident quiet).
 macro_rules! read_open {
     ($call:expr) => {
@@ -147,36 +119,54 @@ macro_rules! read_open {
 /// The driver's parameter type, named once (the lookup and the batch insert of the metric samples).
 type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);
 
+/// The reads that are not in the evaluator's transaction, as the lookup is given them (`PgPool::incident_reads`): `None` when the
+/// adapter could not be configured, which a lookup that needs it treats as a failed read.
+type Reads<'a> = Option<&'a dyn IncidentReads>;
+
 /// The open incident of the condition `key`: the keyed one, and only when there is none, an adoption can still be
-/// needed and the key can have a legacy incident, the oldest legacy one (`cap` bounds the rows judged). ONE call site.
+/// needed and the key can have a legacy incident, the oldest legacy one (`cap` bounds the rows judged). The legacy
+/// lookup is the adapter's (E-INC-8: the typed query builder, `vezha_adapter_postgres::incident_reads`, no statement
+/// text here); the keyed one is the hot path and stays on the connection of the caller, under its advisory lock.
 async fn find_open(
     db: &impl GenericClient,
+    reads: Reads<'_>,
     (cluster_id, server_id, key): (Uuid, Uuid, &str),
-    adoption: LegacyAdoption,
-    cap: i64,
+    (adoption, cap): (LegacyAdoption, i64),
 ) -> Result<Option<OpenIncident>, ()> {
     let keyed: [Param; 3] = [&cluster_id, &server_id, &key];
-    let legacy: [Param; 4] = [&cluster_id, &server_id, &key, &cap];
-    let mut found = None;
-    for (sql, params) in [
-        (KEYED_INCIDENT_SQL, &keyed[..]),
-        (LEGACY_INCIDENT_SQL, &legacy[..]),
-    ] {
-        found = read_open!(db.query_opt(sql, params));
-        if found.is_some()
-            || adoption == LegacyAdoption::Settled
-            || !may_hold_a_legacy_incident(key)
-        {
-            break;
+    if let Some(row) = read_open!(db.query_opt(KEYED_INCIDENT_SQL, &keyed[..])) {
+        return Ok(Some(OpenIncident {
+            id: row.get("id"),
+            severity: row.get("severity"),
+            acked: row.get("acked"),
+            legacy: row.get("legacy"),
+            since_notice: row.get("since_notice"),
+        }));
+    }
+    if adoption == LegacyAdoption::Settled || !may_hold_a_legacy_incident(key) {
+        return Ok(None);
+    }
+    legacy_open(reads, (cluster_id, server_id, key), cap).await
+}
+
+/// The oldest legacy incident of the condition, by the adapter's typed lookup; a read that failed (or an adapter that is not
+/// configured) is logged and `Err(())`, which keeps the incident quiet.
+async fn legacy_open(
+    reads: Reads<'_>,
+    (cluster_id, server_id, key): (Uuid, Uuid, &str),
+    cap: i64,
+) -> Result<Option<OpenIncident>, ()> {
+    let Some(reads) = reads else {
+        warn!("alert_eval: no incident reads are configured: the open incident is not read");
+        return Err(());
+    };
+    match reads.legacy_open(cluster_id, server_id, key, cap).await {
+        Ok(found) => Ok(found.map(OpenIncident::legacy)),
+        Err(e) => {
+            warn!(failure = %e, "alert_eval: could not read the open incident");
+            Err(())
         }
     }
-    Ok(found.map(|row| OpenIncident {
-        id: row.get("id"),
-        severity: row.get("severity"),
-        acked: row.get("acked"),
-        legacy: row.get("legacy"),
-        since_notice: row.get("since_notice"),
-    }))
 }
 
 /// A NEW incident: it has just notified (`last_notified_at`). `ON CONFLICT DO NOTHING` is the unique index of the key
@@ -208,9 +198,10 @@ const ADOPTED_EVENT: &str = "Adopted: this incident was open before the one-open
 
 /// What the open incident of the condition needs now. A failed read keeps the incident quiet: a missed repeat is
 /// repaired by the next message, a second incident never is.
-async fn existing(db: &impl GenericClient, c: &Condition<'_>) -> Existing {
+async fn existing(db: &impl GenericClient, reads: Reads<'_>, c: &Condition<'_>) -> Existing {
     let condition = (c.cluster_id, c.server_id, c.key);
-    match find_open(db, condition, legacy_adoption(), LEGACY_CANDIDATES_MAX).await {
+    let bound = (legacy_adoption(), LEGACY_CANDIDATES_MAX);
+    match find_open(db, reads, condition, bound).await {
         Ok(None) => Existing::Missing,
         Ok(Some(open)) => {
             let due = is_renotify_due(open.since_notice, c.cooldown_secs, open.acked);
@@ -327,8 +318,8 @@ async fn touch_events(
 
 /// What the open incident of the condition needs, done inside the transaction of the caller (`None`: nothing to
 /// commit).
-async fn decide(tx: &impl GenericClient, c: &Condition<'_>) -> Option<Opened> {
-    match existing(tx, c).await {
+async fn decide(tx: &impl GenericClient, reads: Reads<'_>, c: &Condition<'_>) -> Option<Opened> {
+    match existing(tx, reads, c).await {
         Existing::Quiet => None,
         Existing::Missing => insert_incident(tx, c).await.map(Opened::New),
         Existing::Needs { id, raise } => touch_incident(tx, c, id, Touch::repeat(raise)).await,
@@ -344,9 +335,10 @@ async fn open_or_renotify(db: &DbPool, c: &Condition<'_>) -> Opened {
     let Some(mut conn) = step_conn(db, "the incident").await else {
         return Opened::Held;
     };
+    let reads = db.incident_reads();
     // The common case, a breach that goes on inside the window, is answered without a transaction: the check under the
     // lock below is the one that decides, and this one only spares the transaction its round trips.
-    if matches!(existing(&*conn, c).await, Existing::Quiet) {
+    if matches!(existing(&*conn, reads.as_deref(), c).await, Existing::Quiet) {
         return Opened::Held;
     }
     let tx = match conn.begin().await {
@@ -357,7 +349,7 @@ async fn open_or_renotify(db: &DbPool, c: &Condition<'_>) -> Opened {
         }
     };
     let _locked = lock_cooldown(&*tx, c.lock_name).await;
-    let Some(done) = decide(&*tx, c).await else {
+    let Some(done) = decide(&*tx, reads.as_deref(), c).await else {
         let _ = tx.rollback().await;
         return Opened::Held;
     };
@@ -595,11 +587,16 @@ fn spawn_offline_watch(db: DbPool, nats: crate::nats_calls::SharedBus) -> AbortO
 /// stamped by it (the hello and the presence refresh), so the silence of an agent, the sightings, the holds and the
 /// warm-up gate all compare readings of ONE clock, whatever the clock of this process says.
 async fn database_clock(db: &DbPool) -> Option<Timestamp> {
-    let conn = step_conn(db, "the database clock").await?;
-    match conn.query_one("SELECT NOW()", &[]).await {
-        Ok(row) => Some(row.get(0)),
+    // the adapter's typed read of the server's clock (E-INC-8: a declared function, no statement text here), on the
+    // evaluator's own small pool
+    let Some(reads) = db.incident_reads() else {
+        warn!("alert_eval: no incident reads are configured: the database clock is not read");
+        return None;
+    };
+    match reads.database_time().await {
+        Ok(now) => Some(now),
         Err(e) => {
-            warn!(failure = %sql_failure!(e), "alert_eval: could not read the database clock");
+            warn!(failure = %e, "alert_eval: could not read the database clock");
             None
         }
     }

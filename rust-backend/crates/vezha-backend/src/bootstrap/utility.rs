@@ -148,7 +148,7 @@ pub(crate) fn one_open_index_warning(open: i64) -> String {
 /// incident index is absent (or INVALID), and, only then, how many incidents are open.
 const START_UP_INDEXES_SQL: &str = "WITH one_open AS (SELECT EXISTS (SELECT 1 FROM pg_index x \
          JOIN pg_class c ON c.oid = x.indexrelid WHERE c.relname = 'idx_incidents_one_open_per_alert' \
-         AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid) AS present) \
+         AND x.indrelid = to_regclass('incidents') AND x.indisvalid) AS present) \
      SELECT EXISTS (SELECT 1 FROM pg_indexes WHERE indexname = 'idx_licenses_one_trial_per_customer'), \
          NOT one_open.present, \
          CASE WHEN one_open.present THEN 0 \

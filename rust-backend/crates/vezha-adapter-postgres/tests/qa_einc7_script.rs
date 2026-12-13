@@ -116,10 +116,10 @@ async fn qa7_a_keyed_row_committed_after_the_last_check_and_before_the_build_fai
     let all = statements(UP_SCRIPT);
     assert_eq!(
         all.len(),
-        9,
-        "three columns, collapse, keying, check, notice, build, check"
+        10,
+        "the check of the columns, three columns, collapse, keying, check, notice, build, check"
     );
-    for statement in &all[..6] {
+    for statement in &all[..7] {
         exec(&mut conn, statement).await; // through the last check of the keys
     }
     assert_eq!(
@@ -145,9 +145,9 @@ async fn qa7_a_keyed_row_committed_after_the_last_check_and_before_the_build_fai
         ),
     )
     .await;
-    exec(&mut conn, &all[6]).await; // the notice
+    exec(&mut conn, &all[7]).await; // the notice
     let build = conn
-        .batch_execute(&all[7])
+        .batch_execute(&all[8])
         .await
         .expect_err("two open rows of one key: the unique index cannot be built")
         .to_string();
@@ -157,7 +157,7 @@ async fn qa7_a_keyed_row_committed_after_the_last_check_and_before_the_build_fai
     );
     assert_eq!(text(&mut conn, INDEX_STATE).await, "public:false");
     let check = conn
-        .batch_execute(&all[8])
+        .batch_execute(&all[9])
         .await
         .expect_err("the check of the index fails")
         .to_string();
@@ -232,16 +232,18 @@ async fn qa7_with_two_schemas_holding_incidents_the_script_builds_and_checks_in_
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa7_the_first_statement_of_the_script_needs_an_access_exclusive_lock_even_when_the_columns_exist()
+async fn qa7_the_alter_table_needs_an_access_exclusive_lock_even_when_the_columns_exist_and_the_script_no_longer_sends_it()
  {
-    // PIN (F-QA7-2): `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` queues for ACCESS EXCLUSIVE before it finds the column, so an
-    // open transaction that has read the table stops a RE-RUN of the script at its first statement (and, while the request
-    // is queued, every other read of `incidents` waits behind it). The header says the script blocks no read or write of the
-    // table. If the script sets a `lock_timeout` for these statements or avoids the lock, this test changes on purpose.
-    // The lock timeout below is only the way to see that the request does not get the lock; nothing depends on its length.
+    // FLIPPED (E-INC-8, F-QA7-2, 701.1; the QA's PIN of the E-INC-7 script said the FIRST statement needed the lock):
+    // `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` queues for ACCESS EXCLUSIVE before it finds the column, so an open
+    // transaction that has read the table stops it (and, while the request is queued, every other read of `incidents`
+    // waits behind it). That is still true of the ALTER (the first half below pins it: it is why the script guards it).
+    // The script now asks the catalogue first (a read that takes no lock on the table) and sends the three ALTERs only when
+    // a column is missing, so a re-run is not stopped by the open reader (the second half). The lock timeout is only the
+    // way to see that a request does not get the lock; nothing depends on its length.
     let (mut conn, name, admin_url) = database_with_keyless(1).await;
     let all = statements(UP_SCRIPT);
-    for statement in &all[..3] {
+    for statement in &all[1..4] {
         exec(&mut conn, statement).await; // the columns exist from now on (the baseline schema has them as well)
     }
     let mut reader = AsyncPgConnection::establish(&url_for_database(&admin_url, &name))
@@ -251,13 +253,27 @@ async fn qa7_the_first_statement_of_the_script_needs_an_access_exclusive_lock_ev
     exec(&mut reader, "SELECT count(*) FROM incidents").await;
     exec(&mut conn, "SET lock_timeout = '300ms'").await;
     let refused = conn
-        .batch_execute(&all[0])
+        .batch_execute(&all[1])
         .await
-        .expect_err("the first statement of a re-run waits for the open reader")
+        .expect_err("an ALTER TABLE of a re-run waits for the open reader")
         .to_string();
     assert!(refused.contains("lock timeout"), "{refused}");
+    // the check of the columns (the first statement) takes no lock of the table and says: not missing
+    assert!(all[0].starts_with("SELECT count(*) < 3 AS the_columns_are_missing"));
+    let missing = text(
+        &mut conn,
+        &format!(
+            "SELECT the_columns_are_missing::text AS text FROM ({}) q",
+            all[0]
+        ),
+    )
+    .await;
+    assert_eq!(
+        missing, "false",
+        "the three columns are there: the ALTERs are not sent"
+    );
     exec(&mut reader, "ROLLBACK").await;
-    exec(&mut conn, &all[0]).await; // with the reader gone the statement is a no-op
+    exec(&mut conn, &all[1]).await; // with the reader gone the statement is a no-op
     drop(reader);
     drop(conn);
     drop_database(&name, &admin_url).await;

@@ -6,4 +6,4 @@
 [print_schema]
 file = "src/schema.rs"
 custom_type_derives = ["diesel::query_builder::QueryId", "Clone"]
-filter = { only_tables = ["app_users", "audit_log", "cluster_members", "clusters", "notification_channels", "notification_deliveries", "process_favorites"] }
+filter = { only_tables = ["app_users", "audit_log", "cluster_members", "clusters", "incidents", "notification_channels", "notification_deliveries", "process_favorites"] }

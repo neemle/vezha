@@ -455,6 +455,11 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/incident_reads.rs"
+layer = "adapters"
+note = "PgIncidentReads: the application's IncidentReads port on diesel (VEZHA-208 E-INC-8): the legacy keyless-incident lookup of the alert evaluator in the typed query builder (two statements in one snapshot, declared functions, the regular-expression operators declared with infix_operator!) and the database clock; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
 layer = "adapters"
 note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"

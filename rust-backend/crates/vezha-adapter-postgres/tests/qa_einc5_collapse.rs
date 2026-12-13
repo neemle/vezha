@@ -449,7 +449,8 @@ async fn qa5_the_owner_run_script_restarted_after_any_statement_ends_where_an_un
     let all = statements(UP_SCRIPT);
     // (E-INC-6, 701.1: eight, the check of the index ends the script; E-INC-7: nine, the check that no key is held
     // twice follows the keying)
-    assert_eq!(all.len(), 9, "the nine statements of the script");
+    // (E-INC-8, 701.1: ten, the check of the columns is the first)
+    assert_eq!(all.len(), 10, "the ten statements of the script");
     for stopped_after in 0..=all.len() {
         let (mut conn, name, admin_url) = database_with(&members, true).await;
         for statement in &all[..stopped_after] {
@@ -485,11 +486,11 @@ async fn qa5_the_owner_run_script_fails_on_an_invalid_index_and_leaves_it_as_it_
     let valid = "SELECT x.indisvalid::text AS text FROM pg_index x \
                  WHERE x.indexrelid = 'idx_incidents_one_open_per_alert'::regclass";
     let all = statements(UP_SCRIPT);
-    for statement in &all[..8] {
+    for statement in &all[..9] {
         exec(&mut conn, statement).await;
     }
     let failure = conn
-        .batch_execute(&all[8])
+        .batch_execute(&all[9])
         .await
         .expect_err("the check of the index fails on an invalid index")
         .to_string();

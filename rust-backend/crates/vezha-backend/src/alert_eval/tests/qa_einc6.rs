@@ -60,15 +60,10 @@ async fn group_pile(w: &World, rule: &str, n: i32) {
 }
 
 async fn lookup(w: &World, key: &str, cap: i64) -> Option<Uuid> {
-    find_open(
-        &w.biz,
-        (w.id("cluster_id"), w.id("server_id"), key),
-        LegacyAdoption::Possible,
-        cap,
-    )
-    .await
-    .unwrap_or_else(|()| panic!("the statement failed for the key {key:?}"))
-    .map(|open| open.id)
+    w.find(key, LegacyAdoption::Possible, cap)
+        .await
+        .unwrap_or_else(|()| panic!("the statement failed for the key {key:?}"))
+        .map(|open| open.id)
 }
 
 // ---------------------------------------------------------------------------

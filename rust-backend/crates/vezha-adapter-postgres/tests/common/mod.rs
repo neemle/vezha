@@ -52,27 +52,30 @@ pub fn database_url() -> String {
 /// understood here before a test splits the script at its `;`.
 pub fn psql_script_code(script: &str) -> String {
     let mut code = String::new();
-    // one entry per open `\if`: (is this branch taken, is the enclosing code taken)
-    let mut open: Vec<(bool, bool)> = Vec::new();
+    // one entry per open `\if`: (is this branch taken, is the enclosing code taken, what the condition read)
+    let mut open: Vec<(bool, bool, bool)> = Vec::new();
     for line in script.lines() {
         let trimmed = line.trim_start();
         if trimmed.starts_with("--") {
             continue;
         }
-        let active = open.last().is_none_or(|&(taken, _)| taken);
+        let active = open.last().is_none_or(|&(taken, _, _)| taken);
         if let Some(condition) = trimmed.strip_prefix("\\if ") {
-            assert_eq!(
-                condition.trim(),
-                ":the_keys_collide",
-                "an `\\if` this helper does not know"
-            );
-            open.push((false, active));
+            // E-INC-8: `true` is the gate of the first lines (an older psql stops there) and `:the_columns_are_missing` guards the
+            // three `ALTER TABLE`s: both are TAKEN here (they are statements the script runs on a table that lacks the columns);
+            // the retry passes (`:the_keys_collide`) are not
+            let read = match condition.trim() {
+                "true" | ":the_columns_are_missing" => true,
+                ":the_keys_collide" => false,
+                other => panic!("an `\\if` this helper does not know: {other}"),
+            };
+            open.push((active && read, active, read));
         } else if trimmed == "\\else" {
-            let (_, enclosing) = open.pop().expect("an `\\else` with no `\\if`");
-            open.push((enclosing, enclosing));
+            let (_, enclosing, read) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing && !read, enclosing, read));
         } else if trimmed == "\\endif" {
             open.pop().expect("an `\\endif` with no `\\if`");
-        } else if !active {
+        } else if !active || trimmed.starts_with("\\echo ") || trimmed == "\\set ON_ERROR_STOP on" {
             continue;
         } else if trimmed == "\\gset" {
             code.push_str(";\n");

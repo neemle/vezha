@@ -530,18 +530,25 @@ ALTER TABLE incidents ADD COLUMN IF NOT EXISTS repeat_count INTEGER NOT NULL DEF
 DO $einc$
 DECLARE
     open_now BIGINT;
+    interrupted regclass;
 BEGIN
     IF NOT EXISTS (
         SELECT 1 FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
         WHERE c.relname = 'idx_incidents_one_open_per_alert'
-          AND c.relnamespace = current_schema()::regnamespace AND x.indisvalid
+          AND x.indrelid = 'incidents'::regclass AND x.indisvalid
     ) THEN
         SELECT count(*) INTO open_now FROM incidents WHERE ended_at IS NULL;
         IF open_now > 2000 THEN
             RAISE WARNING 'E-INC one-open index NOT built at start-up: % open incidents (limit 2000); run sql/incident-one-open-up-concurrently.sql', open_now;
             RETURN;
         END IF;
-        DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
+        FOR interrupted IN
+            SELECT x.indexrelid::regclass FROM pg_index x JOIN pg_class c ON c.oid = x.indexrelid
+            WHERE c.relname = 'idx_incidents_one_open_per_alert' AND x.indrelid = 'incidents'::regclass
+              AND NOT x.indisvalid
+        LOOP
+            EXECUTE 'DROP INDEX ' || interrupted;
+        END LOOP;
         WITH parsed AS (
             SELECT i.id, i.cluster_id, i.alert_key, i.severity, i.title, i.acknowledged_at, i.acknowledged_by,
                    i.server_id, COALESCE(i.started_at, i.created_at) AS t, i.repeat_count, i.metadata_json,

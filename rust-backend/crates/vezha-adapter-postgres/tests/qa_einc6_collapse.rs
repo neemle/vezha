@@ -237,10 +237,10 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     let all = statements(UP_SCRIPT);
     assert_eq!(
         all.len(),
-        9,
-        "three columns, collapse, keying, the check of the keys, notice, build, check"
+        10,
+        "the check of the columns, three columns, collapse, keying, the check of the keys, notice, build, check"
     );
-    for statement in &all[..4] {
+    for statement in &all[..5] {
         exec(&mut conn, statement).await; // through the collapse
     }
     // the straggler: a keyless open duplicate of condition X, opened now by the previous release
@@ -255,10 +255,11 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
         ),
     )
     .await;
-    exec(&mut conn, &all[4]).await; // the keying
-    exec(&mut conn, &all[6]).await; // the notice (the statement all[5], the check of the keys, is the script's retry; here the script's passes are bypassed)
+    exec(&mut conn, &all[5]).await; // the keying
+    // the notice (the statement all[6], the check of the keys, is the script's retry; here the passes are bypassed)
+    exec(&mut conn, &all[7]).await;
     let build = conn
-        .batch_execute(&all[7])
+        .batch_execute(&all[8])
         .await
         .expect_err("two open incidents of one key: the unique index cannot be built")
         .to_string();
@@ -276,7 +277,7 @@ async fn qa6_a_duplicate_the_previous_release_opens_after_the_collapse_fails_the
     );
     assert_eq!(text(&mut conn, valid).await, "0", "and it is INVALID");
     let check = conn
-        .batch_execute(&all[8])
+        .batch_execute(&all[9])
         .await
         .expect_err("the check at the end of the script fails")
         .to_string();

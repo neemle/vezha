@@ -195,15 +195,10 @@ async fn keyless_row(w: &World, metadata: &str, age_secs: i32) -> Uuid {
 }
 
 async fn found(w: &World, key: &str, candidates: i64) -> Option<Uuid> {
-    find_open(
-        &w.biz,
-        (w.id("cluster_id"), w.id("server_id"), key),
-        LegacyAdoption::Possible,
-        candidates,
-    )
-    .await
-    .unwrap()
-    .map(|open| open.id)
+    w.find(key, LegacyAdoption::Possible, candidates)
+        .await
+        .unwrap()
+        .map(|open| open.id)
 }
 
 fn rule_meta(rule: &str, dim: &str) -> String {

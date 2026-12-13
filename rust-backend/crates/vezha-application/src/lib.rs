@@ -31,6 +31,7 @@ pub mod event_bus;
 pub mod favorites;
 pub mod gateway;
 pub mod identity;
+pub mod incident_reads;
 pub mod mailer;
 pub mod notification;
 pub mod policy_backoff;
@@ -79,6 +80,7 @@ pub use identity::{
     IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
     UserProfile,
 };
+pub use incident_reads::{IncidentReads, LegacyIncident};
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,

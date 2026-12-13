@@ -1,14 +1,15 @@
 //! The pure parts of the open-incident lookup (VEZHA-208 E-INC-4, F-1 of the E-INC-3 QA review), moved out of
 //! `alert_eval.rs` by behaviour (the file is at the 2000-line size limit of the architecture gate): the answer to
 //! "can an adoption still be needed" (`LegacyAdoption`), which key can have a legacy incident, the bound of the legacy
-//! lookup and the row the lookup answers. The two statements and `find_open` that sends them stay in `alert_eval.rs`,
-//! beside the evaluator's other statements. No database, no clock.
+//! lookup and the row the lookup answers. The keyed statement and `find_open` that sends it stay in `alert_eval.rs`;
+//! the legacy lookup is the adapter's typed query (E-INC-8, `vezha_adapter_postgres::incident_reads`). No database, no
+//! clock.
 //!
 //! E-INC-6 (F-QA5-1, the `default` residual of the dimension filter): `default` is the dimension of a rule whose series
 //! carry no label, the commonest, and the dimension text filter exempts it. The pile that hid it was not other
 //! dimensions of the rule but the open duplicates of an AND-group that LISTS the rule in `rule_ids` (520 of them filled
-//! the cut of 500 and the rule's own incident was found only at 701). The judge (the second half of
-//! `LEGACY_INCIDENT_SQL`) takes no row with a uuid `group_id` for a rule key, so the candidate set of a RULE key leaves
+//! the cut of 500 and the rule's own incident was found only at 701). The judge (the second statement of the adapter's
+//! lookup) takes no row with a uuid `group_id` for a rule key, so the candidate set of a RULE key leaves
 //! out every row whose text holds `"group_id": "<uuid>"` (a text match, before any row is parsed); a group key is
 //! unaffected. Residual, unreachable from the writers (a rule's metadata carries no `group_id`): a row that spells the
 //! quoted pair NESTED, or twice with the last one not a uuid, is not a candidate for a rule key although the judge
@@ -19,6 +20,7 @@
 //! `GROUP_ID` (no writer produces one: `IncidentMetadata` writes five lower-case keys) is one the judge takes, and it
 //! stays a candidate. The same literal as before, no new one.
 use uuid::Uuid;
+use vezha_application::LegacyIncident;
 
 /// Can an open incident of the release before the keys still be waiting to be adopted? The composition root answers
 /// ONCE per evaluator process, at its start (`alert_eval::run` is given it; the answer is read from the start-up
@@ -69,4 +71,19 @@ pub(super) struct OpenIncident {
     pub(super) acked: bool,
     pub(super) legacy: bool,
     pub(super) since_notice: f64,
+}
+
+impl OpenIncident {
+    /// A legacy (keyless) incident as the adapter's typed lookup answers it (E-INC-8): it has not notified under the
+    /// keys, so there is no age to read (`0.0`, as the statement it replaced answered) and it is adopted, whatever
+    /// the cooldown says.
+    pub(super) fn legacy(found: LegacyIncident) -> Self {
+        Self {
+            id: found.id,
+            severity: found.severity,
+            acked: found.acked,
+            legacy: true,
+            since_notice: 0.0,
+        }
+    }
 }

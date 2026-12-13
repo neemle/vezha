@@ -87,7 +87,7 @@ fn declared() -> Vec<Table> {
 fn the_reader_of_the_declarations_finds_every_table_and_column() {
     let tables = declared();
     let names: Vec<&str> = tables.iter().map(|(n, _)| n.as_str()).collect();
-    // PG2b added `app_users` and `cluster_members` (the access repository)
+    // PG2b added `app_users` and `cluster_members` (the access repository); E-INC-8 added `incidents` (the evaluator's typed reads)
     assert_eq!(
         names,
         [
@@ -95,6 +95,7 @@ fn the_reader_of_the_declarations_finds_every_table_and_column() {
             "audit_log",
             "cluster_members",
             "clusters",
+            "incidents",
             "notification_channels",
             "notification_deliveries",
             "notification_policy_clusters",

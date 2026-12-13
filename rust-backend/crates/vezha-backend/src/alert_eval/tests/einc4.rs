@@ -92,9 +92,13 @@ fn only_a_rule_key_and_a_group_key_can_have_a_legacy_incident() {
             &format!("{other:?} cannot have a legacy incident"),
         );
     }
-    // the SQL filter of the legacy statement says the same words as this function
+    // the filter of the legacy statement says the same words as this function (E-INC-8: the statement is the
+    // adapter's typed query now, `= ANY(<the two kinds>)` bound as an array)
+    let (c, s) = (Uuid::nil(), Uuid::nil());
+    let statement = vezha_adapter_postgres::legacy_candidates_statement(c, s, "rule:x:y", 500);
     checks.that(
-        LEGACY_INCIDENT_SQL.contains("split_part($3, ':', 1) IN ('rule', 'group')"),
+        statement.contains("split_part($4, $5, $6) = ANY($7)")
+            && statement.contains(r#"["rule", "group"]"#),
         "the legacy statement filters by the kind of the key",
     );
     checks.all_hold();
@@ -133,26 +137,24 @@ fn the_hot_statement_holds_no_arm_for_the_incidents_of_the_release_before_the_ke
 
 #[test]
 fn the_legacy_statement_judges_at_most_a_bounded_number_of_the_oldest_rows_that_hold_the_id() {
-    // the candidate set is cut BEFORE any row is parsed or judged, in the order that picks the survivor
-    let candidates = LEGACY_INCIDENT_SQL
-        .split("SELECT c.id")
-        .next()
-        .unwrap_or_default();
+    // the candidate set is cut BEFORE any row is parsed or judged, in the order that picks the survivor (E-INC-8: the
+    // two statements of the adapter's typed lookup, the first the body of the old candidate set and the second the
+    // old outer select)
+    let (c, s) = (Uuid::nil(), Uuid::nil());
+    let candidates = vezha_adapter_postgres::legacy_candidates_statement(c, s, "rule:x:y", 500);
+    let judge = vezha_adapter_postgres::legacy_judge_statement(vec![c], "rule:x:y");
+    let order = r#"ORDER BY coalesce("incidents"."started_at", "incidents"."created_at"), "incidents"."id" LIMIT $"#;
     let mut checks = Checks::default();
     checks.that(
-        LEGACY_INCIDENT_SQL.contains("ORDER BY t, id LIMIT $4) "),
-        "the candidates are the oldest `$4` rows",
+        candidates.contains(order) && candidates.ends_with("500]"),
+        "the candidates are the oldest `cap` rows",
     );
     checks.that(
-        candidates.contains("AS MATERIALIZED"),
-        "the candidate set is materialised",
-    );
-    checks.that(
-        candidates.contains("ILIKE '%' || split_part($3, ':', 2) || '%'"),
+        candidates.contains(r#""incidents"."metadata_json" ILIKE"#),
         "the text filter on the id is in the candidate set",
     );
     checks.that(
-        candidates.contains("alert_key IS NULL"),
+        candidates.contains(r#""incidents"."alert_key" IS NULL"#),
         "only keyless rows are candidates",
     );
     checks.that(
@@ -160,12 +162,12 @@ fn the_legacy_statement_judges_at_most_a_bounded_number_of_the_oldest_rows_that_
         "no row is parsed before the cut",
     );
     checks.that(
-        LEGACY_INCIDENT_SQL.ends_with("ORDER BY c.t, c.id LIMIT 1"),
-        "the oldest judged row of the condition is the answer",
+        judge.contains(order) && judge.contains(r#""incidents"."id" = ANY($1)"#),
+        "the oldest judged row of the candidates is the answer, found by its id",
     );
     checks.that(
-        LEGACY_INCIDENT_SQL.contains("true AS legacy"),
-        "the row of the legacy statement is a legacy one",
+        judge.contains("pg_input_is_valid") && !judge.contains("MATERIALIZED"),
+        "the judge parses, and only the rows of the candidate set",
     );
     checks.that(
         (1..=1_000).contains(&LEGACY_CANDIDATES_MAX),
@@ -179,21 +181,23 @@ fn the_legacy_statement_is_sent_second_and_only_when_it_can_be_needed() {
     let source = production();
     let find = item(source, "async fn find_open(");
     let keyed = find.find("KEYED_INCIDENT_SQL");
-    let legacy = find.find("LEGACY_INCIDENT_SQL");
+    let legacy = find.find("legacy_open(reads");
     let existing = item(source, "async fn existing(");
     let mut checks = Checks::default();
     checks.that(
         matches!((keyed, legacy), (Some(k), Some(l)) if k < l),
         "the keyed statement is sent first",
     );
-    // E-INC-5 (701.1, the ARCH decision): the two sends are ONE call site in a loop over the two statements; "two
-    // statements, no more" is now "two statements in the loop, one call"
+    // E-INC-8 (701.1): the second read is the adapter's typed lookup (`legacy_open`), not a statement of this file:
+    // the evaluator holds ONE statement text for the lookup, the keyed one, sent by ONE call
     checks.that(
-        find.matches("query_opt(").count() == 1 && find.matches("_INCIDENT_SQL").count() == 2,
-        "two statements, no more",
+        find.matches("query_opt(").count() == 1
+            && find.matches("_INCIDENT_SQL").count() == 1
+            && find.matches("legacy_open(").count() == 1,
+        "two reads, no more: the keyed statement and the adapter's lookup",
     );
     for gate in [
-        "found.is_some()",
+        "if let Some(row)",
         "adoption == LegacyAdoption::Settled",
         "!may_hold_a_legacy_incident(key)",
     ] {
@@ -203,8 +207,13 @@ fn the_legacy_statement_is_sent_second_and_only_when_it_can_be_needed() {
         );
     }
     checks.that(
-        existing.contains("find_open(db, condition, legacy_adoption(), LEGACY_CANDIDATES_MAX)"),
+        existing.contains("find_open(db, reads, condition, bound)")
+            && existing.contains("let bound = (legacy_adoption(), LEGACY_CANDIDATES_MAX);"),
         "the lookup of a condition is `find_open` with the answer in force and the bound",
+    );
+    checks.that(
+        !source.contains("LEGACY_INCIDENT_SQL"),
+        "no statement text for the legacy lookup is in the evaluator (the owner's decision of 2026-12-13)",
     );
     checks.that(
         source.matches("KEYED_INCIDENT_SQL").count()
@@ -343,15 +352,10 @@ async fn lookup(
     adoption: LegacyAdoption,
     candidates: i64,
 ) -> Option<(Uuid, bool)> {
-    find_open(
-        &w.biz,
-        (w.id("cluster_id"), w.id("server_id"), key),
-        adoption,
-        candidates,
-    )
-    .await
-    .unwrap()
-    .map(|open| (open.id, open.legacy))
+    w.find(key, adoption, candidates)
+        .await
+        .unwrap()
+        .map(|open| (open.id, open.legacy))
 }
 
 const R1: &str = "11111111-1111-4111-8111-111111111111";
@@ -486,44 +490,9 @@ async fn the_legacy_lookup_takes_the_oldest_rows_up_to_its_bound_and_never_a_you
             "{candidates} candidates, default"
         );
     }
-    // the plan hands exactly the bound of rows to the judging step (the `Limit` inside the candidate set), however it
-    // sorts them, and all 701 rows hold the id
-    w.biz.batch_execute("ANALYZE incidents").await.unwrap();
-    let plan = lookup_plan_analyzed(&w, &ab).await;
-    let lines: Vec<&str> = plan.lines().collect();
-    let cte = lines
-        .iter()
-        .position(|line| line.contains("CTE cand"))
-        .unwrap_or_else(|| panic!("the candidate set: {plan}"));
-    let taken = lines[cte..]
-        .iter()
-        .find(|line| line.contains("Limit (actual rows="))
-        .and_then(|line| line.split("actual rows=").nth(1))
-        .and_then(|rest| rest.split([' ', '.']).next())
-        .and_then(|n| n.parse::<i64>().ok())
-        .unwrap_or_else(|| panic!("the rows of the candidate set: {plan}"));
-    assert_eq!(taken, LEGACY_CANDIDATES_MAX, "{plan}");
-}
-
-/// The plan of the legacy statement for `key` with the production bound, executed (row counts, no timing).
-async fn lookup_plan_analyzed(w: &World, key: &str) -> String {
-    let sql = format!("EXPLAIN (ANALYZE, TIMING OFF, COSTS OFF) {LEGACY_INCIDENT_SQL}");
-    w.biz
-        .query(
-            &sql,
-            &[
-                &w.id("cluster_id"),
-                &w.id("server_id"),
-                &key,
-                &LEGACY_CANDIDATES_MAX,
-            ],
-        )
-        .await
-        .unwrap()
-        .iter()
-        .map(|r| r.get::<_, String>(0))
-        .collect::<Vec<_>>()
-        .join("\n")
+    // E-INC-8 (701.1): the plan check that stood here (the `Limit` inside the candidate set hands exactly the bound of
+    // rows to the judging step) is `Limit (actual rows=500)` of the adapter's plan test, which reads the plan of the
+    // typed statement through the query builder (`incident_reads_contract.rs`)
 }
 
 #[tokio::test]

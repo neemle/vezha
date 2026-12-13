@@ -70,46 +70,51 @@ impl Checks {
 #[test]
 fn the_candidate_set_counts_the_conditions_rows_by_a_dimension_text_and_leaves_the_other_keys_alone()
  {
-    let candidates = LEGACY_INCIDENT_SQL
-        .split("SELECT c.id")
-        .next()
-        .unwrap_or_default();
-    let dimension = "metadata_json ILIKE '%\"' || split_part($3, ':', 3) || '\"%'";
+    // E-INC-8 (701.1): the statements are the adapter's typed ones now; the same facts are read from the text the
+    // query builder generates (the statement and its bound values: the quoted-dimension patterns, the exempt ones)
+    let (c, s) = (Uuid::nil(), Uuid::nil());
+    let candidates = vezha_adapter_postgres::legacy_candidates_statement(c, s, "rule:x:d1", 500);
+    let judge = vezha_adapter_postgres::legacy_judge_statement(vec![c], "rule:x:d1");
+    let quoted_match =
+        r#""incidents"."metadata_json" ILIKE (((($30 || split_part($31, $32, $33))) || $34))"#;
+    let quoted_binds = r#""%\"", "rule:x:d1", ":", 3, "\"%""#;
+    let translated = "translate(split_part($21, $22, $23), (($24 || chr($25))), $26) != split_part($27, $28, $29)";
+    let exact = "= split_part($30, $31, $32))) AND (char_length(split_part($33, $34, $35)) <= $36)";
     let mut checks = Checks::default();
     checks.that(
-        candidates.contains(dimension),
+        candidates.contains(quoted_match) && candidates.contains(quoted_binds),
         "the candidate set holds the text match on the QUOTED dimension (before the cut)",
     );
     checks.that(
-        candidates.contains("split_part($3, ':', 3) IN ('', 'default')"),
+        candidates.contains("split_part($13, $14, $15) = ANY($16)")
+            && candidates.contains(r#"["", "default"]"#),
         "`default` and a group key (no dimension) filter nothing",
     );
     checks.that(
-        candidates.contains("split_part($3, ':', 3) !~ '^[ -~]+$'"),
+        candidates.contains("split_part($17, $18, $19) !~ $20")
+            && candidates.contains(r#""^[ -~]+$""#),
         "a dimension that is not printable ASCII filters nothing (JSON may spell it differently)",
     );
     checks.that(
-        candidates.contains(
-            "translate(split_part($3, ':', 3), '\"' || chr(92), '') <> split_part($3, ':', 3)",
-        ),
+        candidates.contains(translated),
         "a dimension with a quote or a backslash filters nothing (JSON escapes both)",
     );
     checks.that(
-        candidates.find(dimension) < candidates.find("ORDER BY t, id LIMIT $4"),
+        candidates.find(quoted_match) < candidates.find("ORDER BY"),
         "the dimension filter is applied BEFORE the cut",
     );
     checks.that(
-        LEGACY_INCIDENT_SQL
-            .contains("= split_part($3, ':', 3) AND char_length(split_part($3, ':', 3)) <= 64"),
+        judge.contains(exact),
         "the judge still compares the dimension exactly",
     );
     checks.all_hold();
 }
 
 #[test]
-fn the_two_statements_have_one_call_site_in_a_loop_the_keyed_one_first() {
-    // E-INC-5, ARCH: the architecture gate counts call sites; the keyed statement is sent first, the legacy one only
-    // when the three gates are open, and the driver's parameter type is named once
+fn the_keyed_statement_has_one_call_site_and_the_legacy_lookup_is_the_adapters_second_read() {
+    // E-INC-5, ARCH (E-INC-8 701.1: the second read is the adapter's typed lookup, no longer a second statement of
+    // this file): the architecture gate counts call sites; the keyed statement is sent first, the legacy lookup only
+    // when the gates are open, and the driver's parameter type is named once
     let source = production();
     let find = source
         .split("async fn find_open(")
@@ -117,31 +122,30 @@ fn the_two_statements_have_one_call_site_in_a_loop_the_keyed_one_first() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("find_open");
     let keyed = find.find("KEYED_INCIDENT_SQL");
-    let legacy = find.find("LEGACY_INCIDENT_SQL");
+    let legacy = find.find("legacy_open(reads");
     let mut checks = Checks::default();
     checks.that(
         find.matches("query_opt(").count() == 1,
-        "ONE call site for the two statements",
+        "ONE call site for the keyed statement",
     );
     checks.that(
-        find.contains("for (sql, params) in ["),
-        "the call site is in a loop over the two statements",
+        !source.contains("LEGACY_INCIDENT_SQL") && find.matches("legacy_open(").count() == 1,
+        "the legacy lookup is ONE call of the adapter's read, with no statement text of its own",
     );
     checks.that(
         matches!((keyed, legacy), (Some(k), Some(l)) if k < l),
-        "the keyed statement comes first in the loop",
+        "the keyed statement comes first",
     );
     for gate in [
-        "found.is_some()",
+        "if let Some(row)",
         "adoption == LegacyAdoption::Settled",
         "!may_hold_a_legacy_incident(key)",
     ] {
         checks.that(
             find.contains(gate),
-            &format!("the loop stops at `{gate}` before the second statement"),
+            &format!("the function returns at `{gate}` before the second read"),
         );
     }
-    checks.that(find.contains("break;"), "the loop breaks");
     checks.that(
         source.matches("tokio_postgres::types::ToSql").count() == 1
             && source.contains("type Param<'a> = &'a (dyn tokio_postgres::types::ToSql + Sync);"),
@@ -306,15 +310,10 @@ async fn rows(w: &World, n: i32, (typ, closed, key): (&str, bool, &str), meta: &
 
 /// The incident the lookup answers for `key` with the bound `cap`.
 async fn found(w: &World, key: &str, cap: i64) -> Option<Uuid> {
-    find_open(
-        &w.biz,
-        (w.id("cluster_id"), w.id("server_id"), key),
-        LegacyAdoption::Possible,
-        cap,
-    )
-    .await
-    .unwrap()
-    .map(|open| open.id)
+    w.find(key, LegacyAdoption::Possible, cap)
+        .await
+        .unwrap()
+        .map(|open| open.id)
 }
 
 /// An open keyless `MetricAlert` of the fixture's server with `metadata`, started `age_secs` ago.

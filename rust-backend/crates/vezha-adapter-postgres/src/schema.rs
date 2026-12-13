@@ -81,6 +81,33 @@ diesel::table! {
 }
 
 diesel::table! {
+    /// An incident (VEZHA-208 E-INC-8: the evaluator's legacy-incident lookup and the start-up read of the one-open index are the
+    /// first statements of this adapter on it). The columns an `ALTER TABLE .. ADD COLUMN` added are last, in the order the baseline
+    /// adds them (`server_id` .. `acknowledged_by`, then the three of E-INC: `alert_key`, `last_notified_at`, `repeat_count`). The
+    /// partial unique index `idx_incidents_one_open_per_alert` on `(cluster_id, server_id, alert_key) WHERE ended_at IS NULL AND
+    /// alert_key IS NOT NULL` is built by the schema script or the owner-run script, and cannot be declared here.
+    incidents (id) {
+        id -> Uuid,
+        cluster_id -> Uuid,
+        title -> Text,
+        created_at -> Timestamptz,
+        server_id -> Nullable<Uuid>,
+        #[sql_name = "type"]
+        type_ -> Text,
+        severity -> Text,
+        is_global -> Bool,
+        started_at -> Nullable<Timestamptz>,
+        ended_at -> Nullable<Timestamptz>,
+        metadata_json -> Nullable<Text>,
+        acknowledged_at -> Nullable<Timestamptz>,
+        acknowledged_by -> Nullable<Uuid>,
+        alert_key -> Nullable<Text>,
+        last_notified_at -> Nullable<Timestamptz>,
+        repeat_count -> Int4,
+    }
+}
+
+diesel::table! {
     /// The notification channels: the legacy personal ones (`kind` NULL: Email, Telegram; one row per user) and, since VEZHA-208
     /// S7b-1, the channels of a cluster (`kind` set: the secrets live sealed in `secrets_sealed`, never in `config_json`). The
     /// columns an `ALTER TABLE .. ADD COLUMN` added are last, in the order the baseline adds them.
