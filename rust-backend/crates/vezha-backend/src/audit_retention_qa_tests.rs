@@ -136,23 +136,32 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
     let inserts_grpc = GRPC_SOURCE.matches("INSERT INTO audit_log").count();
     assert_eq!(
         (inserts, inserts_grpc),
-        // 14 (was 16): VEZHA-35 PG1 moved the process favourite create and delete rows into the Postgres adapter
+        // 12 (was 14, 16 before VEZHA-35 PG1): VEZHA-35 PG1 moved the process favourite create and delete rows into the Postgres adapter
         // (`PgProcessFavorites`, two DSL inserts into `audit_log`, counted below): their detail is
         // `{"name": the first 64 characters of the display name}`, the same bound the two statements had (`left(.., 64)`);
-        // the rest of this inventory is as it was: the MCP call row of VEZHA-25 A3 (`mcp/repo.rs`, `insert_audit_row`), read for unbounded text:
-        // its metadata is built from the typed `mcp::audit::CallRecord`, which has no field for content
-        // (the path is bounded to 1024 characters and cleaned, `reason` is a `&'static str`); and the row of
-        // the MCP administration of A4 (`mcp/repo.rs`, `insert_admin_audit_row`), read for unbounded text:
-        // its metadata is built by `mcp/admin.rs` from ids, counts, the token name (validated, at most 64
-        // characters), the server name (cleaned, at most 128) and the listed roots (cleaned, at most 16 of
-        // at most 1024 characters, validated paths): no field for content and no token
+        // VEZHA-29 S-RAW-3 moved the two MCP rows into the adapter too (`PgMcpStore`, two DSL inserts into `audit_log`, counted below):
+        // the MCP call row of VEZHA-25 A3, read for unbounded text: its metadata is built from the typed `mcp::audit::CallRecord`,
+        // which has no field for content (the path is bounded to 1024 characters and cleaned, `reason` is a `&'static str`); and the
+        // row of the MCP administration of A4, read for unbounded text: its metadata is built by `mcp/admin.rs` from ids, counts, the
+        // token name (validated, at most 64 characters), the server name (cleaned, at most 128) and the listed roots (cleaned, at most
+        // 16 of at most 1024 characters, validated paths): no field for content and no token. The store parses the text it is given as
+        // JSON and writes it as it is (`metadata_value`), nothing of its own is added
         // 7 in the gRPC module tree (VEZHA-37 G1a: the corpus holds the child modules too): the 3 of
         // `grpc_modes.rs` this count was 3 for, and the 4 of `grpc_modes/identity_rotation.rs` (the sweep and the
         // rotation's audit rows, built from ids and counts) that no scan counted before. A cut moves statements
         // between the files of the tree and leaves the sum.
-        (14, 7),
+        (12, 7),
         "the set of audit writers changed: read the new one for unbounded text"
     );
+    // the two audit rows of the MCP store (VEZHA-29 S-RAW-3): two inserts, the metadata only what `metadata_value` parsed from the text
+    // the backend built, no key and no free text of the adapter's own
+    let mcp_store = include_str!("../../vezha-adapter-postgres/src/mcp_store.rs");
+    assert_eq!(
+        mcp_store.matches("insert_into(audit_log::table)").count(),
+        2
+    );
+    assert_eq!(mcp_store.matches("serde_json::json!").count(), 1);
+    assert_eq!(mcp_store.matches("metadata: Some(").count(), 2);
     // the two audit rows the favourites repository writes (VEZHA-35 PG1): two inserts, one detail key, the name cut to
     // `AUDIT_NAME_CHARACTERS` characters; no other key and no other free text
     let repository = include_str!("../../vezha-adapter-postgres/src/favorites.rs");

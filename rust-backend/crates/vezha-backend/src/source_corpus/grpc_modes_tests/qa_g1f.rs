@@ -145,8 +145,9 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/tunnel_guard.rs", 22),
         // VEZHA-37 G1k (step d8): the hub's struct with its 31 `pub(super)` fields, the gate and `RemoteOnDemand` (41 words)
         ("grpc_modes/agent_hub.rs", 39),
-        // the runtime state and the bootstrap-token block (45 words: 32 the compiler's, 13 the items' own)
-        ("grpc_modes/runtime_state.rs", 45),
+        // the runtime state and the bootstrap-token block (48 words: 32 the compiler's, 13 the items' own, and the 3 of the MCP store of
+        // the Hello admission, VEZHA-29 S-RAW-3: the `pub(super)` field, `with_mcp_store`, `mcp_store`)
+        ("grpc_modes/runtime_state.rs", 48),
     ] {
         let text = grpc_modes_production_files()
             .into_iter()

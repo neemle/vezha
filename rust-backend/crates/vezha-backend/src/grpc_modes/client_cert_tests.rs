@@ -122,6 +122,7 @@ async fn admit(
         None,
         None,
         &state.hello_replay,
+        state.mcp_store(),
         cert_headers.as_ref().map(|h| (&**state, h)),
     )
     .await

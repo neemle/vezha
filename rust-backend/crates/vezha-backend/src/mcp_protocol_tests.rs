@@ -15,13 +15,13 @@ use crate::mcp::protocol::{
     self, Era, HEADER_MISMATCH, INVALID_PARAMS, INVALID_REQUEST, METHOD_NOT_FOUND, PARSE_ERROR,
     REVISIONS, UNSUPPORTED_VERSION, parse, resolve_era,
 };
-use crate::mcp::repo::GrantRow;
 use crate::mcp::tools::fs::{
     self, AGENT_CODES, Answer, Fail, ReadAsk, code_from_text, decode_body, read_answer, roots_of,
     sanitize, shape_list, shape_read, shape_stat, valid_path,
 };
 use crate::mcp::tools::{Args, Kind, TOOLS, ToolDef, ToolReply, visible};
 use crate::proto::v1 as grpc;
+use vezha_application::mcp_store::GrantRow;
 
 fn headers(pairs: &[(&str, &str)]) -> HeaderMap {
     let mut map = HeaderMap::new();
@@ -1623,7 +1623,7 @@ fn the_new_files_have_no_cookie_reader_and_no_sql() {
         ] {
             assert!(
                 !source.contains(sql),
-                "{file}: SQL belongs in mcp/repo.rs ({sql})"
+                "{file}: the module holds no SQL (VEZHA-29 S-RAW-3: the McpStore port) ({sql})"
             );
         }
     }

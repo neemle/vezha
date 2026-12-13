@@ -79,6 +79,7 @@ pub(super) async fn resolve_admission(
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     replay: &crate::nonce_cache::ReplayGuard,
+    mcp_store: &dyn vezha_application::McpStore,
     client_cert: Option<(&GrpcRuntimeState, &axum::http::HeaderMap)>,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
@@ -204,7 +205,8 @@ pub(super) async fn resolve_admission(
         .await;
     // VEZHA-25 A3 (N2): the capabilities, BOUNDED (at most 32 entries of at most 64 bytes), in a
     // statement of their own so that a database without the column loses nothing above
-    crate::mcp::capabilities::record_hello_capabilities(db, server_id, &hello.capabilities).await;
+    crate::mcp::capabilities::record_hello_capabilities(mcp_store, server_id, &hello.capabilities)
+        .await;
     // VEZHA-1: the hello is admitted (any refusal returned above): its address is pinned when
     // that can change anything (F5) and the policy did not ignore it for a geo block (F3), and the
     // mode is decided again against the pin that STANDS afterwards, so that of two hellos racing

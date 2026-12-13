@@ -16,9 +16,9 @@ use crate::codes;
 use crate::mcp::authz::{
     self, Denial, FS_READ, Granted, Level, Mode, Requirement, decide, licence_gate,
 };
-use crate::mcp::repo::{self, CallFacts, Db, TokenRow};
 use crate::mcp::token::{self, GeneratedToken};
 use crate::mcp_store_tests::World;
+use vezha_application::mcp_store::{CallFacts, RevokeOutcome, TokenBrief, TokenRow};
 
 const CLUSTER: Uuid = Uuid::from_u128(0xc1);
 const SERVER: Uuid = Uuid::from_u128(0x51);
@@ -559,50 +559,42 @@ async fn a_revoked_token_is_refused_at_the_next_call_and_revoke_all_takes_every_
     let (token, id) = world.mint(&world.owner, &[world.server]).await;
     let (other, _) = world.mint(&world.admin, &[world.server]).await;
     assert!(call(&world, &token).await.is_ok());
-    assert_eq!(
-        repo::revoke_token(
-            &world.client,
-            world.cluster,
-            id,
-            Some(world.owner.id),
-            "test"
-        )
-        .await
-        .unwrap(),
-        1
-    );
+    let (cluster, actor) = (world.cluster, world.owner.id);
+    let revoke = |cluster: Uuid, reason: &'static str| {
+        let store = world.store();
+        async move {
+            store
+                .revoke_token(cluster, id, actor, reason, &|_: &TokenBrief| {
+                    World::admin_row(cluster, actor, "McpTokenRevoke", Some(id))
+                })
+                .await
+                .unwrap()
+        }
+    };
+    assert_eq!(revoke(cluster, "test").await, RevokeOutcome::Revoked);
     assert_eq!(call(&world, &token).await, Err(Denial::TokenRevoked));
     assert_eq!(call(&world, &token).await, Err(Denial::TokenRevoked));
     // revoking again changes nothing, and a revoke through ANOTHER cluster's path changes nothing
     assert_eq!(
-        repo::revoke_token(&world.client, world.cluster, id, None, "again")
-            .await
-            .unwrap(),
-        0
+        revoke(cluster, "again").await,
+        RevokeOutcome::AlreadyRevoked
     );
     assert_eq!(
-        repo::revoke_token(
-            &world.client,
-            world.other_cluster,
-            id,
-            None,
-            "wrong cluster"
-        )
-        .await
-        .unwrap(),
-        0
+        revoke(world.other_cluster, "wrong cluster").await,
+        RevokeOutcome::NotFound
     );
     // the other token is untouched until revoke-all
     assert!(call(&world, &other).await.is_ok());
     assert_eq!(
-        repo::revoke_all_tokens(
-            &world.client,
-            world.cluster,
-            Some(world.owner.id),
-            "revoke-all"
-        )
-        .await
-        .unwrap(),
+        world
+            .store()
+            .revoke_all_tokens(cluster, actor, "revoke-all", &|ids: &[Uuid]| {
+                let _ = ids;
+                World::admin_row(cluster, actor, "McpRevokeAll", Some(cluster))
+            })
+            .await
+            .unwrap()
+            .len(),
         1,
         "one live token was left"
     );
@@ -841,7 +833,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
             "{who} has no explicit role in the cluster"
         );
         assert!(
-            !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, user.id)
+            !authz::explicit_owner_may_grant(&world.app.state, world.cluster, user.id)
                 .await
                 .unwrap(),
             "{who} must not create grants"
@@ -859,24 +851,20 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
     );
     // a plain Admin member may not create a grant; the cluster's owner may
     assert!(
-        !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
+        !authz::explicit_owner_may_grant(&world.app.state, world.cluster, world.admin.id)
             .await
             .unwrap()
     );
     assert!(
-        authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.owner.id)
+        authz::explicit_owner_may_grant(&world.app.state, world.cluster, world.owner.id)
             .await
             .unwrap()
     );
     // the owner of ANOTHER cluster is no owner of this one
     assert!(
-        !authz::explicit_owner_may_grant(
-            Db::new(&world.client),
-            world.cluster,
-            world.other_owner.id
-        )
-        .await
-        .unwrap()
+        !authz::explicit_owner_may_grant(&world.app.state, world.cluster, world.other_owner.id)
+            .await
+            .unwrap()
     );
     // an explicit `Owner` member row counts (the table allows the word); a deleted owner hides the cluster
     world
@@ -886,7 +874,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
         ))
         .await;
     assert!(
-        authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
+        authz::explicit_owner_may_grant(&world.app.state, world.cluster, world.admin.id)
             .await
             .unwrap()
     );
@@ -897,7 +885,7 @@ async fn a_platform_admin_and_a_legacy_grant_holder_have_no_rights_here_only_the
         ))
         .await;
     assert!(
-        !authz::explicit_owner_may_grant(Db::new(&world.client), world.cluster, world.admin.id)
+        !authz::explicit_owner_may_grant(&world.app.state, world.cluster, world.admin.id)
             .await
             .unwrap(),
         "the cluster of a deleted owner is hidden from everybody"
