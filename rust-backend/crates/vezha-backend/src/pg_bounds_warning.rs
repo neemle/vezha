@@ -29,7 +29,10 @@ pub(crate) const WARNING_INTERVAL: Duration = Duration::from_secs(60 * 60);
 pub(crate) const KEYS: usize = 16;
 
 /// The gate of a pool kind and its set of disabled settings (the key holds names only: nothing of the string).
-pub(crate) type BoundsGate = KeyedGate<(&'static str, String)>;
+///
+/// The pool kind is a text since PG2c-9 (F-2 of the PG2c-8 QA): the in-tree pools are named by their label (`in-tree metrics pool`,
+/// `in-tree alert-business pool`, ...), the repositories' pools together are one kind.
+pub(crate) type BoundsGate = KeyedGate<(String, String)>;
 
 /// The process's own gate: the production call sites use this one, the tests build theirs.
 pub(crate) static PROCESS_GATE: BoundsGate = KeyedGate::new(WARNING_INTERVAL, KEYS);
@@ -48,14 +51,14 @@ pub(crate) fn describe(bounds: &[DisabledBound]) -> String {
 pub(crate) fn warn_disabled_bounds(
     gate: &BoundsGate,
     now: Instant,
-    pool: &'static str,
+    pool: &str,
     bounds: &[DisabledBound],
 ) -> bool {
     if bounds.is_empty() {
         return false;
     }
     let described = describe(bounds);
-    let Some(held_back) = gate.due((pool, described.clone()), now) else {
+    let Some(held_back) = gate.due((pool.to_string(), described.clone()), now) else {
         return false;
     };
     warn!(

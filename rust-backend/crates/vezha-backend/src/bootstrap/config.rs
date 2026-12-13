@@ -543,8 +543,25 @@ pub(crate) fn warn_repositories_disabled_bounds(
 /// The bounds the in-tree business pool would set (the kernel guard and the server's dead-client detection of
 /// [`vezha_adapter_postgres::SocketGuard::production`], no statement or lock bound) that its connection string disables, and the WARN for
 /// them (once per start, as for the repositories' pools). The string is read as the in-tree pool dials it (the .NET form converted).
+/// The business API's pool is the `business` label of [`warn_in_tree_pool_disabled_bounds`], the one `PgPool` writes; this wrapper is
+/// the tests' name for it.
+#[cfg(test)]
 pub(crate) fn warn_in_tree_disabled_bounds(
     connection: &str,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+    now: std::time::Instant,
+) -> bool {
+    warn_in_tree_pool_disabled_bounds(connection, "business", gate, now)
+}
+
+/// [`warn_in_tree_disabled_bounds`] for the in-tree pool `label` (`business`, `metrics`, `alert-business`, `alert-metrics`,
+/// `notify-business`: the labels `PgPool::with_config` is given). VEZHA-35 PG2c-9 (F-2 of the PG2c-8 QA): written by `PgPool` itself,
+/// before it dials, so that EVERY start of an in-tree pool says it (the PG2c-8 call was in `open_business_pool` alone: the API's metrics
+/// pool, the gRPC runtime's business pool and the pools of the alert-evaluator and notification modes dialled with the same guard and the
+/// same `options` and stayed silent). The pool kind of the line is `in-tree <label> pool`.
+pub(crate) fn warn_in_tree_pool_disabled_bounds(
+    connection: &str,
+    label: &str,
     gate: &crate::pg_bounds_warning::BoundsGate,
     now: std::time::Instant,
 ) -> bool {
@@ -554,7 +571,7 @@ pub(crate) fn warn_in_tree_disabled_bounds(
     crate::pg_bounds_warning::warn_disabled_bounds(
         gate,
         now,
-        "in-tree business pool",
+        &format!("in-tree {label} pool"),
         &vezha_adapter_postgres::disabled_bounds(
             &normalized,
             Some(&vezha_adapter_postgres::SocketGuard::production()),
@@ -720,12 +737,8 @@ fn open_pg_adapters_on(
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
-    // VEZHA-35 PG2c-8: a connection string that disables the pool's bounds is accepted, as before, and now says so (once per start)
-    warn_in_tree_disabled_bounds(
-        connection,
-        &crate::pg_bounds_warning::PROCESS_GATE,
-        std::time::Instant::now(),
-    );
+    // (VEZHA-35 PG2c-8 / PG2c-9: a connection string that disables the pool's bounds is accepted, as before, and `PgPool` says so, once
+    // per hour, before it dials: this start and every other start of an in-tree pool)
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;

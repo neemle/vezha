@@ -33,7 +33,9 @@ use super::{
     Env, SUITE, TestDirs, Who, assert_clean_environment, build_database_app, call, code_of,
     run_sql, scalar,
 };
-use crate::bootstrap::config::notification_pool_config;
+use crate::bootstrap::config::{
+    account_pool_config, favorites_pool_config, notification_pool_config, repository_pool_config,
+};
 use crate::bootstrap::notify_channels::{ChannelSettings, compose_channel_service_with};
 use crate::characterization::{Built, token_spec};
 use crate::http_harness::{HttpResponse, TestRequest, next_client_ip};
@@ -184,8 +186,10 @@ fn install(built: &mut Built, cipher: Arc<dyn SecretCipher>) {
     install_counted(built, cipher, None);
 }
 
-/// [`install`] with the counters the notification pool's connections report to (VEZHA-35 PG2c-8): a test that asks what a request costs
-/// that pool holds them and compares exact counts.
+/// [`install`] with the counters every adapter pool's connections report to (VEZHA-35 PG2c-8, widened in PG2c-9: F-5 of the PG2c-8 QA): a
+/// test that asks what a request costs holds ONE [`PoolActivity`], handed to the FOUR repositories' pools of the app (the notification pool
+/// the service reads on, and the directory, account and favourites pools the gates and the routes read on), so the counters hold the SUM
+/// over the pools and a read per channel on ANY of them is seen. (The in-tree pool is counted by its checkouts, `PgPool::checkouts`.)
 fn install_counted(
     built: &mut Built,
     cipher: Arc<dyn SecretCipher>,
@@ -196,9 +200,31 @@ fn install_counted(
     let registry =
         Arc::new(ChannelRegistry::new(all_channels(client, clock.clone())).expect("the registry"));
     let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let size = built.app.state.business_db.stats().max_size;
     let mut config = notification_pool_config(&url, 10).expect("the notification pool");
+    let mut ports = built.app.state.ports.clone();
     if let Some(activity) = activity {
-        config = config.with_activity(activity);
+        config = config.with_activity(activity.clone());
+        // the other three adapter pools of the app, rebuilt over the same database with the same counters (the pools the harness built
+        // for the app are lazy and have served nothing the test cares about)
+        let directory = repository_pool_config(&url, size)
+            .expect("the directory pool")
+            .with_activity(activity.clone());
+        let favorites = favorites_pool_config(&url, size)
+            .expect("the favourites pool")
+            .with_activity(activity.clone());
+        let account = account_pool_config(&url, size)
+            .expect("the account pool")
+            .with_activity(activity);
+        let repositories =
+            vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
+                .expect("the repositories");
+        ports = Arc::new(vezha_application::Ports {
+            favorites: Arc::new(repositories.favorites),
+            clusters: Arc::new(repositories.clusters),
+            cluster_access: Arc::new(repositories.access),
+            ..(*ports).clone()
+        });
     }
     let settings = ChannelSettings {
         cipher,
@@ -209,6 +235,7 @@ fn install_counted(
         compose_channel_service_with(&config, &settings, registry, clock).expect("the service");
     let state = Arc::new(crate::AppState {
         channels,
+        ports,
         ..(*built.app.state).clone()
     });
     built.app.router = crate::build_router(state.clone(), false);

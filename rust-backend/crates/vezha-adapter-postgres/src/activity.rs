@@ -20,6 +20,17 @@
 //! * `begun`, `committed`, `rolled_back`: the TOP-LEVEL transactions (depth 1: a savepoint is not a transaction of the database) that the
 //!   connection began, committed and rolled back. A transaction that is dropped without either (a cancelled future) is `begun` and
 //!   neither of the others, which is what a reader of the three numbers wants to see.
+//!
+//! **`committed` and `rolled_back` count the `COMMIT` and `ROLLBACK` statements the application SENT, not the ones the server accepted**
+//! (VEZHA-35 PG2c-9, F-4 of the PG2c-8 QA): diesel-async reports the event BEFORE it runs the SQL and reports nothing when the SQL
+//! fails or succeeds, so a `COMMIT` the server refuses (a deferred constraint, a serialization failure at the commit) is still
+//! `committed` (and the transaction the server rolled back is not `rolled_back`). Counting the successes would need a second hook the
+//! driver does not have; the numbers stay what they are, are pinned that way (`qa_pg2c8_committed_counts_the_commits_sent_not_the_commits_that_succeeded`)
+//! and are right for what they are used for: comparing what two requests ASK of the database.
+//!
+//! **Several pools, one set of counters.** [`PgConfig::with_activity`](crate::PgConfig::with_activity) takes an `Arc`, so a caller may give
+//! the SAME [`PoolActivity`] to any number of pools (the test of the channel list gives one to all four repositories' pools): the counters
+//! then hold the SUM over the pools, which is the cost of a request to the database whichever pool it used.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,8 +63,9 @@ impl ActivityCounts {
     }
 }
 
-/// The counters of ONE pool, shared by all its connections. Cheap to share (`Arc`); a pool makes its own, and a caller that wants to read
-/// the counters of a pool it does not build itself hands one in ([`PgConfig::with_activity`](crate::PgConfig::with_activity)).
+/// The counters of a pool, shared by all its connections. Cheap to share (`Arc`); a pool makes its own, and a caller that wants to read
+/// the counters of a pool it does not build itself hands one in ([`PgConfig::with_activity`](crate::PgConfig::with_activity)); the same
+/// set handed to several pools holds their sum (see the module doc: `committed` counts the COMMITs sent, not the ones that succeeded).
 #[derive(Debug, Default)]
 pub struct PoolActivity {
     statements: AtomicU64,
