@@ -408,6 +408,8 @@ mod startup;
 #[cfg(test)]
 mod startup_qa_tests;
 #[cfg(test)]
+mod startup_sraw1_qa_tests;
+#[cfg(test)]
 mod startup_sraw1_tests;
 #[cfg(test)]
 mod startup_tests;
