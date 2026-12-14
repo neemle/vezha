@@ -20,12 +20,6 @@
 2 tokio_postgres::Transaction::query rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 tokio_postgres::Transaction::query_one rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/ca.rs
-1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/ca.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/client_cert_header.rs
-1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/client_cert_header.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/grpc_modes/agent_frames.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/grpc_modes/agent_stream.rs
 1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 4 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 1 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
@@ -33,10 +27,6 @@
 1 tokio_postgres::Transaction::savepoint rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 3 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
 3 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
-3 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
-4 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/grpc_modes/policy.rs
-2 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/grpc_modes/runtime_state.rs
-1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/grpc_modes/runtime_state.rs
 1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/grpc_modes/services.rs
 1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/alerts.rs
 8 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/alerts.rs
@@ -81,12 +71,6 @@
 10 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 1 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 2 tokio_postgres::Transaction::query_opt rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
-1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/server_ops.rs
-1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/servers.rs
-4 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/servers.rs
-1 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/http/servers.rs
-1 tokio_postgres::Transaction::query rust-backend/crates/vezha-backend/src/http/servers.rs
-1 tokio_postgres::Transaction::query_one rust-backend/crates/vezha-backend/src/http/servers.rs
 1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/ws.rs
 2 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/incident_visibility.rs
 1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/integration/keycloak.rs
