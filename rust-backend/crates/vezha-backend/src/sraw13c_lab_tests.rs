@@ -310,9 +310,20 @@ async fn sraw13c_lab_the_audit_pages_by_pool_and_gate() {
     for r in 0..rounds {
         // the baseline: no pages (on the first arm's pools, which every arm shares in this phase)
         add(&mut baseline, round(ports[0].clone(), false).await);
+        // (S-RAW-13c QA: the per-round figures, so that the interval and not only the median can be read)
+        eprintln!(
+            "SRAW13C-ROUND r={r} arm=no-pages write_p95 {:.2}",
+            baseline.write_p95.last().copied().unwrap_or(0.0)
+        );
         for k in 0..arms.len() {
             let at = (k + r) % arms.len();
             add(&mut table[at], round(ports[at].clone(), true).await);
+            eprintln!(
+                "SRAW13C-ROUND r={r} arm={} write_p95 {:.2} inserts {:.0}",
+                arms[at],
+                table[at].write_p95.last().copied().unwrap_or(0.0),
+                table[at].inserts.last().copied().unwrap_or(0.0)
+            );
         }
     }
     let line = |name: &str, row: &ArmRow| {

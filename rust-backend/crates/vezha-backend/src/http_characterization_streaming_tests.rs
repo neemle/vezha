@@ -74,6 +74,7 @@ mod qa205;
 mod qa206;
 mod qa_o6d;
 mod qa_run8_be_permit;
+mod qa_sraw13c;
 mod qa_vezha146;
 mod qa_vezha189;
 mod sraw13_audit_xdiff;
