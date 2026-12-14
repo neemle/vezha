@@ -106,6 +106,12 @@ async fn grow(conn: &mut AsyncPgConnection) {
                   CASE WHEN i <= 30 AND i % 3 = 0 THEN now() WHEN i <= 33 THEN now() END, \
                   CASE WHEN i % 5 = 0 THEN now() END, CASE WHEN i % 6 = 0 THEN now() END, (i % 7) <> 0 \
              FROM generate_series(1, 80) AS i; \
+         -- alert rules and incidents on the clusters: rows that a join of the wrong table into a count view would multiply
+         INSERT INTO alert_rules (id, user_id, cluster_id, metric_key, comparator, warn_enabled, warn_threshold, crit_enabled, crit_threshold) \
+           SELECT md5('r'||c||'-'||j)::uuid, md5('u1')::uuid, md5('c'||c)::uuid, 'cpu.total', '>', true, 70, true, 90 \
+             FROM generate_series(1, 83) AS c, generate_series(1, 1 + c % 3) AS j; \
+         INSERT INTO incidents (id, cluster_id, title, created_at) \
+           SELECT md5('n'||c||'-'||j)::uuid, md5('c'||c)::uuid, 'incident', now() FROM generate_series(1, 83) AS c, generate_series(1, 2) AS j WHERE c % 2 = 0; \
          ANALYZE"
     ))
     .await
