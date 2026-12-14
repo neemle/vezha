@@ -11,9 +11,6 @@
 3 tokio_postgres::GenericClient::execute rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 tokio_postgres::GenericClient::query_one rust-backend/crates/vezha-backend/src/alert_eval.rs
 2 tokio_postgres::GenericClient::query_opt rust-backend/crates/vezha-backend/src/alert_eval.rs
-1 tokio_postgres::Client::batch_execute rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/audit_retention.rs
 1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 2 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 6 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
@@ -46,9 +43,6 @@
 5 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/http/alerts.rs
 1 tokio_postgres::Transaction::query_one rust-backend/crates/vezha-backend/src/http/alerts.rs
 4 tokio_postgres::Transaction::query_opt rust-backend/crates/vezha-backend/src/http/alerts.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/audit.rs
-1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/audit.rs
-1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/http/audit.rs
 3 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/auth_support.rs
 1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/auth_support.rs
 3 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/auth_support.rs

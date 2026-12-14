@@ -22,10 +22,6 @@
 1 e39fccc3e60d0934 rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 f97c08c4c02ff071 rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 fdfb235bb578bd56 rust-backend/crates/vezha-backend/src/alert_eval.rs
-1 37cdc35686949fe3 rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 4eaf48cfa74c6d68 rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 a1439f7aed14f2ba rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 f8e3bfbfc40a8da4 rust-backend/crates/vezha-backend/src/audit_retention.rs
 1 34c950f6c76b842a rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 3eba1243cad7a89a rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 4f12d49a3ffa7c9f rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
@@ -98,9 +94,6 @@
 1 ea8fa5e534ca4987 rust-backend/crates/vezha-backend/src/http/alerts.rs
 1 ed99c69f6e619c12 rust-backend/crates/vezha-backend/src/http/alerts.rs
 2 f996e513948537a9 rust-backend/crates/vezha-backend/src/http/alerts.rs
-1 111ae87f3ab135f9 rust-backend/crates/vezha-backend/src/http/audit.rs
-1 62120104f1b5b00b rust-backend/crates/vezha-backend/src/http/audit.rs
-1 aa07754dbbfc7123 rust-backend/crates/vezha-backend/src/http/audit.rs
 1 02785f70bb58adcf rust-backend/crates/vezha-backend/src/http/auth_support.rs
 1 04dee57a136b36c4 rust-backend/crates/vezha-backend/src/http/auth_support.rs
 1 235111811b907c2b rust-backend/crates/vezha-backend/src/http/auth_support.rs
