@@ -1999,6 +1999,29 @@ printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Recorder"\ntokens = "%
 tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: the same (file, type) listed twice is refused"
 
+
+# the three survivors of the first run of the mutants 243 to 252 (244, 245, 248) each got a case:
+# (a) the entry names ONE file: the very same impl in a second file of the crate is a finding of its own, and the entry is used once
+inertplant r0f12
+printf '%s\n' "$INERTBODY" >"$work/r0f12/crates/core-adapter/src/recorder2.rs"
+printf 'pub mod recorder2;\n' >>"$work/r0f12/crates/core-adapter/src/lib.rs"
+hit r0f12 crates/core-adapter/src/recorder2.rs diesel-raw-escape "S-RAW-0f planted: the very same impl (same type, same tokens) in ANOTHER file is not the pinned one (the entry names its file)"
+# (b) the entry's `type` must be the Self type of the impl: an entry that says another type matches nothing, whatever the tokens are
+inertplant r0f13 "$INERTBODY" none
+printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Wrong"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' "$INERTF" "$INERTTOK" >>"$work/r0f13/architecture.toml"
+tool "$work/r0f13" --mode report
+expect_rc 2 "S-RAW-0f planted: an entry whose type is not the Self type of the impl (the tokens are the impl's) matches nothing and stops the run"
+# (c) one entry matches exactly ONE impl: the same impl twice in a file (two modules) is two matches, and the run stops
+inertplant r0f14 "pub mod a {
+$INERTBODY
+}
+pub mod b {
+$INERTBODY
+}"
+tool "$work/r0f14" --mode report
+expect_rc 2 "S-RAW-0f planted: one entry matching two identical impls stops the run (exactly one impl is the pinned one)"
+expect_out 'matches 2 impl' "S-RAW-0f: the refusal counts the matches"
+
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2
   exit 1
