@@ -275,12 +275,19 @@ fn a_migration_error_keeps_the_words_the_start_up_always_used() {
 }
 
 /// The template database of the backend's test tier is NAMED by the FNV-1a hash of the business schema text. The baseline migration IS the old
-/// constant, so the name is the one the tier had before the facility (a changed baseline would rename, and rebuild, every template).
+/// constant, so the hash of the BASELINE alone (`template_name_for`) is the name the tier had before the facility (a changed baseline would
+/// rename, and rebuild, every template). Since S-RAW-9b the business template is what a start builds, the baseline AND the migrations after
+/// it, so its name is the hash of the baseline and the names of the migrations: not the old name, and a new migration is a new name.
 #[test]
 fn the_template_database_hash_of_the_business_schema_is_the_one_before_the_facility() {
-    let name = crate::pg_test_harness::business_template_name();
+    let name = crate::pg_test_harness::template_name_for(crate::BUSINESS_SCHEMA_SQL);
     // S-RAW-1b (QF-4): the baseline of the merged tree (62 582 B / `a8580fc29e1ea4ee` before batch 14's S9b-3 block was merged in)
     assert!(name.ends_with("913d183360c01d7e"), "{name}");
+    assert_ne!(
+        crate::pg_test_harness::business_template_name(),
+        name,
+        "the business template holds the migrations after the baseline too: another name than the baseline's"
+    );
     assert_eq!(crate::BUSINESS_SCHEMA_SQL.len(), 64_322);
     assert_eq!(crate::METRICS_SCHEMA_SQL.len(), 6_652);
 }

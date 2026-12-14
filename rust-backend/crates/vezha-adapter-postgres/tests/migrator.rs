@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use common::NEEDS_DATABASE;
 use common::favorites_db::baseline_schema_sql;
 use common::migrator_db::{
-    EmptyDb, TestMigration, TestSource, exec, fingerprint, limits, recorded_versions, text,
+    EmptyDb, TestMigration, TestSource, exec, fingerprint, limits, recorded_versions,
+    relations_named, text,
 };
 use vezha_adapter_postgres::{MigrateError, MigrationSet, migrate_up, migrate_up_with};
 
@@ -673,8 +674,8 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
         let mut wrapper = AsyncConnectionWrapper::<diesel_async::AsyncPgConnection>::from(conn);
         let source = MigrationSet::Business.embedded();
         let mut names = Vec::new();
-        // the baseline (00000000000001) has no down: the eight after it revert, the ninth call refuses
-        for _ in 0..8 {
+        // the baseline (00000000000001) has no down: the thirteen after it revert, the fourteenth call refuses
+        for _ in 0..13 {
             let v = wrapper
                 .revert_last_migration(MigrationSet::Business.embedded())
                 .expect("a down migration reverts");
@@ -688,6 +689,11 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
     assert_eq!(
         reverted.0,
         [
+            "00000000000014",
+            "00000000000013",
+            "00000000000012",
+            "00000000000011",
+            "00000000000010",
             "00000000000009",
             "00000000000008",
             "00000000000007",
@@ -726,18 +732,34 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
         .await,
         "0"
     );
+    // S-RAW-9b: the three views and the four indexes of the customers list went with their downs
+    let count_objects = [
+        "vezha_cluster_counts",
+        "vezha_server_counts",
+        "vezha_license_counts",
+        "idx_clusters_owner_id",
+        "idx_servers_cluster_id",
+        "idx_licenses_customer_id",
+        "idx_alert_rules_cluster_id",
+    ];
+    assert_eq!(relations_named(&mut conn, &count_objects).await, 0);
     assert!(
         recorded_versions(&mut conn).await.is_empty(),
         "the downs of the blocks forgot the baseline's record too: the next up applies it again"
     );
-    // `up` again: the eight apply as no-ops or as real concurrent builds where their down dropped something
+    // `up` again: the thirteen apply as no-ops or as real concurrent builds where their down dropped something
     let again = migrate_up(db.url(), MigrationSet::Business, &limits())
         .await
         .expect("up again");
     assert_eq!(
         again.applied,
         business_names(),
-        "the baseline again, then the eight"
+        "the baseline again, then the thirteen"
+    );
+    assert_eq!(
+        relations_named(&mut conn, &count_objects).await,
+        7,
+        "three views and four indexes are built again"
     );
 }
 

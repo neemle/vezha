@@ -185,6 +185,10 @@ fn exactly_the_concurrently_migrations_run_outside_a_transaction_and_hold_one_st
             "00000000000004_notification_deliveries_s7d1_cluster_id_index",
             "00000000000005_notification_deliveries_s7d1_channel_cluster_index",
             "00000000000007_notification_policy_s9b2_cluster_wake_index",
+            "00000000000011_clusters_owner_id_index",
+            "00000000000012_servers_cluster_id_index",
+            "00000000000013_licenses_customer_id_index",
+            "00000000000014_alert_rules_cluster_id_index",
         ]
     );
 }
@@ -342,7 +346,7 @@ fn every_down_is_transactional_or_says_why_not() {
     );
     assert_eq!(
         kinds.len(),
-        8,
+        13,
         "every migration after the baseline: {kinds:?}"
     );
 }
@@ -411,9 +415,13 @@ fn the_index_the_migrator_reads_from_an_up_script_is_the_one_its_down_drops() {
         [
             "idx_notification_deliveries_cluster_id",
             "idx_notification_deliveries_channel_cluster",
-            "idx_notification_policy_rows_cluster_wake"
+            "idx_notification_policy_rows_cluster_wake",
+            "idx_clusters_owner_id",
+            "idx_servers_cluster_id",
+            "idx_licenses_customer_id",
+            "idx_alert_rules_cluster_id"
         ],
-        "the three production index migrations (04, 05, 07), by the names the owner-run scripts gave their indexes"
+        "the production index migrations (04, 05, 07 by the names the owner-run scripts gave their indexes; 11 to 14 of S-RAW-9b)"
     );
 }
 

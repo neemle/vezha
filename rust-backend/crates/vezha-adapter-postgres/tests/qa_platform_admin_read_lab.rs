@@ -325,7 +325,7 @@ fn ms(since: std::time::Instant) -> f64 {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_the_lab_every_list_every_sort_old_text_against_new() {
     let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+    let db = FavoritesDb::create_migrated().await;
     let mut conn = db.connection().await;
     let n = accounts();
     grow(&mut conn, n).await;
@@ -602,7 +602,13 @@ async fn qa_the_lab_every_list_every_sort_old_text_against_new() {
 
     // 6. steady state: the same call twelve times on one connection (diesel-async keeps the prepared statement, so the server may switch to a
     //    GENERIC plan after the fifth execution; the tokio-postgres client of the old routes prepared afresh each time): the times by run
-    let one = PgPlatformAdminRead::new(db.pool(1));
+    //    (S-RAW-9b: on a pool carrying the mode the repositories' pools carry, `plan_cache_mode = force_custom_plan` of S-RAW-2c; the same
+    //    servers list on a bare pool is the control after the loop)
+    let production_mode = vezha_adapter_postgres::PlanCacheMode::ForceCustomPlan;
+    let one = PgPlatformAdminRead::new(
+        vezha_adapter_postgres::PgPool::build(&db.config(1).with_plan_cache_mode(production_mode))
+            .expect("a pool"),
+    );
     for (label, query) in [
         (
             "createdAt desc page 1",
@@ -666,6 +672,21 @@ async fn qa_the_lab_every_list_every_sort_old_text_against_new() {
         "qa sraw9 lab | steady state servers name asc | ms by run: {}",
         series.join(" ")
     );
+    // the control: the same list on a pool that sends no mode (the S-RAW-9 QA's F-1: from the sixth call the assignments read is planned
+    // generic and takes 10 times as long)
+    let bare = PgPlatformAdminRead::new(db.pool(1));
+    let mut series = Vec::new();
+    for _ in 0..12 {
+        let at = std::time::Instant::now();
+        bare.list_servers(AdminServerFilter::default(), ServerSort::default())
+            .await
+            .expect("the servers");
+        series.push(format!("{:.0}", ms(at)));
+    }
+    eprintln!(
+        "qa sraw9 lab | steady state servers name asc, BARE pool (control) | ms by run: {}",
+        series.join(" ")
+    );
 
     // 7. the clusters list of ALL owners, once each (quadratic: three correlated counts per cluster on tables with no index on the column)
     if std::env::var("QASRAW9_CLUSTERS_ALL").is_ok() {
@@ -687,6 +708,7 @@ async fn qa_the_lab_every_list_every_sort_old_text_against_new() {
         let bounded = PgPlatformAdminRead::new(
             vezha_adapter_postgres::PgPool::build(
                 &db.config(2)
+                    .with_plan_cache_mode(production_mode)
                     .with_statement_timeout(std::time::Duration::from_secs(15)),
             )
             .expect("a pool"),
@@ -705,6 +727,7 @@ async fn qa_the_lab_every_list_every_sort_old_text_against_new() {
         // and the health probe also use. Eight admin lists of all clusters at once hold all eight for their whole run: what does the probe say?
         let shared = vezha_adapter_postgres::PgPool::build(
             &db.config(8)
+                .with_plan_cache_mode(production_mode)
                 .with_statement_timeout(std::time::Duration::from_secs(15)),
         )
         .expect("a pool");

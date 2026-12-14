@@ -39,7 +39,8 @@ async fn world(
     FavoritesDb,
     Option<FavoritesDb>,
 ) {
-    let db = FavoritesDb::create().await;
+    // the database a START builds: the customers list reads the views and the indexes of the migrations after the baseline (S-RAW-9b)
+    let db = FavoritesDb::create_migrated().await;
     let metrics = if with_metrics {
         Some(FavoritesDb::create().await)
     } else {

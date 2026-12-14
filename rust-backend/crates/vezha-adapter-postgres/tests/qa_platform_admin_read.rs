@@ -243,7 +243,7 @@ struct OldEmail {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_the_customers_page_counts_are_the_old_statements_on_edge_data() {
     let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+    let db = FavoritesDb::create_migrated().await;
     let mut admin = db.connection().await;
     admin.batch_execute(EDGE_WORLD).await.expect("the world");
     let old: HashMap<Uuid, (i64, i64, i64)> = diesel::sql_query(OLD_COUNTS)
@@ -360,7 +360,7 @@ async fn qa_the_customers_page_counts_are_the_old_statements_on_edge_data() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_sixty_calls_of_every_method_on_one_connection_all_answer() {
     let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+    let db = FavoritesDb::create_migrated().await;
     let mut admin = db.connection().await;
     admin.batch_execute(ONE_OF_EACH).await.expect("the data");
     let metrics = FavoritesDb::create().await;
@@ -570,25 +570,22 @@ INSERT INTO server_license_assignments (id, server_id, license_id, activates_at,
 ANALYZE;
 ";
 
-/// QA finding F-1 of S-RAW-9, pinned as it IS today: diesel-async keeps every prepared statement of a connection, and Postgres may replace the
-/// custom plan of a statement by a GENERIC one from its sixth execution. The assignments read of the servers list takes the ids of the listed
-/// servers as ONE array parameter (`server_id = ANY($1)`); a generic plan cannot see how long the array is and filters the whole assignments table
-/// against it, once per row (quadratic: 10 s instead of 75 ms for 60,000 servers, measured in `## VEZHA-29 S-RAW-9 QA`). The old routes sent
-/// their text through tokio-postgres, which prepares afresh at every call: always a custom plan. The test counts the generic plans of the
-/// session after eight calls; when the finding is fixed (`plan_cache_mode = force_custom_plan` on the pools, or a read that does not take an
-/// array), this assertion is the one to turn round (`generic == 0`).
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_the_assignments_read_of_a_large_servers_list_is_planned_generic_after_five_calls_today()
-{
-    let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+/// How the server planned the assignments read of a servers list of 15,000 servers on ONE connection: `(generic, custom)` executions after
+/// `calls` calls of [`PlatformAdminRead::list_servers`] through the port on a pool built from `config`. (The statement that reads
+/// `pg_prepared_statements` is itself a prepared statement of the session with no parameter, always generic, and its own text names the
+/// table it filters on: the S-RAW-9 QA's pin counted it, "4 generic and 5 custom after eight calls" was 3 and 5; it is left out by its
+/// text, as S-RAW-2c's tests leave it out.)
+async fn planned_after(
+    db: &FavoritesDb,
+    config: vezha_adapter_postgres::PgConfig,
+    calls: usize,
+) -> (i64, i64) {
     let mut admin = db.connection().await;
     admin.batch_execute(MANY_SERVERS).await.expect("the data");
-    let pool = db.pool(1);
+    let pool = PgPool::build(&config).expect("a pool");
     let port = PgPlatformAdminRead::new(pool.clone());
     let mut listed = 0;
-    for _ in 0..8 {
+    for _ in 0..calls {
         listed = port
             .list_servers(AdminServerFilter::default(), ServerSort::default())
             .await
@@ -597,22 +594,104 @@ async fn qa_the_assignments_read_of_a_large_servers_list_is_planned_generic_afte
             .len();
     }
     assert_eq!(listed, 15_000);
+    plans_of_the_session(&pool, "%server_license_assignments%").await
+}
+
+/// `(generic, custom)` executions of the prepared statements of the pool's ONE session whose text matches `pattern` (a `LIKE` pattern, bound).
+async fn plans_of_the_session(pool: &PgPool, pattern: &str) -> (i64, i64) {
     let mut conn = pool.get().await.expect("the same session");
     let plans = diesel::sql_query(
         "SELECT COALESCE(sum(generic_plans), 0)::bigint AS generic, COALESCE(sum(custom_plans), 0)::bigint AS custom \
-         FROM pg_prepared_statements WHERE statement LIKE '%server_license_assignments%'",
+         FROM pg_prepared_statements WHERE statement LIKE $1 AND statement NOT LIKE '%pg_prepared_statements%'",
     )
+    .bind::<Text, _>(pattern)
     .get_result::<GenericPlans>(&mut *conn)
     .await
     .expect("the prepared statements of the session");
-    eprintln!(
-        "generic plans {}, custom plans {}",
-        plans.generic, plans.custom
+    (plans.generic, plans.custom)
+}
+
+/// The customers list on a pool with the repositories' mode: twelve pages of every sort in both directions, on ONE connection, and not one
+/// execution of a statement that reads the account table is planned generically (S-RAW-9b: the ranked statements and the page counts take
+/// their window and their ids as bound values, which is what a generic plan cannot see). The steady-state series of the lab showed a step of
+/// 40 per cent after the fifth call of one sort on a loaded host; this is what it is NOT.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_customers_page_is_never_planned_generic_on_the_repositories_pools() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create_migrated().await;
+    let mut admin = db.connection().await;
+    admin.batch_execute(EDGE_WORLD).await.expect("the world");
+    let pool = PgPool::build(
+        &db.config(1)
+            .with_plan_cache_mode(vezha_adapter_postgres::PlanCacheMode::ForceCustomPlan),
+    )
+    .expect("a pool");
+    let port = PgPlatformAdminRead::new(pool.clone());
+    for sort in [
+        CustomerSortField::CreatedAt,
+        CustomerSortField::Email,
+        CustomerSortField::Name,
+        CustomerSortField::ClusterCount,
+        CustomerSortField::ServerCount,
+        CustomerSortField::LicenseCount,
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            for page in 0..12 {
+                port.list_customers(&CustomerPageQuery {
+                    filter: CustomerFilter::default(),
+                    sort,
+                    direction,
+                    limit: 20,
+                    offset: page * 20,
+                })
+                .await
+                .unwrap_or_else(|e| panic!("{sort:?} {direction:?} page {page}: {e}"));
+            }
+        }
+    }
+    let (generic, custom) = plans_of_the_session(&pool, "%app_users%").await;
+    assert_eq!(generic, 0, "no generic plan; custom plans: {custom}");
+    assert!(custom >= 12 * 12, "the statements were counted: {custom}");
+}
+
+/// **F-1 of the S-RAW-9 QA, fixed in main by S-RAW-2c and pinned here on the read itself.** diesel-async keeps every prepared statement of a
+/// connection, and Postgres may replace the custom plan of a statement by a GENERIC one from its sixth execution. The assignments read of the
+/// servers list takes the ids of the listed servers as ONE array parameter (`server_id = ANY($1)`); a generic plan cannot see how long the
+/// array is and filters the whole assignments table against it, once per row (quadratic: 10 s instead of 75 ms for 60,000 servers). The old
+/// routes sent their text through tokio-postgres, which prepares afresh at every call: always a custom plan. On a pool with the mode the
+/// repositories' pools carry (`plan_cache_mode = force_custom_plan`, `PlanCacheMode::ForceCustomPlan`, what `pool_config_with` sets for every
+/// class) not one of the executions of eight calls is generic. Killed by a pool without the mode (the control below), by one that sets
+/// `force_generic_plan`, and by a read that took the mode off its own session.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_the_assignments_read_of_a_large_servers_list_is_never_planned_generic_on_the_repositories_pools()
+ {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create_migrated().await;
+    let config = db
+        .config(1)
+        .with_plan_cache_mode(vezha_adapter_postgres::PlanCacheMode::ForceCustomPlan);
+    let (generic, custom) = planned_after(&db, config, 12).await;
+    assert_eq!(
+        (generic, custom),
+        (0, 12),
+        "every execution of the assignments read was planned with its values"
     );
-    assert!(
-        plans.generic >= 1,
-        "today the assignments read is planned generic from its sixth execution (finding F-1); custom plans: {}",
-        plans.custom
+}
+
+/// The premise of the test above, so that it CAN fail: a pool that sends no mode (the server's `auto`) plans the same read generically
+/// from its sixth execution (4 generic and 5 custom after eight calls, as the QA measured).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qa_a_pool_without_the_mode_plans_the_assignments_read_generic_after_five_calls() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create_migrated().await;
+    let (generic, custom) = planned_after(&db, db.config(1), 8).await;
+    assert_eq!(
+        (generic, custom),
+        (3, 5),
+        "the control: without the mode the first five executions are planned with their values and the three after them generically"
     );
 }
 
@@ -691,7 +770,7 @@ struct DayText {
 async fn qa_the_access_ports_licence_facts_are_judged_on_the_utc_date_today() {
     use vezha_application::ClusterAccess;
     let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+    let db = FavoritesDb::create_migrated().await;
     let mut admin = db.connection().await;
     admin.batch_execute(ONE_OF_EACH).await.expect("the data");
     let day_in =

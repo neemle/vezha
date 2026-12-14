@@ -549,7 +549,9 @@ impl PlatformAdminRead for InMemoryPlatformAdminRead {
         };
         admitted.sort_by(|a, b| {
             let (ca, cb) = (counts(a), counts(b));
-            match query.sort {
+            // the key asked for, then the account's id ascending whatever the direction: a total order, so that accounts that tie on the
+            // key (one instant stamped on a bulk import, equal names, equal counts) are on exactly one page (S-RAW-9b, F-5)
+            let by_key = match query.sort {
                 CustomerSortField::Email => sort_cmp(&a.email, &b.email, query.direction),
                 CustomerSortField::Name => sort_cmp(&a.spec.name, &b.spec.name, query.direction),
                 CustomerSortField::CreatedAt => sort_cmp(
@@ -560,7 +562,8 @@ impl PlatformAdminRead for InMemoryPlatformAdminRead {
                 CustomerSortField::ClusterCount => sort_cmp(&ca.0, &cb.0, query.direction),
                 CustomerSortField::ServerCount => sort_cmp(&ca.1, &cb.1, query.direction),
                 CustomerSortField::LicenseCount => sort_cmp(&ca.2, &cb.2, query.direction),
-            }
+            };
+            by_key.then(a.id.cmp(&b.id))
         });
         Ok(admitted
             .into_iter()

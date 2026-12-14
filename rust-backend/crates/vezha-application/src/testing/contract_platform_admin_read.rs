@@ -277,9 +277,91 @@ pub async fn port_contract_platform_admin_read(
     contract_servers(port, fixture).await;
     contract_assignments(port, fixture).await;
     contract_customers(port, fixture).await;
+    contract_customer_ties(port, fixture).await;
     contract_customer_licences(port, fixture).await;
     contract_geo(port, fixture).await;
     contract_online(port, fixture).await;
+}
+
+/// Every sort of the customers list is a TOTAL order (VEZHA-29 S-RAW-9b, F-5 of the S-RAW-9 QA): accounts that tie on the key (one instant
+/// stamped on a bulk import, the same name, the same count) are in ONE position of the order, ascending by id, so a walk through the pages
+/// meets each account exactly once and the pages put end to end are the one big page. The old statements ended every `ORDER BY` with one
+/// key: two accounts with the same `created_at` could be on two pages or on none.
+///
+/// Eleven accounts with ONE name and ONE creation instant, a third of them owning a cluster (the counts tie in two groups): for each of the
+/// six sorts in both directions, the pages of 3 and of 4 read to the end equal the page of 50, nobody twice, nobody missing, and every
+/// neighbouring pair that ties on the key is in ascending id order.
+async fn contract_customer_ties(port: &dyn PlatformAdminRead, fx: &dyn AdminReadFixture) {
+    let tag = fx.tag().await;
+    for i in 0..11 {
+        let mut spec = AccountSpec::named("Twin", 100);
+        spec.local = format!("twin{i:02}");
+        let id = fx.account(&tag, &spec).await;
+        if i % 3 == 0 {
+            fx.cluster(id, &ClusterSpec::named(&format!("twin-{i}"), 1))
+                .await;
+        }
+    }
+    use CustomerSortField::*;
+    use SortDirection::*;
+    for sort in [
+        CreatedAt,
+        Email,
+        Name,
+        ClusterCount,
+        ServerCount,
+        LicenseCount,
+    ] {
+        for direction in [Asc, Desc] {
+            let read = |limit, offset| {
+                let query = page(&tag, sort, direction, limit, offset);
+                async move {
+                    port.list_customers(&query).await.unwrap_or_else(|e| {
+                        panic!("platform admin read: list_customers failed: {e}")
+                    })
+                }
+            };
+            let whole = read(50, 0).await;
+            assert_eq!(
+                whole.len(),
+                11,
+                "{sort:?} {direction:?}: the eleven twins are admitted"
+            );
+            let whole_ids: Vec<Uuid> = whole.iter().map(|r| r.id).collect();
+            for size in [3_i64, 4] {
+                let mut walked = Vec::new();
+                let mut offset = 0;
+                loop {
+                    let rows = read(size, offset).await;
+                    if rows.is_empty() {
+                        break;
+                    }
+                    offset += rows.len() as i64;
+                    walked.extend(rows.iter().map(|r| r.id));
+                }
+                assert_eq!(
+                    walked, whole_ids,
+                    "platform admin read: {sort:?} {direction:?}, pages of {size}: an account that ties is on one page, in one place"
+                );
+            }
+            for pair in whole.windows(2) {
+                let tie = match sort {
+                    CreatedAt => pair[0].created_at == pair[1].created_at,
+                    Email => false,
+                    Name => pair[0].name == pair[1].name,
+                    ClusterCount => pair[0].cluster_count == pair[1].cluster_count,
+                    ServerCount => pair[0].server_count == pair[1].server_count,
+                    LicenseCount => pair[0].license_count == pair[1].license_count,
+                };
+                if tie {
+                    assert!(
+                        pair[0].id < pair[1].id,
+                        "platform admin read: {sort:?} {direction:?}: accounts that tie are listed by id, ascending"
+                    );
+                }
+            }
+        }
+    }
 }
 
 async fn contract_ping(port: &dyn PlatformAdminRead) {

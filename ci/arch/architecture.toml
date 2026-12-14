@@ -643,6 +643,11 @@ layer = "adapters"
 note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/views.rs"
+layer = "adapters"
+note = "the three migration-defined views of the customers list's counts (vezha_cluster_counts, vezha_server_counts, vezha_license_counts, created by business migration 00000000000010) declared as read-only tables: the typed form of the old statement's derived tables, which diesel cannot write in a FROM (VEZHA-29 S-RAW-9b, F-2 of the S-RAW-9 QA); declarations only, no SQL text"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs"
 layer = "adapters"
 note = "the nine-column form of metric_samples_1m (the partitioned plain form of VEZHA-31, with the generated labels_key): kept apart from the eight-column read table because the live TimescaleDB aggregate has no ninth column; only the rollup of S-RAW-16 imports it (VEZHA-29 S-RAW-2b, QA finding QF-2)"

@@ -41,6 +41,7 @@ pub mod repositories;
 pub mod schema;
 pub mod schema_partitioned;
 pub mod tx;
+pub mod views;
 
 pub use access::PgClusterAccess;
 pub use activity::{ActivityCounts, PoolActivity};
@@ -67,7 +68,7 @@ pub use migrator::{
 };
 pub use platform_admin_read::{
     PgPlatformAdminRead, clusters_statement, customers_count_statement, customers_page_statement,
-    owner_counts_statements, servers_statement,
+    customers_ranked_statement, owner_counts_statements, servers_statement,
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};

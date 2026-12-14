@@ -21,7 +21,7 @@ use serde_json::Value;
 use uuid::Uuid;
 use vezha_adapter_postgres::{
     PgPlatformAdminRead, clusters_statement, customers_count_statement, customers_page_statement,
-    servers_statement,
+    customers_ranked_statement, owner_counts_statements, servers_statement,
 };
 use vezha_application::platform_admin_read::PlatformAdminRead;
 use vezha_application::platform_admin_read::{
@@ -346,7 +346,7 @@ fn report(rows: &[Row]) {
 async fn the_typed_statements_read_the_indexes_the_old_ones_read_and_the_page_does_not_scan_the_table()
  {
     let _ = NEEDS_DATABASE;
-    let db = FavoritesDb::create().await;
+    let db = FavoritesDb::create_migrated().await;
     let mut conn = db.connection().await;
     grow(&mut conn, accounts()).await;
     conn.batch_execute(EXPLAIN_FUNCTION)
@@ -540,4 +540,215 @@ async fn the_typed_statements_read_the_indexes_the_old_ones_read_and_the_page_do
     });
 
     report(&rows);
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// VEZHA-29 S-RAW-9b: the count sorts rank through the migration-defined views, the indexes of the migrations are what the reads probe
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+fn page_of(sort: CustomerSortField, direction: SortDirection) -> CustomerPageQuery {
+    page(sort, direction, None)
+}
+
+/// The three count sorts and the own-column sorts, as TEXT (no database): the statement of a count sort ranks through the view of that
+/// count and groups nothing itself (the aggregate is inside the view, evaluated BEFORE the join: the shape of the old statement's derived
+/// table, which beat every typed twin that groups after the join, measured in `## VEZHA-29 S-RAW-9b`), ends with the account's id, and the
+/// page counts of the other two read the views too. The own-column sorts that can tie (`createdAt`, `name`) end with the id; the unique
+/// `email` needs none.
+#[test]
+fn the_count_sorts_rank_through_the_views_and_group_nothing_and_every_sort_ends_with_the_id() {
+    for (sort, view) in [
+        (CustomerSortField::ClusterCount, "vezha_cluster_counts"),
+        (CustomerSortField::ServerCount, "vezha_server_counts"),
+        (CustomerSortField::LicenseCount, "vezha_license_counts"),
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let text = customers_ranked_statement(&page_of(sort, direction))
+                .expect("a statement")
+                .expect("a count sort has a ranked statement");
+            assert!(
+                text.contains(&format!("LEFT OUTER JOIN \"{view}\"")),
+                "{sort:?}: ranks through {view}: {text}"
+            );
+            assert!(
+                !text.contains("GROUP BY") && !text.contains("count("),
+                "{sort:?}: the aggregate is the view's, the statement groups nothing: {text}"
+            );
+            assert!(
+                text.contains("\"app_users\".\"id\" ASC"),
+                "{sort:?}: the order ends with the account's id: {text}"
+            );
+            for table in ["\"clusters\"", "\"servers\"", "\"licenses\""] {
+                assert!(
+                    !text.contains(&format!("FROM {table}"))
+                        && !text.contains(&format!("JOIN {table}")),
+                    "{sort:?}: no child table is named by the page statement: {text}"
+                );
+            }
+        }
+    }
+    for sort in [
+        CustomerSortField::CreatedAt,
+        CustomerSortField::Name,
+        CustomerSortField::Email,
+    ] {
+        assert!(
+            customers_ranked_statement(&page_of(sort, SortDirection::Asc))
+                .expect("a statement")
+                .is_none(),
+            "{sort:?} is not a count sort"
+        );
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let text = customers_page_statement(&page_of(sort, direction)).expect("a statement");
+            let ends_with_id = text.contains("\"app_users\".\"id\" ASC");
+            assert_eq!(
+                ends_with_id,
+                sort != CustomerSortField::Email,
+                "{sort:?} {direction:?}: createdAt and name end with the id (a tie must not move between pages), email is unique: {text}"
+            );
+        }
+    }
+    for statement in owner_counts_statements(&[Uuid::nil()]) {
+        assert!(
+            statement.contains("vezha_") && !statement.contains("GROUP BY"),
+            "the counts of a page read the views: {statement}"
+        );
+    }
+}
+
+/// `$1` of a statement whose one bound value is a list of uuids, filled with it (`debug_query` prints `-- binds: [[a, b]]`).
+fn inline_uuid_list(statement: &str) -> String {
+    let (sql, binds) = statement
+        .split_once(" -- binds: ")
+        .expect("a statement with its binds");
+    let ids: Vec<&str> = binds
+        .split(|c: char| !(c.is_ascii_hexdigit() || c == '-'))
+        .filter(|t| t.len() == 36)
+        .collect();
+    assert!(
+        !ids.is_empty() && sql.contains("$1") && !sql.contains("$2"),
+        "{statement}"
+    );
+    let list = ids
+        .iter()
+        .map(|id| format!("'{id}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    sql.replace("$1", &format!("ARRAY[{list}]::uuid[]"))
+}
+
+/// **F-2 and F-4 of the S-RAW-9 QA, as plans.** With sequential scans made as expensive as the planner can (`enable_seqscan = off`, the typed
+/// `set_config` on the session: the plan then uses an index whenever one exists for the predicate, so the test does not depend on how big the
+/// tables are), the counts of a page of accounts probe `clusters(owner_id)`, `servers(cluster_id)` and `licenses(customer_id)`, and the
+/// clusters list (one owner and all of them) probes the indexes of the migrations 11 to 14 for its three correlated counts. Without
+/// the migration of an index its probe is a sequential scan and the test is red: killed by a business set without any of
+/// `00000000000011` to `00000000000014`. On the default settings the ranked page statements of the three count sorts have no correlated
+/// subplan and read nothing but the account table and the child tables of their count (the aggregate is the view's).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_page_counts_and_the_clusters_lists_probe_the_indexes_of_the_migrations() {
+    use diesel::{ExpressionMethods, QueryDsl};
+    use vezha_adapter_postgres::functions::set_config;
+    use vezha_adapter_postgres::schema::{app_users, clusters};
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create_migrated().await;
+    let mut conn = db.connection().await;
+    grow(&mut conn, accounts()).await;
+    conn.batch_execute(EXPLAIN_FUNCTION)
+        .await
+        .expect("the helper");
+
+    // the ranked pages, default settings: no per-row subplan, nothing but the account table and the child table of the count is scanned
+    for (sort, tables) in [
+        (
+            CustomerSortField::ClusterCount,
+            vec!["app_users", "clusters"],
+        ),
+        (
+            CustomerSortField::ServerCount,
+            vec!["app_users", "clusters", "servers"],
+        ),
+        (
+            CustomerSortField::LicenseCount,
+            vec!["app_users", "licenses"],
+        ),
+    ] {
+        for direction in [SortDirection::Asc, SortDirection::Desc] {
+            let text = customers_ranked_statement(&page_of(sort, direction))
+                .expect("a statement")
+                .expect("ranked");
+            let (plan, _, _) = measure(&mut conn, &inline(&text), 1).await;
+            assert_eq!(plan.subplan_loops, 0, "{sort:?} {direction:?}: {plan:?}");
+            for seq in &plan.sequential {
+                assert!(
+                    tables.contains(&seq.as_str()),
+                    "{sort:?} {direction:?} scans {seq}: {plan:?}"
+                );
+            }
+        }
+    }
+
+    // the probes
+    diesel::select(set_config("enable_seqscan", "off", false))
+        .execute(&mut conn)
+        .await
+        .expect("the planner setting of the session");
+    let ids: Vec<Uuid> = app_users::table
+        .select(app_users::id)
+        .order(app_users::id.asc())
+        .limit(5)
+        .load(&mut conn)
+        .await
+        .expect("five accounts");
+    let owner: Uuid = clusters::table
+        .select(clusters::owner_id)
+        .order(clusters::id.asc())
+        .first(&mut conn)
+        .await
+        .expect("an owner");
+    let [by_clusters, by_servers, by_licences] = owner_counts_statements(&ids);
+    for (label, statement, wanted) in [
+        ("page clusters", by_clusters, vec!["idx_clusters_owner_id"]),
+        (
+            "page servers",
+            by_servers,
+            vec!["idx_clusters_owner_id", "idx_servers_cluster_id"],
+        ),
+        (
+            "page licences",
+            by_licences,
+            vec!["idx_licenses_customer_id"],
+        ),
+    ] {
+        let (plan, _, _) = measure(&mut conn, &inline_uuid_list(&statement), 1).await;
+        for index in &wanted {
+            assert!(
+                plan.indexes.iter().any(|i| i == index),
+                "{label}: the plan probes {index}: {plan:?}"
+            );
+        }
+        assert!(
+            plan.sequential.is_empty(),
+            "{label}: no sequential scan when the indexes exist: {plan:?}"
+        );
+    }
+    let counts = |plan: &Plan| {
+        [
+            "idx_servers_cluster_id",
+            "idx_licenses_customer_id",
+            "idx_alert_rules_cluster_id",
+        ]
+        .iter()
+        .all(|index| plan.indexes.iter().any(|i| i == index))
+    };
+    let (one, _, _) = measure(&mut conn, &inline(&clusters_statement(Some(owner))), 1).await;
+    assert!(
+        counts(&one) && one.indexes.iter().any(|i| i == "idx_clusters_owner_id"),
+        "the clusters of one owner: the owner's rows and the three correlated counts probe indexes: {one:?}"
+    );
+    let (all, _, _) = measure(&mut conn, &inline(&clusters_statement(None)), 1).await;
+    assert!(
+        counts(&all),
+        "the list of every cluster: its three correlated counts probe indexes: {all:?}"
+    );
 }

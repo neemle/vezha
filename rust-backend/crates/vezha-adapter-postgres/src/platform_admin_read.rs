@@ -18,7 +18,7 @@
 //! | `list_servers` | `format!`-built: `SELECT .. FROM servers s JOIN clusters c JOIN app_users u {where} {order_by_sql()}` (a `WHERE` of two optional `$n` conditions, six constant `ORDER BY` texts with `COALESCE(s.alias, s.name)`), and the assignments read | one boxed query, the two filters added when given, the six orders as typed `order` calls with the declared `coalesce` |
 //! | assignments of listed servers | `SELECT sla.server_id, sla.license_id, CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, (l.paused_at IS NOT NULL), (l.deleted_at IS NOT NULL), sla.activates_at, (sla.deactivated_at IS NOT NULL) FROM server_license_assignments sla JOIN licenses l .. WHERE sla.server_id = ANY($1) ORDER BY sla.server_id, sla.activates_at DESC, sla.created_at DESC, sla.id` | the same, `CURRENT_DATE` is `diesel::dsl::today` |
 //! | `server_assignments` | `concat!` of a literal and `assignment_is_pending_today!()`: `SELECT sla.id, .., (sla.deactivated_at IS NULL AND sla.activates_at > CURRENT_DATE) AS is_pending_today, l.level, l.duration_months, l.end_date FROM sla JOIN licenses l WHERE sla.server_id = $1 ORDER BY sla.activates_at DESC` | the same, the label is `is_null().and(gt(today))` |
-//! | `count_customers`, `list_customers` | two `format!`-built statements (count, page): `FROM app_users u [LEFT JOIN (SELECT owner_id, COUNT(*) FROM clusters GROUP BY owner_id) cc] [.. sc] [.. lc] WHERE ($1::TEXT IS NULL OR u.email ILIKE '%' \|\| $1 \|\| '%' OR u.name ILIKE ..) AND ($2 IS NULL OR u.created_at >= $2) AND ($3 IS NULL OR .. <= $3) [AND u.deleted_at IS NULL] ORDER BY {col} {dir} LIMIT $4 OFFSET $5`, where `{license_col}` / `{license_join}` fall back to `0::BIGINT` / nothing when `to_regclass('public.licenses')` is NULL | boxed filters on `app_users` (a filter is added only when its value is given: the same set of rows as the `$n IS NULL OR` text) for the count and the page. The page is the account's columns with a typed order when the sort is one of its own (`createdAt`, `email`, `name`: ONE statement); the three counts are three GROUPED reads (`GROUP BY owner_id`, scoped to the accounts of the page by `= ANY($1)`), and for a sort BY a count the grouped read of the whole table ranks every admitted account (as the old derived table did) and the window is read by id. **Why not the correlated subselects**: they are the typed twin of the derived tables, and the baseline has no index on `clusters(owner_id)`, `servers(cluster_id)` or `licenses(customer_id)`, so each reads its table once per ROW (a page of 50 reads each table 50 times, a sort by a count once per account: measured in `tests/platform_admin_read_plans.rs`); the plan's other way out, the migration-defined view `vezha_account_counts`, needs the migrator (S-RAW-1), which is not on main. A deployment without the licence table counts no licences (the three counts of such an account are what a missing table counts: none) |
+//! | `count_customers`, `list_customers` | two `format!`-built statements (count, page): `FROM app_users u [LEFT JOIN (SELECT owner_id, COUNT(*) FROM clusters GROUP BY owner_id) cc] [.. sc] [.. lc] WHERE ($1::TEXT IS NULL OR u.email ILIKE '%' \|\| $1 \|\| '%' OR u.name ILIKE ..) AND ($2 IS NULL OR u.created_at >= $2) AND ($3 IS NULL OR .. <= $3) [AND u.deleted_at IS NULL] ORDER BY {col} {dir} LIMIT $4 OFFSET $5`, where `{license_col}` / `{license_join}` fall back to `0::BIGINT` / nothing when `to_regclass('public.licenses')` is NULL | boxed filters on `app_users` (a filter is added only when its value is given: the same set of rows as the `$n IS NULL OR` text) for the count and the page. The page is the account's columns with a typed order when the sort is one of its own (`createdAt`, `email`, `name`: ONE statement); the three counts are read from the migration-defined VIEWS `vezha_cluster_counts`, `vezha_server_counts` and `vezha_license_counts` ([`crate::views`], business migration `00000000000010`: one row per owner that has any, `GROUP BY owner` inside the view), scoped to the accounts of the page by `= ANY($1)` (the filter is pushed below the aggregate and probes the indexes of the migrations `00000000000011` to `00000000000013`), and for a sort BY a count the account table is LEFT JOINed to the view of that count (aggregated BEFORE the join, as the old derived table was) and ranked by `coalesce(count, 0)` then by id, the window taken by that one statement. **Why a view**: diesel has no derived table in `FROM`; the typed twins measured on the lab of the record lose to the old statement (the correlated subselect reads the child table once per account, the left join with `GROUP BY account` groups all 150,000 accounts after the join: +27 to +84 per cent, S-RAW-9 QA F-2, `## VEZHA-29 S-RAW-9b` section 3), the view is the shape the program's plan names for it and the planner flattens it into the old statement's plan. A deployment without the licence table counts no licences (the three counts of such an account are what a missing table counts: none) |
 //! | `customer_licences` | `SELECT .. , (paused_at IS NULL AND cancelled_at IS NULL AND deleted_at IS NULL AND start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE) AS is_active_today FROM licenses WHERE customer_id = $1 AND deleted_at IS NULL ORDER BY created_at DESC` after `SELECT to_regclass($1) IS NOT NULL` | the same, the label a typed boolean expression over `today`; the existence probe is the declared `to_regclass` |
 //! | `geo_blocks_of`, `global_geo_blocks` | two plain selects | the same |
 //!
@@ -35,7 +35,7 @@ use async_trait::async_trait;
 use diesel::dsl::{count_star, now, today};
 use diesel::pg::data_types::PgInterval;
 use diesel::prelude::*;
-use diesel::sql_types::{Bool, Integer, Nullable, Text, Timestamptz};
+use diesel::sql_types::{Integer, Timestamptz};
 use diesel_async::{AsyncConnection, RunQueryDsl};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
@@ -52,12 +52,13 @@ use vezha_domain::datetime::{self, Day, Timestamp};
 use crate::call::{checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
-use crate::functions::{coalesce, to_regclass};
+use crate::functions::{coalesce, set_config, to_regclass};
 use crate::pool::{Conn, PgPool};
 use crate::schema::{
     alert_rules, app_users, clusters, geo_blocks, global_geo_blocks, incidents, licenses,
     metric_samples, server_license_assignments, servers,
 };
+use crate::views::{vezha_cluster_counts, vezha_license_counts, vezha_server_counts};
 
 /// The database's clock as a `timestamptz` (`now()` is a `timestamp` in diesel's own typing: see the MCP store).
 macro_rules! clock {
@@ -66,12 +67,27 @@ macro_rules! clock {
     };
 }
 
+/// How many of the PLATFORM-WIDE reads (the clusters list, the servers list, the servers of the clusters list: their work grows with the
+/// platform, not with a page) may hold a connection at once (VEZHA-29 S-RAW-9b, F-4 of the S-RAW-9 QA). They run on the DIRECTORY pool (8
+/// connections in production, 3 s acquire bound) that every tenant's access check and the health probe also use: the QA measured eight
+/// lists of all clusters holding all eight connections for their whole run and `/api/health` answering 503 after its 3 s bound. With the
+/// indexes of the migrations 11 to 14 a list of 20,000 clusters takes 1.2 s (26 s for one owner's 1,538 and more than 150 s for all
+/// before), which is still all eight connections for 1.2 s at the lab's size and proportionally more on a bigger platform: two of them hold
+/// at most two connections, six stay for the rest of the process. A caller that finds both places taken WAITS for one (holding no
+/// connection) for [`WIDE_READ_WAIT`] and then gets the retryable 503 of an unavailable pool.
+pub const WIDE_READS_AT_ONCE: usize = 2;
+
+/// How long a platform-wide read waits for one of its [`WIDE_READS_AT_ONCE`] places: the directory pool's own acquire bound.
+pub const WIDE_READ_WAIT: std::time::Duration = std::time::Duration::from_secs(3);
+
 /// The platform-admin reads on Postgres.
 #[derive(Clone)]
 pub struct PgPlatformAdminRead {
     pool: PgPool,
     /// The pool of the METRICS database (`online_servers`); `None` in a process that has none.
     metrics: Option<PgPool>,
+    /// The places of the platform-wide reads ([`WIDE_READS_AT_ONCE`]); clones of this repository share them.
+    wide: std::sync::Arc<tokio::sync::Semaphore>,
 }
 
 impl PgPlatformAdminRead {
@@ -81,7 +97,27 @@ impl PgPlatformAdminRead {
         Self {
             pool,
             metrics: None,
+            wide: std::sync::Arc::new(tokio::sync::Semaphore::new(WIDE_READS_AT_ONCE)),
         }
+    }
+
+    /// A place for a platform-wide read, waiting at most `limit` for one: the place is held until the returned permit is dropped (after
+    /// the read's connection is given back). Taken BEFORE a connection, so a caller that waits holds none.
+    async fn wide_within(
+        &self,
+        limit: std::time::Duration,
+    ) -> Result<tokio::sync::SemaphorePermit<'_>, PortError> {
+        match tokio::time::timeout(limit, self.wide.acquire()).await {
+            Ok(Ok(permit)) => Ok(permit),
+            _ => Err(PortError::Unavailable(format!(
+                "the platform-wide admin reads are all busy (at most {WIDE_READS_AT_ONCE} at once)"
+            ))),
+        }
+    }
+
+    /// [`Self::wide_within`] for [`WIDE_READ_WAIT`].
+    async fn wide(&self) -> Result<tokio::sync::SemaphorePermit<'_>, PortError> {
+        self.wide_within(WIDE_READ_WAIT).await
     }
 
     /// The same reads with the online count on `pool`, the pool of the metrics database (a small pool of its own: the metrics database
@@ -130,19 +166,14 @@ fn escape_like(input: &str) -> String {
         .replace('_', "\\_")
 }
 
-diesel::define_sql_function! {
-    /// `set_config(name, NULL, is_local)`: a NULL value resets the setting to its default as of the start of the SESSION, which is the
-    /// value the DATABASE (or the role) gives it (`ALTER DATABASE .. SET ..`); the declared `tx::set_config` takes a text.
-    #[sql_name = "set_config"]
-    fn set_config_default(name: Text, value: Nullable<Text>, is_local: Bool) -> Nullable<Text>;
-}
-
 /// Runs `body` in a transaction whose time zone is the DATABASE's. diesel-async sets the zone of EVERY session it opens to `UTC`
 /// (`SET TIME ZONE 'UTC'`, in its connection set-up), so a session's `CURRENT_DATE` is the UTC date; the licence labels and the days a
 /// licence has left are judged on the date of the database's own zone (VEZHA-180: the agent handshake compares with it), which the
 /// in-tree pool's sessions had. The first statement of the transaction puts the zone back to the setting the database gives it, for the
-/// transaction only: the connection returns to the pool as it was. (The same gap is in `access.rs`'s licence read, a finding of
-/// `## VEZHA-29 S-RAW-9`.)
+/// transaction only: the connection returns to the pool as it was. The reset is the library's own [`set_config`] with a NULL value
+/// (`set_config(name, NULL, true)`: a NULL value resets the setting to what the DATABASE or the role gives it, `ALTER DATABASE .. SET ..`);
+/// this file declares no SQL function of its own (S-RAW-9b, F-3: the S-RAW-0b gate refuses a binding outside the library's modules).
+/// (The same gap is in `access.rs`'s licence read, a finding of `## VEZHA-29 S-RAW-9`.)
 ///
 /// A macro, not a function taking the body: the body's future has to be `Send` for `transaction`, which a generic async closure cannot
 /// promise. `in_database_zone!(conn, tx, <a query>.load::<Row>(tx))` is the future of that one load, in the transaction `tx`.
@@ -150,7 +181,7 @@ macro_rules! in_database_zone {
     ($conn:ident, $tx:ident, $load:expr) => {
         $conn
             .transaction::<_, RepoError, _>(async |$tx: &mut Conn| {
-                diesel::select(set_config_default("TimeZone", None::<String>, true))
+                diesel::select(set_config("TimeZone", None::<String>, true))
                     .execute($tx)
                     .await?;
                 Ok($load.await?)
@@ -781,67 +812,76 @@ macro_rules! account_page_columns {
     };
 }
 
-/// The clusters an account owns, per owner (`None`: every owner). The old statement summed them for every account at once in a derived
-/// table; the correlated subselect that would be its typed twin reads `clusters` once PER ROW (the baseline has no index on
-/// `clusters(owner_id)`: measured in `tests/platform_admin_read_plans.rs`), so the count is a grouped read of its own, scoped to the
-/// accounts of the page.
+/// The clusters an account owns, per owner (`None`: every owner), read from the migration-defined view `vezha_cluster_counts` (one row per
+/// owner with at least one: [`crate::views`]). The old statement summed them for every account at once in a derived table, which diesel
+/// cannot write; the correlated subselect that would be its typed twin reads `clusters` once PER ROW. A filter on the view's grouping column
+/// is pushed below the aggregate, so a read scoped to the accounts of a page probes `clusters(owner_id)`.
 macro_rules! clusters_by_owner_query {
     ($owners:expr) => {{
         let owners: Option<&[Uuid]> = $owners;
-        let mut query = clusters::table
-            .group_by(clusters::owner_id)
-            .select((clusters::owner_id, count_star()))
+        let mut query = vezha_cluster_counts::table
+            .select((vezha_cluster_counts::account_id, vezha_cluster_counts::cnt))
             .into_boxed();
         if let Some(owners) = owners {
-            query = query.filter(clusters::owner_id.eq_any(owners));
+            query = query.filter(vezha_cluster_counts::account_id.eq_any(owners));
         }
         query
     }};
 }
 
-/// The servers in the clusters an account owns, per owner.
+/// The servers in the clusters an account owns, per owner (the view `vezha_server_counts`).
 macro_rules! servers_by_owner_query {
     ($owners:expr) => {{
         let owners: Option<&[Uuid]> = $owners;
-        let mut query = servers::table
-            .inner_join(clusters::table.on(clusters::id.eq(servers::cluster_id)))
-            .group_by(clusters::owner_id)
-            .select((clusters::owner_id, count_star()))
+        let mut query = vezha_server_counts::table
+            .select((vezha_server_counts::account_id, vezha_server_counts::cnt))
             .into_boxed();
         if let Some(owners) = owners {
-            query = query.filter(clusters::owner_id.eq_any(owners));
+            query = query.filter(vezha_server_counts::account_id.eq_any(owners));
         }
         query
     }};
 }
 
-/// The licences an account holds that are not deleted (a paused or cancelled one counts), per customer.
+/// The licences an account holds that are not deleted (a paused or cancelled one counts), per customer (the view `vezha_license_counts`).
 macro_rules! licences_by_owner_query {
     ($owners:expr) => {{
         let owners: Option<&[Uuid]> = $owners;
-        let mut query = licenses::table
-            .filter(licenses::deleted_at.is_null())
-            .group_by(licenses::customer_id)
-            .select((licenses::customer_id, count_star()))
+        let mut query = vezha_license_counts::table
+            .select((vezha_license_counts::account_id, vezha_license_counts::cnt))
             .into_boxed();
         if let Some(owners) = owners {
-            query = query.filter(licenses::customer_id.eq_any(owners));
+            query = query.filter(vezha_license_counts::account_id.eq_any(owners));
         }
         query
     }};
 }
 
 /// The order of a page whose sort is one of the account's own columns (the other three sorts are made from the counts).
+///
+/// **A total order (S-RAW-9b, F-5).** The old statements ended every `ORDER BY` with ONE key, so two accounts that tie on it (a bulk import
+/// or a migration that stamps one instant on every row: `createdAt`, the DEFAULT sort; two people called alike: `name`) could appear on two
+/// pages or on none, because the plan decides the order of ties anew at each page. `createdAt` and `name` end with the account's id
+/// (ascending, whatever the direction: the same last key as the three count sorts and the servers' six sorts). `email` is `UNIQUE NOT NULL`
+/// in the schema, so it is a total order by itself and carries no second key (the plan reads the unique index for it).
 macro_rules! ordered_accounts {
     ($query:expr, $sort:expr, $direction:expr) => {{
         let query = $query;
         match ($sort, $direction) {
             (CustomerSortField::Email, SortDirection::Asc) => query.order(app_users::email.asc()),
             (CustomerSortField::Email, SortDirection::Desc) => query.order(app_users::email.desc()),
-            (CustomerSortField::Name, SortDirection::Asc) => query.order(app_users::name.asc()),
-            (CustomerSortField::Name, SortDirection::Desc) => query.order(app_users::name.desc()),
-            (_, SortDirection::Asc) => query.order(app_users::created_at.asc()),
-            (_, SortDirection::Desc) => query.order(app_users::created_at.desc()),
+            (CustomerSortField::Name, SortDirection::Asc) => {
+                query.order((app_users::name.asc(), app_users::id.asc()))
+            }
+            (CustomerSortField::Name, SortDirection::Desc) => {
+                query.order((app_users::name.desc(), app_users::id.asc()))
+            }
+            (_, SortDirection::Asc) => {
+                query.order((app_users::created_at.asc(), app_users::id.asc()))
+            }
+            (_, SortDirection::Desc) => {
+                query.order((app_users::created_at.desc(), app_users::id.asc()))
+            }
         }
     }};
 }
@@ -891,29 +931,85 @@ async fn count_customers(conn: &mut Conn, filter: &CustomerFilter) -> Result<i64
     )
 }
 
-/// The page of the customers list RANKED BY A COUNT: `$joined` is `app_users` left-joined to the rows `$counted` counts, grouped by the
-/// account's primary key (so the account's own columns are selectable beside the aggregate), filtered like every page, ordered by the count
-/// in the direction asked and then by id (the old statement had no second key; this one makes the order total), windowed.
-macro_rules! ranked_page {
-    ($joined:expr, $counted:expr, $query:expr, $conn:expr) => {{
+/// The page of the customers list RANKED BY A COUNT: `$joined` is `app_users` left-joined to the view that holds the count (one row per
+/// owner that has any, aggregated BEFORE the join, as the old statement's derived table was), `$counted` is `coalesce(count, 0)`; filtered
+/// like every page, ordered by the count in the direction asked and then by id (the old statement had no second key; this one makes the
+/// order total), windowed. (S-RAW-9b, F-2: the first form of this statement joined the child rows themselves and grouped by the account,
+/// which groups every admitted account after the join and lost to the old statement by 27 to 84 per cent on the lab of the record.)
+///
+/// **It ranks over the NARROW tuple `(id, count)`** and the page's rows are read by id afterwards (`list_customers`): the sort of a deep page
+/// orders every admitted account, and a sort of 150,000 seven-column rows is slower than a sort of 150,000 pairs (measured on the lab of the
+/// record, a deep page of the licence count: 12 per cent slower than the old statement with the wide tuple, 5 to 11 per cent faster with the
+/// narrow one; `## VEZHA-29 S-RAW-9b`, section 3).
+macro_rules! ranked_query {
+    ($joined:expr, $counted:expr, $query:expr) => {{
         let query: &CustomerPageQuery = $query;
         let boxed = customers_filtered!(
-            $joined
-                .group_by(app_users::id)
-                .select((account_page_columns!(), $counted))
-                .into_boxed(),
+            $joined.select((app_users::id, $counted)).into_boxed(),
             &query.filter
         );
         let ordered = match query.direction {
             SortDirection::Asc => boxed.order(($counted.asc(), app_users::id.asc())),
             SortDirection::Desc => boxed.order(($counted.desc(), app_users::id.asc())),
         };
-        ordered
-            .limit(query.limit)
-            .offset(query.offset)
-            .load::<(AccountPageRow, i64)>($conn)
-            .await?
+        ordered.limit(query.limit).offset(query.offset)
     }};
+}
+
+/// The ranked statement of the count `$which` (the licence one as a deployment WITH the licence table sends it), bound to `$q`, then `$body`.
+macro_rules! with_ranked {
+    ($which:expr, $query:expr, $q:ident => $body:expr) => {
+        match $which {
+            Count::Clusters => {
+                let $q = ranked_query!(
+                    app_users::table.left_join(
+                        vezha_cluster_counts::table
+                            .on(vezha_cluster_counts::account_id.eq(app_users::id))
+                    ),
+                    coalesce(vezha_cluster_counts::cnt.nullable(), 0_i64),
+                    $query
+                );
+                $body
+            }
+            Count::Servers => {
+                let $q = ranked_query!(
+                    app_users::table.left_join(
+                        vezha_server_counts::table
+                            .on(vezha_server_counts::account_id.eq(app_users::id))
+                    ),
+                    coalesce(vezha_server_counts::cnt.nullable(), 0_i64),
+                    $query
+                );
+                $body
+            }
+            Count::Licences => {
+                let $q = ranked_query!(
+                    app_users::table.left_join(
+                        vezha_license_counts::table
+                            .on(vezha_license_counts::account_id.eq(app_users::id))
+                    ),
+                    coalesce(vezha_license_counts::cnt.nullable(), 0_i64),
+                    $query
+                );
+                $body
+            }
+        }
+    };
+}
+
+/// The statement of the page of the customers list when the sort is a COUNT (`clusterCount`, `serverCount`, `licenseCount`), as text with its
+/// bound values; `None` when the sort is one of the account's own columns (that page is [`customers_page_statement`]).
+#[doc(hidden)]
+pub fn customers_ranked_statement(query: &CustomerPageQuery) -> Result<Option<String>, RepoError> {
+    let which = match query.sort {
+        CustomerSortField::ClusterCount => Count::Clusters,
+        CustomerSortField::ServerCount => Count::Servers,
+        CustomerSortField::LicenseCount => Count::Licences,
+        _ => return Ok(None),
+    };
+    Ok(Some(with_ranked!(which, query, built => {
+        diesel::debug_query::<diesel::pg::Pg, _>(&built).to_string()
+    })))
 }
 
 /// One of the three counts of an account.
@@ -989,36 +1085,34 @@ async fn list_customers(
             .await?
         }
         Some(which) => {
-            // a count decides: ONE statement joins the accounts to the rows that are counted and groups by the account (its primary key, so
-            // its columns are selectable), ranks by the count and takes the window; the other two counts of the page are read after, by id
+            // a count decides: ONE statement joins the accounts to the view that holds that count (aggregated before the join), ranks
+            // them by it over the narrow pair (id, count) and takes the window; the rows of the window and the other two counts of the page
+            // are read after, by id (an account that went away between the two reads is not on the page)
             let ranked: Vec<(AccountPageRow, i64)> = match which {
-                Count::Clusters => ranked_page!(
-                    app_users::table
-                        .left_join(clusters::table.on(clusters::owner_id.eq(app_users::id))),
-                    diesel::dsl::count(clusters::id.nullable()),
-                    query,
-                    conn
-                ),
-                Count::Servers => ranked_page!(
-                    app_users::table
-                        .left_join(clusters::table.on(clusters::owner_id.eq(app_users::id)))
-                        .left_join(servers::table.on(servers::cluster_id.eq(clusters::id))),
-                    diesel::dsl::count(servers::id.nullable()),
-                    query,
-                    conn
-                ),
-                Count::Licences if has_licences => ranked_page!(
-                    app_users::table.left_join(
-                        licenses::table.on(licenses::customer_id
-                            .eq(app_users::id)
-                            .and(licenses::deleted_at.is_null()))
-                    ),
-                    diesel::dsl::count(licenses::id.nullable()),
-                    query,
-                    conn
-                ),
+                _ if which != Count::Licences || has_licences => {
+                    let window: Vec<(Uuid, i64)> = with_ranked!(
+                        which, query, built => built.load::<(Uuid, i64)>(conn).await?
+                    );
+                    let wanted: Vec<Uuid> = window.iter().map(|(id, _)| *id).collect();
+                    let mut accounts: HashMap<Uuid, AccountPageRow> = if wanted.is_empty() {
+                        HashMap::new()
+                    } else {
+                        app_users::table
+                            .filter(app_users::id.eq_any(&wanted))
+                            .select(account_page_columns!())
+                            .load::<AccountPageRow>(conn)
+                            .await?
+                            .into_iter()
+                            .map(|row| (row.id, row))
+                            .collect()
+                    };
+                    window
+                        .into_iter()
+                        .filter_map(|(id, count)| accounts.remove(&id).map(|row| (row, count)))
+                        .collect()
+                }
                 // a deployment without the licence table: every count is 0, nothing ranks (the order is the creation time)
-                Count::Licences => ordered_accounts!(
+                _ => ordered_accounts!(
                     customers_filtered!(
                         app_users::table
                             .select(account_page_columns!())
@@ -1256,6 +1350,7 @@ impl PlatformAdminRead for PgPlatformAdminRead {
     }
 
     async fn list_clusters(&self, owner: Option<Uuid>) -> Result<Vec<AdminCluster>, PortError> {
+        let _place = self.wide().await?;
         let mut conn = checkout(&self.pool).await?;
         let result = list_clusters(&mut conn, owner).await;
         finish(conn, result)
@@ -1274,6 +1369,7 @@ impl PlatformAdminRead for PgPlatformAdminRead {
     }
 
     async fn cluster_servers(&self, scope: ServerScope) -> Result<ClusterServers, PortError> {
+        let _place = self.wide().await?;
         let mut conn = checkout(&self.pool).await?;
         let result = cluster_servers(&mut conn, scope).await;
         finish(conn, result)
@@ -1284,6 +1380,7 @@ impl PlatformAdminRead for PgPlatformAdminRead {
         filter: AdminServerFilter,
         sort: ServerSort,
     ) -> Result<AdminServerList, PortError> {
+        let _place = self.wide().await?;
         let mut conn = checkout(&self.pool).await?;
         let result = list_servers(&mut conn, filter, sort).await;
         finish(conn, result)
@@ -1326,5 +1423,80 @@ impl PlatformAdminRead for PgPlatformAdminRead {
         let mut conn = checkout(&self.pool).await?;
         let result = global_geo_blocks(&mut conn).await;
         finish(conn, result)
+    }
+}
+
+#[cfg(test)]
+mod wide_read_tests {
+    use std::time::Duration;
+
+    use super::*;
+    use crate::config::PgConfig;
+
+    /// A repository over a pool that never dials (nothing here touches the database).
+    fn repository() -> PgPlatformAdminRead {
+        let config = PgConfig::new("postgres://u@127.0.0.1:1/none", 1).expect("a configuration");
+        PgPlatformAdminRead::new(PgPool::build(&config).expect("a lazy pool"))
+    }
+
+    /// F-4 of the S-RAW-9 QA: the platform-wide reads hold at most [`WIDE_READS_AT_ONCE`] (two) connections of the directory pool at once
+    /// (the pool every tenant's access check and `/api/health` use); a third waits for a place, holding no connection, and ends as the
+    /// retryable 503 of an unavailable pool when none is free in time. Killed by a cap of three (the third place is free), by a permit
+    /// that is dropped at once (no place is ever taken) and by clones that do not share the places.
+    #[tokio::test]
+    async fn a_third_platform_wide_read_waits_for_a_place_and_is_refused_when_none_is_free() {
+        assert_eq!(WIDE_READS_AT_ONCE, 2);
+        let repository = repository();
+        let first = repository.wide_within(Duration::from_millis(50)).await;
+        let clone = repository.clone();
+        let second = clone.wide_within(Duration::from_millis(50)).await;
+        assert!(first.is_ok() && second.is_ok(), "two places");
+        let third = repository.wide_within(Duration::from_millis(50)).await;
+        match third {
+            Err(PortError::Unavailable(text)) => {
+                assert!(text.contains("at most 2 at once"), "{text}");
+            }
+            other => panic!("the third read must be refused as unavailable: {other:?}"),
+        }
+        drop(first);
+        assert!(
+            repository
+                .wide_within(Duration::from_millis(50))
+                .await
+                .is_ok(),
+            "a place is free again once a read is over"
+        );
+    }
+
+    /// The three platform-wide reads of the port take their place BEFORE their connection (a caller that waits holds no connection of the
+    /// directory pool), and no other method does (a page of the customers list, a count, the health probe are not queued behind a list).
+    /// Killed by a read that lost its `self.wide().await?` line and by one that gained it.
+    #[test]
+    fn exactly_the_three_platform_wide_reads_take_a_place_before_their_connection() {
+        let source = include_str!("platform_admin_read.rs");
+        let implementation = &source[source
+            .find("impl PlatformAdminRead for PgPlatformAdminRead")
+            .expect("the implementation")
+            ..source
+                .find("#[cfg(test)]\nmod wide_read_tests")
+                .expect("the tests")];
+        let mut with_place = Vec::new();
+        for method in implementation.split("    async fn ").skip(1) {
+            let name = method.split('(').next().expect("a name").trim();
+            let body_start = method.find("{\n").expect("a body");
+            let body = &method[body_start..];
+            if let Some(at) = body.find("self.wide().await?") {
+                let connection = body.find("checkout(").expect("a connection");
+                assert!(
+                    at < connection,
+                    "{name}: the place is taken before the connection"
+                );
+                with_place.push(name.to_string());
+            }
+        }
+        assert_eq!(
+            with_place,
+            ["list_clusters", "cluster_servers", "list_servers"]
+        );
     }
 }

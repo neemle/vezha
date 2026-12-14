@@ -207,6 +207,19 @@ pub async fn fingerprint(conn: &mut AsyncPgConnection) -> Vec<String> {
     lines
 }
 
+/// How many of the relations NAMED (a view, an index, a table: `pg_class` holds them all) the database has: the typed catalogue, no SQL text
+/// (VEZHA-29 S-RAW-9b).
+pub async fn relations_named(conn: &mut AsyncPgConnection, names: &[&str]) -> i64 {
+    use diesel::{ExpressionMethods, QueryDsl};
+    use vezha_adapter_postgres::catalog::pg_class;
+    pg_class::table
+        .filter(pg_class::relname.eq_any(names))
+        .count()
+        .get_result::<i64>(conn)
+        .await
+        .expect("the catalogue")
+}
+
 /// The versions recorded in the facility's table, sorted.
 pub async fn recorded_versions(conn: &mut AsyncPgConnection) -> Vec<String> {
     let rows: Vec<Line> = diesel::sql_query(
