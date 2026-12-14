@@ -411,8 +411,7 @@ async fn sraw13b_lab_pool_class_beside_the_directory_users() {
             let _ = closed(&port_op(audit.clone(), cluster, owner), 8, 10).await;
         }
     }
-    let mut rows: Vec<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>, u64, u64, Vec<f64>)> =
-        arms.iter().map(|_| Default::default()).collect();
+    let mut rows: Vec<BesideRow> = arms.iter().map(|_| BesideRow::default()).collect();
     for round in 0..rounds {
         for k in 0..arms.len() {
             let at = (k + round) % arms.len();
@@ -441,39 +440,44 @@ async fn sraw13b_lab_pool_class_beside_the_directory_users() {
             let (mut taken, gate_failed) = readers_task.await.expect("readers");
             taken.sort();
             let row = &mut rows[at];
-            row.0.push(percentile(&taken, 0.5));
-            row.1.push(percentile(&taken, 0.95));
-            row.2.push(taken.len() as f64 / elapsed);
-            row.4 += gate_failed;
+            row.read_p50.push(percentile(&taken, 0.5));
+            row.read_p95.push(percentile(&taken, 0.95));
+            row.reads_per_s.push(taken.len() as f64 / elapsed);
+            row.read_failed += gate_failed;
             if let Some(cell) = audit_cell {
-                row.3.push(cell.p95);
-                row.5 += cell.failed;
-                row.6.push(cell.thr);
+                row.audit_p95.push(cell.p95);
+                row.audit_failed += cell.failed;
+                row.audit_per_s.push(cell.thr);
             }
         }
     }
     for (at, (name, _)) in arms.iter().enumerate() {
         let r = &rows[at];
+        let median_or_zero = |v: &Vec<f64>| if v.is_empty() { 0.0 } else { median(v.clone()) };
         eprintln!(
             "SRAW13B-LAB beside-dir w={writers} r={readers} think={}ms {name:<15} access read p50 {:>6.2} p95 {:>7.2} ms {:>6.0} reads/s failed {:>4} | audit p95 {:>7.2} ms {:>6.0}/s failed {:>4}",
             think.as_millis(),
-            median(r.0.clone()),
-            median(r.1.clone()),
-            median(r.2.clone()),
-            r.4,
-            if r.3.is_empty() {
-                0.0
-            } else {
-                median(r.3.clone())
-            },
-            if r.6.is_empty() {
-                0.0
-            } else {
-                median(r.6.clone())
-            },
-            r.5,
+            median_or_zero(&r.read_p50),
+            median_or_zero(&r.read_p95),
+            median_or_zero(&r.reads_per_s),
+            r.read_failed,
+            median_or_zero(&r.audit_p95),
+            median_or_zero(&r.audit_per_s),
+            r.audit_failed,
         );
     }
+}
+
+/// What one arm of the beside-the-directory-users lab collects over its rounds.
+#[derive(Default)]
+struct BesideRow {
+    read_p50: Vec<f64>,
+    read_p95: Vec<f64>,
+    reads_per_s: Vec<f64>,
+    read_failed: u64,
+    audit_p95: Vec<f64>,
+    audit_per_s: Vec<f64>,
+    audit_failed: u64,
 }
 
 /// `writers` writers back to back for `seconds` seconds (a closed loop with a clock stop, the readers' window).
