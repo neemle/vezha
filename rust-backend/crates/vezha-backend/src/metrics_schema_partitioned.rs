@@ -1,7 +1,9 @@
-//! The schema of the plain-PostgreSQL metrics database (VEZHA-31, handoff D1, D2, D9), as a NEW
-//! constant that runs side by side with `METRICS_SCHEMA_SQL` (the TimescaleDB one in `main.rs`,
-//! untouched): nothing applies this constant to a database yet, the migrator will once the owner
-//! steps of the handoff (section 3, O3) are reached.
+//! The schema of the plain-PostgreSQL metrics database (VEZHA-31, handoff D1, D2, D9). Since VEZHA-29 S-RAW-1 it is the baseline migration
+//! of the SET `migrations/metrics_partitioned` of the Postgres adapter (`vezha-adapter-postgres/migrations/metrics_partitioned/
+//! 00000000000001_partitioned_baseline/up.sql`), byte for byte what the constant of this file was, and nothing applies it to a database
+//! yet: the code that starts a service names only the TimescaleDB set (`vezha_adapter_postgres::MigrationSet::MetricsTimescale`), and the
+//! VEZHA-31 cut-over release changes that one line after the owner steps of the handoff (section 3, O3). What stays here is the text of
+//! the baseline for the tests of the partition workers, one `include_str!`, test builds only.
 //!
 //! * `metric_samples`: the same five columns as the hypertable, RANGE partitioned on
 //!   `recorded_at`; no default partition, no btree index. The only index is a BRIN on
@@ -31,36 +33,8 @@
 //!
 //! Every statement is `IF NOT EXISTS`: applying it twice changes nothing.
 
-#![allow(dead_code)] // applied by a later slice (the migrator); see rust-backend/TESTING.md
-
-pub(crate) const PARTITIONED_METRICS_SCHEMA_SQL: &str = r#"
-CREATE TABLE IF NOT EXISTS metric_samples (
-    server_id TEXT NOT NULL,
-    metric_key TEXT NOT NULL,
-    metric_value DOUBLE PRECISION NOT NULL,
-    recorded_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
-    labels_json TEXT NOT NULL DEFAULT ''
-) PARTITION BY RANGE (recorded_at);
-
-CREATE INDEX IF NOT EXISTS idx_metric_samples_recorded_at_brin
-    ON metric_samples USING BRIN (recorded_at);
-
-CREATE TABLE IF NOT EXISTS metric_samples_1m (
-    bucket TIMESTAMPTZ NOT NULL,
-    server_id TEXT NOT NULL,
-    metric_key TEXT NOT NULL,
-    labels_json TEXT NOT NULL DEFAULT '',
-    avg_val DOUBLE PRECISION NOT NULL,
-    min_val DOUBLE PRECISION NOT NULL,
-    max_val DOUBLE PRECISION NOT NULL,
-    sample_count BIGINT NOT NULL,
-    labels_key TEXT GENERATED ALWAYS AS (encode(sha256(replace(labels_json, chr(92), chr(92) || chr(92))::bytea), 'hex')) STORED NOT NULL,
-    PRIMARY KEY (server_id, bucket, metric_key, labels_key)
-) PARTITION BY RANGE (bucket);
-
-CREATE TABLE IF NOT EXISTS metric_maintenance_state (
-    name TEXT PRIMARY KEY,
-    watermark TIMESTAMPTZ,
-    updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+/// The plain-PostgreSQL metrics schema: the baseline of `migrations/metrics_partitioned`, byte for byte.
+#[cfg(test)]
+pub(crate) const PARTITIONED_METRICS_SCHEMA_SQL: &str = include_str!(
+    "../../vezha-adapter-postgres/migrations/metrics_partitioned/00000000000001_partitioned_baseline/up.sql"
 );
-"#;

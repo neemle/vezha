@@ -1,0 +1,23 @@
+-- VEZHA-208 S7d-1 (QA F-4), as a numbered migration of the facility (VEZHA-29 S-RAW-1). The baseline migration (00000000000001) builds this
+-- index with a plain `CREATE INDEX IF NOT EXISTS` inside its one transaction (that is the script every start applied before the facility
+-- existed): a plain build takes a SHARE lock on `notification_deliveries` that no INSERT passes, so on a large log (31 s for both indexes at
+-- 5.15 million rows, measured on the QA tip) every delivery attempt the services write meanwhile waits for it, and the append's own
+-- `lock_timeout` (5 s) turns the wait into a lost log row. This migration is the NON-BLOCKING form of the same definition
+-- (`run_in_transaction = false`, see metadata.toml: `CREATE INDEX CONCURRENTLY` cannot run in a transaction block, and it is ONE statement
+-- because a multi-statement string is one implicit transaction to the server). On every database that went through the baseline the name
+-- exists and this builds nothing.
+--
+-- A deployment whose log is big and that has NOT run the baseline yet (it upgrades from a release before S7d-1) can run this statement by hand
+-- first, outside any transaction (`psql -v ON_ERROR_STOP=1 -f <this file> "$BUSINESS_DB_URL"`), before the release starts: the baseline's
+-- `IF NOT EXISTS` then finds the name and builds nothing. The definition below is the baseline's, word for word (a test of the adapter
+-- compares them).
+--
+-- A build that was interrupted leaves an INVALID index under the same name, which `IF NOT EXISTS` (here and in the baseline) takes for
+-- present and the planner ignores. Look for one, drop it and run the statement again:
+--
+--     SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid AND indrelid = 'notification_deliveries'::regclass;
+--     DROP INDEX CONCURRENTLY idx_notification_deliveries_cluster_id;      -- or idx_notification_deliveries_channel_cluster
+--
+-- The down migration of this one and of the next drops the two indexes, whichever way they were built.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_notification_deliveries_cluster_id
+    ON notification_deliveries (cluster_id, id DESC) WHERE cluster_id IS NOT NULL;

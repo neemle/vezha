@@ -1,0 +1,3 @@
+-- VEZHA-208 S7b-2 (the channels of a cluster are the CLUSTER's), VEZHA-29 S-RAW-1: NOTHING TO DO, the block is part of the baseline migration
+-- (00000000000001): see 00000000000002/up.sql. This numbered migration carries the old owner-run script
+-- `notification-channels-s7b2-down.sql` as its down.sql.

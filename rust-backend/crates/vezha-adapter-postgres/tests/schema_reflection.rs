@@ -26,7 +26,9 @@ use vezha_adapter_postgres::functions::to_regclass;
 const SCHEMA_SOURCE: &str = include_str!("../src/schema.rs");
 const CATALOG_SOURCE: &str = include_str!("../src/catalog.rs");
 const PARTITIONED_SOURCE: &str = include_str!("../src/schema_partitioned.rs");
-const BACKEND_SCHEMA_SOURCE: &str = include_str!("../../vezha-backend/src/bootstrap/schema.rs");
+/// The text of `METRICS_SCHEMA_SQL`: since VEZHA-29 S-RAW-1 the baseline migration of the metrics set (byte for byte).
+const BACKEND_SCHEMA_SOURCE: &str =
+    include_str!("../migrations/metrics/00000000000001_timescale_baseline/up.sql");
 
 /// A column as `src/schema.rs` declares it: (name, `information_schema` data type, nullable).
 type Column3 = (String, String, bool);

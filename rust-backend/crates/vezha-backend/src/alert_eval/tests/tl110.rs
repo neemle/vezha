@@ -23,13 +23,16 @@ fn the_schema_has_an_additive_idempotent_index_for_the_cooldown_window() {
         assert!(at < index_at, "{column} must precede the index");
     }
     // (VEZHA-208 E-INC: the one DROP INDEX is the replacement of an INVALID leftover of its own index, inside the block
-    // that runs only while that index is missing or invalid; it drops nothing that was ever valid)
+    // that runs only while that index is missing or invalid; it drops nothing that was ever valid. E-INC-8, F-QA7-4: it
+    // drops the INTERRUPTED index found on the table `incidents` by the catalogue, by its own regclass, never one that
+    // an unqualified name finds through the search path)
     assert_eq!(
         sql.matches("DROP INDEX").count(),
         1,
         "the migration stays additive (no DROP INDEX but the E-INC leftover one)"
     );
-    assert!(sql.contains("DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;"));
+    assert!(sql.contains("EXECUTE 'DROP INDEX ' || interrupted;"));
+    assert!(!sql.contains("DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;"));
 }
 
 #[tokio::test]

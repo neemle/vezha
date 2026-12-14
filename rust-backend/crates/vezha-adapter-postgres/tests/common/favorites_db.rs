@@ -28,38 +28,22 @@ diesel::table! {
     }
 }
 
-/// The baseline schema of every deployment, as the backend runs it at start.
-const BACKEND_SCHEMA_SOURCE: &str = include_str!("../../../vezha-backend/src/bootstrap/schema.rs");
+/// The baseline schema of every deployment: the BASELINE MIGRATION of the business set (VEZHA-29 S-RAW-1), which is the text of the
+/// `BUSINESS_SCHEMA_SQL` constant the backend ran at every start before the facility, byte for byte (`tests/migration_files.rs` pins its hash).
+/// ONE `include_str!` for every fixture of this crate's tests.
+const BASELINE_MIGRATION: &str =
+    include_str!("../../migrations/business/00000000000001_baseline/up.sql");
 
-/// The text of `BUSINESS_SCHEMA_SQL`: the raw string literal after the constant's name.
+/// The text of the business baseline: what the old start-up applied, what the migrator applies first.
 pub fn baseline_schema_sql() -> &'static str {
-    let at = BACKEND_SCHEMA_SOURCE
-        .find("BUSINESS_SCHEMA_SQL")
-        .expect("the schema constant");
-    let rest = &BACKEND_SCHEMA_SOURCE[at..];
-    let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..]
-        .find("\"#;")
-        .expect("the end of the raw string");
-    &rest[start..start + end]
+    BASELINE_MIGRATION
 }
 
-/// The plain-Postgres (partitioned) form of the metrics schema of VEZHA-31, as the backend's source carries it (S-RAW-2: the
-/// reflection of the three metrics tables; the live TimescaleDB form needs the extension, which the disposable server lacks).
-const PARTITIONED_METRICS_SOURCE: &str =
-    include_str!("../../../vezha-backend/src/metrics_schema_partitioned.rs");
-
-/// The text of `PARTITIONED_METRICS_SCHEMA_SQL`: the raw string literal after the constant's name.
+/// The plain-Postgres (partitioned) form of the metrics schema of VEZHA-31 (S-RAW-2: the reflection of the three metrics tables; the live
+/// TimescaleDB form needs the extension, which the disposable server lacks): since VEZHA-29 S-RAW-1 the text of the old
+/// `PARTITIONED_METRICS_SCHEMA_SQL` constant is the baseline migration of the partitioned metrics set, byte for byte (`migration_files` pins it).
 pub fn partitioned_metrics_schema_sql() -> &'static str {
-    let at = PARTITIONED_METRICS_SOURCE
-        .find("PARTITIONED_METRICS_SCHEMA_SQL")
-        .expect("the partitioned metrics constant");
-    let rest = &PARTITIONED_METRICS_SOURCE[at..];
-    let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..]
-        .find("\"#;")
-        .expect("the end of the raw string");
-    &rest[start..start + end]
+    include_str!("../../migrations/metrics_partitioned/00000000000001_partitioned_baseline/up.sql")
 }
 
 /// `url` with the database name replaced by `database` (the path of a `postgres://` URL).
@@ -87,6 +71,18 @@ pub struct FavoritesDb {
 
 impl FavoritesDb {
     pub async fn create() -> Self {
+        Self::create_with(false).await
+    }
+
+    /// VEZHA-29 S-RAW-1b (QF-8): the database a START builds. `create` applies the BASELINE text only (the old start-up's schema: neither
+    /// `vezha_interval_secs` nor any later migration); this one runs the migrator over the whole business set, as a service does, so the
+    /// helper function, the CONCURRENTLY indexes and every later migration are there and `__diesel_schema_migrations` records them. The first
+    /// test that calls `vezha_interval_secs` (S-RAW-5) builds its database with this.
+    pub async fn create_migrated() -> Self {
+        Self::create_with(true).await
+    }
+
+    async fn create_with(migrated: bool) -> Self {
         let admin_url = database_url();
         let name = format!("vezha_pg1_{}", Uuid::new_v4().simple());
         let url = url_for_database(&admin_url, &name);
@@ -97,12 +93,22 @@ impl FavoritesDb {
             .batch_execute(&format!("CREATE DATABASE {name}"))
             .await
             .expect("create the test database");
-        let mut conn = AsyncPgConnection::establish(&url)
+        if migrated {
+            vezha_adapter_postgres::migrate_up(
+                &url,
+                vezha_adapter_postgres::MigrationSet::Business,
+                &super::migrator_db::limits(),
+            )
             .await
-            .expect("a connection to the new database");
-        conn.batch_execute(baseline_schema_sql())
-            .await
-            .expect("the baseline schema applies");
+            .expect("the migrator builds the business schema");
+        } else {
+            let mut conn = AsyncPgConnection::establish(&url)
+                .await
+                .expect("a connection to the new database");
+            conn.batch_execute(baseline_schema_sql())
+                .await
+                .expect("the baseline schema applies");
+        }
         Self {
             name,
             admin_url,

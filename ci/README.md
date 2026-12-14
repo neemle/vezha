@@ -715,6 +715,7 @@ and fails when a baseline got WEAKER:
 | `audit-*.txt` | a new `(RUSTSEC id, crate)` pair | removing a pair |
 | `banned-crates.txt` | a removed crate (the policy above wants the owner's decision) | a new crate |
 | `test-floor.txt` | a lowered or removed floor | a raised floor (the normal edit) |
+| `rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt` (VEZHA-29 S-RAW-1b, handed to the guard as `migration-hashes.txt`) | a line of the base that changed or went: a released migration file was edited or removed (diesel records no checksum, so the edit would change a new database and not a migrated one) | new lines (a new migration's files, in the commit that adds it) |
 | any file | a `TODO(owner)` line that the base does not have (an advisory accepted without its reason), a deleted file, a file of an unknown kind | comment and header edits |
 
 An unreadable or malformed file, an unknown `BASE_REF` and a missing merge base (a shallow checkout) exit 2 and fail

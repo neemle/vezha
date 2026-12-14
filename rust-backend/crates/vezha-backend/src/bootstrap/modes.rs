@@ -60,11 +60,12 @@ pub(crate) async fn run_aux_mode(mode: ServiceMode) -> Result<()> {
         // VEZHA-116: the host of the incident link; a value that is not a base URL stops the start
         notify::incident_link::configure(&env_lookup).map_err(|message| anyhow!(message))?;
     }
-    let aux_state = Arc::new(build_aux_mode_state(mode).await?);
+    let (aux_state, start_up_read) = build_aux_mode_state(mode).await?;
+    let aux_state = Arc::new(aux_state);
     let mode_name = aux_state.mode;
 
-    // Spawn mode-specific background workers
-    spawn_aux_workers(mode).await?;
+    // Spawn mode-specific background workers (E-INC-6, N-1: the start-up read of the indexes the schema step made)
+    spawn_aux_workers(mode, start_up_read).await?;
 
     let app = build_aux_router(aux_state.clone());
 
@@ -97,7 +98,7 @@ pub(crate) fn build_aux_router(aux_state: Arc<AuxModeState>) -> Router {
 /// process cannot reach ENDS THE START with an error (the process exits and its supervisor restarts
 /// it), as the schema step before it does; it used to log the error and leave an auxiliary process
 /// that answered `ready` and did nothing.
-pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
+pub(crate) async fn spawn_aux_workers(mode: ServiceMode, start_up_read: StartUpRead) -> Result<()> {
     match mode {
         ServiceMode::AlertEvaluator => {
             let business_conn = required_business_connection_string()
@@ -118,7 +119,18 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode) -> Result<()> {
                 }
             };
             // no Redis here since VEZHA-21: the sliding windows are in this process (alert_window)
-            tokio::spawn(alert_eval::run(business_db, metrics_db, nats));
+            // E-INC-4: whether an adoption of the incidents of the release before the keys can still be needed, from
+            // the start-up read of the one-open index; E-INC-6 (N-1): the read the schema step of this mode made
+            // (ONE bounded read, there is no second one here), and an unreadable one reads `Possible`
+            let adoption = adoption_of(start_up_read);
+            // E-INC-8: the evaluator's reads that are not in its transaction (the legacy-incident lookup, the database's
+            // clock) are the adapter's, configured from the same string: a string the adapter cannot use (it asks for
+            // TLS) ENDS THE START, as it does for the repositories of the business API, rather than leave an evaluator
+            // that stays quiet for every new condition and reads no clock
+            business_db.incident_reads().context(
+                "AlertEvaluator: the incident reads cannot be configured from the business DB connection string",
+            )?;
+            tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));
             info!("AlertEvaluator worker spawned");
         }
         ServiceMode::Notifications => {
@@ -170,9 +182,13 @@ pub(crate) async fn aux_mode_info(
     })
 }
 
-pub(crate) async fn build_aux_mode_state(mode: ServiceMode) -> Result<AuxModeState> {
+/// The state of an auxiliary mode and the ONE start-up read of the indexes its schema step made (`None` for a mode with
+/// no business database, or when the read could not be made): `spawn_aux_workers` takes the evaluator's adoption flag
+/// from it (E-INC-6, N-1).
+pub(crate) async fn build_aux_mode_state(mode: ServiceMode) -> Result<(AuxModeState, StartUpRead)> {
     let profile = aux_mode_profile(mode)?;
     let mut startup_checks = Vec::new();
+    let mut start_up_read = None;
 
     for key in profile.required_env {
         let _ = required_env_var(key)?;
@@ -184,7 +200,7 @@ pub(crate) async fn build_aux_mode_state(mode: ServiceMode) -> Result<AuxModeSta
 
     if profile.requires_business_db {
         let business_conn = required_business_connection_string()?;
-        startup::apply_business_schema_at_start(&business_conn).await?;
+        start_up_read = startup::apply_business_schema_at_start(&business_conn).await?;
         startup_checks.push(AuxModeCheck {
             name: "business-db".to_string(),
             status: "ready".to_string(),
@@ -193,18 +209,21 @@ pub(crate) async fn build_aux_mode_state(mode: ServiceMode) -> Result<AuxModeSta
 
     if profile.requires_metrics_db {
         let metrics_conn = required_metrics_connection_string()?;
-        apply_migration(&metrics_conn, METRICS_SCHEMA_SQL, "metrics").await?;
+        startup::apply_metrics_schema_at_start(&metrics_conn).await?;
         startup_checks.push(AuxModeCheck {
             name: "metrics-db".to_string(),
             status: "ready".to_string(),
         });
     }
 
-    Ok(AuxModeState {
-        mode: mode.as_env_value(),
-        description: profile.description,
-        startup_checks,
-    })
+    Ok((
+        AuxModeState {
+            mode: mode.as_env_value(),
+            description: profile.description,
+            startup_checks,
+        },
+        start_up_read,
+    ))
 }
 
 pub(crate) fn aux_mode_profile(mode: ServiceMode) -> Result<AuxModeProfile> {

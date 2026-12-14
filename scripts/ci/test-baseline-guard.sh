@@ -46,6 +46,9 @@ nfiles=$((nfiles + 1))
 # ... and the four files of ci/sql-lint (S-RAW-0c; ci/baselines/sql-lint.txt is already one of the files counted above) and the three names
 # that baseline-guard.sh hands over (S-RAW-0e: the guard code that changed, the Cargo manifests, the Cargo.lock files)
 nfiles=$((nfiles + 4 + 3))
+# ... and the released migration hashes of the Postgres adapter (VEZHA-29 S-RAW-1b, QF-7; handed over as migration-hashes.txt)
+[ -f "$root/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt" ] || { echo "test-baseline-guard: the released migration hashes file is missing (the cases for it need it)" >&2; exit 2; }
+nfiles=$((nfiles + 1))
 # the group the arch cases plant on: the first raw-sql-call group of the real baseline (count A, file AF)
 AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
 A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
@@ -147,6 +150,8 @@ printf '%s\n' 'print("lint")' >"$tmp/pristine/scripts/ci/sql_lint.py"
 printf '%s\n' '#!/usr/bin/env bash' 'echo gate' >"$tmp/pristine/scripts/ci/clippy-gate.sh"
 printf '%s\n' 'fn main() {}' >"$tmp/pristine/tools/arch-check/src/dbgraph.rs"
 printf '%s\n' '// canary' >"$tmp/pristine/ci/sql-lint/canary-backend.rs.in"
+mkdir -p "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations"
+cp "$root/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt" "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt"
 (
   cd "$tmp/pristine"
   git init -q -b main
@@ -1212,6 +1217,86 @@ cp -R "$root/ci/baselines" "$tmp/intro2/ci/baselines"
 rc=0
 out=$(cd "$tmp/intro2" && env BASELINE_TREE="$tmp/intro2" bash scripts/ci/baseline-guard.sh 2>&1) || rc=$?
 check "PASS the change that introduces ci/arch/architecture.toml (none on the base) compares with nothing" 0 'arch-config.toml: not on the base branch yet'
+
+# ---------------------------------------------------------------- VEZHA-29 S-RAW-1b (QF-7): the released migration hashes are append-only
+hp=rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt
+hfile() { echo "$tmp/r/$hp"; }
+first_hash_line=$(grep -v '^#' "$root/$hp" | head -n 1)
+[ -n "$first_hash_line" ] || { echo "test-baseline-guard: $hp has no entry (the cases for the migration hashes need one)" >&2; exit 2; }
+hash_file=$(printf '%s' "$first_hash_line" | cut -d' ' -f1)
+
+fresh
+guard
+check "PASS the migration hashes unchanged: counted among the ${nfiles} files" 0 "OK: ${nfiles} baseline file\\(s\\) checked"
+
+fresh
+printf 'business/00000000000099_new_one/up.sql 120 0123456789abcdef\n' >>"$(hfile)"
+commit
+guard
+check "PASS a NEW migration's lines are appended (the normal edit)" 0 'OK:'
+
+fresh
+awk -v f="$hash_file" '$1 == f { $3 = "ffffffffffffffff" } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration file's hash is changed (it was edited)" 1 "released migration file ${hash_file//./\\.} changed"
+
+fresh
+grep -v -F "$first_hash_line" "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration file's line is removed from the list" 1 "released migration file ${hash_file//./\\.} is no longer listed"
+
+fresh
+rm "$(hfile)"
+commit
+guard
+check "PLANTED the list of migration hashes is deleted" 1 'migration-hashes.txt: the baseline file is deleted'
+
+fresh
+printf 'business/x/up.sql nolength 0123456789abcdef\n' >>"$(hfile)"
+guard
+check "PLANTED a malformed line of the hash list fails closed" 2 "expected '<file> <length> <hash>'"
+
+# VEZHA-29 S-RAW-1b QA: the cases the dev's six leave open (a line of the OTHER sets, a length, a rename, a duplicate, order and comments)
+fresh
+grep -v '^#' "$root/$hp" | awk '{ l[NR] = $0 } END { for (i = NR; i >= 1; i--) print l[i] }' >"$tmp/h.rev"
+{ grep '^#' "$root/$hp"; cat "$tmp/h.rev"; } >"$(hfile)"
+commit
+guard
+check "PASS the lines of the hash list only REORDERED (order is not part of the pin)" 0 'OK:'
+
+fresh
+printf '# a new comment line\n' | cat - "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PASS a comment-only edit of the hash list" 0 'OK:'
+
+fresh
+metrics_line=$(grep '^metrics/' "$root/$hp" | head -n 1)
+[ -n "$metrics_line" ] || { echo "test-baseline-guard: $hp has no metrics/ entry" >&2; exit 2; }
+metrics_file=$(printf '%s' "$metrics_line" | cut -d' ' -f1)
+awk -v f="$metrics_file" '$1 == f { $3 = "ffffffffffffffff" } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration of the METRICS set is edited (the guard covers every set, not only the business one)" 1 "released migration file ${metrics_file//./\\.} changed"
+
+fresh
+awk -v f="$hash_file" '$1 == f { $2 = $2 + 1 } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED only the LENGTH of a released migration file changes in the list" 1 "released migration file ${hash_file//./\\.} changed"
+
+fresh
+awk -v f="$hash_file" '$1 == f { $1 = "business/00000000000001_baseline_renamed/up.sql" } { print }' "$(hfile)" >"$tmp/h.new" && cp "$tmp/h.new" "$(hfile)"
+commit
+guard
+check "PLANTED a released migration directory is renamed (the same hash under a new path: the old path is gone)" 1 "released migration file ${hash_file//./\\.} is no longer listed"
+
+fresh
+printf '%s\n' "$first_hash_line" >>"$(hfile)"
+guard
+check "PLANTED a duplicate entry in the hash list fails closed" 2 "duplicate entry for"
 
 # ---------------------------------------------------------------- the wire conformance call (VEZHA-59 M5b, M5c Q4/Q6)
 # baseline-guard.sh also runs scripts/ci/check-conformance-changes.sh against the same merge base: a frame of

@@ -1,0 +1,13 @@
+-- VEZHA-208 E-INC (one open incident per alert), VEZHA-29 S-RAW-1: NOTHING TO DO HERE, ON PURPOSE.
+--
+-- The block is part of the baseline migration (00000000000001): it adds the three columns, collapses the duplicates and builds the unique
+-- index `idx_incidents_one_open_per_alert` itself, inside the baseline's one transaction, up to 2000 open incidents (above that it refuses
+-- with a warning and the start-up logs the owner's remedy: `report_missing_trial_index` in the backend).
+--
+-- For a table that is big or has many open incidents the build is the OWNER-RUN, non-blocking procedure `runbook-up-concurrently.sql` in this
+-- directory. It cannot be this migration's up.sql: it is a psql script (`\if`, `\gset`, `\echo`: it needs psql 10 or later), it re-runs the
+-- collapse of the duplicates a writer of the previous release keeps producing until the index exists (three unrolled passes), and it builds
+-- the index with `CREATE UNIQUE INDEX CONCURRENTLY`, which is one statement only and fails (leaving an INVALID index) when a duplicate slips in
+-- between the check and the build. A migrator that stops the start of every replica on such a failure would turn a recoverable owner step into
+-- an outage. So the order of operations of the runbook is unchanged: (1) stop the evaluator of the previous release, (2) run the runbook with
+-- psql, (3) start the new release (the baseline then finds the index and builds nothing). This migration carries the runbook's DOWN (down.sql).

@@ -1,0 +1,2 @@
+# VEZHA-29 S-RAW-1: a CREATE INDEX CONCURRENTLY cannot run in a transaction block (and one statement only: see up.sql).
+run_in_transaction = false

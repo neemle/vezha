@@ -196,7 +196,8 @@ fn the_auxiliary_workers_end_the_start_when_their_database_is_gone() {
         );
     }
     assert!(
-        source.contains("spawn_aux_workers(mode).await?;"),
+        // (E-INC-6, N-1: it is given the start-up read of the indexes the schema step made)
+        source.contains("spawn_aux_workers(mode, start_up_read).await?;"),
         "the caller propagates the failure"
     );
 }
@@ -514,6 +515,14 @@ async fn a_table_lock_another_session_holds_stops_the_schema_script_at_the_lock_
         .await
         .unwrap();
     let before = world.schema_fingerprint().await;
+    // VEZHA-29 S-RAW-1: a start of a database that is up to date applies nothing and touches no table, so there is no statement to wait for the
+    // table. The database is made one a start still has a migration for (the baseline's record forgotten: what the down of a block does), and
+    // the migration's statements need the table.
+    world
+        .admin
+        .batch_execute("DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'")
+        .await
+        .unwrap();
     let mut holder = connect_postgres(world.db.url(), "startup-test-holder")
         .await
         .unwrap();

@@ -1,0 +1,33 @@
+# VEZHA-29 S-RAW-1b (QF-7): every file of every migration directory, with its length in bytes and its FNV-1a 64-bit hash.
+# `tests/migration_files.rs::every_migration_file_is_pinned_by_a_hash_and_none_has_changed_since_it_was_listed` compares this list with the
+# files on disk. diesel records no checksum of an applied migration, so an edit to one changes a new database and not a migrated one: a
+# migration is NEVER edited after it was released, a fix is a NEW migration. The pull-request guard (scripts/ci/baseline-guard.sh, kind
+# `migration-hashes` in scripts/ci/baseline_guard.py) refuses a change or a removal of a line of this file; adding the lines of a NEW
+# migration (in the commit that adds it) is the normal edit. Format: `<set>/<directory>/<file> <length> <fnv1a64, 16 hex digits>`.
+business/00000000000001_baseline/up.sql 64322 913d183360c01d7e
+business/00000000000002_notification_channels_s7b/down.sql 4342 3da2304e7e0b5c81
+business/00000000000002_notification_channels_s7b/metadata.toml 310 a0cdff018ef7d721
+business/00000000000002_notification_channels_s7b/up.sql 678 d364d228353ec124
+business/00000000000003_notification_channels_s7b2/down.sql 2991 82c5b5fdeae97003
+business/00000000000003_notification_channels_s7b2/metadata.toml 310 a0cdff018ef7d721
+business/00000000000003_notification_channels_s7b2/up.sql 306 e1ce556893e5ece1
+business/00000000000004_notification_deliveries_s7d1_cluster_id_index/down.sql 1296 2f490b41cab8c8cd
+business/00000000000004_notification_deliveries_s7d1_cluster_id_index/metadata.toml 147 47d2204e6d89a8f5
+business/00000000000004_notification_deliveries_s7d1_cluster_id_index/up.sql 2177 23934683ea1c3e1c
+business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/down.sql 835 3611442bd2c512e3
+business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/metadata.toml 147 47d2204e6d89a8f5
+business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/up.sql 616 06a4f6fd41ede36b
+business/00000000000006_notification_policy_s9b/down.sql 1933 76778537a97a7f06
+business/00000000000006_notification_policy_s9b/metadata.toml 310 a0cdff018ef7d721
+business/00000000000006_notification_policy_s9b/up.sql 287 c11f9f823e591997
+business/00000000000007_notification_policy_s9b2_cluster_wake_index/down.sql 921 4087009ed5633bf3
+business/00000000000007_notification_policy_s9b2_cluster_wake_index/metadata.toml 147 47d2204e6d89a8f5
+business/00000000000007_notification_policy_s9b2_cluster_wake_index/up.sql 2410 0e1c144fdd30d966
+business/00000000000008_incident_one_open/down.sql 4187 902a0904eb09b9aa
+business/00000000000008_incident_one_open/metadata.toml 310 a0cdff018ef7d721
+business/00000000000008_incident_one_open/runbook-up-concurrently.sql 31711 7c3dd4d4fb2d9913
+business/00000000000008_incident_one_open/up.sql 1493 0af887f344f62869
+business/00000000000009_vezha_interval_secs/down.sql 399 269e5b4dffb60046
+business/00000000000009_vezha_interval_secs/up.sql 806 0fc85eebd59598cd
+metrics/00000000000001_timescale_baseline/up.sql 6652 e810d0411c84e285
+metrics_partitioned/00000000000001_partitioned_baseline/up.sql 1114 d7117abfbe96e509

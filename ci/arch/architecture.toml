@@ -578,6 +578,11 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/incident_reads.rs"
+layer = "adapters"
+note = "PgIncidentReads: the application's IncidentReads port on diesel (VEZHA-208 E-INC-8): the legacy keyless-incident lookup of the alert evaluator in the typed query builder (two statements in one snapshot, declared functions, the regular-expression operators declared with infix_operator!) and the database clock; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs"
 layer = "adapters"
 note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
@@ -661,6 +666,11 @@ note = "PgPool: diesel-async on deadpool behind the gate; PooledConn with the co
 glob = "rust-backend/crates/vezha-adapter-postgres/src/tx.rs"
 layer = "adapters"
 note = "the per-transaction timeouts through the declared function set_config(.., true)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/migrator.rs"
+layer = "adapters"
+note = "the migration facility (VEZHA-29 S-RAW-1): diesel_migrations over diesel-async's connection wrapper, three embedded sets (business, metrics on TimescaleDB, the plain-PostgreSQL metrics baseline of the VEZHA-31 cut-over), ONE dedicated connection with the session limits and the typed start-up lock (pg_advisory_lock on the key the pre-facility start-up took as a transaction lock); the SQL itself lives only under migrations/**"
 
 # -- application: use cases, workers, guards ---------------------------------------------------------------------
 [[module]]

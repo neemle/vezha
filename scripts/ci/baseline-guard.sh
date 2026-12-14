@@ -99,6 +99,15 @@ for pair in $sql_files; do
     git show "${base}:ci/sql-lint/$src" >"$work/base/$dst"
   fi
 done
+# the released migration hashes (VEZHA-29 S-RAW-1b, QF-7): the list of every migration file of the Postgres adapter with its length and hash is
+# handed over as migration-hashes.txt (kind migration-hashes in baseline_guard.py: APPEND-ONLY, a line of the base that changed or went is a
+# released migration that was edited). Same rules: reserved name, a base without the file compares with nothing.
+hashes_name=migration-hashes.txt
+hashes_path=rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt
+if [ -e "$work/base/$hashes_name" ]; then cannot "ci/baselines/$hashes_name exists on the base: the name is reserved for $hashes_path"; fi
+if git cat-file -e "${base}:${hashes_path}" 2>/dev/null; then
+  git show "${base}:${hashes_path}" >"$work/base/$hashes_name"
+fi
 
 # the head side: the working tree, so an uncommitted refresh is checked as well
 if [ -d ci/baselines ]; then
@@ -106,6 +115,7 @@ if [ -d ci/baselines ]; then
     [ -f "$f" ] || continue
     if [ "$(basename "$f")" = "$arch_name" ]; then cannot "ci/baselines/$arch_name exists: the name is reserved for ci/arch/baseline.txt"; fi
     if [ "$(basename "$f")" = "$config_name" ]; then cannot "ci/baselines/$config_name exists: the name is reserved for ci/arch/architecture.toml"; fi
+    if [ "$(basename "$f")" = "$hashes_name" ]; then cannot "ci/baselines/$hashes_name exists: the name is reserved for $hashes_path"; fi
     cp "$f" "$work/head/$(basename "$f")"
   done
 fi
@@ -115,6 +125,9 @@ for pair in $sql_files; do
   if [ -e "$work/head/$dst" ]; then cannot "ci/baselines/$dst exists: the name is reserved for ci/sql-lint/$src"; fi
   if [ -f "ci/sql-lint/$src" ]; then cp "ci/sql-lint/$src" "$work/head/$dst"; fi
 done
+if [ -f "$hashes_path" ]; then
+  cp "$hashes_path" "$work/head/$hashes_name"
+fi
 if [ -f ci/arch/baseline.txt ]; then
   cp ci/arch/baseline.txt "$work/head/$arch_name"
 fi

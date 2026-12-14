@@ -1,6 +1,6 @@
 -- VEZHA-208 E-INC: the DOWN migration of "one open incident per alert" (REVERSIBLE, rulebook 202.7). It takes back what
 -- the start-up block of rust-backend/crates/vezha-backend/src/bootstrap/schema.rs (or the owner-run script
--- incident-one-open-up-concurrently.sql) did, in this order, in one transaction:
+-- runbook-up-concurrently.sql of this directory) did, in this order, in one transaction:
 --   1. the unique partial index goes (whichever way it was built);
 --   2. every incident the migration closed as a duplicate (it carries a `Superseded` event, which only the migration
 --      writes) is OPEN again, and those events are removed: the table is as the previous release left it, duplicates
@@ -18,10 +18,16 @@
 -- step 3):
 --
 --     psql -v ON_ERROR_STOP=1 -f \
---         rust-backend/crates/vezha-adapter-postgres/sql/incident-one-open-down.sql "$BUSINESS_DB_URL"
+--         rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/down.sql "$BUSINESS_DB_URL"
 --
 -- Idempotent: a second run, or a run on a database that never had the migration, changes nothing.
+-- The transaction is the file's own (BEGIN .. COMMIT below; `psql -v ON_ERROR_STOP=1 -f` stops at the first error and the open transaction ends
+-- with the session, so a failure half way keeps NOTHING of the above, the forgotten baseline record included), and the facility runs this file
+-- OUTSIDE its own transaction (`metadata.toml`: `run_in_transaction = false`), so that the file's COMMIT is the only one.
 BEGIN;
+-- VEZHA-29 S-RAW-1: forget the baseline's record so that the next `up` applies it again (see 00000000000002/down.sql): the block comes back as a
+-- restart brought it back before the facility (inline up to 2000 open incidents, else the warning and the owner's runbook).
+DO $vezha29down$ BEGIN IF to_regclass('__diesel_schema_migrations') IS NOT NULL THEN DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'; END IF; END $vezha29down$;
 DROP INDEX IF EXISTS idx_incidents_one_open_per_alert;
 UPDATE incidents SET ended_at = NULL
 WHERE id IN (SELECT incident_id FROM incident_events WHERE event_type = 'Superseded');
