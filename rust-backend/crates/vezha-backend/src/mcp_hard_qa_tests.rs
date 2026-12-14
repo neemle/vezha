@@ -177,10 +177,12 @@ fn qa_the_settle_is_written_once_per_path_in_performed() {
         1,
         "one refund call site in performed"
     );
+    // (was 2, VEZHA-29 S-RAW-3: the task took a connection of the in-tree pool first, and a pool that could not give one was a second early
+    // return; the store takes its own connection inside `begin_call`, so a store that cannot be reached is the one `begin_call` failure)
     assert_eq!(
         body.matches("refund(0)").count(),
-        2,
-        "the two early returns refund everything"
+        1,
+        "the early return refunds everything"
     );
     assert_eq!(
         body.matches("refund(if done.outcome").count(),
@@ -249,8 +251,9 @@ fn qa_a_hash_is_marked_only_where_the_database_has_just_answered() {
         .expect("authz looks up");
     assert!(lookup < mark, "authz marks before the lookup");
     let admin = production(include_str!("mcp/admin.rs"));
+    // (was `finish(tx, outcome, "failed to commit the token")`: the commit is the end of `McpStore::mint_token`, which answers after it)
     let commit = admin
-        .find("finish(tx, outcome, \"failed to commit the token\")")
+        .find(".mint_token(MintToken {")
         .expect("admin commits");
     let mint_mark = admin
         .find("state.mcp.known.remember(generated.hash, token_id)")
@@ -262,9 +265,7 @@ fn qa_a_hash_is_marked_only_where_the_database_has_just_answered() {
     assert_eq!(admin.matches(".known.remember(").count(), 1);
     let protocol = production(include_str!("mcp/protocol.rs"));
     assert_eq!(protocol.matches("known.remember(").count(), 1);
-    let found = protocol
-        .find("repo::find_token_by_hash(&guard, &hash)")
-        .unwrap();
+    let found = protocol.find(".find_token_by_hash(&hash)").unwrap();
     assert!(found < protocol.find("known.remember(").unwrap());
     // nothing else marks
     for (name, text) in [

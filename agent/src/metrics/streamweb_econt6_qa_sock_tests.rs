@@ -415,8 +415,10 @@ async fn qa6_repro_a_second_with_more_than_the_cap_stalls_the_poll_for_good() {
 /// old container's cursor ever counted, yet the entry restarts at the moment of discovery (`since` = now), so the lines the
 /// new container wrote between its start and the next reconcile (up to one cycle, 60 s) are never counted. A new KEY
 /// starts a window behind for exactly this reason ("so the first cycle has data").
+///
+/// FIXED in E-CONT-10 (F-QA9-2; un-ignored, 701.1: only the `#[ignore]` and this line went): a re-created container starts at
+/// its creation, one window back at the most, like a new key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "repro of F-QA6-5, ACCEPTED in E-CONT-7 (documented in TESTING.md, VEZHA-208 E-CONT-7): the first seconds of a redeployed container's log are never counted"]
 async fn qa6_repro_a_recreated_container_keeps_its_own_first_lines() {
     let mut rig = Rig::new(vec![web(
         "old000000001",

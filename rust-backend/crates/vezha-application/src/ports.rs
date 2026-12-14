@@ -16,6 +16,7 @@ use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
+use crate::mcp_store::McpStore;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -50,6 +51,9 @@ pub struct Ports {
     /// What the access rules of the routes read of a cluster: its owner and the owner's standing, the member rows, the legacy
     /// grants (Postgres, VEZHA-35 PG2b).
     pub cluster_access: Arc<dyn ClusterAccess>,
+    /// What the MCP module reads and writes: the access tokens of a cluster, their grants, the per-server MCP settings and the audit
+    /// rows of the calls and of the administration (Postgres, VEZHA-29 S-RAW-3).
+    pub mcp_store: Arc<dyn McpStore>,
     /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
     /// S-RAW-13).
     pub audit_log: Arc<dyn AuditLog>,
@@ -80,6 +84,7 @@ impl Ports {
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
+            mcp_store: unwired,
             audit_log: unwired.clone(),
             audit_retention: unwired,
         }

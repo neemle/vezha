@@ -4,7 +4,7 @@
 //! whose minting user was blocked, paused, deleted, removed from the cluster or demoted, whose server
 //! moved to another cluster, whose server mode went to `off`, or whose licence ran out, is refused at
 //! the NEXT call with a stable code ([`Denial`]). The facts are read in ONE statement
-//! (`repo::load_call_facts`, one snapshot), then [`decide`], a pure function of those facts, applies
+//! (`McpStore::load_call_facts`, one snapshot), then [`decide`], a pure function of those facts, applies
 //! the rules in a fixed order; a plain-tier test can drive every clause without a database.
 //!
 //! The rules, in order (the first that fails is the answer):
@@ -39,9 +39,9 @@ use uuid::Uuid;
 
 use super::capabilities::{self, CAP_MCP_FS_V1};
 use super::limits::Retry;
-use super::repo::{CallFacts, Db, TokenRow};
 use super::token;
-use crate::{ApiError, AppState, error_chain};
+use crate::{ApiError, AppState};
+use vezha_application::mcp_store::{CallFacts, TokenRow};
 use vezha_domain::access::cluster_role_rank;
 
 /// What a tool does to a host. An enum with an explicit value per level, never a wildcard: a new
@@ -394,26 +394,29 @@ pub(crate) fn licence_gate<E>(level: Result<Option<String>, E>) -> Result<(), De
     }
 }
 
-/// The rules for one token and one server on the connection `client`: the facts of one snapshot, the
-/// decision, then the licence. A failing read is [`Denial::Unavailable`], never a pass.
+/// The rules for one token and one server: the facts of one snapshot (`McpStore::load_call_facts`), the decision, then the licence
+/// (the access port's licence facts, the domain's judgement). A failing read is [`Denial::Unavailable`], never a pass.
 pub(crate) async fn authorize(
-    store: Db<'_>,
+    state: &AppState,
     token: &TokenRow,
     server_id: Uuid,
     requirement: Requirement,
 ) -> Result<Granted, Denial> {
-    let facts = store.load_call_facts(token.id, server_id)
+    let facts = state
+        .ports
+        .mcp_store
+        .load_call_facts(token.id, server_id)
         .await
         .map_err(|err| {
-            tracing::warn!(error = %error_chain(&err), "mcp: the facts of a call could not be read");
+            tracing::warn!(error = %err, "mcp: the facts of a call could not be read");
             Denial::Unavailable
         })?
         // the token vanished since its lookup: it is no token any more
         .ok_or(Denial::InvalidToken)?;
     let granted = decide(token, server_id, &facts, requirement)?;
-    let licence = crate::try_effective_license_level(store.client(), server_id).await;
+    let licence = crate::http::dto::convert::licence_level_through_port(state, server_id).await;
     if let Err(err) = &licence {
-        tracing::warn!(%server_id, error = %error_chain(err), "mcp: the licence of a server could not be read");
+        tracing::warn!(%server_id, error = %err, "mcp: the licence of a server could not be read");
     }
     licence_gate(licence)?;
     Ok(granted)
@@ -423,11 +426,15 @@ pub(crate) async fn authorize(
 /// Decision Q3: only an EXPLICIT cluster owner. A platform admin and a legacy grant holder are not
 /// (they may list and revoke; that is `admin`'s rule, not this one).
 pub(crate) async fn explicit_owner_may_grant(
-    store: Db<'_>,
+    state: &AppState,
     cluster_id: Uuid,
     user_id: Uuid,
-) -> Result<bool, tokio_postgres::Error> {
-    store.is_explicit_owner(cluster_id, user_id).await
+) -> Result<bool, vezha_application::RepoError> {
+    state
+        .ports
+        .mcp_store
+        .is_explicit_owner(cluster_id, user_id)
+        .await
 }
 
 /// The whole of "may this request run": the entry point of `/mcp` (A5).
@@ -483,16 +490,9 @@ pub(crate) async fn authorize_call(
             .check_for(ip, now)
             .map_err(rate_refused(runtime, "brake"))?,
     }
-    let guard = state.business_db.get().await.map_err(|err| {
-        tracing::warn!(
-            code = format_args!("0x{:08X}", err.code),
-            "mcp: no database connection"
-        );
-        Denial::Unavailable
-    })?;
-    let store = Db::new(&guard);
+    let store = &*state.ports.mcp_store;
     let found = store.find_token_by_hash(&hash).await.map_err(|err| {
-        tracing::warn!(error = %error_chain(&err), "mcp: the token lookup failed");
+        tracing::warn!(error = %err, "mcp: the token lookup failed");
         Denial::Unavailable
     })?;
     let Some(row) = found else {
@@ -526,7 +526,7 @@ pub(crate) async fn authorize_call(
             .try_call(row.id, now)
             .map_err(rate_refused(runtime, "token_rate"))?;
     }
-    let outcome = authorize(store, &row, server_id, requirement).await;
+    let outcome = authorize(state, &row, server_id, requirement).await;
     let token_refused = matches!(
         outcome,
         Err(Denial::TokenExpired
@@ -537,7 +537,7 @@ pub(crate) async fn authorize_call(
     // only an address that parses is stored (QA-A3-15): anything else is recorded as no address
     let ip = ip.and_then(super::audit::clean_ip);
     if !token_refused && let Err(err) = store.touch_token(row.id, ip.as_deref()).await {
-        tracing::debug!(error = %error_chain(&err), "mcp: last_used could not be recorded");
+        tracing::debug!(error = %err, "mcp: last_used could not be recorded");
     }
     outcome
 }

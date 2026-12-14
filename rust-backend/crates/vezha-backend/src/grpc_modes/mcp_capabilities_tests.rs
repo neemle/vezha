@@ -84,9 +84,20 @@ async fn admit(
     );
     let mut hello = default_hello(server);
     hello.capabilities = capabilities;
-    resolve_admission(&rig.db, &hello, None, None, &state.hello_replay, None)
-        .await
-        .expect("an answer, whatever it is")
+    // (the Hello admission records the capabilities through the MCP store: here the one a process builds over the test database)
+    let store = crate::bootstrap::config::open_mcp_store(rig._test_db.url(), 4)
+        .expect("the MCP store of the test database");
+    resolve_admission(
+        &rig.db,
+        &hello,
+        None,
+        None,
+        &state.hello_replay,
+        &*store,
+        None,
+    )
+    .await
+    .expect("an answer, whatever it is")
 }
 
 async fn stored(rig: &Rig, server: Uuid) -> Vec<String> {

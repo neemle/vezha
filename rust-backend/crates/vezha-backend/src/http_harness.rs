@@ -131,6 +131,68 @@ impl HttpResponse {
     }
 }
 
+/// The warm-up of an app's repositories' pools (VEZHA-35 PG2c-9, F-6 of the PG2c-8 QA), for the harness only: one cheap read on each of
+/// the four lazy pools (the account pool, the directory pool, the favourites pool, the notification pool), repeated while a pool refuses
+/// it, until each has served one, bounded by [`WARM_UP_BOUND`]. Returns how many reads were refused on the way (0 on a healthy host).
+///
+/// Why: the adapter's pools are lazy, and the FIRST checkout of each is bounded at 3 s (the directory pool's acquire bound, the account's
+/// own). A first connect that takes longer than that (a stall of the database's backend start or of the host: the PG2c-8 QA's lab, 60
+/// fresh adapter sets, median 6.4 ms, p90 7.2 ms, and a deterministic stall of 3.1 s or more) refuses the FIRST account read of the
+/// request, a 503 `0x00010028` "account status temporarily unavailable", and holds the pool off for 1 s (3 s for the others). The
+/// characterization test of the streaming routes builds a fresh app for each of its 23 `own_db()` cases and its snapshot says `501`, so a
+/// stall in one of those connects was a red test that did not depend on anything the test is about (the dev's two reds of the PG2c-8 db run
+/// were two of the 23). The harness takes the first connect out of the request: each pool has served a read before the test's first
+/// request. The reads are on the nil id, they change nothing and find nothing.
+///
+/// What this is NOT: a change of the product. The production start still leaves the pools lazy and the first checkout still has the 3 s
+/// bound; whether the process should warm them at start (as `open_business_pool` warms the in-tree pool) is the owner's decision, with a
+/// recommendation in `rust-backend/TESTING.md`, `## VEZHA-35 PG2c-9`.
+pub(crate) async fn warm_adapter_pools(state: &AppState) -> usize {
+    let nil = uuid::Uuid::nil();
+    let deadline = std::time::Instant::now() + WARM_UP_BOUND;
+    let mut refused = 0;
+    until_served(deadline, &mut refused, move || {
+        state.ports.cluster_access.account_standing(nil)
+    })
+    .await;
+    until_served(deadline, &mut refused, move || {
+        state.ports.cluster_access.owner(nil)
+    })
+    .await;
+    until_served(deadline, &mut refused, move || {
+        state.ports.favorites.list(nil)
+    })
+    .await;
+    until_served(deadline, &mut refused, move || state.channels.list(nil)).await;
+    refused
+}
+
+/// How long the harness's warm-up keeps asking a pool that refuses (a stall of one connect is over in a few seconds; a database that is
+/// not there at all does not hold a test up for longer than this).
+const WARM_UP_BOUND: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// Calls `read` until it answers (any answer: the nil id finds nothing), pausing a moment after a refusal (the pool's hold-off after a
+/// failed connect is 1 to 3 s; the pause is not a measurement, the pool decides), until `deadline`.
+pub(crate) async fn until_served<F, Fut, T, E>(
+    deadline: std::time::Instant,
+    refused: &mut usize,
+    mut read: F,
+) where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, E>>,
+{
+    loop {
+        if read().await.is_ok() {
+            return;
+        }
+        *refused += 1;
+        if std::time::Instant::now() >= deadline {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+}
+
 static NEXT_CLIENT_IP: AtomicU32 = AtomicU32::new(1);
 
 /// A client IP never handed out before in this process (`10.0.0.1`,
@@ -514,6 +576,7 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         audit_log: Arc::new(repositories.audit),
+        mcp_store: Arc::new(repositories.mcp),
         ..(*owned.ports).clone()
     });
     Arc::new(owned)

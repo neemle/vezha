@@ -913,8 +913,16 @@ async fn qa_the_unfinished_gauge_statement_is_a_bounded_index_range_on_a_large_t
         .await
         .unwrap();
     w.client.batch_execute("ANALYZE audit_log").await.unwrap();
+    // (the gauge's statement through the MCP store of a process, over this test database: the first call dials, so it is made once
+    // before the clock starts)
+    let store = crate::bootstrap::config::open_mcp_store(w.db.url(), 4).expect("the MCP store");
+    store
+        .count_unfinished_calls_within(300, 86_400, std::time::Duration::from_secs(30))
+        .await
+        .unwrap();
     let started = Instant::now();
-    let unfinished = crate::mcp::repo::count_unfinished_calls(&w.client, 300, 86_400)
+    let unfinished = store
+        .count_unfinished_calls_within(300, 86_400, std::time::Duration::from_secs(30))
         .await
         .unwrap();
     let took = started.elapsed();

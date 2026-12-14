@@ -788,6 +788,11 @@ fn measure_the_log_of_a_ten_second_stall() {
     }
     let warns = Arc::new(AtomicUsize::new(0));
     let subscriber = tracing_subscriber::registry().with(Count(warns.clone()));
+    // the repo's one global subscriber first (batch 15 integration: the E-CONT-11 QA scan `econt11qa_every_scoped_capture_calls_the_global_install_and_does_not_just_name_it`
+    // found this scoped capture, which the E-VIEW-7 QA added after the E-CONT-11 chain was cut; the scan reads the text between the nearest
+    // `fn` line and the capture, so the call stands right in front of it): no call site is cached as disabled for the capture below, and no
+    // global of its own takes the place of the capture that `grpc::renewal` reads
+    crate::config::install_global_log_capture();
     tracing::subscriber::with_default(subscriber, || {
         let (mut st, _rx) = wired(3840);
         for seq in 0..500u64 {

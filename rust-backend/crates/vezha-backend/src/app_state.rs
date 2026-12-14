@@ -117,6 +117,8 @@ pub(crate) struct BusinessAdapters {
     pub(crate) clusters: Arc<dyn vezha_application::ClusterDirectory>,
     /// The cluster access facts over the Postgres adapter (VEZHA-35 PG2b), on the SAME pool as `favorites` and `clusters`.
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
+    /// The MCP module's store over the Postgres adapter (VEZHA-29 S-RAW-3), on the favourites pool.
+    pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
     /// The audit log over the Postgres adapter (VEZHA-29 S-RAW-13), on the favourites pool.
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
     /// The store side of the audit retention worker over the Postgres adapter (VEZHA-29 S-RAW-13): a connection of its own per run.
@@ -152,6 +154,7 @@ impl BusinessAdapters {
             favorites: unwired.favorites.clone(),
             clusters: unwired.clusters.clone(),
             cluster_access: unwired.cluster_access.clone(),
+            mcp_store: unwired.mcp_store.clone(),
             audit_log: unwired.audit_log.clone(),
             audit_retention: unwired.audit_retention.clone(),
             identity,
@@ -183,6 +186,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         favorites,
         clusters,
         cluster_access,
+        mcp_store,
         audit_log,
         audit_retention,
         identity,
@@ -211,6 +215,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         favorites,
         clusters,
         cluster_access,
+        mcp_store,
         audit_log,
         audit_retention,
     })

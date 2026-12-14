@@ -459,7 +459,8 @@ async fn a_partial_last_line_is_held_back_and_read_whole_by_the_next_poll() {
 
 // ---- a container recreated under the same name ------------------------------------------------------------------------
 
-/// A container recreated under the same key (a new id) begins again: no cursor, the start at its discovery. Its lines
+/// A container recreated under the same key (a new id) begins again: no cursor, the start one window behind its discovery at
+/// the most (E-CONT-10; at its discovery before). Its lines
 /// are older than the cursor of the old container and are delivered all the same. The same container seen again by the
 /// next reconcile keeps its cursor.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -480,9 +481,13 @@ async fn a_container_recreated_with_the_same_name_starts_again_without_the_old_c
     rig.reconcile().await;
     assert_eq!(rig.entry().id, "recreated002");
     assert_eq!(rig.cursor().at, None, "the old cursor is gone");
+    // E-CONT-10 (F-QA9-2): it starts one window behind the engine's clock, like a new key (the new id has a log of its own,
+    // so nothing of the old container's is counted twice); it used to start at the discovery and lost the lines the new
+    // container wrote before the reconcile that found it
     assert!(
-        rig.cursor().since_unix >= before,
-        "it starts at the discovery, as before this change: not one window behind"
+        rig.cursor().since_unix >= before - 61 && rig.cursor().since_unix <= before - 58,
+        "it starts one window behind the discovery: {} (discovery {before})",
+        rig.cursor().since_unix
     );
     rig.rewind();
     assert_eq!(

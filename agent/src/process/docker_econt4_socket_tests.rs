@@ -322,6 +322,9 @@ impl LogBuf {
 
 /// Captures this thread's log lines until the guard drops (the tests below run on the current-thread runtime).
 fn capture_logs() -> (tracing::subscriber::DefaultGuard, LogBuf) {
+    // the one global subscriber of the test process first (E-CONT-10: a call site first reached by a thread without a
+    // subscriber, while this capture is the only one alive, is cached as "nobody listens"; see docker_econt4_body_tests.rs)
+    crate::config::install_global_log_capture();
     let buf = LogBuf(Default::default());
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()

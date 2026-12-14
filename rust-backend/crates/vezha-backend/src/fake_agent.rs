@@ -348,6 +348,8 @@ impl Ingress {
                 .unwrap_or_else(crate::redis_stub::disabled_cache),
             options.nats,
         )
+        // (the Hello admission records the capabilities through the MCP store of the app under test)
+        .with_mcp_store(state.ports.mcp_store.clone())
         .with_ingress_guard(guard.clone());
         if let Some(trusted_proxies) = trusted_proxies {
             runtime = runtime.with_trusted_proxies(Arc::new(trusted_proxies));

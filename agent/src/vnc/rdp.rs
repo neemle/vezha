@@ -2624,14 +2624,13 @@ mod wire_tests {
         use tracing_subscriber::filter::{LevelFilter, Targets};
         use tracing_subscriber::layer::SubscriberExt;
         use tracing_subscriber::Layer;
-        // A process-wide subscriber that records nothing, installed once. Without it a callsite that
-        // is first hit by a test with no subscriber of its own can be cached as "disabled" for the
-        // threads that capture below (the IronRDP DEBUG events went missing in 4 of 25 runs). With
-        // it every callsite is enabled; the scoped subscriber of the test still gets the events.
-        static GLOBAL: std::sync::Once = std::sync::Once::new();
-        GLOBAL.call_once(|| {
-            let _ = tracing::subscriber::set_global_default(tracing_subscriber::registry());
-        });
+        // The ONE process-wide subscriber of the test process (the repo's global capture), installed
+        // once. Without a global a callsite that is first hit by a test with no subscriber of its
+        // own can be cached as "disabled" for the threads that capture below (the IronRDP DEBUG
+        // events went missing in 4 of 25 runs). With it every callsite is enabled; the scoped
+        // subscriber of the test still gets the events. (A global of its own here, installed first,
+        // took the place of the capture that `grpc::renewal` reads: VEZHA-208 E-CONT-11, F-QA10-2.)
+        crate::config::install_global_log_capture();
         let logs = Logs {
             all: LogSink::default(),
             agent: LogSink::default(),

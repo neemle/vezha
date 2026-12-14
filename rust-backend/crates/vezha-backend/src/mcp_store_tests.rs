@@ -12,7 +12,6 @@ use crate::connect_postgres;
 use crate::http_harness::{TestApp, TestRequest};
 use crate::mcp::audit::{self, CallRecord, Outcome};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted};
-use crate::mcp::repo::{self, Db, NewToken};
 use crate::mcp::token::{self, GeneratedToken};
 use crate::oidc_stub::SeedUser;
 use crate::pg_test_harness::TestDb;
@@ -150,26 +149,70 @@ impl World {
     ) -> (GeneratedToken, Uuid) {
         let generated = token::generate().expect("a token");
         let id = Uuid::new_v4();
-        repo::insert_token(
-            &self.client,
-            &NewToken {
-                id,
-                cluster_id: cluster,
-                created_by: user.id,
-                name: "ci bot",
-                prefix: &generated.prefix,
-                hash: &generated.hash,
-                ttl_secs: 3600,
-            },
-        )
-        .await
-        .expect("insert the token");
+        // (seeded by the statements the module's store ran before S-RAW-3, as a fixture: no audit row, no lock, and a grant on a server of
+        // another cluster is no row, as `McpStore::mint_token` refuses it)
+        self.client
+            .execute(
+                "INSERT INTO mcp_tokens (id, cluster_id, created_by, name, token_prefix, token_hash, expires_at) \
+                 VALUES ($1, $2, $3, 'ci bot', $4, $5, now() + make_interval(secs => 3600::DOUBLE PRECISION))",
+                &[
+                    &id,
+                    &cluster,
+                    &user.id,
+                    &generated.prefix,
+                    &generated.hash.as_slice(),
+                ],
+            )
+            .await
+            .expect("insert the token");
         for server in servers {
-            repo::insert_grant(&self.client, id, *server, "read", false)
+            self.client
+                .execute(
+                    "INSERT INTO mcp_token_grants (token_id, server_id, level, requires_approval) \
+                     SELECT t.id, s.id, 'read', FALSE FROM mcp_tokens t JOIN servers s ON s.cluster_id = t.cluster_id \
+                      WHERE t.id = $1 AND s.id = $2",
+                    &[&id, server],
+                )
                 .await
                 .expect("grant");
         }
         (generated, id)
+    }
+
+    /// The audit row of an administrative action of a test (the unit of the store writes it with the change).
+    pub(crate) fn admin_row(
+        cluster: Uuid,
+        actor: Uuid,
+        action: &str,
+        resource: Option<Uuid>,
+    ) -> vezha_application::mcp_store::AdminAuditRow {
+        vezha_application::mcp_store::AdminAuditRow {
+            cluster_id: cluster,
+            actor_id: actor,
+            action: action.to_string(),
+            resource_type: "McpToken".to_string(),
+            resource_id: resource,
+            metadata_json: "{}".to_string(),
+            ip: None,
+        }
+    }
+
+    /// The MCP store of the app under test (the port the module reads and writes through).
+    pub(crate) fn store(&self) -> &dyn vezha_application::McpStore {
+        &*self.app.state.ports.mcp_store
+    }
+
+    /// Revokes `token` of `cluster` as a fixture: the marks of a revoke, no audit row (the administration's own revoke is
+    /// `McpStore::revoke_token`, which writes one).
+    pub(crate) async fn revoke(&self, cluster: Uuid, token: Uuid, reason: &str) -> u64 {
+        self.client
+            .execute(
+                "UPDATE mcp_tokens SET revoked_at = now(), revoked_reason = $3 \
+                  WHERE id = $1 AND cluster_id = $2 AND revoked_at IS NULL",
+                &[&token, &cluster, &reason],
+            )
+            .await
+            .expect("revoke the token")
     }
 
     pub(crate) async fn exec(&self, sql: &str) {
@@ -242,7 +285,7 @@ async fn only_the_hash_of_a_token_is_stored_never_the_token() {
     let (generated, id) = world.mint(&world.owner, &[world.server]).await;
     let plain = generated.expose().to_string();
     assert!(plain.starts_with("vzm_") && token::looks_like_token(&plain));
-    audit::write(Db::new(&world.client), &record(&world, id, world.owner.id))
+    audit::write(world.store(), &record(&world, id, world.owner.id))
         .await
         .expect("an audit row");
 
@@ -321,9 +364,7 @@ async fn a_planted_token_never_reaches_a_log_line() {
             "UPDATE mcp_tokens SET expires_at = now() - interval '1 second' WHERE id = '{expired_id}'"
         ))
         .await;
-    repo::revoke_token(&world.client, world.cluster, revoked_id, None, "test")
-        .await
-        .unwrap();
+    world.revoke(world.cluster, revoked_id, "test").await;
     let (stranger, _) = world.mint(&world.platform_admin, &[world.server]).await;
     let unknown = token::generate().unwrap();
 
@@ -477,23 +518,73 @@ async fn a_token_never_outlives_the_user_it_acts_as() {
     assert_eq!(counts(&world).await.0, 0);
 }
 
-/// A grant of a server of ANOTHER cluster is refused at insert (0 rows): a token never holds a grant
-/// outside its own cluster, whoever calls.
+/// A grant of a server of ANOTHER cluster is refused (the mint of `McpStore::mint_token` is refused whole, `ServerNotFound`, and writes
+/// nothing): a token never holds a grant outside its own cluster, whoever calls.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_grant_on_a_server_of_another_cluster_is_refused_at_insert() {
+    use vezha_application::mcp_store::{AdminAuditRow, MintOutcome, MintToken, NewToken};
     let world = World::create().await;
     let (_, token_id) = world.mint(&world.owner, &[]).await;
-    let rows = repo::insert_grant(&world.client, token_id, world.other_server, "read", false)
-        .await
-        .unwrap();
-    assert_eq!(rows, 0);
-    let rows = repo::insert_grant(&world.client, token_id, world.server, "read", false)
-        .await
-        .unwrap();
+    let mint = |servers: Vec<Uuid>| {
+        let generated = token::generate().expect("a token");
+        let id = Uuid::new_v4();
+        let new = NewToken {
+            id,
+            cluster_id: world.cluster,
+            created_by: world.owner.id,
+            name: "ci bot".to_string(),
+            prefix: generated.prefix.clone(),
+            hash: generated.hash.to_vec(),
+            ttl_secs: 3600,
+        };
+        let audit = AdminAuditRow {
+            cluster_id: world.cluster,
+            actor_id: world.owner.id,
+            action: "McpTokenCreate".to_string(),
+            resource_type: "McpToken".to_string(),
+            resource_id: Some(id),
+            metadata_json: "{}".to_string(),
+            ip: None,
+        };
+        let world = &world;
+        async move {
+            let outcome = world
+                .store()
+                .mint_token(MintToken {
+                    token: &new,
+                    servers: &servers,
+                    max_active: 20,
+                    audit: &audit,
+                })
+                .await
+                .expect("the unit ran");
+            (outcome, id)
+        }
+    };
+    let (outcome, refused) = mint(vec![world.other_server]).await;
+    assert_eq!(outcome, MintOutcome::ServerNotFound);
     assert_eq!(
-        rows, 1,
+        world
+            .scalar(&format!(
+                "SELECT count(*)::TEXT FROM mcp_tokens WHERE id = '{refused}'"
+            ))
+            .await,
+        "0",
+        "the refused mint stored the token"
+    );
+    let (outcome, granted) = mint(vec![world.server]).await;
+    assert!(
+        matches!(outcome, MintOutcome::Minted(_)),
         "the control: a server of the token's own cluster is granted"
+    );
+    assert_eq!(
+        world
+            .scalar(&format!(
+                "SELECT count(*)::TEXT FROM mcp_token_grants WHERE token_id = '{granted}'"
+            ))
+            .await,
+        "1"
     );
     // and the table itself refuses a level that is not an enum value
     let bad = world
@@ -531,7 +622,7 @@ async fn a_grant_on_a_server_of_another_cluster_is_refused_at_insert() {
 async fn an_mcp_call_leaves_one_metadata_only_row_acting_as_the_token() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(Db::new(&world.client), &record(&world, id, world.owner.id))
+    audit::write(world.store(), &record(&world, id, world.owner.id))
         .await
         .expect("the row");
     let row = world
@@ -585,15 +676,10 @@ async fn when_the_audit_row_cannot_be_written_the_call_is_not_performed() {
     world
         .exec("ALTER TABLE audit_log ADD CONSTRAINT planted_refusal CHECK (action <> 'McpCall')")
         .await;
-    let failed = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| {
-            performed.store(true, std::sync::atomic::Ordering::SeqCst);
-            ((), audit::CallOutcome::ok(0, String::new()))
-        },
-    )
+    let failed = audit::audited(world.store(), &granted, &request, async |_permit| {
+        performed.store(true, std::sync::atomic::Ordering::SeqCst);
+        ((), audit::CallOutcome::ok(0, String::new()))
+    })
     .await;
     let failure = failed.expect_err("the insert must fail");
     assert!(!failure.cause.is_empty());
@@ -613,7 +699,7 @@ async fn when_the_audit_row_cannot_be_written_the_call_is_not_performed() {
     world
         .exec("ALTER TABLE audit_log DROP CONSTRAINT planted_refusal")
         .await;
-    let done = audit::audited(Db::new(&world.client), &granted, &request, async |permit| {
+    let done = audit::audited(world.store(), &granted, &request, async |permit| {
         performed.store(true, std::sync::atomic::Ordering::SeqCst);
         assert_eq!(permit.granted().server_id(), world.server);
         (7, audit::CallOutcome::ok(42, "0f".repeat(32)))
@@ -663,15 +749,10 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
     // 1. a call that returns bytes: `started` while it runs, `ok` with bytes and digest after it
     let digest = "ab".repeat(32);
     let while_running = std::sync::Mutex::new(None);
-    let value = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| {
-            *while_running.lock().unwrap() = Some(status_of(&world).await);
-            (11u8, audit::CallOutcome::ok(1200, digest.clone()))
-        },
-    )
+    let value = audit::audited(world.store(), &granted, &request, async |_permit| {
+        *while_running.lock().unwrap() = Some(status_of(&world).await);
+        (11u8, audit::CallOutcome::ok(1200, digest.clone()))
+    })
     .await;
     assert_eq!(value, Ok(11));
     let (during, rows) = while_running.lock().unwrap().take().unwrap();
@@ -693,18 +774,14 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
     world.exec("DELETE FROM audit_log").await;
 
     // 2. a call that fails: `error` with the reason word, no bytes
-    let value: Result<Result<u8, &str>, _> = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| {
+    let value: Result<Result<u8, &str>, _> =
+        audit::audited(world.store(), &granted, &request, async |_permit| {
             (
                 Err("the agent did not answer"),
                 audit::CallOutcome::error("mcp_fs_io"),
             )
-        },
-    )
-    .await;
+        })
+        .await;
     assert_eq!(value, Ok(Err("the agent did not answer")));
     let (failed, rows) = status_of(&world).await;
     assert_eq!(rows, 1);
@@ -715,15 +792,10 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
 
     // 3. the finish cannot be written (planted: the row is gone when the call ends): the call's result
     //    stands and nothing is recorded (the row, if it were there, would stay `started`)
-    let value = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| {
-            world.exec("DELETE FROM audit_log").await;
-            (5u8, audit::CallOutcome::ok(1, "00".to_string()))
-        },
-    )
+    let value = audit::audited(world.store(), &granted, &request, async |_permit| {
+        world.exec("DELETE FROM audit_log").await;
+        (5u8, audit::CallOutcome::ok(1, "00".to_string()))
+    })
     .await;
     assert_eq!(value, Ok(5), "a failing finish never fails the call");
     assert_eq!(
@@ -738,12 +810,9 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
              CHECK (metadata->>'status' IS DISTINCT FROM 'ok')",
         )
         .await;
-    let value = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| (6u8, audit::CallOutcome::ok(1, "00".to_string())),
-    )
+    let value = audit::audited(world.store(), &granted, &request, async |_permit| {
+        (6u8, audit::CallOutcome::ok(1, "00".to_string()))
+    })
     .await;
     assert_eq!(value, Ok(6), "the result stands");
     let (left, rows) = status_of(&world).await;
@@ -757,19 +826,21 @@ async fn a_performed_call_has_one_row_started_before_and_finished_after() {
         .await;
 
     // 4. a finish is once: the row that is finished is not rewritten by a second one
-    let permit = audit::begin_call(Db::new(&world.client), &granted, &request)
+    let permit = audit::begin_call(world.store(), &granted, &request)
         .await
         .expect("the intent row");
     let row_id = permit.call_id();
     let first = audit::finish_call(
-        Db::new(&world.client),
+        world.store(),
         permit,
         &audit::CallOutcome::ok(3, "aa".to_string()),
     )
     .await;
     assert_eq!(first, audit::Finished::Recorded);
     let patch = audit::outcome_metadata_json(&audit::CallOutcome::error("late"));
-    let rows = crate::mcp::repo::finish_audit_row(&world.client, row_id.row_id(), &patch)
+    let rows = world
+        .store()
+        .finish_audit_row(row_id.row_id(), "error", &patch)
         .await
         .unwrap();
     assert_eq!(rows, 0, "only a started row can be finished");
@@ -788,7 +859,7 @@ async fn an_unfinished_call_is_shown_as_unknown_once_it_is_old_enough() {
         ..Default::default()
     };
     for _ in 0..3 {
-        audit::begin_call(Db::new(&world.client), &granted, &request)
+        audit::begin_call(world.store(), &granted, &request)
             .await
             .expect("an intent row");
     }
@@ -1026,7 +1097,7 @@ async fn tl_the_mcp_class_follows_the_longer_of_the_global_days_and_180_and_the_
 async fn the_audit_read_names_the_token_not_the_human_for_an_mcp_row() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(Db::new(&world.client), &record(&world, id, world.owner.id))
+    audit::write(world.store(), &record(&world, id, world.owner.id))
         .await
         .unwrap();
     world
