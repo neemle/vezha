@@ -1203,7 +1203,10 @@ async fn customer_licences(
         licenses::table
             .filter(licenses::customer_id.eq(customer))
             .filter(licenses::deleted_at.is_null())
-            .order(licenses::created_at.desc())
+            // newest first; licences made in the same instant (a bulk issue) end in id order. (S-RAW-9b: the old text had the creation time
+            // alone, so the order of such a tie was the plan's: it changed when `licenses(customer_id)` was indexed, which the QA's
+            // `crowd` situation showed; a deterministic order cannot be changed by an index)
+            .order((licenses::created_at.desc(), licenses::id.asc()))
             .select((
                 licenses::id,
                 licenses::customer_id,

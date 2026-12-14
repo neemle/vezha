@@ -207,6 +207,31 @@ pub async fn fingerprint(conn: &mut AsyncPgConnection) -> Vec<String> {
     lines
 }
 
+/// Is this line of a [`fingerprint`] one that the migrations AFTER the baseline add to what the old start-up built: the helper function
+/// (migration 9), the two columns of each of the three views of the customers list (10), the four foreign-key indexes (11 to 14)? There are
+/// 1 + 6 + 4 such lines in a migrated database (VEZHA-29 S-RAW-9b).
+pub fn added_by_a_migration(line: &str) -> bool {
+    let views = [
+        "vezha_cluster_counts",
+        "vezha_server_counts",
+        "vezha_license_counts",
+    ];
+    let indexes = [
+        "idx_clusters_owner_id",
+        "idx_servers_cluster_id",
+        "idx_licenses_customer_id",
+        "idx_alert_rules_cluster_id",
+    ];
+    line.contains("vezha_interval_secs")
+        || views
+            .iter()
+            .any(|v| line.starts_with(&format!("column {v} ")))
+        || (line.starts_with("index ")
+            && indexes
+                .iter()
+                .any(|i| line.contains(&format!(" INDEX {i} "))))
+}
+
 /// How many of the relations NAMED (a view, an index, a table: `pg_class` holds them all) the database has: the typed catalogue, no SQL text
 /// (VEZHA-29 S-RAW-9b).
 pub async fn relations_named(conn: &mut AsyncPgConnection, names: &[&str]) -> i64 {

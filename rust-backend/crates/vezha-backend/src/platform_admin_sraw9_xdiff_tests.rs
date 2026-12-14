@@ -360,7 +360,9 @@ const SITUATIONS: &[Situation] = &[
     ),
     sit(
         "no-licenses-table",
-        "ALTER TABLE licenses RENAME TO licenses_gone",
+        // (S-RAW-9b: a table that the three count views read is DROPPED, with the views (CASCADE), not renamed: a view follows a renamed
+        // table, so a rename leaves the customers list reading it, which is not "the table is missing")
+        "DROP TABLE licenses CASCADE",
         Metrics::Present,
         true,
     ),
@@ -396,13 +398,13 @@ const SITUATIONS: &[Situation] = &[
     ),
     sit(
         "no-servers-table",
-        "ALTER TABLE servers RENAME TO servers_gone",
+        "DROP TABLE servers CASCADE",
         Metrics::Present,
         true,
     ),
     sit(
         "no-clusters-table",
-        "ALTER TABLE clusters RENAME TO clusters_gone",
+        "DROP TABLE clusters CASCADE",
         Metrics::Present,
         true,
     ),

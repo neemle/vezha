@@ -11,15 +11,16 @@
 -- of the migrations 11 to 13).
 --
 -- `vezha_license_counts` counts the licences that are not deleted (a paused or a cancelled one counts), as the old derived table did.
--- A view is a plain `CREATE VIEW`: nothing is read or locked beyond the catalogue, so it is instantaneous and runs in the facility's
--- transaction. It holds no data and no ORDER BY.
-CREATE VIEW vezha_cluster_counts AS
+-- A view is a plain `CREATE OR REPLACE VIEW`: nothing is read or locked beyond the catalogue, so it is instantaneous and runs in the
+-- facility's transaction. It holds no data and no ORDER BY. It is IDEMPOTENT like the baseline it follows (`OR REPLACE`, the same columns):
+-- a database whose bookkeeping table was lost, or whose views were made by hand, applies it again without an error.
+CREATE OR REPLACE VIEW vezha_cluster_counts AS
     SELECT owner_id AS account_id, COUNT(*)::BIGINT AS cnt FROM clusters GROUP BY owner_id;
 
-CREATE VIEW vezha_server_counts AS
+CREATE OR REPLACE VIEW vezha_server_counts AS
     SELECT cl.owner_id AS account_id, COUNT(*)::BIGINT AS cnt
         FROM servers sv JOIN clusters cl ON cl.id = sv.cluster_id
         GROUP BY cl.owner_id;
 
-CREATE VIEW vezha_license_counts AS
+CREATE OR REPLACE VIEW vezha_license_counts AS
     SELECT customer_id AS account_id, COUNT(*)::BIGINT AS cnt FROM licenses WHERE deleted_at IS NULL GROUP BY customer_id;

@@ -108,15 +108,25 @@
 > crowd | admin | customers sort=licenseCount order=desc | 200 | [3] {"activeSshSessions":0,"activeVncSessions":0,"blockedAt":null,"clusterCount":0,"createdAt":"2026-01-01T00:00:00+00:00","deletedAt":null,"email":"root@sraw9qa.test","id":"a0000000-0000-4000-8000-000000000000","isPlatformAdmin":true,"licenseCount":0,"name":"Root","serverCount":0}
 > crowd | admin | customers sort=licenseCount order=desc | 200 | [4] {"activeSshSessions":0,"activeVncSessions":0,"blockedAt":null,"clusterCount":0,"createdAt":"2026-02-02T00:00:00+00:00","deletedAt":null,"email":"crowd2@sraw9qa.test","id":"a0000000-0000-4000-8000-000000000002","isPlatformAdmin":false,"licenseCount":0,"name":"Nothing","serverCount":0}
 > crowd | admin | customers sort=licenseCount order=desc | 200 | [5] {"activeSshSessions":0,"activeVncSessions":0,"blockedAt":null,"clusterCount":3,"createdAt":"2026-02-03T00:00:00+00:00","deletedAt":null,"email":"crowd3@sraw9qa.test","id":"a0000000-0000-4000-8000-000000000003","isPlatformAdmin":false,"licenseCount":0,"name":"Empty clusters","serverCount":0}
-1981c1981
+1517c1517
+< crowd | admin | licences of 1 | 200 | array of 9 | fnv 108d756b7283f8aa
+---
+> crowd | admin | licences of 1 | 200 | array of 9 | fnv ac540dcfa540f8be
+1979,1982c1979,1982
+< ties | sort=createdAt order=asc size=5 | rows 24 | pages 5 | duplicates 2 | gaps 2 | in-sequence-equals-one-page false | page 2 stable true
+< ties | sort=createdAt order=asc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=createdAt order=desc size=5 | rows 24 | pages 5 | duplicates 2 | gaps 2 | in-sequence-equals-one-page false | page 2 stable true
+< ties | sort=createdAt order=desc size=7 | rows 24 | pages 4 | duplicates 1 | gaps 1 | in-sequence-equals-one-page false | page 2 stable true
 ---
-> ties | sort=createdAt order=desc size=5 | rows 24 | pages 5 | duplicates 1 | gaps 1 | in-sequence-equals-one-page false | page 2 stable true
-1989c1989
+> ties | sort=createdAt order=asc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=createdAt order=asc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=createdAt order=desc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=createdAt order=desc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+1987,2002c1987,2002
+< ties | sort=name order=asc size=5 | rows 24 | pages 5 | duplicates 2 | gaps 2 | in-sequence-equals-one-page false | page 2 stable true
+< ties | sort=name order=asc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=name order=desc size=5 | rows 24 | pages 5 | duplicates 2 | gaps 2 | in-sequence-equals-one-page false | page 2 stable true
----
-> ties | sort=name order=desc size=5 | rows 24 | pages 5 | duplicates 1 | gaps 1 | in-sequence-equals-one-page false | page 2 stable true
-1991,2002c1991,2002
+< ties | sort=name order=desc size=7 | rows 24 | pages 4 | duplicates 1 | gaps 1 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=clusterCount order=asc size=5 | rows 24 | pages 5 | duplicates 4 | gaps 4 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=clusterCount order=asc size=7 | rows 24 | pages 4 | duplicates 1 | gaps 1 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=clusterCount order=desc size=5 | rows 24 | pages 5 | duplicates 3 | gaps 3 | in-sequence-equals-one-page false | page 2 stable true
@@ -130,6 +140,10 @@
 < ties | sort=licenseCount order=desc size=5 | rows 24 | pages 5 | duplicates 5 | gaps 5 | in-sequence-equals-one-page false | page 2 stable true
 < ties | sort=licenseCount order=desc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page false | page 2 stable true
 ---
+> ties | sort=name order=asc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=name order=asc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=name order=desc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
+> ties | sort=name order=desc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
 > ties | sort=clusterCount order=asc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
 > ties | sort=clusterCount order=asc size=7 | rows 24 | pages 4 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true
 > ties | sort=clusterCount order=desc size=5 | rows 24 | pages 5 | duplicates 0 | gaps 0 | in-sequence-equals-one-page true | page 2 stable true

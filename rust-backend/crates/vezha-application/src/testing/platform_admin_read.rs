@@ -598,7 +598,7 @@ impl PlatformAdminRead for InMemoryPlatformAdminRead {
             b.spec
                 .created_minutes
                 .cmp(&a.spec.created_minutes)
-                .then(b.seq.cmp(&a.seq))
+                .then(a.id.cmp(&b.id))
         });
         let today = self.today_of();
         Ok(rows

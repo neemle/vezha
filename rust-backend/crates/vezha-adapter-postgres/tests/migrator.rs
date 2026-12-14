@@ -14,8 +14,8 @@ use std::time::{Duration, Instant};
 use common::NEEDS_DATABASE;
 use common::favorites_db::baseline_schema_sql;
 use common::migrator_db::{
-    EmptyDb, TestMigration, TestSource, exec, fingerprint, limits, recorded_versions,
-    relations_named, text,
+    EmptyDb, TestMigration, TestSource, added_by_a_migration, exec, fingerprint, limits,
+    recorded_versions, relations_named, text,
 };
 use vezha_adapter_postgres::{MigrateError, MigrationSet, migrate_up, migrate_up_with};
 
@@ -178,15 +178,19 @@ async fn the_database_the_migrator_builds_is_the_one_the_old_start_up_builds() {
         "the fingerprint reads the whole schema ({} lines)",
         old_fp.len()
     );
-    // the ONE difference: the helper function of the facility's own migration 9
+    // the ONLY differences: what the migrations after the baseline add: the helper function of the facility's own migration 9 (1 line), the
+    // three views of migration 10 (2 columns each) and the four indexes of 11 to 14 (S-RAW-9b)
     let only_new: Vec<&String> = new_fp.iter().filter(|l| !old_fp.contains(l)).collect();
     let only_old: Vec<&String> = old_fp.iter().filter(|l| !new_fp.contains(l)).collect();
     assert!(
         only_old.is_empty(),
         "the old start-up has what the migrator lacks: {only_old:?}"
     );
-    assert_eq!(only_new.len(), 1, "{only_new:?}");
-    assert!(only_new[0].contains("vezha_interval_secs"), "{only_new:?}");
+    assert_eq!(only_new.len(), 1 + 6 + 4, "{only_new:?}");
+    assert!(
+        only_new.iter().all(|l| added_by_a_migration(l)),
+        "{only_new:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -209,8 +213,8 @@ async fn an_old_start_up_before_the_migrator_and_after_it_are_both_safe() {
     let after = fingerprint(&mut conn).await;
     let added: Vec<&String> = after.iter().filter(|l| !before.contains(l)).collect();
     assert!(
-        added.len() == 1 && added[0].contains("vezha_interval_secs"),
-        "the baseline changed nothing the old start-up had built: {added:?}"
+        added.len() == 1 + 6 + 4 && added.iter().all(|l| added_by_a_migration(l)),
+        "the baseline changed nothing the old start-up had built; the migrations after it add the function, the three views and the four indexes: {added:?}"
     );
     // migrator first, then the old script (an OLD replica starting next to a migrated one): nothing changes, nothing fails
     let b = EmptyDb::create().await;
