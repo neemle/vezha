@@ -100,9 +100,6 @@ impl AuditRetention for PgAuditRetention {
             // uses the owner's partial index only when the planner can PROVE its predicate, which needs the values as constants
             // (a cached generic plan of the same statement scans the table's created_at index past every retained `Mcp` row)
             set_config("plan_cache_mode", PINNED_PLAN_CACHE_MODE.to_string(), false),
-            // (S-RAW-13b, QF-1) the text of the oldest instant is made here and not by the server: the session prints UTC, as it does on
-            // every deployment that has no zone of its own
-            set_config("TimeZone", "UTC".to_string(), false),
         ))
         .execute(&mut conn)
         .await
@@ -127,8 +124,9 @@ fn days_interval(days: i32) -> PgInterval {
 ///
 /// VEZHA-29 S-RAW-13b (QF-1 of the S-RAW-13 QA): this used to be asked of the server through a `define_sql_function!` of the slice
 /// (`format('%s', ..)`), a declaration outside the typed library; the one log line that carries the text does not need the server, and the
-/// text is the same ([`audit_retention_contract`](../tests/audit_retention_contract.rs) compares it with the server's own over a corpus,
-/// a non-UTC session included: the run's session is asked to print UTC, see `open_run`).
+/// text is the same (`tests/sraw13b_audit_fixes.rs` compares it with the server's own, in a UTC session, over a corpus that reaches both
+/// ends of the type). It is always UTC, whatever the time zone of the session or of the database is: the old text followed the zone of
+/// the session (`+09` on a Tokyo server), this one names the instant in UTC, which is the same instant and is unambiguous in a log line.
 #[doc(hidden)]
 pub fn timestamptz_text(micros: i64) -> String {
     const MICROS_PER_DAY: i64 = 86_400_000_000;

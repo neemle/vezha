@@ -26,14 +26,10 @@ type Writer = Arc<dyn Fn(Uuid, Uuid) -> Fut + Send + Sync>;
 // audit port over a pool of the Postgres adapter built as the composition root builds the favourites pool (the statement bound and the
 // socket guard of the repositories' pools), of `SRAW13_POOL` connections (default: the favourites pool's own, 2).
 async fn make_writer(url: &str) -> (Writer, String) {
-    let size = env_number(
-        "SRAW13_POOL",
-        crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE,
-    );
-    let config = vezha_adapter_postgres::PgConfig::new(url, size)
-        .expect("a usable connection string")
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
-        .with_statement_timeout(crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT);
+    // (VEZHA-29 S-RAW-13b, QF-2: the default is the AUDIT class's size, built as the composition root builds every class)
+    let size = env_number("SRAW13_POOL", crate::bootstrap::config::AUDIT_POOL_MAX_SIZE);
+    let config =
+        crate::bootstrap::config::lab_pool_config(url, size).expect("a usable connection string");
     let pool = vezha_adapter_postgres::PgPool::build(&config).expect("the pool");
     let port: Arc<dyn vezha_application::AuditLog> =
         Arc::new(vezha_adapter_postgres::PgAuditLog::new(pool));

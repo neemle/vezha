@@ -89,7 +89,7 @@ fn the_retention_run_dials_with_the_plan_cache_mode_and_no_bound_of_a_pool() {
 }
 
 /// QF-4: the string with `options` of its own keeps them (the run asks for the mode on its session anyway: the adapter test
-/// `a_run_pins_its_plan_cache_mode_and_its_zone_whatever_the_database_and_the_string_say`), and the start-up WARN, which reads the same
+/// `a_run_pins_its_plan_cache_mode_and_names_instants_in_utc_whatever_the_database_and_the_string_say`), and the start-up WARN, which reads the same
 /// string, is the one that names what is lost.
 #[test]
 fn a_string_with_options_of_its_own_is_dialled_as_it_is_by_the_retention() {

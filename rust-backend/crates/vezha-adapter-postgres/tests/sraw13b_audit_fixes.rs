@@ -2,8 +2,8 @@
 //!
 //! * QF-1: the text of the oldest due instant is made in Rust (`timestamptz_text`) and is the server's own text, over a corpus that
 //!   reaches both ends of the type, an `infinity` row included (the old `min(created_at)::TEXT` printed it, and so does the run);
-//! * QF-4: a run pins `plan_cache_mode = force_custom_plan` and `TimeZone = UTC` on its session whatever the database's default and the
-//!   connection string's own `options` say;
+//! * QF-4: a run pins `plan_cache_mode = force_custom_plan` on its session whatever the database's default and the connection string's
+//!   own `options` say, and the text of the oldest instant is UTC whatever the zone of the session is;
 //! * QF-6: the audit read with a row stamped `infinity` / `-infinity`: a page that SKIPS the row answers, a page that RETURNS it fails
 //!   at the step that reads the rows (the pinned decision: see `## VEZHA-29 S-RAW-13b` in `rust-backend/TESTING.md`).
 mod common;
@@ -184,7 +184,8 @@ async fn an_infinite_row_is_reported_as_the_oldest_and_never_an_error() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_run_pins_its_plan_cache_mode_and_its_zone_whatever_the_database_and_the_string_say() {
+async fn a_run_pins_its_plan_cache_mode_and_names_instants_in_utc_whatever_the_database_and_the_string_say()
+ {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;

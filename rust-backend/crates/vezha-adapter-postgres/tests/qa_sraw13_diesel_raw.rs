@@ -172,7 +172,11 @@ async fn qa13_the_port_over_the_pool_closed_loop() {
     .expect("seed");
     let writers = env_number("SRAW13_WRITERS", 32);
     let per = env_number("SRAW13_PER_WRITER", 200);
-    let size = env_number("SRAW13_POOL", 2);
+    // VEZHA-29 S-RAW-13b (QF-2), FLIPPED: the default was the favourites class's 2 connections, on which this closed loop lost rows to the
+    // 5 s acquire bound under load (a counted loss, the capacity limit of a security control). The audit log has a class of its own now,
+    // of 8 (`AUDIT_POOL_MAX_SIZE` of the backend: the smallest pool that meets D9, `## VEZHA-29 S-RAW-13b`), and 32 writers on it lose
+    // nothing: the assertion at the end.
+    let size = env_number("SRAW13_POOL", 8);
     let rounds = env_number("QA13_ROUNDS", 5);
     let config = PgConfig::new(db.url(), size)
         .expect("config")
@@ -238,4 +242,10 @@ async fn qa13_the_port_over_the_pool_closed_loop() {
         median(taken_rounds.iter().map(|r| r.2).collect()),
         median(taken_rounds.iter().map(|r| r.3).collect()),
     );
+    if size >= 8 {
+        assert_eq!(
+            failed, 0,
+            "{writers} writers on the audit class's {size} connections lose no row to the acquire bound"
+        );
+    }
 }
