@@ -217,9 +217,19 @@ fn the_audit_class_is_built_like_the_other_classes_and_is_capped_by_the_in_tree_
         config.plan_cache_mode,
         Some(vezha_adapter_postgres::PlanCacheMode::ForceCustomPlan)
     );
+    // (its own, shorter, verify window: the black-hole exposure of the end of a session, see `AUDIT_VERIFY_IDLE_AFTER`)
     assert_eq!(
         config.verify_idle_after,
-        vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER
+        crate::bootstrap::config::AUDIT_VERIFY_IDLE_AFTER
+    );
+    assert_eq!(
+        crate::bootstrap::config::AUDIT_VERIFY_IDLE_AFTER,
+        std::time::Duration::from_secs(1)
+    );
+    assert!(
+        !config.verify_idle_after.is_zero()
+            && config.verify_idle_after < vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER,
+        "shorter than the other classes' window, never zero (D9)"
     );
     assert_eq!(config.statement_timeout, Some(REPOSITORY_STATEMENT_TIMEOUT));
     assert_eq!(config.lock_timeout, None);

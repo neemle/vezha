@@ -426,14 +426,27 @@ pub(crate) fn audit_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
-    pool_config_with(
+    let mut config = pool_config_with(
         connection,
         business_pool_size.min(AUDIT_POOL_MAX_SIZE),
         statement_timeout,
         None,
         "audit",
-    )
+    )?;
+    config.verify_idle_after = AUDIT_VERIFY_IDLE_AFTER;
+    Ok(config)
 }
+
+/// How long the audit pool trusts a connection it handed out (VEZHA-29 S-RAW-13b): **1 s**, where the other classes use S-RAW-2c's 5 s
+/// ([`vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER`]). A connection handed out again within this window is not verified by a
+/// `SELECT 1` (a saturated audit pool re-hands its connections within milliseconds, so the hot path keeps the whole saving: measured at
+/// the same p95 as 5 s, `## VEZHA-29 S-RAW-13b`, section 2); every checkout after a quiet second is verified. The shorter window is the
+/// answer to the S-RAW-2c QA's QF-2 for the one class whose write sits in the END of a session: the `TerminalClose` row is written before
+/// the socket of a revoked terminal is released, and a connection that died in a network black hole a moment earlier, handed out
+/// unverified, held the session open for the statement bound (`db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
+/// first_tick_that_can_ask` failed on the merged tree with the 5 s window). Never zero: a verify on every checkout cost the 8-writer p95
+/// +45 % on the lab (7.62 against 5.15 ms), D9 again.
+pub(crate) const AUDIT_VERIFY_IDLE_AFTER: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN

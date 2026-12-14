@@ -272,6 +272,21 @@ async fn sraw13b_lab_pool_class_closed_and_open_loops() {
             vezha_adapter_postgres::PgPool::build(&lab_config(db.url(), *size)).expect("pool");
         let port: Arc<dyn AuditLog> = Arc::new(vezha_adapter_postgres::PgAuditLog::new(pool));
         arms.push((format!("pool-{size}"), port_op(port, cluster, owner)));
+        // `SRAW13B_VERIFY=<seconds>`: the same pool with another verify window (0: every checkout verified by a round trip, as before
+        // S-RAW-2c), for the audit class's own window (section 2b of the S-RAW-13b record)
+        if let Some(window) = std::env::var("SRAW13B_VERIFY")
+            .ok()
+            .and_then(|v| v.parse::<f64>().ok())
+        {
+            let mut config = lab_config(db.url(), *size);
+            config.verify_idle_after = Duration::from_secs_f64(window);
+            let pool = vezha_adapter_postgres::PgPool::build(&config).expect("pool");
+            let port: Arc<dyn AuditLog> = Arc::new(vezha_adapter_postgres::PgAuditLog::new(pool));
+            arms.push((
+                format!("pool-{size}-v{window}s"),
+                port_op(port, cluster, owner),
+            ));
+        }
     }
     // warm: every connection of every arm exists
     for (_, op) in &arms {
