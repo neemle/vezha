@@ -30,6 +30,5 @@ fn every_row_mapper_returns_the_domain_entity() {
     let _: fn(&Row) -> domain::AlertRule = alert_rule_from_row;
     let _: fn(&Row) -> domain::Incident = incident_from_row;
     let _: fn(&Row) -> domain::NotificationChannel = notification_channel_from_row;
-    let _: fn(&Row) -> domain::GeoBlock = geo_block_from_row;
-    let _: fn(&Row) -> domain::GlobalGeoBlock = global_geo_block_from_row;
+    // (VEZHA-29 S-RAW-9: the two geo-block row mappers are gone with the statements that fed them: the port answers rows of its own)
 }

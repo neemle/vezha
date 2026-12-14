@@ -559,10 +559,31 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
             !body.contains("state.store"),
             "`{name}` reads or writes the store"
         );
-        assert!(
-            body.contains("business_db") && !body.contains("business_db.as_ref()"),
-            "`{name}` takes the pool of the state (no Option left, VEZHA-33 F2)"
-        );
+        // VEZHA-29 S-RAW-9 (701.1): the nine read handlers of the platform admin left the in-tree pool for the `PlatformAdminRead` port
+        // (a handler that takes the pool of the state still must not hold an Option of it; one that takes the port holds the port of the state)
+        let moved_to_the_port = [
+            "list_admin_users",
+            "list_admin_clusters",
+            "list_admin_servers",
+            "list_admin_customers",
+            "list_customer_licenses",
+            "build_admin_dashboard_snapshot",
+            "get_geo_blocks_by_user",
+            "list_global_geo_blocks",
+            "admin_list_server_license_assignments",
+        ]
+        .contains(&name);
+        if moved_to_the_port {
+            assert!(
+                body.contains("platform_admin_read") && !body.contains("business_db"),
+                "`{name}` reads through the platform-admin read port, not the in-tree pool (VEZHA-29 S-RAW-9)"
+            );
+        } else {
+            assert!(
+                body.contains("business_db") && !body.contains("business_db.as_ref()"),
+                "`{name}` takes the pool of the state (no Option left, VEZHA-33 F2)"
+            );
+        }
         // the comments say what the old answers were; the code must not answer them again
         let code_only: String = body
             .lines()

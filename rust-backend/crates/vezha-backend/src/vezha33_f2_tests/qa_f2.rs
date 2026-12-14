@@ -153,11 +153,17 @@ fn qa_the_health_handler_is_database_only() {
         .find("async fn health(State(state): State<Arc<AppState>>)")
         .expect("the health handler");
     let body = &main[at..at + main[at..].find("\n}\n").unwrap()];
-    assert!(body.contains("state.business_db.get().await"), "{body}");
-    assert!(body.contains("SELECT 1"), "{body}");
+    // VEZHA-29 S-RAW-9 (701.1): the check is the platform-admin read port's `ping` (a connection of the repositories' pool and the pool's own
+    // probe statement), no longer a `state.business_db.get()` and a `SELECT 1` of this handler
+    assert!(
+        body.contains("state.ports.platform_admin_read.ping().await"),
+        "{body}"
+    );
+    assert!(!body.contains("SELECT"), "{body}");
+    // (the two 503 arms of before, the pool refusing and the statement failing, are ONE arm of the port's `ping`: it fails as one call)
     assert_eq!(
         body.matches("StatusCode::SERVICE_UNAVAILABLE").count(),
-        2,
+        1,
         "{body}"
     );
     assert_eq!(body.matches("StatusCode::OK").count(), 1, "{body}");

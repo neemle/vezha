@@ -1,6 +1,7 @@
 //! Test support of the adapter: the disposable Postgres (`VEZHA_TEST_DATABASE_URL`, the variable of the backend's own
 //! database tier: see rust-backend/TESTING.md, section 2) and the fault-injecting endpoint (`fault.rs`).
 #![allow(dead_code, unused_imports)]
+pub mod admin_read_db;
 pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;

@@ -9,6 +9,7 @@
 //! (VEZHA-36 O6) are infallible too, and they are LOUD instead (O6b): every call panics with the port and the operation named, because
 //! "no agent connected" is a true answer of a node that has none and must not be what a forgotten port says.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -39,6 +40,12 @@ use crate::mcp_store::{
     McpStore, MintOutcome, MintToken, RevokeAllAudit, RevokeAudit, RevokeOutcome,
     ServerMcp as McpServer, SettingsDecide, SettingsOutcome, Step, StepError,
     TokenListItem as McpTokenListItem, TokenRow as McpTokenRow,
+};
+use crate::platform_admin_read::{
+    AdminAccount, AdminCluster, AdminGeoBlock, AdminGlobalGeoBlock, AdminServerFilter,
+    AdminServerList, ClusterServers, CustomerFilter, CustomerLicence, CustomerPageQuery,
+    CustomerRow, EntityCounts, LatestIncident, LiveAccount, PlatformAdminRead, PlatformTotals,
+    ServerAssignment, ServerScope, ServerSort,
 };
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
@@ -284,6 +291,135 @@ impl ClusterAccess for Unwired {
         Err(RepoError::NotWired(nw(
             "cluster_access",
             "account_standing",
+        )))
+    }
+}
+
+#[async_trait]
+impl PlatformAdminRead for Unwired {
+    async fn ping(&self) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("platform_admin_read", "ping")))
+    }
+
+    async fn platform_totals(&self) -> Result<PlatformTotals, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "platform_totals",
+        )))
+    }
+
+    async fn entity_counts(&self) -> Result<EntityCounts, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "entity_counts",
+        )))
+    }
+
+    async fn servers_by_license(&self) -> Result<Vec<(String, i64)>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "servers_by_license",
+        )))
+    }
+
+    async fn online_servers(&self, _within_secs: u32) -> Result<i64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "online_servers",
+        )))
+    }
+
+    async fn list_accounts(&self) -> Result<Vec<AdminAccount>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_accounts",
+        )))
+    }
+
+    async fn live_accounts(&self) -> Result<Vec<LiveAccount>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "live_accounts",
+        )))
+    }
+
+    async fn list_clusters(&self, _owner: Option<Uuid>) -> Result<Vec<AdminCluster>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_clusters",
+        )))
+    }
+
+    async fn latest_incidents(
+        &self,
+        _clusters: &[Uuid],
+    ) -> Result<HashMap<Uuid, LatestIncident>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "latest_incidents",
+        )))
+    }
+
+    async fn cluster_servers(&self, _scope: ServerScope) -> Result<ClusterServers, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "cluster_servers",
+        )))
+    }
+
+    async fn list_servers(
+        &self,
+        _filter: AdminServerFilter,
+        _sort: ServerSort,
+    ) -> Result<AdminServerList, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_servers",
+        )))
+    }
+
+    async fn server_assignments(&self, _server: Uuid) -> Result<Vec<ServerAssignment>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "server_assignments",
+        )))
+    }
+
+    async fn count_customers(&self, _filter: &CustomerFilter) -> Result<i64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "count_customers",
+        )))
+    }
+
+    async fn list_customers(
+        &self,
+        _query: &CustomerPageQuery,
+    ) -> Result<Vec<CustomerRow>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_customers",
+        )))
+    }
+
+    async fn customer_licences(&self, _customer: Uuid) -> Result<Vec<CustomerLicence>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "customer_licences",
+        )))
+    }
+
+    async fn geo_blocks_of(&self, _customer: Uuid) -> Result<Vec<AdminGeoBlock>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "geo_blocks_of",
+        )))
+    }
+
+    async fn global_geo_blocks(&self) -> Result<Vec<AdminGlobalGeoBlock>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "global_geo_blocks",
         )))
     }
 }

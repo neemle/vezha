@@ -15,6 +15,7 @@ use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
+use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -52,6 +53,9 @@ pub struct Ports {
     /// What the MCP module reads and writes: the access tokens of a cluster, their grants, the per-server MCP settings and the audit
     /// rows of the calls and of the administration (Postgres, VEZHA-29 S-RAW-3).
     pub mcp_store: Arc<dyn McpStore>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
+    pub platform_admin_read: Arc<dyn PlatformAdminRead>,
 }
 
 impl Ports {
@@ -77,7 +81,8 @@ impl Ports {
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
-            mcp_store: unwired,
+            mcp_store: unwired.clone(),
+            platform_admin_read: unwired,
         }
     }
 }

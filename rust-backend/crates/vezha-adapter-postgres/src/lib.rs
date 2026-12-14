@@ -33,6 +33,7 @@ pub mod incident_reads;
 pub mod mcp_store;
 pub mod migrator;
 pub mod plan_cache;
+pub mod platform_admin_read;
 pub mod policy;
 mod policy_json;
 pub mod pool;
@@ -63,6 +64,10 @@ pub use migrator::{
     BUSINESS_LOCK_NAME, BuiltIndex, CLIENT_CHECK_INTERVAL, LOCK_POLL_INTERVAL, METRICS_LOCK_NAME,
     MigrateError, MigrationLimits, MigrationOutcome, MigrationSet, concurrent_index_names,
     concurrent_indexes, migrate_up, migrate_up_with,
+};
+pub use platform_admin_read::{
+    PgPlatformAdminRead, clusters_statement, customers_count_statement, customers_page_statement,
+    owner_counts_statements, servers_statement,
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};

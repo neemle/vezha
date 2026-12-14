@@ -118,16 +118,6 @@ pub(crate) fn notification_channel_from_row(row: &tokio_postgres::Row) -> Notifi
     }
 }
 
-pub(crate) fn geo_block_from_row(row: &tokio_postgres::Row) -> GeoBlock {
-    GeoBlock {
-        id: row.get("id"),
-        customer_id: row.get("customer_id"),
-        level: row.get("level"),
-        code: row.get("code"),
-        created_at: row.get("created_at"),
-    }
-}
-
 /// The licence response of a `licenses` row selected with `license_is_active_today!()`: the
 /// `is_active` label is the database's (its `CURRENT_DATE`), not the application's UTC date.
 pub(crate) fn license_response_from_row(row: &tokio_postgres::Row) -> LicenseResponse {
@@ -439,16 +429,6 @@ pub(crate) fn global_geo_block_to_response(b: &GlobalGeoBlock) -> GlobalGeoBlock
     }
 }
 
-pub(crate) fn global_geo_block_from_row(row: &tokio_postgres::Row) -> GlobalGeoBlock {
-    GlobalGeoBlock {
-        id: row.get("id"),
-        level: row.get("level"),
-        code: row.get("code"),
-        block_type: row.get("block_type"),
-        created_at: row.get("created_at"),
-    }
-}
-
 pub(crate) fn admin_user_to_response(user: &User) -> AdminUserResponse {
     AdminUserResponse {
         id: user.id.to_string(),
@@ -463,24 +443,10 @@ pub(crate) fn admin_user_to_response(user: &User) -> AdminUserResponse {
     }
 }
 
-pub(crate) fn user_license_to_response(user: &User) -> UserLicenseResponse {
-    UserLicenseResponse {
-        id: user.id.to_string(),
-        email: user.email.clone(),
-        name: user.name.clone(),
-        is_platform_admin: user.is_admin,
-        license_level: user.license_level.clone(),
-        license_expires_at: user.license_expires_at.map(to_rfc3339),
-        platform_paused: user.platform_paused,
-        ip_mismatch_policy: user.ip_mismatch_policy.clone(),
-        created_at: to_rfc3339(user.created_at),
-        is_in_grace_period: false,
-        effective_license_level: user.license_level.clone(),
-        blocked_at: user.blocked_at.map(to_rfc3339),
-    }
-}
-
-pub(crate) fn admin_server_summary_to_response(server: &Server) -> AdminServerSummaryResponse {
+/// The server row of the admin cluster list (VEZHA-29 S-RAW-9: from the port's row, not from the full `servers` row the statement read).
+pub(crate) fn admin_server_summary_to_response(
+    server: &vezha_application::platform_admin_read::AdminClusterServer,
+) -> AdminServerSummaryResponse {
     AdminServerSummaryResponse {
         id: server.id.to_string(),
         name: server.name.clone(),
