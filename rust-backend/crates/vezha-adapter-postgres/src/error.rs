@@ -46,6 +46,13 @@ pub enum Unavailable {
     Closed,
     /// The server is out of connections, memory or disk (SQLSTATE class 53).
     Overloaded,
+    /// A statement was sent and NO ANSWER came within the client's own bound ([`crate::PgPool::statement_bound`]: the pool's server-side
+    /// statement bound plus a grace, VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA): the packets are being swallowed (a black hole), the
+    /// server's own `statement_timeout` cannot fire, and the kernel's `tcp_user_timeout` is still seconds away. The call was cut and its
+    /// connection is thrown away (it may still hold the statement in flight: it is never given back to the pool, see
+    /// [`RepoError::condemns_the_connection`]); whether the server ran the statement is NOT known, which is why a caller does not retry
+    /// it as if it had not.
+    Unanswered,
 }
 
 impl fmt::Display for Unavailable {
@@ -60,6 +67,7 @@ impl fmt::Display for Unavailable {
             Self::Connect(Some(cause)) => write!(f, "connect failed: {cause}"),
             Self::Closed => f.write_str("connection closed"),
             Self::Overloaded => f.write_str("server out of resources"),
+            Self::Unanswered => f.write_str("no answer within the statement bound"),
         }
     }
 }
@@ -110,7 +118,10 @@ impl RepoError {
 
     /// Must the connection this error came from be thrown away rather than given back to the pool?
     pub fn condemns_the_connection(&self) -> bool {
-        matches!(self, Self::Unavailable(Unavailable::Closed))
+        matches!(
+            self,
+            Self::Unavailable(Unavailable::Closed | Unavailable::Unanswered)
+        )
     }
 }
 
@@ -157,7 +168,11 @@ impl From<RepoError> for vezha_application::RepoError {
             RepoError::Timeout => Port::Timeout,
             RepoError::LockNotAvailable => Port::LockNotAvailable,
             RepoError::Retryable(_) => Port::Retryable,
-            RepoError::Unavailable(Unavailable::Closed) => Port::ConnectionLost,
+            // an unanswered statement is a connection the client cut (S-RAW-13c): the caller's view is the same as a connection lost under
+            // the statement, and it must NOT read as `Unavailable` (that is "no connection could be had, nothing ran")
+            RepoError::Unavailable(Unavailable::Closed | Unavailable::Unanswered) => {
+                Port::ConnectionLost
+            }
             // class 53 at statement time (VEZHA-35 PG2b, PG2a QA F-3): the one "unavailable" an operator must see
             RepoError::Unavailable(Unavailable::Overloaded) => Port::Overloaded,
             RepoError::Unavailable(why) => Port::Unavailable(why.to_string()),
@@ -508,8 +523,10 @@ mod tests {
     }
 
     #[test]
-    fn only_a_closed_connection_is_thrown_away() {
+    fn only_a_closed_or_an_unanswered_connection_is_thrown_away() {
         assert!(RepoError::Unavailable(Unavailable::Closed).condemns_the_connection());
+        // S-RAW-13c: a statement the client gave up on may still be in flight on its connection, which must never be handed out again
+        assert!(RepoError::Unavailable(Unavailable::Unanswered).condemns_the_connection());
         for e in [
             RepoError::Timeout,
             RepoError::LockNotAvailable,
@@ -707,6 +724,11 @@ mod tests {
             map(RepoError::Unavailable(Unavailable::Closed)),
             Port::ConnectionLost
         );
+        // S-RAW-13c: a statement nobody answered is a connection the client cut, NOT "no connection could be had" (the port's
+        // `Unavailable`, which the audit write counts as a pool refusal)
+        let unanswered = map(RepoError::Unavailable(Unavailable::Unanswered));
+        assert_eq!(unanswered, Port::ConnectionLost);
+        assert!(!unanswered.is_unavailable());
         for why in [
             Unavailable::Exhausted,
             Unavailable::HeldOff(None),

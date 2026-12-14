@@ -43,7 +43,7 @@ pub mod tx;
 
 pub use access::PgClusterAccess;
 pub use activity::{ActivityCounts, PoolActivity};
-pub use audit_log::PgAuditLog;
+pub use audit_log::{DEFAULT_PAGE_CONCURRENCY, PgAuditLog};
 pub use audit_retention::PgAuditRetention;
 pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds, disabled_bounds_for_pool};
 pub use channels::PgChannels;

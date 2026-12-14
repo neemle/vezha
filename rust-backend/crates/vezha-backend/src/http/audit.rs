@@ -151,6 +151,17 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
 /// row must not undo or block it). The row is written ONCE: there is no retry here (a retry after an answer lost on the way back would
 /// be a second row).
 ///
+/// **The wait for the answer is bounded (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA).** The session paths write the `TerminalClose` row
+/// BEFORE they release the socket, so a write that is never answered would hold a user's session: a write issued into a network black
+/// hole within the verify window of its connection waited for the kernel's `tcp_user_timeout` (30 s; the kernel's 15 minutes where an
+/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the pool's
+/// statement bound plus a grace (15.1 s on the audit pool: `PgPool::statement_bound`, one rung of the pool ladder between the
+/// repositories' `statement_timeout` and `tcp_user_timeout`), throws that connection away (it is never handed out again) and answers
+/// `ConnectionLost`; this function counts it like every other lost row (`record_audit_write_failure`: the count, one ERROR line, the
+/// action still done). There is NO retry-once instead: where the answer is what was lost the statement had run, and the S-RAW-13b QA
+/// measured a DUPLICATE row at 27 of 27 server-to-client cut positions with one; a bounded loss that is counted is the policy, a second
+/// row in an audit log is not.
+///
 /// **Known limit, judged and kept (VEZHA-29 S-RAW-13b, QF-7 of the S-RAW-13 QA; the same on the tree before the move):** the write runs in
 /// the future of the caller. A request that is DROPPED (the client went away) while its row is being written leaves the row absent and
 /// nothing counted, because a dropped future runs no more code. The window is the checkout of a connection and the one statement: the
@@ -201,9 +212,45 @@ pub(crate) async fn write_audit_log(
 /// (`unavailable_total`) and `metrics::audit_write_pool_unavailable` beside it, so that a pool that is too small for its load shows as a rate
 /// of its own and not as a statement that failed. Content-free like its sibling.
 pub(crate) fn record_audit_write_unavailable(action: &str, cause: &str) {
+    record_audit_write_unavailable_gated(&AUDIT_LOSS_LOG_GATE, Instant::now(), action, cause);
+}
+
+/// At most one ERROR line per KIND of lost audit row in this long (VEZHA-29 S-RAW-13c, QF-6 of the S-RAW-13b QA): a pool-exhaustion storm
+/// of 1,000 rows a second was 1,000 lines a second. The counters stay EXACT (every lost row is counted, see
+/// [`record_audit_write_failure`]); the line that gets through carries `held_back`, the rows of its kind whose lines were swallowed since
+/// the previous one, and the running totals, so the volume is still known and a rate is the difference of two lines. 10 s, the interval of
+/// the platform's other warnings about a database that fails its callers (`BUSY_LOG_INTERVAL`: "the other warnings of the platform's gates
+/// are 10 s to 10 min"). In this crate's tests the interval is zero (the tests that read the log capture assert their line, and the gate
+/// of a process is shared by all of them): the limit itself is tested through the seam, with a gate and a clock of the test's own.
+pub(crate) const AUDIT_LOSS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The kinds of lost row that have a line of their own per interval: a statement that failed, and a pool that gave no connection (the two
+/// causes an operator reads differently, QF-2 of the S-RAW-13 QA).
+pub(crate) const AUDIT_LOSS_KINDS: usize = 2;
+
+/// The gate of those lines: one window per kind, per process.
+pub(crate) static AUDIT_LOSS_LOG_GATE: crate::log_gate::KeyedGate<&'static str> =
+    crate::log_gate::KeyedGate::new(
+        if cfg!(test) {
+            std::time::Duration::ZERO
+        } else {
+            AUDIT_LOSS_LOG_INTERVAL
+        },
+        AUDIT_LOSS_KINDS,
+    );
+
+/// [`record_audit_write_unavailable`] with the gate and the clock given (the seam of the tests). The count is made BEFORE the gate is asked.
+pub(crate) fn record_audit_write_unavailable_gated(
+    gate: &crate::log_gate::KeyedGate<&'static str>,
+    now: Instant,
+    action: &str,
+    cause: &str,
+) {
     let unavailable = metrics::audit_write_pool_unavailable().inc() + 1;
     let total = metrics::audit_write_failures().inc() + 1;
-    error!(%action, %cause, failures_total = total, unavailable_total = unavailable, "audit row NOT written");
+    if let Some(held_back) = gate.due("unavailable", now) {
+        error!(%action, %cause, failures_total = total, unavailable_total = unavailable, held_back, "audit row NOT written");
+    }
 }
 
 /// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,
@@ -212,9 +259,23 @@ pub(crate) fn record_audit_write_unavailable(action: &str, cause: &str) {
 /// for the row, and never carries the row's content (the metadata of a terminal row is the
 /// typed command line): only the action, the cause and the count. `cause` must not hold
 /// content either: it is the pool's message or the database's own error text.
+///
+/// The ERROR line is rate limited per kind ([`AUDIT_LOSS_LOG_INTERVAL`]); the COUNT never is.
 pub(crate) fn record_audit_write_failure(action: &str, cause: &str) {
+    record_audit_write_failure_gated(&AUDIT_LOSS_LOG_GATE, Instant::now(), action, cause);
+}
+
+/// [`record_audit_write_failure`] with the gate and the clock given (the seam of the tests).
+pub(crate) fn record_audit_write_failure_gated(
+    gate: &crate::log_gate::KeyedGate<&'static str>,
+    now: Instant,
+    action: &str,
+    cause: &str,
+) {
     let total = metrics::audit_write_failures().inc() + 1;
-    error!(%action, %cause, failures_total = total, "audit row NOT written");
+    if let Some(held_back) = gate.due("failed", now) {
+        error!(%action, %cause, failures_total = total, held_back, "audit row NOT written");
+    }
 }
 
 /// [`write_audit_log`] under the name the callers of the pool-holding spelling have (the three terminal rows: open, close, typed

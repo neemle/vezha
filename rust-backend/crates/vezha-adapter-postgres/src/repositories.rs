@@ -109,6 +109,12 @@ impl PgNotificationRepositories {
 /// audit rows would have queued. A type of its own, like [`PgNotificationRepositories`], so that the constructors of [`PgRepositories`]
 /// keep their signatures and a process that writes no audit row builds no pool for it. The size is the composition root's policy
 /// (`AUDIT_POOL_MAX_SIZE` of the backend, measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`).
+///
+/// **The cluster audit READ shares this pool, behind a gate (VEZHA-29 S-RAW-13c, QF-5 of the S-RAW-13b QA).** Eight slow pages held all
+/// eight connections and starved the writes; the pages now pass a gate of [`crate::DEFAULT_PAGE_CONCURRENCY`] places (the backend's
+/// `AUDIT_PAGE_CONCURRENCY`) before they take a connection, so a page crowd holds at most that many of them. The alternative, the pages on
+/// the DIRECTORY pool (`PgAuditLog::with_read_pool`), was measured and not taken: it moves the starvation to the access reads of every
+/// cluster route (`rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13c`).
 #[derive(Clone)]
 pub struct PgAuditRepositories {
     /// The audit log: the write of every audit row and the cluster audit read.

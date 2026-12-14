@@ -297,8 +297,16 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
-/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) =
-/// **22** connections.
+/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8
+/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) = **30** connections (it was 22 before the audit class). **The server's side of that
+/// number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; pinned by `qab_the_replicas_a_default_postgres_carries_are_pinned`):
+/// no code reads the rule "the sum over all replicas stays at 70 or below", the only hard limit is the server's `max_connections`
+/// (PostgreSQL's 100 unless the deployment sets another, keeping 3 for superusers). One container of every mode holds 31 + 20 = 51 at
+/// most, every further business-api replica adds 30, so on a default server TWO business-api replicas fit (51 + 30 = 81) and THREE come to
+/// 111 and fail with `too many clients` under load (the pools are lazy: a quiet replica holds one or two audit connections, the full 30
+/// is the worst case, and the audit pool never shrinks once a burst has grown it). The owner checks the real replica count and
+/// `max_connections` of the stack before this is deployed, then raises `max_connections` (three replicas need 114 and headroom) or
+/// lowers `DB_POOL_MAX_SIZE`, which caps every class.**
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
 /// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
@@ -405,9 +413,21 @@ pub(crate) fn favorites_pool_config(
 /// is the one write of the platform whose rate is set by the CROWD: the favourites class of two connections carried about 300 inserts a
 /// second and above that every row waited for the 5 s acquire bound and was lost (counted, fail-open: the policy of the audit pipeline).
 /// The number is measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`, section 2; the per-replica budget is
-/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this = **22 + this**; the pool is lazy and opens
-/// only what the concurrency asks for, and the in-tree pool, which carried the audit rows before S-RAW-13, no longer does.
+/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this = **22 + this = 30**; the pool is lazy and opens
+/// only what the concurrency asks for, and the in-tree pool, which carried the audit rows before S-RAW-13, no longer does. (The
+/// connections of a whole deployment against the server's `max_connections`: see [`REPOSITORY_POOL_MAX_SIZE`].)
 pub(crate) const AUDIT_POOL_MAX_SIZE: usize = 8;
+
+/// How many pages of the cluster audit READ may run at once on the audit pool (VEZHA-29 S-RAW-13c, QF-5 of the S-RAW-13b QA): **1** of
+/// the [`AUDIT_POOL_MAX_SIZE`] connections, so a crowd of slow pages (a count and a deep `OFFSET` over a table that grows, asked by a
+/// cluster Owner or Admin) holds at most one connection and the other seven are the audit WRITES' (8 slow pages on the 8 shared
+/// connections took the write p95 of a 1.2 million row cluster from 8.7 ms to 1,824 ms in the QA's measurement). The pages beyond the
+/// first wait for a place for at most the pool's acquire bound and are then refused as a 503 to retry. **Measured, `rust-backend/TESTING.md`
+/// `## VEZHA-29 S-RAW-13c`, section 3**: on the QA's 1.2 million row cell the write p95 is 5.75 ms with no pages, 5.77 ms (+0.3 %) behind one
+/// place and 12.71 ms (+121 %) behind two (a slow page costs the database server's CPU as well as a connection, so the places are the
+/// lever, not only the pool's size); and the alternative that was measured and not taken, the pages on the DIRECTORY pool, took the access
+/// reads of every cluster route from 4,679 a second to 12 (p50 2 s) while eight pages ran. No connection is added to a replica.
+pub(crate) const AUDIT_PAGE_CONCURRENCY: usize = 1;
 
 /// The configuration of the AUDIT pool (VEZHA-29 S-RAW-13b): the same string and bounds as the favourites (the statement bound, the
 /// in-tree acquire bound, no lock bound: the audit insert waits for no lock of its own), at most [`AUDIT_POOL_MAX_SIZE`] connections
@@ -452,7 +472,8 @@ pub(crate) const AUDIT_VERIFY_IDLE_AFTER: std::time::Duration = std::time::Durat
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
 /// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
 /// bulkhead (PG2b QA F-1). A business-api replica holds at most 10 (in-tree) + 8 (directory, since PG2c-1b) + 2 (favourites) + 2
-/// (notification) = 22 connections (it was 18 with the directory pool of 4 that S7b-2 was written against).
+/// (notification) = 22 connections (it was 18 with the directory pool of 4 that S7b-2 was written against; **30 since the audit pool of
+/// S-RAW-13b**: see [`REPOSITORY_POOL_MAX_SIZE`] for the total and what it means for the server's `max_connections`).
 pub(crate) fn notification_pool_config(
     connection: &str,
     business_pool_size: usize,
@@ -865,7 +886,12 @@ fn open_pg_adapters_on(
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
-        audit_log: Arc::new(audit_repositories.audit),
+        // VEZHA-29 S-RAW-13c (QF-5): the pages of the audit read take at most `AUDIT_PAGE_CONCURRENCY` of the class's connections
+        audit_log: Arc::new(
+            audit_repositories
+                .audit
+                .with_page_concurrency(AUDIT_PAGE_CONCURRENCY),
+        ),
         audit_retention: Arc::new(audit_retention),
         channels,
     })

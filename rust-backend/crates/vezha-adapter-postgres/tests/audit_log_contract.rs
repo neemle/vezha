@@ -248,8 +248,13 @@ async fn the_row_is_stamped_by_the_database_clock() {
 async fn no_row_is_lost_or_duplicated_under_concurrent_writers_on_a_small_pool() {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
-    // a pool of 2 (the favourites class) for 32 writers
-    let (port, fixture) = world(&db, 2).await;
+    // a pool of 2 (the favourites class) for 32 writers. VEZHA-29 S-RAW-13c (QF-8b of the S-RAW-13b QA): the writers QUEUE for the two
+    // connections, and on a loaded host one of them waited out the production acquire bound (5 s) and got `Unavailable(pool exhausted)`,
+    // which is the pool's contract and not what this test is about (no row lost or duplicated): the queue is given the time it needs.
+    let mut config = db.config(2);
+    config.acquire_timeout = Duration::from_secs(120);
+    let port = Arc::new(PgAuditLog::new(PgPool::build(&config).expect("a pool")));
+    let fixture = RealAuditFixture::connect(db.url()).await;
     let cluster = fixture.cluster().await;
     let actor = fixture.user("crowd@audit.test").await;
     let mut tasks = Vec::new();

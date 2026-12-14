@@ -384,12 +384,23 @@ async fn qa13_concurrent_workers_delete_every_due_row_once_oldest_first() {
          live inserts {live}; table {total_before} -> {total_after}; due left {due_left}; {checks} monitor checks, worst count of due rows left behind the head: {worst_behind}; {:.1}s",
         started.elapsed().as_secs_f64()
     );
-    assert_eq!(ordinary as i64, due, "every due ordinary row exactly once");
-    assert_eq!(mcp as i64, due_mcp, "every due Mcp row exactly once");
+    // VEZHA-29 S-RAW-13c (QF-8a of the S-RAW-13b QA): the premise "rows only become due through the run" holds for a run of seconds and
+    // FAILS for a long one: at QA13_ROWS=1200000 the run took 336 s and 31 rows aged past the cutoffs meanwhile (they are rows of the
+    // table, due by the time a batch reached them, and deleted like the others). `due` / `due_mcp` are therefore what was due at the START,
+    // a LOWER bound of what the run had to delete; "exactly once" is the accounting identity (a row deleted twice or a row that went
+    // without being counted breaks it: the table lost exactly what the workers say they deleted), and `due_left == 0` is "nothing left".
+    assert!(
+        ordinary as i64 >= due,
+        "every ordinary row due at the start was deleted: {ordinary} against {due}"
+    );
+    assert!(
+        mcp as i64 >= due_mcp,
+        "every Mcp row due at the start was deleted: {mcp} against {due_mcp}"
+    );
     assert_eq!(
         total_after,
-        total_before + live - due - due_mcp,
-        "nothing else went"
+        total_before + live - ordinary as i64 - mcp as i64,
+        "each row deleted exactly once, nothing else went"
     );
     assert_eq!(due_left, 0);
     assert_eq!(

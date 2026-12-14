@@ -310,9 +310,18 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        // (VEZHA-29 S-RAW-13b: 500 -> 560. The `mod` declarations of the production modules end at line 514 of the merged `main.rs`
-        // (batch 15 plus the S-RAW-13 registrations of tests); the old cap cut the last two (`vacuum_gate`, `verification_mail_guard`) off.)
-        for line in main_rs.lines().take(560) {
+        // (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: the scan read a fixed number of lines (500, then 560 in S-RAW-13b), a window that
+        // every slice that registers a test module moves. It reads up to the line that ends the declarations instead: `use compat::*;`,
+        // the first item after the last `mod` of `main.rs`, which the file itself needs to stay where it is.)
+        const END_OF_THE_DECLARATIONS: &str = "use compat::*;";
+        assert!(
+            main_rs.lines().any(|line| line == END_OF_THE_DECLARATIONS),
+            "main.rs must keep `{END_OF_THE_DECLARATIONS}` after its last `mod` (the scan stops there)"
+        );
+        for line in main_rs
+            .lines()
+            .take_while(|line| *line != END_OF_THE_DECLARATIONS)
+        {
             if let Some(name) = line
                 .strip_prefix("mod ")
                 .and_then(|rest| rest.strip_suffix(';'))

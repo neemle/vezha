@@ -9,7 +9,7 @@
 
 use vezha_application::RepoError as PortError;
 
-use crate::error::RepoError;
+use crate::error::{RepoError, Unavailable};
 use crate::pool::{PgPool, PooledConn};
 
 /// A connection for a standard caller (a session tick inside `as_session_tick`: the ambient class), verified when handed out
@@ -23,6 +23,31 @@ pub(crate) async fn checkout(pool: &PgPool) -> Result<PooledConn, PortError> {
         .map_err(PortError::from)?;
     conn.condemn();
     Ok(conn)
+}
+
+/// Waits for the ANSWER of a statement for at most `bound`; a statement that is not answered by then is given up on (the future is
+/// dropped) and is [`Unavailable::Unanswered`], which [`finish`] turns into a thrown-away connection: the call that was cut may still be
+/// in flight on its socket, so the connection is closed and never handed out again (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA: a write
+/// issued into a network black hole within the verify window of its connection waited for the kernel's 30 s). The bound is a parameter so
+/// that a test holds it to a paused clock; production passes [`PgPool::statement_bound`] ([`within_statement_bound`]).
+///
+/// Never a retry: the statement may have run (the answer is what was lost), so a second attempt would be a second row for an insert.
+pub(crate) async fn within<T>(
+    bound: std::time::Duration,
+    statement: impl std::future::Future<Output = Result<T, RepoError>>,
+) -> Result<T, RepoError> {
+    match tokio::time::timeout(bound, statement).await {
+        Ok(result) => result,
+        Err(_) => Err(RepoError::Unavailable(Unavailable::Unanswered)),
+    }
+}
+
+/// [`within`] with the pool's client-side statement bound ([`PgPool::statement_bound`]).
+pub(crate) async fn within_statement_bound<T>(
+    pool: &PgPool,
+    statement: impl std::future::Future<Output = Result<T, RepoError>>,
+) -> Result<T, RepoError> {
+    within(pool.statement_bound(), statement).await
 }
 
 /// Ends a call: a connection that the error says is unusable (closed, an aborted transaction) is thrown away, not given back
@@ -55,6 +80,97 @@ mod tests {
     use super::*;
     use crate::config::PgConfig;
     use crate::error::Unavailable;
+    use std::time::Duration;
+    use tokio::time::Instant;
+
+    /// VEZHA-29 S-RAW-13c (QF-2 of the S-RAW-13b QA), plain tier, paused clock: a statement nobody answers is given up on at EXACTLY the
+    /// bound, as the one cause `Unanswered`, which condemns its connection; a statement that is answered in time is not touched; and
+    /// the statement is started once (there is no retry here: the answer may be what was lost). The outer `timeout` is only the net of
+    /// the test (a bound that is missing or infinite fails the assertions instead of hanging it); no wall clock is read.
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_nobody_answers_is_given_up_on_at_exactly_the_bound() {
+        let bound = Duration::from_secs(15);
+        let started = Instant::now();
+        let attempts = std::sync::atomic::AtomicU32::new(0);
+        let outcome = tokio::time::timeout(
+            bound * 3,
+            within(bound, async {
+                attempts.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::future::pending::<Result<(), RepoError>>().await
+            }),
+        )
+        .await;
+        let elapsed = started.elapsed();
+        assert_eq!(
+            outcome,
+            Ok(Err(RepoError::Unavailable(Unavailable::Unanswered))),
+            "the call must end by itself, with its own cause, inside the net of the test"
+        );
+        assert_eq!(elapsed, bound, "at the bound, not before and not after");
+        assert_eq!(
+            attempts.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the statement is started once: a retry after a lost answer would be a second row"
+        );
+        assert!(
+            RepoError::Unavailable(Unavailable::Unanswered).condemns_the_connection(),
+            "the connection of a call that was cut is thrown away, never handed out again"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_statement_answered_in_time_is_not_touched_and_a_late_answer_is_never_waited_for() {
+        let bound = Duration::from_secs(15);
+        let started = Instant::now();
+        let answered = within(bound, async {
+            tokio::time::sleep(Duration::from_secs(14)).await;
+            Ok::<u8, RepoError>(7)
+        })
+        .await;
+        assert_eq!(answered, Ok(7));
+        assert_eq!(started.elapsed(), Duration::from_secs(14));
+        // a server error that comes back is the server's, not the client's cause
+        let failed = within(bound, async { Err::<u8, _>(RepoError::Timeout) }).await;
+        assert_eq!(failed, Err(RepoError::Timeout));
+        // an answer that would have come after the bound is cut at the bound
+        let started = Instant::now();
+        let late = within(bound, async {
+            tokio::time::sleep(Duration::from_secs(16)).await;
+            Ok::<u8, RepoError>(7)
+        })
+        .await;
+        assert_eq!(late, Err(RepoError::Unavailable(Unavailable::Unanswered)));
+        assert_eq!(started.elapsed(), bound);
+    }
+
+    /// The bound a pool holds its calls to is DERIVED from the pool's own statement bound (and the default when it has none), plus the
+    /// grace: it can only move with the ladder, never be set by itself.
+    #[tokio::test]
+    async fn the_client_statement_bound_is_the_pools_statement_bound_plus_the_grace() {
+        let pool_with = |statement: Option<Duration>| {
+            let mut config = PgConfig::new("postgres://u@127.0.0.1:1/db", 1)
+                .expect("a usable connection string");
+            config.statement_timeout = statement;
+            PgPool::build(&config).expect("a lazy pool dials nothing")
+        };
+        assert_eq!(
+            pool_with(Some(Duration::from_secs(15))).statement_bound(),
+            Duration::from_millis(15_100)
+        );
+        assert_eq!(
+            pool_with(Some(Duration::from_millis(250))).statement_bound(),
+            Duration::from_millis(350)
+        );
+        assert_eq!(
+            pool_with(None).statement_bound(),
+            crate::config::DEFAULT_STATEMENT_BOUND + crate::config::STATEMENT_GRACE,
+            "a pool with no bound of its own is still held to one"
+        );
+        assert_eq!(
+            pool_with(None).acquire_bound(),
+            crate::config::DEFAULT_ACQUIRE_TIMEOUT
+        );
+    }
 
     fn pool_of_one() -> PgPool {
         let url = std::env::var("VEZHA_TEST_DATABASE_URL").expect(
