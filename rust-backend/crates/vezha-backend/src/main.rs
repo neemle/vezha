@@ -310,6 +310,8 @@ mod nonce_cache_tests;
 mod notification_channel_kinds_tests;
 #[cfg(test)]
 mod notification_channels_tests;
+#[cfg(test)]
+mod notifications_sraw12_xdiff_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
@@ -457,6 +459,8 @@ mod socket_harness;
 mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
+#[cfg(test)]
+mod sraw12_xdiff_glue;
 #[cfg(test)]
 mod sraw2c_tests;
 mod startup;
