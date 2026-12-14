@@ -485,6 +485,9 @@ async fn open_closed_for(op: &Op, writers: usize, seconds: u64) -> Cell {
     let started = Instant::now();
     let failed = Arc::new(AtomicU64::new(0));
     let mut tasks = Vec::new();
+    // S-RAW-13b QA: `SRAW13B_AUDIT_THINK_MS` makes the audit writers pause between rows, so the lab can also be run at a REALISTIC rate
+    // of audit rows (the dev's default is a closed loop: every writer back to back, the pool's saturation)
+    let audit_think = Duration::from_millis(env_number("SRAW13B_AUDIT_THINK_MS", 0) as u64);
     for _ in 0..writers {
         let (op, failed) = (op.clone(), failed.clone());
         tasks.push(tokio::spawn(async move {
@@ -495,6 +498,9 @@ async fn open_closed_for(op: &Op, writers: usize, seconds: u64) -> Cell {
                     failed.fetch_add(1, Ordering::Relaxed);
                 }
                 taken.push(at.elapsed());
+                if !audit_think.is_zero() {
+                    tokio::time::sleep(audit_think).await;
+                }
             }
             taken
         }));

@@ -38,10 +38,31 @@ async fn build_writer(
     acquire: Duration,
     backoff: Duration,
 ) -> (Writer, String) {
-    let mut config = vezha_adapter_postgres::PgConfig::new(url, size)
+    // VEZHA-29 S-RAW-13b QA: by DEFAULT the pool is built by the class the composition root builds for the audit log
+    // (`audit_pool_config_with`: `force_custom_plan`, the 1 s verify window, `min(size, 8)` connections); `QA13_CLASS=plain` is the
+    // S-RAW-13 QA's shim (a bare `PgConfig`: the 5 s default window, no plan mode); `QA13_VERIFY_MS=<ms>` sets the class's window;
+    // `QA13_RETRY=1` wraps the call in a retry-once (the alternative the S-RAW-13b QA attacks: a retry after an ambiguous failure).
+    let plain = std::env::var("QA13_CLASS").as_deref() == Ok("plain");
+    let mut config = if plain {
+        vezha_adapter_postgres::PgConfig::new(url, size)
+            .expect("a usable connection string")
+            .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+            .with_statement_timeout(crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT)
+    } else {
+        crate::bootstrap::config::audit_pool_config_with(
+            url,
+            size,
+            crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT,
+        )
         .expect("a usable connection string")
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
-        .with_statement_timeout(crate::bootstrap::config::REPOSITORY_STATEMENT_TIMEOUT);
+    };
+    if let Some(ms) = std::env::var("QA13_VERIFY_MS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+    {
+        config.verify_idle_after = Duration::from_millis(ms);
+    }
+    let retry = std::env::var("QA13_RETRY").as_deref() == Ok("1");
     // bound-alone: the acquire bound is only LOWERED here (at most the default 5 s, the connect bound stays 10 s)
     config.acquire_timeout = acquire;
     config.reconnect_backoff = backoff;
@@ -60,10 +81,22 @@ async fn build_writer(
                 metadata_json: Some(format!(r#"{{"seq":"{seq}"}}"#)),
                 ip: Some("203.0.113.7".to_string()),
             };
-            port.append(&entry).await.map_err(|e| e.to_string())
+            let first = port.append(&entry).await.map_err(|e| e.to_string());
+            if retry && first.is_err() {
+                return port.append(&entry).await.map_err(|e| e.to_string());
+            }
+            first
         })
     });
-    (writer, format!("audit port, adapter pool of {size}"))
+    (
+        writer,
+        format!(
+            "audit port, adapter pool of {size} ({}, window {:?}{})",
+            if plain { "plain config" } else { "audit class" },
+            config.verify_idle_after,
+            if retry { ", RETRY ONCE" } else { "" }
+        ),
+    )
 }
 
 fn env_number(name: &str, default: usize) -> usize {
@@ -129,7 +162,12 @@ async fn serve(rule: Arc<Rule>, client: TcpStream, upstream: String) {
                 Ok(n) => n,
             };
             let mut allow = n;
-            if r1.armed.load(Ordering::SeqCst) && r1.mode.load(Ordering::SeqCst) == 1 {
+            // (S-RAW-13b QA: the rule is ONE-SHOT, `fired == 0`: it cuts the exchange it was armed for and no later connection. Until then every
+            // connection opened after the cut was cut at once, which made a retry on a new connection impossible to observe)
+            if r1.armed.load(Ordering::SeqCst)
+                && r1.mode.load(Ordering::SeqCst) == 1
+                && r1.fired.load(Ordering::SeqCst) == 0
+            {
                 let seen = r1.c2s.fetch_add(n as i64, Ordering::SeqCst);
                 let at = r1.at.load(Ordering::SeqCst);
                 if seen + n as i64 > at {
@@ -164,7 +202,10 @@ async fn serve(rule: Arc<Rule>, client: TcpStream, upstream: String) {
             };
             let mut allow = n;
             let mut cut = false;
-            if r2.armed.load(Ordering::SeqCst) && r2.mode.load(Ordering::SeqCst) == 2 {
+            if r2.armed.load(Ordering::SeqCst)
+                && r2.mode.load(Ordering::SeqCst) == 2
+                && r2.fired.load(Ordering::SeqCst) == 0
+            {
                 let seen = r2.s2c.fetch_add(n as i64, Ordering::SeqCst);
                 let at = r2.at.load(Ordering::SeqCst);
                 if seen + n as i64 > at {
