@@ -106,7 +106,11 @@ async fn qb1_valid_indexes_of_the_migrations_are_never_dropped_whatever_else_is_
         .expect("the table");
     let mut conn = db.connect().await;
     // (one statement per call: a string of several is ONE implicit transaction to the server, which CONCURRENTLY refuses)
-    exec(&mut conn, "CREATE INDEX CONCURRENTLY qa_t_a_idx ON qa_t (a)").await;
+    exec(
+        &mut conn,
+        "CREATE INDEX CONCURRENTLY qa_t_a_idx ON qa_t (a)",
+    )
+    .await;
     exec(
         &mut conn,
         "CREATE INDEX CONCURRENTLY qa_t_c_idx ON qa_t (a, b)",
@@ -158,7 +162,8 @@ async fn qb1_valid_indexes_of_the_migrations_are_never_dropped_whatever_else_is_
 /// INVALID index next to it is still left alone.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qb1_an_invalid_index_of_the_migrations_own_name_is_dropped_and_built_again_and_a_foreign_one_is_left() {
+async fn qb1_an_invalid_index_of_the_migrations_own_name_is_dropped_and_built_again_and_a_foreign_one_is_left()
+ {
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     migrate_up_with(db.url(), source(vec![]), LOCK_NAME, &limits())
@@ -201,7 +206,11 @@ async fn qb1_a_concurrently_build_of_another_session_that_is_still_running_is_no
         .await
         .expect("the table");
     let mut conn = db.connect().await;
-    exec(&mut conn, "CREATE INDEX CONCURRENTLY qa_t_a_idx ON qa_t (a)").await;
+    exec(
+        &mut conn,
+        "CREATE INDEX CONCURRENTLY qa_t_a_idx ON qa_t (a)",
+    )
+    .await;
     // the foreign build is on ANOTHER table: two CONCURRENTLY builds on one table exclude each other at the table lock, which is the
     // server's own rule and has nothing to do with the check
     exec(
@@ -211,7 +220,9 @@ async fn qb1_a_concurrently_build_of_another_session_that_is_still_running_is_no
     .await;
     let own = oid(&mut conn, "qa_t_a_idx").await;
     // an old snapshot, and a foreign build that waits behind it
-    let mut holder = AsyncPgConnection::establish(db.url()).await.expect("holder");
+    let mut holder = AsyncPgConnection::establish(db.url())
+        .await
+        .expect("holder");
     holder
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM qa_t;")
         .await
@@ -273,7 +284,9 @@ async fn qb6_a_connection_lost_inside_a_concurrently_build_keeps_the_cause() {
         .await
         .expect("the table");
     let mut admin = db.connect().await;
-    let mut holder = AsyncPgConnection::establish(db.url()).await.expect("holder");
+    let mut holder = AsyncPgConnection::establish(db.url())
+        .await
+        .expect("holder");
     holder
         .batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ; SELECT count(*) FROM qa_t;")
         .await

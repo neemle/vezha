@@ -7,8 +7,13 @@
 //!   (`migrations/metrics_partitioned/`, the plain-PostgreSQL replacement of the VEZHA-31 cut-over: SHIPPED, NEVER selected by the code
 //!   that starts today's services; see the type for how it is selected).
 //! * ONE dedicated connection (not the pool), opened and bounded here, carries the whole run: the session limits
-//!   (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, the values the start-up phases used with `SET LOCAL`),
-//!   the start-up lock and the migrations. The lock is the SESSION advisory lock on `hashtextextended(name, 0)` with the
+//!   (`statement_timeout`, `lock_timeout`, `idle_in_transaction_session_timeout`, the values the start-up phases used with `SET LOCAL`, and
+//!   `client_connection_check_interval`), the start-up lock and the migrations. **The ORDER is fixed (S-RAW-1c, QB-2):** connect; PROVE the
+//!   connection direct ([`prove_direct`]: a second connection of the migrator, for a moment); only then set the limits; only then take the
+//!   lock; migrate; release the lock; put the four settings back. A refusal of the proof leaves nothing on the server: no setting, no lock.
+//!   The settings are SESSION settings because a `CREATE INDEX CONCURRENTLY` cannot run in a transaction (`SET LOCAL` has nothing to hold
+//!   on to), and startup `options` would need the pooler's `ignore_startup_parameters`; on a connection proven direct a session setting dies
+//!   with the connection. The lock is the SESSION advisory lock on `hashtextextended(name, 0)` with the
 //!   SAME name the start-up of the releases before the facility took as a transaction lock (`pg_advisory_xact_lock`): the two kinds
 //!   conflict on one key, so an old replica and a migrated one exclude each other during a rolling deploy, in both orders. A killed
 //!   process loses its connection and with it the lock; the lock is released here the moment the run ends.
@@ -26,28 +31,55 @@
 //!   string of several statements is ONE implicit transaction to the server; their `down.sql` is the ONE `DROP INDEX CONCURRENTLY IF
 //!   EXISTS` of the same index). Applied versions are recorded in `__diesel_schema_migrations`, a table that exists in a production
 //!   database from the first start of a release with the facility on.
-//! * **A `CONCURRENTLY` index migration is CHECKED (S-RAW-1b, QF-2).** It is the migration that runs outside a transaction AND whose directory
-//!   name ends in `_index` ([`is_index_migration`]: `run_in_transaction = false` alone is also true of a block migration whose down is its own
-//!   `BEGIN .. COMMIT` and drops tables, which the check must never run as a clean-up). A failed or cancelled `CREATE INDEX CONCURRENTLY` leaves
-//!   an INVALID index under its name, which the same statement with `IF NOT EXISTS` would take for present at the next start and the
-//!   facility would record as applied (the planner ignores such an index). So around such a migration the facility reads `pg_index.indisvalid`
-//!   (typed, the private `catalog` module below): INVALID indexes that appear in the run are dropped by the migration's own `down.sql` (a `DROP INDEX CONCURRENTLY
-//!   IF EXISTS`, which needs no table lock), the migration is NOT recorded and the start fails with the server's words and the drop's
-//!   outcome; INVALID indexes that are there BEFORE the run (a leftover of a killed run) make the facility run that same `down.sql` first, so
-//!   the build starts clean (the cost, in the rare case of an unrelated INVALID index in the database: the index of this migration is
-//!   dropped and built again).
+//! * **A `CONCURRENTLY` index migration is CHECKED (S-RAW-1b, QF-2; S-RAW-1c, QB-1 and QB-8).** It is a migration that runs outside a
+//!   transaction AND whose `up` script builds an index with `CREATE INDEX CONCURRENTLY` ([`concurrent_index_names`]: the migrator reads the
+//!   script by running the migration against a connection that only records the text; what the DIRECTORY is called decides nothing).
+//!   A failed or cancelled `CREATE INDEX CONCURRENTLY` leaves an INVALID index under its name, which the same statement with `IF NOT
+//!   EXISTS` would take for present at the next start and the facility would record as applied (the planner ignores such an index). So
+//!   around such a migration the facility reads `pg_index.indisvalid` (typed, `crate::catalog`) and looks at the indexes that carry **the
+//!   names this migration creates, and at no other**: an INVALID index of its own name that appears in the run is dropped by the
+//!   migration's own `down.sql` (a `DROP INDEX CONCURRENTLY IF EXISTS` of that name, which needs no table lock), the migration is NOT
+//!   recorded and the start fails with the server's words and the drop's outcome; one of its own name that is there BEFORE the run (a
+//!   leftover of a killed run) makes the facility run that same `down.sql` first, so the build starts clean. An INVALID index of any OTHER
+//!   name (the owner-run one-open runbook that found duplicates, a CONCURRENTLY build of another session that is still running) is left
+//!   alone, and an index of the migration's name that is VALID is never touched: the first start with the facility on a production database
+//!   finds 04, 05 and 07 built by the owner-run scripts and records them. A migration that is not a CONCURRENTLY index build (a block
+//!   whose down is its own `BEGIN .. COMMIT` and drops tables) is never checked and its down is never run by the check, whatever it is
+//!   called. When the build's connection is lost the statement's own words come first in the error and the read that failed comes after.
+//!   **What bounds a build:** the waits of a `CONCURRENTLY` build for older transactions and snapshots are LOCK waits, each ended by
+//!   `lock_timeout` (120 s in production), and the statement as a whole by `statement_timeout` (300 s): a report or an
+//!   idle-in-transaction session older than 120 s anywhere in the database stops the start of every replica (each restart retries) until it
+//!   ends. The owner-run script had no such limit.
+//! * **A `down.sql` run BY HAND leaves the migration recorded (S-RAW-1c, QB-7).** `psql -v ON_ERROR_STOP=1 -f down.sql` of 04, 05, 07 or 09
+//!   drops the index (the function) and nothing else: `__diesel_schema_migrations` still lists the version, so the next start applies
+//!   nothing and the index stays missing. THE REMEDY, as the owner role, after the down: `DELETE FROM __diesel_schema_migrations WHERE
+//!   version = '<the 14 digits of the directory>'` (for example `'00000000000004'`), then start a replica: the migrator applies that
+//!   migration again (the `IF NOT EXISTS` build is the old index again). The downs of 02, 03, 06 and 08 are their own `BEGIN .. COMMIT`,
+//!   take a block of the BASELINE away and forget the baseline's record, so the next start applies the baseline again and the schema is
+//!   whole (measured by the S-RAW-1b QA); the facility's own revert (the tests, the tools) forgets the version itself.
 //! * **A killed migrator (QF-2).** `kill -9` closes the socket; a server backend that is inside a long statement (a `CONCURRENTLY` build
 //!   waits for older snapshots for as long as they last, `pg_sleep`, a big build) does not look at the socket and keeps the session, and with
 //!   it the session lock, until the statement ends: 30 s in the QA's lab, up to `statement_timeout`. The run therefore sets
 //!   `client_connection_check_interval` ([`CLIENT_CHECK_INTERVAL`]) on its connection: the server then checks the socket of a running
 //!   statement every interval and ends the session when the client is gone (PostgreSQL 14 or later, Linux; where the server refuses the
 //!   setting it is skipped and the old bound stays). The bound is measured in the adapter's test `a_killed_migrator_...`.
-//! * **A direct connection is required (QF-5).** The run uses a session advisory lock, session settings and named prepared statements; a
-//!   transaction-mode pooler (PgBouncer `pool_mode = transaction`) in between breaks all three (the QA measured 6 of 6 rounds failing, session
-//!   locks left on idle server connections and `statement_timeout` leaked onto a shared server connection). The run refuses to go on when the
-//!   server backend of the connection changes between two of its statements ([`MigrateError::Lock`], a clear text). It cannot see a
-//!   pooler that happens to give the same backend every time: the deployment must give the migrator the direct database address (today's
-//!   stack does; a pooler needs a separate direct connection string for the schema step, which is a later, deliberate change).
+//! * **A direct connection is required (QF-5; S-RAW-1c, QB-2).** The run uses a session advisory lock, session settings and named prepared
+//!   statements; a transaction- or statement-mode pooler (PgBouncer `pool_mode = transaction` or `statement`) in between breaks all three
+//!   (the S-RAW-1b QA measured a pool of one passing unseen with four settings left on the shared server connection, and, with more server
+//!   connections, a session lock stranded on an idle one by every refusal). The S-RAW-1b detector watched ONE connection, which sees nothing
+//!   when the pooler has one server connection. Now [`prove_direct`] opens a SECOND connection of the migrator before anything is set and asks
+//!   both for their backend in an order that two statements of one client follow one another ([`PROBE_ORDER`]): direct means each connection
+//!   ran every statement on ONE backend and the two backends differ. It works the same against PgBouncer 1.18 to 1.26 in transaction and in
+//!   statement mode (nothing in it reads the pooler: only `pg_backend_pid()`), and a statement that the pooler cannot serve (a named prepared
+//!   statement that is not there, on a PgBouncer that does not track them) is a refusal with the pooler named. The refusal is
+//!   [`MigrateError::Pooler`] (not [`MigrateError::Lock`]: nothing waited for a lock), returned BEFORE a setting is made or the lock is taken.
+//!   Every poll of the lock asks for the lock and the backend in one statement and refuses at once when it is not the proven one.
+//!   **What it cannot see:** a pooler that gives each client a server connection of its own for the client's life (session mode, or a pooler
+//!   that pins on `SET`: the run is then as safe as on a direct connection, and the four settings are put back at the end); a proxy that
+//!   routes the two connections to different servers by something other than load; and a server or pooler that refuses or never answers the
+//!   second connection (a connection limit, a session-mode pooler with ONE server connection) is refused too, as a failed connect with the
+//!   probe named. The deployment must give the migrator the direct database address (today's stack does; a pooler needs a separate direct
+//!   connection string for the schema step, which is a later, deliberate change).
 //! * **Server notices are not logged (QF-6).** diesel-async 0.10 drops the `NOTICE`/`WARNING` messages a migration raises; hearing them needs
 //!   a direct `tokio-postgres` dependency, which the adapter's dependency guard forbids. They are in the SERVER's log (the baseline's
 //!   `RAISE WARNING` about the one-open index is, and the backend's own `WARN` at every start says the same, with the runbook path). A
@@ -65,11 +97,11 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::time::{Duration, Instant};
 
+use diesel::QueryResult;
 use diesel::connection::{BoxableConnection, SimpleConnection};
 use diesel::migration::{Migration, MigrationMetadata, MigrationName, MigrationSource};
 use diesel::pg::Pg;
 use diesel::sql_types::{Bool, Integer, Nullable, Text};
-use diesel::QueryResult;
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
@@ -334,6 +366,11 @@ where
 async fn establish(dial: &str, bound: Duration) -> Result<AsyncPgConnection, MigrateError> {
     match tokio::time::timeout(bound, AsyncPgConnection::establish(dial)).await {
         Err(_) => Err(MigrateError::ConnectTimeout(bound)),
+        // a pooler that does not track prepared statements (PgBouncer before 1.21) fails the statements diesel-async runs while it
+        // connects: that is the pooler's refusal, and says so (the 1.18 lab: `prepared statement "s28" does not exist`)
+        Ok(Err(e)) if e.to_string().contains("prepared statement") => {
+            Err(MigrateError::Pooler(pooler_hint(e.to_string())))
+        }
         Ok(Err(e)) => Err(MigrateError::Connect(e.to_string())),
         Ok(Ok(conn)) => Ok(conn),
     }
@@ -560,11 +597,15 @@ async fn prove_direct(
     first: &mut AsyncPgConnection,
     bound: Duration,
 ) -> Result<i32, MigrateError> {
-    let mut second = establish(dial, bound).await.map_err(|e| match e {
-        MigrateError::Connect(m) => MigrateError::Connect(format!(
-            "{m} (the second connection of the probe that proves the connection direct: the schema step opens two connections for a moment)"
-        )),
-        other => other,
+    let mut second = establish(dial, bound).await.map_err(|e| {
+        let why = match e {
+            MigrateError::Connect(m) => m,
+            MigrateError::ConnectTimeout(d) => format!("timed out after {d:?} connecting"),
+            other => return other,
+        };
+        MigrateError::Connect(format!(
+            "{why} (the second connection of the probe that proves the connection direct: the schema step opens two connections for a moment; a server at its connection limit, or a pooler with ONE server connection that holds it for the first connection's session, cannot serve it)"
+        ))
     })?;
     let verdict = probe_backends(first, &mut second).await;
     drop(second);
@@ -595,7 +636,12 @@ async fn probe_backends_in<P: PidSource>(
             Side::First => (&mut *first, 0),
             Side::Second => (&mut *second, 1),
         };
-        seen[slot].push(source.backend_pid().await.map_err(ProbeFailure::Statement)?);
+        seen[slot].push(
+            source
+                .backend_pid()
+                .await
+                .map_err(ProbeFailure::Statement)?,
+        );
     }
     judge_probe(&seen)
 }
@@ -957,7 +1003,10 @@ mod tests {
         let poll = &source[source.find("async fn take_lock(").expect("take_lock")
             ..source.find("enum Side {").expect("Side")];
         assert!(poll.contains("pg_try_advisory_lock(hashtextextended(lock_name, 0i64)),\n            pg_backend_pid(),"));
-        assert!(poll.contains("if on != backend {") && poll.contains("return check_same_backend(backend, on);"));
+        assert!(
+            poll.contains("if on != backend {")
+                && poll.contains("return check_same_backend(backend, on);")
+        );
     }
 
     /// QB-2 (a), (b), (c) by the ORDER of the run: the connection is proven direct before ANY statement that sets, locks or migrates;
@@ -967,19 +1016,31 @@ mod tests {
         let source = include_str!("migrator.rs");
         let run = &source[source.find("async fn run<S>").expect("run")
             ..source.find("async fn establish(").expect("establish")];
-        let at = |needle: &str| run.find(needle).unwrap_or_else(|| panic!("`{needle}` in run"));
+        let at = |needle: &str| {
+            run.find(needle)
+                .unwrap_or_else(|| panic!("`{needle}` in run"))
+        };
         assert!(at("prove_direct(") < at("set_session_limits("));
         assert!(at("set_session_limits(") < at("take_lock("));
         assert!(at("take_lock(") < at("spawn_blocking"));
         assert!(at("spawn_blocking") < at("release_lock("));
         assert!(at("release_lock(") < at("reset_session_limits(&mut conn).await;\n    result"));
+        // the proof compares TWO connections: the second is a connection of its own, and the verdict is the one of both (the S-RAW-1b
+        // detector watched one connection and passed a pool of one)
+        let proof = &source[source.find("async fn prove_direct(").expect("prove_direct")
+            ..source
+                .find("/// Runs [`PROBE_ORDER`] over the two connections")
+                .expect("probe_backends")];
+        assert!(proof.contains("establish(dial, bound)"));
+        assert!(proof.contains("probe_backends(first, &mut second).await"));
         // nothing is asked of the connection before the proof except the proof itself, and a refusal returns through `?`
         let before_proof = &run[..at("prove_direct(")];
         assert!(!before_proof.contains("set_config") && !before_proof.contains("take_lock"));
         assert!(run.contains("prove_direct(dial, &mut conn, limits.connect).await?;"));
         // a failed set and a failed lock both reset before they return
         assert_eq!(
-            run.matches("reset_session_limits(&mut conn).await;").count(),
+            run.matches("reset_session_limits(&mut conn).await;")
+                .count(),
             3,
             "after a failed set, after a failed lock and at the end of the run"
         );
@@ -1029,7 +1090,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn the_probe_refuses_a_pool_of_one_server_connection_which_one_connection_alone_cannot_show() {
+    async fn the_probe_refuses_a_pool_of_one_server_connection_which_one_connection_alone_cannot_show()
+     {
         // QB-2 (a): ONE server connection under both clients: every statement of either lands on backend 7
         // (the S-RAW-1b detector watched ONE connection: here every statement of it ran on backend 7, a single stable backend, and it passed)
         let (mut a, mut b) = fakes(|_, _| Ok(7));
@@ -1041,7 +1103,12 @@ mod tests {
             "{text}"
         );
         // the verdict of ONE connection's pids alone is "stable": the second connection is what shows the sharing
-        assert_eq!(judge_probe(&[vec![7, 7, 7], vec![7, 7, 7]]).err().map(|e| matches!(e, ProbeFailure::Shared(_))), Some(true));
+        assert_eq!(
+            judge_probe(&[vec![7, 7, 7], vec![7, 7, 7]])
+                .err()
+                .map(|e| matches!(e, ProbeFailure::Shared(_))),
+            Some(true)
+        );
     }
 
     #[tokio::test]
@@ -1073,11 +1140,15 @@ mod tests {
     #[tokio::test]
     async fn the_probe_refuses_a_client_that_moves_between_backends_and_one_that_does_not_answer() {
         // the first connection stays, the second moves
-        let (mut a, mut b) = fakes(|client, call| Ok(if client == 0 { 10 } else { 20 + call as i32 }));
+        let (mut a, mut b) =
+            fakes(|client, call| Ok(if client == 0 { 10 } else { 20 + call as i32 }));
         let Err(ProbeFailure::Shared(text)) = probe_backends(&mut a, &mut b).await else {
             panic!("a connection that moves is refused");
         };
-        assert!(text.contains("second connection") && shared(&text), "{text}");
+        assert!(
+            text.contains("second connection") && shared(&text),
+            "{text}"
+        );
         // a statement that fails is the statement's failure, not a verdict
         let (mut a, mut b) = fakes(|client, _| {
             if client == 1 {
@@ -1117,7 +1188,10 @@ mod tests {
         let set = read(&mut conn).await;
         assert_eq!(set[0], "2min", "lock_timeout: {set:?}");
         assert_eq!(set[1], "5min", "statement_timeout: {set:?}");
-        assert_eq!(set[2], "1min", "idle_in_transaction_session_timeout: {set:?}");
+        assert_eq!(
+            set[2], "1min",
+            "idle_in_transaction_session_timeout: {set:?}"
+        );
         assert_eq!(set[3], "2s", "client_connection_check_interval: {set:?}");
         reset_session_limits(&mut conn).await;
         assert_eq!(read(&mut conn).await, fresh, "what a fresh session has");
@@ -1131,7 +1205,10 @@ mod tests {
     fn the_probe_orders_two_statements_of_one_client_in_a_row_and_asks_each_side_three_times() {
         assert_eq!(PROBE_ORDER.len(), 6);
         assert_eq!(PROBE_ORDER.iter().filter(|s| **s == Side::First).count(), 3);
-        assert_eq!(PROBE_ORDER.iter().filter(|s| **s == Side::Second).count(), 3);
+        assert_eq!(
+            PROBE_ORDER.iter().filter(|s| **s == Side::Second).count(),
+            3
+        );
         assert!(
             PROBE_ORDER.windows(2).any(|w| w[0] == w[1]),
             "two statements of one client in a row"
@@ -1145,7 +1222,10 @@ mod tests {
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_a ON t (c);",
                 vec!["idx_a"],
             ),
-            ("create unique index concurrently idx_b on t (c)", vec!["idx_b"]),
+            (
+                "create unique index concurrently idx_b on t (c)",
+                vec!["idx_b"],
+            ),
             // a name is folded to lower case, a quoted one is not, a schema is dropped
             (
                 "CREATE INDEX CONCURRENTLY IF NOT EXISTS Public.Idx_C ON t (c)",

@@ -14,8 +14,14 @@ mod common;
 use std::time::{Duration, Instant};
 
 use common::migrator_db::{limits, text};
-use diesel_async::{AsyncConnection, AsyncPgConnection, SimpleAsyncConnection};
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl, SimpleAsyncConnection};
 use vezha_adapter_postgres::{MigrateError, MigrationSet, migrate_up};
+
+#[derive(diesel::QueryableByName)]
+struct Setting {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    line: String,
+}
 
 const SETTINGS: [&str; 4] = [
     "lock_timeout",
@@ -24,15 +30,27 @@ const SETTINGS: [&str; 4] = [
     "client_connection_check_interval",
 ];
 
-async fn settings_through(url: &str) -> Vec<String> {
-    let mut conn = AsyncPgConnection::establish(url)
-        .await
-        .expect("a client of the pooler");
+/// The four settings as a LATER client of the pooler reads them. `None` when this lab's own client (diesel-async: named prepared
+/// statements) cannot use the pooler at all (PgBouncer before 1.21 with more than one server connection): the lab script reads them with
+/// `psql` (the simple protocol) in that case.
+async fn settings_through(url: &str) -> Option<Vec<String>> {
+    let mut conn = match AsyncPgConnection::establish(url).await {
+        Ok(conn) => conn,
+        Err(e) if e.to_string().contains("prepared statement") => return None,
+        Err(e) => panic!("a client of the pooler: {e}"),
+    };
     let mut seen = Vec::new();
     for name in SETTINGS {
-        seen.push(text(&mut conn, &format!("SELECT current_setting('{name}') AS line")).await);
+        let rows = diesel::sql_query(format!("SELECT current_setting('{name}') AS line"))
+            .load::<Setting>(&mut conn)
+            .await;
+        match rows {
+            Ok(rows) => seen.push(rows.into_iter().next().map(|r| r.line).unwrap_or_default()),
+            Err(e) if e.to_string().contains("prepared statement") => return None,
+            Err(e) => panic!("{name}: {e}"),
+        }
     }
-    seen
+    Some(seen)
 }
 
 async fn advisory_locks(direct: &mut AsyncPgConnection) -> String {
@@ -69,7 +87,13 @@ async fn qb2_the_qa_sequence_against_a_real_pooler() {
     let defaults_direct = {
         let mut seen = Vec::new();
         for name in SETTINGS {
-            seen.push(text(&mut direct, &format!("SELECT current_setting('{name}') AS line")).await);
+            seen.push(
+                text(
+                    &mut direct,
+                    &format!("SELECT current_setting('{name}') AS line"),
+                )
+                .await,
+            );
         }
         seen
     };
@@ -141,7 +165,12 @@ async fn qb2_the_qa_sequence_against_a_real_pooler() {
     }
     // (4) a later client through the pooler sees the defaults, not the run's `2min / 5min / 1min / 2s`
     for _ in 0..5 {
-        let later = settings_through(&pooled).await;
+        let Some(later) = settings_through(&pooled).await else {
+            eprintln!(
+                "sraw1c lab: this pooler cannot serve the lab's own client (prepared statements): step 4 is read with psql by the lab script"
+            );
+            break;
+        };
         eprintln!("sraw1c lab: a later client through the pooler reads {later:?}");
         assert_eq!(
             later, defaults_direct,

@@ -31,6 +31,19 @@
 //!
 //! Not covered by the bounds: the NATS connect of the auxiliary modes (it logs and leaves the worker unspawned), and the catalogue
 //! query of `report_missing_trial_index` after the migrations.
+//!
+//! What the bounds are, exactly, for a `CREATE INDEX CONCURRENTLY` migration (S-RAW-1c, QB-5): the build waits for every older transaction
+//! and snapshot of the database, and those waits are LOCK waits: each is ended by `lock_timeout` (120 s), and the statement as a whole by
+//! `statement_timeout` (300 s, `STARTUP_STATEMENT_TIMEOUT_SECONDS`). A report or an idle-in-transaction session older than 120 s ANYWHERE in
+//! the database therefore stops the start of every replica until it ends (each restart retries); the owner-run script had no such limit.
+//!
+//! The schema step now runs in EVERY mode that opens the business database, the business API included (on `main` the API did not run it,
+//! only the gRPC modes, the enrolment ingress and the `migrate` / `seed` commands did). So the database role of the business API needs the
+//! right to change the schema when a migration is pending, and `CREATE` on the schema at every start: the migrator's bookkeeping table is
+//! created with `CREATE TABLE IF NOT EXISTS`, which asks for the right before it looks whether the table is there. A role without it reads
+//! `failed to ensure business database schema: the migration harness failed: permission denied for schema public` (adapter test
+//! `qb10_a_role_that_may_not_change_the_schema_reads_the_servers_words`); the stack's services are believed to share one owner role
+//! (`stack/` is owner-only and was not read: an owner question, `## VEZHA-29 S-RAW-1c` in `TESTING.md`).
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
@@ -289,6 +302,13 @@ pub(crate) async fn prepare_business_database(
 /// The sync of the legacy `users` / `customers` into `app_users` as ONE transaction behind the
 /// lock: the colliding rows are remapped and the missing ones imported, or nothing is. Two starts
 /// that overlap run it one after the other.
+///
+/// STILL THE OLD-SHAPED WAITER (S-RAW-1c, QB-4): the wait for the lock is `pg_advisory_xact_lock` INSIDE this transaction, so a statement that
+/// waits holds a snapshot. The migrator waits by polling (S-RAW-1b, QF-1) exactly because of that: a `CREATE INDEX CONCURRENTLY` waits for every
+/// older snapshot, and a waiting start of THIS shape that begins while a build runs can be the deadlock victim or make the build one (measured
+/// by the S-RAW-1b QA, `qb5`: ten offsets, every outcome converged at the next start, nothing was recorded over an INVALID index, nothing was
+/// stuck). The first release with a real CONCURRENTLY migration meets it in every replica of THIS release that starts while the build runs.
+/// S-RAW-15 moves the sync away from this lock; until then the shape stays and is known.
 pub(crate) async fn sync_legacy_users(
     conn: &mut PgConn,
     label: &str,

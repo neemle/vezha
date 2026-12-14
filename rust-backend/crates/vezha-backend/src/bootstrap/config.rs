@@ -784,15 +784,17 @@ fn open_pg_adapters_on(
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
 ///
-/// ORDER (VEZHA-29 S-RAW-1b): 1. the PG2c-8 warning of a connection string that disables the pool's bounds (accepted, as before, and now
-/// said once per start): it is written BEFORE the first dial of the process
-/// (`qa_pg2c8_the_warn_is_written_before_the_first_dial_of_either_pool`), and since S-RAW-1 the first dial is the migrator's; 2. the schema
-/// step, the migrator of the Postgres adapter, once per start, on a connection of its own, BEFORE the pool opens (a pool connection never
-/// sees a half-migrated database of this start); 3. the pool. (The S-RAW-1 QA's merge note put 2 before 1; that test caught it, and
-/// `qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_it_warns` wants the warning within 500 characters of the dial.)
+/// ORDER (VEZHA-29 S-RAW-1b, S-RAW-1c): 1. the PG2c-8 / PG2c-9 warning of a connection string that disables the pool's bounds (accepted, as
+/// before): since PG2c-9 `PgPool` writes it itself, BEFORE its own first dial, through the process's gate (one line per hour per pool kind
+/// and set of settings); since S-RAW-1 the first dial of this start is the MIGRATOR's, which comes before the pool, so the SAME function
+/// is called here first, with the same label and the same gate: the line is written before any dial of the process, and the pool's own
+/// call, a moment later, is held back by the gate (one line, not two); 2. the schema step, the migrator of the Postgres adapter, once per
+/// start, on a connection of its own, BEFORE the pool opens (a pool connection never sees a half-migrated database of this start); 3. the
+/// pool. (The S-RAW-1 QA's merge note put 2 before 1; the PG2c-8 test caught it.)
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
-    warn_in_tree_disabled_bounds(
+    warn_in_tree_pool_disabled_bounds(
         connection,
+        "business",
         &crate::pg_bounds_warning::PROCESS_GATE,
         std::time::Instant::now(),
     );
