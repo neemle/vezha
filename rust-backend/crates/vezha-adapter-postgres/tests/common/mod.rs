@@ -5,6 +5,7 @@ pub mod channels_db;
 pub mod fault;
 pub mod favorites_db;
 pub mod mcp_db;
+pub mod migrator_db;
 pub mod netfault;
 pub mod policy_db;
 pub mod qa_hole;
@@ -46,6 +47,51 @@ pub fn database_url() -> String {
         "the test database host is not local: set VEZHA_TEST_DATABASE_ALLOW_REMOTE=1 if it is disposable"
     );
     url
+}
+
+/// The code of a script of the one-open migration as its statements run when no open key is held twice (VEZHA-208
+/// E-INC-7, F-QA6-2): the `--` comment lines gone, every `\if :the_keys_collide` block (the retry passes) skipped and
+/// the `\else` of the last one taken, a line `\gset` turned into the `;` that ends the statement before it. A script
+/// with no backslash line comes back as its code. Any other backslash line is refused: a new meta-command has to be
+/// understood here before a test splits the script at its `;`.
+pub fn psql_script_code(script: &str) -> String {
+    let mut code = String::new();
+    // one entry per open `\if`: (is this branch taken, is the enclosing code taken, what the condition read)
+    let mut open: Vec<(bool, bool, bool)> = Vec::new();
+    for line in script.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("--") {
+            continue;
+        }
+        let active = open.last().is_none_or(|&(taken, _, _)| taken);
+        if let Some(condition) = trimmed.strip_prefix("\\if ") {
+            // E-INC-8: `true` is the gate of the first lines (an older psql stops there) and `:the_columns_are_missing` guards the
+            // three `ALTER TABLE`s: both are TAKEN here (they are statements the script runs on a table that lacks the columns);
+            // the retry passes (`:the_keys_collide`) are not
+            let read = match condition.trim() {
+                "true" | ":the_columns_are_missing" => true,
+                ":the_keys_collide" => false,
+                other => panic!("an `\\if` this helper does not know: {other}"),
+            };
+            open.push((active && read, active, read));
+        } else if trimmed == "\\else" {
+            let (_, enclosing, read) = open.pop().expect("an `\\else` with no `\\if`");
+            open.push((enclosing && !read, enclosing, read));
+        } else if trimmed == "\\endif" {
+            open.pop().expect("an `\\endif` with no `\\if`");
+        } else if !active || trimmed.starts_with("\\echo ") || trimmed == "\\set ON_ERROR_STOP on" {
+            continue;
+        } else if trimmed == "\\gset" {
+            code.push_str(";\n");
+        } else if trimmed.starts_with('\\') {
+            panic!("a meta-command this helper does not know: {trimmed}");
+        } else {
+            code.push_str(line);
+            code.push('\n');
+        }
+    }
+    assert!(open.is_empty(), "an `\\if` that is never closed");
+    code
 }
 
 /// A configuration against `url` with short, test-sized bounds.

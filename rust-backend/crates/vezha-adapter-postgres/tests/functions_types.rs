@@ -23,12 +23,13 @@ use diesel::sql_types::{
 };
 use time::OffsetDateTime;
 use vezha_adapter_postgres::functions::{
-    RegexExpressionMethods, TextToJsonbMethods, Void, char_length, coalesce, coalesce_nullable,
-    coalesce3, current_setting, current_setting_missing_ok, date_bin, date_trunc, gen_random_uuid,
-    greatest, hashtext, hashtextextended, jsonb_typeof, least, left, nullif, pg_advisory_lock,
-    pg_advisory_unlock, pg_advisory_xact_lock, pg_database_size, pg_input_is_valid,
-    pg_total_relation_size, pg_try_advisory_lock, pg_try_advisory_xact_lock, set_config,
-    to_regclass,
+    RegexExpressionMethods, TextToJsonbMethods, Void, char_length, chr, coalesce,
+    coalesce_nullable, coalesce3, current_setting, current_setting_missing_ok, date_bin,
+    date_trunc, gen_random_uuid, greatest, hashtext, hashtextextended, jsonb_typeof, least, left,
+    lower_text, now, nullif, pg_advisory_lock, pg_advisory_unlock, pg_advisory_xact_lock,
+    pg_backend_pid, pg_database_size, pg_input_is_valid, pg_total_relation_size,
+    pg_try_advisory_lock, pg_try_advisory_xact_lock, set_config, split_part, to_regclass,
+    translate,
 };
 use vezha_adapter_postgres::schema::{audit_log, clusters, incidents, servers};
 
@@ -133,9 +134,49 @@ fn hashtext_takes_a_text_and_returns_an_integer_that_becomes_a_lock_key_by_a_cas
 #[test]
 fn set_config_takes_two_texts_and_a_bool_and_returns_a_text() {
     pin!(set_config("statement_timeout", "5000", true), Text);
+    // the value is a `Nullable<Text>` since S-RAW-0f (one declaration for the transaction helper and the migrator's RESET): an owned
+    // String, a `&str` and an `Option` all bind to it, and the result stays a plain text
+    pin!(
+        set_config("statement_timeout", "5000".to_string(), true),
+        Text
+    );
+    pin!(set_config("statement_timeout", None::<String>, false), Text);
+    pin!(
+        set_config("statement_timeout", Some("5000".to_string()), false),
+        Text
+    );
     let text = built!(set_config("statement_timeout", "5000", true));
     assert!(text.contains("set_config("), "{text}");
     assert!(text.contains("$3"), "three arguments: {text}");
+}
+
+#[test]
+fn the_functions_moved_into_the_library_by_s_raw_0f_have_their_types() {
+    // `pg_backend_pid()`, `now()`: no argument; an integer and a timestamptz
+    pin!(pg_backend_pid(), Integer);
+    pin!(now(), Timestamptz);
+    let text = built!(pg_backend_pid());
+    assert!(text.contains("pg_backend_pid()"), "{text}");
+    let text = built!(now());
+    assert!(text.contains("now()"), "{text}");
+    // the incident-key helpers: texts and an integer position
+    pin!(split_part("a:b:c", ":", 2), Text);
+    pin!(translate("abc", "b", ""), Text);
+    pin!(chr(92), Text);
+    pin!(lower_text(Some("ABC".to_string())), Nullable<Text>);
+    pin!(lower_text(None::<String>), Nullable<Text>);
+    let text = built!(split_part("a:b:c", ":", 2));
+    assert!(
+        text.contains("split_part(") && text.contains("$3"),
+        "{text}"
+    );
+    let text = built!(translate("abc", "b", ""));
+    assert!(text.contains("translate("), "{text}");
+    let text = built!(chr(92));
+    assert!(text.contains("chr("), "{text}");
+    // the SQL name of `lower_text` is `lower` (diesel's own `lower` is the range function)
+    let text = built!(lower_text(Some("ABC".to_string())));
+    assert!(text.contains("lower("), "{text}");
 }
 
 #[test]

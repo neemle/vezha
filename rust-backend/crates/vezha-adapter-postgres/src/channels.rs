@@ -49,15 +49,10 @@ use crate::call::{checkout, finish};
 use crate::channel_json::{legacy_kind, parse_config, parse_sealed, plain_to_json, sealed_to_json};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
+use crate::functions::now as db_now;
 use crate::pool::{Conn, PgPool, PooledConn};
 use crate::schema::{audit_log, clusters, notification_channels};
 use crate::tx::{TxOptions, set_local_timeouts};
-
-diesel::define_sql_function! {
-    /// `now()`: the database's clock, as a `timestamptz`.
-    #[sql_name = "now"]
-    fn db_now() -> diesel::sql_types::Timestamptz;
-}
 
 /// A stored row as the database returns it (every column the port reads; `verify_failures` and `verify_locked_until` belong to the
 /// legacy verification flow and are not read).

@@ -116,6 +116,9 @@ fn qa_migrate_up_upgrades_a_database_with_data_and_is_repeatable_and_safe_in_par
 
         // 2. the shape of the previous release, with data in it
         exec(OLD_SHAPE);
+        // VEZHA-29 S-RAW-1: a database the PREVIOUS release built has no bookkeeping table at all (the facility is new with this release):
+        // without this the baseline is recorded from step 1 and a start applies nothing, which is not the upgrade this test is about
+        exec("DROP TABLE __diesel_schema_migrations");
         assert_ne!(scalar(FINGERPRINT), fresh, "the old shape must differ");
         exec(
             "INSERT INTO app_users (id, email, password, name, is_admin) VALUES \

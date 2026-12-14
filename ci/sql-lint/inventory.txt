@@ -1,0 +1,77 @@
+# The pinned inventory of the public (and private) functions of the SQL crates that take TEXT that may be SQL (S-RAW-0c).
+# scripts/ci/check-sql-lint.sh reads the sources of Cargo.lock's versions and requires the set of such function NAMES per package to
+# equal this file: a version bump that adds an entry point (`execute_typed` of tokio-postgres 0.7.18 was one the scan's list missed) fails
+# until someone has read it and either listed it in ci/sql-lint/clippy.toml (`listed`: a path ending in the name must be there) or
+# recorded why it is no SQL channel (`safe:<why>`). Format: <package> <fn name> listed | safe:<why with no spaces>. Heuristic of the
+# extraction: a `fn` with a parameter called sql / query / statement / stmt / sql_text / identifier / name / text of a text-like type.
+# tokio-postgres 0.7.18
+tokio-postgres __private_api_rollback safe:tokio-postgres_private_API_of_the_transaction_drop_guard:_rolls_back_no_caller_text
+tokio-postgres _savepoint safe:private_helper_of_Transaction::savepoint_(listed)
+tokio-postgres batch_execute listed
+tokio-postgres bind listed
+tokio-postgres bind_raw listed
+tokio-postgres column safe:Row::column:_a_column_NAME_of_a_result_row_not_SQL_text
+tokio-postgres copy_in listed
+tokio-postgres copy_out listed
+tokio-postgres encode safe:internal_wire_encoding_of_an_already_built_statement
+tokio-postgres execute listed
+tokio-postgres execute_raw listed
+tokio-postgres execute_typed listed
+tokio-postgres new safe:constructors_of_internal_types_(Statement_Portal_SimpleQueryRow):_no_SQL_a_caller_chooses;_diesel's_CollectedQuery::new_and_SqlLiteral::new_are_listed_by_type
+tokio-postgres parameter safe:Connection::parameter:_a_server_parameter_NAME_lookup_not_SQL
+tokio-postgres prepare listed
+tokio-postgres prepare_rec safe:internal_recursion_of_prepare_(the_type-lookup_statements_of_tokio-postgres_itself)
+tokio-postgres prepare_typed listed
+tokio-postgres query listed
+tokio-postgres query_one listed
+tokio-postgres query_one_scalar listed
+tokio-postgres query_opt listed
+tokio-postgres query_opt_scalar listed
+tokio-postgres query_raw listed
+tokio-postgres query_scalar listed
+tokio-postgres query_typed listed
+tokio-postgres query_typed_one listed
+tokio-postgres query_typed_opt listed
+tokio-postgres query_typed_raw listed
+tokio-postgres simple_query listed
+tokio-postgres simple_query_raw listed
+# diesel 2.4.0
+diesel batch_execute listed
+diesel begin_transaction_sql listed
+diesel bind safe:diesel:_bind_of_the_sqlite_statement_(not_built)_/_Transaction::bind_of_tokio-postgres_is_listed_under_tokio-postgres
+diesel cache_query safe:diesel_instrumentation_event_name:_no_SQL_sent
+diesel debug safe:debug_query_Debug_impl:_formats_a_query_for_logging
+diesel debug_query safe:formats_a_query_for_logging:_no_SQL_sent
+diesel display safe:debug_query_Display_impl:_formats_for_logging
+diesel exec safe:sqlite_(not_built)
+diesel execute safe:diesel_internal_(mysql_like_/_load_dsl):_runs_a_built_fragment
+diesel exists safe:diesel::dsl::exists(subquery):_takes_a_typed_subquery_not_text
+diesel from safe:a_From_conversion_with_a_text-like_argument:_no_SQL_sent
+diesel from_sql safe:diesel_FromSql_of_a_SQL_value:_deserialisation
+diesel input_bind safe:mysql_(not_built)
+diesel json_extract_path safe:typed_SQL_function_binding_of_diesel::pg::expression::functions:_the_function_NAME_is_fixed_by_diesel_and_the_arguments_are_bound_values
+diesel json_extract_path_text safe:typed_SQL_function_binding_of_diesel::pg::expression::functions:_fixed_NAME_and_bound_arguments
+diesel jsonb_extract_path safe:typed_SQL_function_binding_of_diesel::pg::expression::functions:_fixed_NAME_and_bound_arguments
+diesel jsonb_extract_path_text safe:typed_SQL_function_binding_of_diesel::pg::expression::functions:_fixed_NAME_and_bound_arguments
+diesel new listed
+diesel prepare safe:diesel_internal_statement_preparation_of_a_built_fragment_(pg_/_mysql;_the_caller_cannot_pass_text)
+diesel push_identifier listed
+diesel push_sql listed
+diesel query_single_table safe:mysql_(not_built)
+diesel sql listed
+diesel sql_query listed
+diesel temp_db_path safe:sqlite_(not_built)
+diesel transaction_sql safe:sqlite_BEGIN_IMMEDIATE_/_EXCLUSIVE_helper_(not_built)
+diesel walk_boxed_sql_query safe:internal_of_BoxedSqlQuery_(listed_by_type)
+# diesel-async 0.10.0
+diesel-async batch_execute listed
+diesel-async begin_transaction_sql listed
+diesel-async prepare_statement_helper safe:diesel-async_internal:_prepares_a_fragment_the_typed_DSL_built
+diesel-async transaction_sql safe:sqlite_BEGIN_IMMEDIATE_/_EXCLUSIVE_helper_(not_built)
+diesel-async with_prepared_statement safe:diesel-async_internal:_runs_a_prepared_fragment
+# postgres-protocol 0.6.12
+postgres-protocol bind safe:diesel:_bind_of_the_sqlite_statement_(not_built)_/_Transaction::bind_of_tokio-postgres_is_listed_under_tokio-postgres
+postgres-protocol close safe:postgres-protocol_wire_message_of_a_statement_NAME
+postgres-protocol describe safe:postgres-protocol_wire_message_of_a_statement_NAME
+postgres-protocol parse listed
+postgres-protocol query listed

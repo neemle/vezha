@@ -32,6 +32,114 @@ informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 # `raw-sql-in-adapter`, the interim-waiver debt counter (rulebook 202.10, section 5.3.3 waiver approved by the
 # orchestrator on VEZHA-30, review date 2027-02-25), and slice A3 ratchets it to zero.
 sql_adapter_globs = ["rust-backend/crates/vezha-adapter-postgres/**"]
+# S-RAW-0 (VEZHA-29, owner decision 2026-12-13: NO RAW SQL; decision D1 of the removal plan): SQL INSIDE migration files is the one
+# allowed place ("no direct database mutation outside migrations"), and it is this directory. A `*.sql` / `*.psql` file
+# anywhere else is `sql-file-outside-migrations`, an `include_str!` / `include_bytes!` of one that resolves outside it is the
+# same finding in production code, and `embed_migrations!` / `diesel_migrations` outside `sql_adapter_globs` is
+# `embed-migrations-outside-adapter`. Strict: a glob is a directory of 3+ literal segments and a trailing `/**`.
+sql_migration_globs = ["rust-backend/crates/vezha-adapter-postgres/migrations/**"]
+# Directories (exact paths, no glob) the SQL file scan does not enter: only trees that hold planted violations by design.
+# `.git`, `target`, `node_modules` and a nested git checkout (a directory with its own `.git`) are never entered.
+sql_file_skip_dirs = ["tools/arch-check/fixtures"]
+# S-RAW-0b (VEZHA-29, QA of S-RAW-0: holes 1 to 5). The waiver switch: `[[allow_sql]]` is EMPTY and stays empty (the plan, section 1),
+# and no `[[ignore]]` may silence a rule of the no-raw-SQL program (raw-sql-in-adapter, diesel-raw-escape,
+# sql-file-outside-migrations, embed-migrations-outside-adapter, unknown-db-sink, unreachable-rust-file, db-dependency-not-allowed):
+# with the switch on the checker REFUSES such a config (exit 2); the PR guard refuses turning it off.
+no_sql_waivers = true
+# Typed bindings carry text: `#[sql_name = ".."]` of `define_sql_function!` / `sql_function!` / `#[declare_sql_function]` and the
+# string of `infix_operator!` / `prefix_operator!` / `postfix_operator!` are spliced into the statement verbatim (measured on diesel
+# 2.4.0: `#[sql_name = "1) OR (true"]` gives `WHERE 1) OR (true($1)`). These declarations may appear ONLY in the modules below, every
+# `sql_name` anywhere must be a (schema-qualified) lower-case identifier and an operator text one of the tokens below. The list is
+# the tree of S-RAW-0c (`channels.rs`: `now`; `tx.rs`: `set_config`). S-RAW-0c: ONLY files that exist are listed (the checker
+# stops when a place names no file: the plan's `functions.rs` / `catalog.rs` of S-RAW-2 and the incident reads of E-INC-8 were listed
+# before they existed, which pre-authorised whoever created them); the change that creates a binding module adds it here, with the
+# owner's label on the PR guard. Another module or operator is a change of THIS file.
+# S-RAW-0d: the typed function library of S-RAW-2 exists now and is listed: `functions.rs` (the `define_sql_function!` bindings of the
+# PostgreSQL built-ins, the regular-expression and text-to-jsonb operators) and `catalog.rs` (the `table!` declarations of the catalogue
+# relations).
+# S-RAW-0f (the integration of S-RAW-1, `migrator.rs`, and E-INC-8, `incident_reads.rs`): EVERY declaration moved into `functions.rs`, one per
+# SQL name (`channels.rs` and `tx.rs` hold none any more, so they leave this list; `migrator.rs` and `incident_reads.rs` never held one
+# that stayed). A file that holds no binding is no binding module and is NOT listed; `diesel_migrations` is in `[[db_crate_allow]]` of the
+# adapter because `migrator.rs` is in the tree (`scripts/ci/test-arch-gate.sh`, section 21, pins that the entry is accepted when the file
+# exists and refused when it does not; `scripts/ci/test-check-sql-lint.sh` fails when `migrator.rs` exists and the allowance is missing, and
+# when `migrator.rs` is listed here although it holds no binding).
+sql_binding_globs = [
+  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
+]
+# S-RAW-0d (owner decision 2026-12-13 and the working default D7: a typed binding of a database function is NOT raw SQL, it is a Rust
+# signature and no string reaches the store): the typed function LIBRARY is the ONE explicit home of the binding macros, allowed there BY
+# CONFIG and counted as zero by both gates; the same macro anywhere else is a finding (the scan: `diesel-raw-escape`; the compiler guard:
+# a site of its pin). A file is listed only while it HOLDS NOTHING BUT DECLARATIONS, and both gates check that on every run: the file
+# exists and is tracked, is also a `sql_binding_globs` entry, has no free function with a body, no `impl QueryFragment`, no `unsafe`, no
+# `mod`, no macro but the typed declarations, and no string literal but the text of a declaration (a `sql_name`, an operator text
+# below). (S-RAW-0f: the two bindings that `channels.rs` and `tx.rs` held moved into `functions.rs`; the library is the ONE home of every
+# binding macro of the adapter, and the two files left the pin of `ci/baselines/sql-lint.txt` with them.)
+# The PR guard refuses a new entry (the owner's label); `scripts/ci/check-sql-lint.sh` reads this same list.
+sql_library_files = [
+  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
+]
+# S-RAW-0c (QA finding 5): a typed binding of one of these SQL functions is refused EVERYWHERE, the pinned modules included (the shape
+# check only said "an identifier"): functions that run SQL given as a VALUE (query_to_xml, cursor_to_xml, table_to_xml: a typed
+# shell around raw SQL), reach another server (dblink*), read and write files and large objects (lo_*, pg_read_*, pg_ls_*,
+# pg_stat_file, pg_file_*), end or cancel sessions (pg_terminate_*, pg_cancel_*), sleep, reconfigure or rotate (pg_sleep*,
+# pg_reload_conf, pg_rotate_*), manage WAL and slots (pg_switch_*, pg_promote, pg_logical_*, pg_create_*,
+# pg_drop_*, pg_replication_*) or COPY. `set_config` is NOT listed: the library binds it (S-RAW-0f: ONE declaration, `functions.rs`) for the per-transaction timeouts
+# and the migrator's session limits (typed, with bound arguments, `set_config(name, value, true)`); it can change any setting of the session,
+# which is why that one binding is reviewed in rust-backend/TESTING.md `S-RAW-0c` and pinned by name in `ci/baselines/sql-library.txt`. An entry is an exact name or a prefix ending in `*`; the PR guard refuses to remove one.
+sql_dangerous_functions = [
+  "query_to_xml*", "cursor_to_xml", "table_to_xml*", "schema_to_xml*", "database_to_xml*", "dblink*", "lo_*", "pg_read_*", "pg_ls_*",
+  "pg_stat_file", "pg_file_*", "pg_terminate_*", "pg_cancel_*", "pg_sleep*", "pg_reload_conf", "pg_rotate_*", "pg_switch_*", "pg_promote",
+  "pg_logical_*", "pg_create_*", "pg_drop_*", "pg_replication_*", "pg_execute_*", "pg_import_*", "copy",
+  # S-RAW-0e (QA finding 4 of round 3): the names the list did not have. `ts_stat` runs its text argument as SQL like `query_to_xml`;
+  # `crosstab*` and pg_cron's `schedule` family (the schema qualifier `cron.` is dropped before the comparison) run SQL given as a value; `setval` / `nextval` change a sequence; `pg_notify` and
+  # `pg_advisory_unlock_all` act on the session; the `pg_stat_reset*`, `pg_backup_*`, `pg_wal_*`, `pg_log_*` and `pg_export_snapshot`
+  # families change or leak server state; `pg_prewarm` and `txid_*` are not needed by any statement of the program. THE LIST IS STILL A
+  # BLOCKLIST: what keeps the library closed is `ci/baselines/sql-library.txt` (every binding pinned by name, the owner's label on a new one).
+  "ts_stat*", "crosstab*", "schedule", "schedule_in_database", "unschedule", "alter_job", "setval", "nextval", "pg_notify", "pg_advisory_unlock_all", "pg_stat_reset*", "pg_backup_*",
+  "pg_start_backup", "pg_stop_backup", "pg_wal_*", "pg_log_*", "pg_export_snapshot", "pg_prewarm", "pg_reload_*", "pg_read_binary_file",
+  "query_to_*", "table_to_*",
+]
+# S-RAW-0d: `::jsonb` is the one cast token: the postfix operator of the library's text-to-jsonb conversion (`TextAsJsonb`, a typed
+# `Expression` whose SQL type is `Jsonb`, no text is taken from a caller). It is a closed token like the others: another cast
+# (`::text`, `::jsonb; ..`) is not on the list, and the config check accepts this one letter-bearing token and no other.
+sql_operator_tokens = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||", "::jsonb"]
+# `Command::new` (a `psql`, `pg_dump`, `sh -c "psql .."` run by the application is a database access that no SQL rule reads) and
+# foreign-function `extern` blocks (libpq without a crate) may appear in production code only in the modules listed here: none today.
+process_spawn_globs = []
+ffi_extern_globs = []
+# Database-capable crates: a dependency whose normalised name is on the list or CONTAINS one of the parts is judged against the
+# `[[db_crate_allow]]` entries of its manifest (an allow-list per manifest; the `[[forbid]]` entries below stay as the layer rules).
+db_crate_names = [
+  "diesel", "diesel_async", "diesel_migrations", "diesel_derives", "deadpool", "deadpool_runtime", "bb8", "mobc", "r2d2",
+  "rusqlite", "postgres", "tokio_postgres", "postgres_types", "postgres_protocol", "libpq", "pq_sys", "mysql", "mysql_async",
+  "mysql_common", "tiberius", "odbc", "odbc_api", "scylla", "cassandra_cpp", "sqlx", "sea_orm", "sea_query", "sea_orm_migration",
+  "sqlite", "libsqlite3_sys", "limbo", "turso", "duckdb", "clickhouse", "mongodb", "surrealdb", "cdrs_tokio", "oracle", "rbatis",
+  "ormx", "cornucopia", "tokio_pg_mapper", "refinery", "barrel", "sql_builder", "sqlparser",
+  # S-RAW-0c (the QA of S-RAW-0b listed several of these as passing): query builders, ORMs, SQL engines, pools and wire-protocol
+  # crates that the part heuristic below does not catch, and the embedded stores
+  "quaint", "ormlite", "welds", "toasty", "datafusion", "pgwire", "pg_query", "pgrx", "rbdc", "rbs", "libpq_sys", "postgres_openssl",
+  "postgres_native_tls", "bb8_postgres", "deadpool_postgres", "mobc_postgres", "pg_embed", "elephantry", "gluesql", "sqllogictest",
+  "diesel_dynamic_schema", "diesel_full_text_search", "cdrs", "cassandra_protocol", "redb", "sled", "rocksdb", "heed", "lmdb", "fjall",
+  "indradb", "cozo", "oxigraph", "polars_sql", "sea_schema", "sea_streamer", "ormx", "geekorm", "butane", "cdrs_tokio",
+]
+db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "mariadb", "oracle", "clickhouse", "cassandra", "scylla", "mongo",
+  "tiberius", "surreal", "libsql", "duckdb", "diesel", "sea_orm", "sea_query", "deadpool", "cockroach", "couchbase", "dynamodb"]
+# S-RAW-0c (QA of S-RAW-0b, findings 7a-7c): the manifest text rule above cannot see `workspace = true` inheriting a renamed driver, a driver that is
+# only TRANSITIVE, or a database crate the name heuristic does not know. These manifests are judged on the RESOLVED dependency graph (`cargo
+# metadata --offline --locked`, `Cargo.lock` when cargo cannot run): every workspace member is a root, every database-capable package of its
+# closure needs a `[[db_graph_allow]]` entry (below). A package is database-capable by the names above, by the `links` value of the native
+# library it builds (`db_links`), or by a word of its description (`db_description_parts`).
+db_graph_manifests = ["rust-backend/Cargo.toml", "agent/Cargo.toml", "tools/arch-check/Cargo.toml"]
+# S-RAW-0e (QA finding 3 of round 3): the only `source` a package of those graphs may come from. A git dependency or a private registry is code
+# that neither the scan nor the compiler guard reads (clippy lints workspace members only; a neutral-name crate that wraps a driver passed
+# every name heuristic). The arch-gate job has no registry, so this reads Cargo.lock; the PR guard refuses a new dependency or a lock source
+# change without the owner's label as well. The registry-less twin of cargo-deny `[sources]` (ci/public-export/deny.toml has them for agent/).
+cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]
+db_links = ["pq", "sqlite3", "sqlite", "mysqlclient", "mariadb", "odbc", "libsql", "duckdb", "oracle", "clntsh"]
+db_description_parts = ["postgres", "postgresql", "mysql", "mariadb", "sqlite", "sql server", "database driver", "database connection",
+  "database client", "odbc", "orm", "query builder"]
 # NATS subjects ("vezha."), Redis keys ("vezha:") and HTTP URLs belong in the integration adapters only.
 infra_allowed_layers = ["adapters"]
 # Every member of these Cargo workspaces must be a [[crate]] below (rule `unmapped-crate`, fail closed): a crate
@@ -475,6 +583,11 @@ layer = "adapters"
 note = "PgProcessFavorites: the application's ProcessFavorites port on diesel (VEZHA-35 PG1), the first repository: no raw SQL, a write and its audit row in one transaction"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/incident_reads.rs"
+layer = "adapters"
+note = "PgIncidentReads: the application's IncidentReads port on diesel (VEZHA-208 E-INC-8): the legacy keyless-incident lookup of the alert evaluator in the typed query builder (two statements in one snapshot, declared functions, the regular-expression operators declared with infix_operator!) and the database clock; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs"
 layer = "adapters"
 note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
@@ -558,6 +671,11 @@ note = "PgPool: diesel-async on deadpool behind the gate; PooledConn with the co
 glob = "rust-backend/crates/vezha-adapter-postgres/src/tx.rs"
 layer = "adapters"
 note = "the per-transaction timeouts through the declared function set_config(.., true)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/migrator.rs"
+layer = "adapters"
+note = "the migration facility (VEZHA-29 S-RAW-1): diesel_migrations over diesel-async's connection wrapper, three embedded sets (business, metrics on TimescaleDB, the plain-PostgreSQL metrics baseline of the VEZHA-31 cut-over), ONE dedicated connection with the session limits and the typed start-up lock (pg_advisory_lock on the key the pre-facility start-up took as a transaction lock); the SQL itself lives only under migrations/**"
 
 # -- application: use cases, workers, guards ---------------------------------------------------------------------
 [[module]]
@@ -870,6 +988,140 @@ layer = "domain"
 # [[test_glob]]
 # glob = "rust-backend/crates/vezha-backend/src/some_helper_tests.rs"
 # reason = "at least 20 characters: why no module declares it"
+
+# [[sql_file_allow]] (S-RAW-0, decision D6 of the removal plan): the operator scripts that are run BY HAND with `psql`, never by the
+# application, so they are tooling and not application code. An EXACT path each (no glob; the checker refuses one), with the reason
+# and the `approval` (a work item key or an http(s) URL that carries the decision) and the owner. There is no `expires`: the entry is a
+# decision, not a waiver; but it is kept equal to reality: an entry that names no SQL file of the tree stops the run (exit 2), so a
+# removed script leaves no dead allowance behind. The eight `sql/*.sql` scripts of the Postgres adapter crate are NOT listed on purpose:
+# they are findings of `sql-file-outside-migrations` in the baseline until slice S-RAW-1 moves them into migrations.
+# D6 is the orchestrator's working default (owner confirmation pending on VEZHA-29); the PR guard (baseline-guard) refuses a NEW entry.
+[[sql_file_allow]]
+file = "scripts/ops/detect-foreign-licence-attachments.sql"
+reason = "VEZHA-195 operator script: read-only detection run by hand with psql against the business database, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/ops/detect-terminal-audit-secrets.sql"
+reason = "VEZHA-204 operator script: read-only detection run by hand with psql on a replica, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/ops/redact-terminal-audit-secrets.sql"
+reason = "VEZHA-204 operator script: dry-run-by-default redaction run by the owner with psql, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[sql_file_allow]]
+file = "scripts/audit/detect-terminal-secrets.sql"
+reason = "VEZHA-138 operator script: read-only detection run by hand with psql as a user that may read audit_log, never by the application"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[rust_out_of_scope]] (S-RAW-0b, rule `unreachable-rust-file`): the Rust sources the module-tree walk deliberately does not reach.
+# Every other tracked `*.rs` file that no `mod` / `#[path]` / `include!` of a [[crate]] reaches is a finding (dead, or hidden).
+# The manifests of these directories are still judged by `db-dependency-not-allowed`; their SOURCES are not read by any rule.
+[[rust_out_of_scope]]
+dir = "agent"
+reason = "the host agent: a separate Cargo workspace with its own lock, no database; only its manifest is judged (db-dependency-not-allowed)"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[rust_out_of_scope]]
+dir = "tools/arch-check"
+reason = "this checker and its fixtures (planted violations by design): not application code, a separate Cargo workspace"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[db_crate_allow]] (S-RAW-0b, rule `db-dependency-not-allowed`): the database-capable crates each manifest may name, an ALLOW-list (the
+# `[[forbid]]` entries above are a deny-list of the names someone thought of). A dependency whose name is on `settings.db_crate_names` or
+# contains a part of `settings.db_crate_name_parts` and is not listed for ITS manifest fails the gate; an entry for a crate the manifest
+# does not name stops the run, so the list shrinks with the dependency. This is the tree today, nothing more:
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-adapter-postgres/Cargo.toml"
+crates = ["diesel", "diesel-async", "deadpool", "diesel_migrations"]
+reason = "the Postgres adapter: the ONE crate that names the ORM (diesel, diesel-async), its pool (deadpool) and its migration harness (diesel_migrations: migrator.rs, VEZHA-29 S-RAW-1, accepted by S-RAW-0f; the SQL it runs is the embedded migrations/** files); decision of 2026-11-29, VEZHA-35 PG0b"
+approval = "VEZHA-35"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-backend/Cargo.toml"
+crates = ["tokio-postgres", "vezha-adapter-postgres"]
+reason = "tokio-postgres is the backend's in-tree pool, DEBT removed by S-RAW-18 (remove the dependency and this crate in the same change); vezha-adapter-postgres is the composition root's adapter"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/crates/vezha-domain/Cargo.toml"
+crates = ["postgres-types"]
+reason = "exception E1 of VEZHA-34 D1 (the `postgres` feature maps the timestamp types), already the one baselined forbidden-crate group; goes with PG2+"
+approval = "VEZHA-34"
+owner = "platform owner"
+
+[[db_crate_allow]]
+manifest = "rust-backend/Cargo.toml"
+crates = ["tokio-postgres", "postgres-types"]
+reason = "the workspace-wide version pins of the two crates above ([workspace.dependencies]); they leave with S-RAW-18 and E1"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[db_graph_allow]] (S-RAW-0c, rule `db-dependency-not-allowed` on the RESOLVED graph, `dbgraph.rs`): the database-capable packages of the
+# whole CLOSURE of each workspace member, today. One entry per set of members; a database package of a member's closure that its entry does
+# not name fails the gate (a transitive driver, a renamed one inherited by `workspace = true`, a version bump that adds one); an entry for a
+# package that is no longer in the closure stops the run, so the list shrinks with the graph. `vezha-domain`'s optional `postgres` feature
+# (exception E1 of VEZHA-34) is unified on for the whole workspace by the backend, which is why every crate that depends on the domain
+# crate has `postgres-types` and `postgres-protocol` in its closure: they leave with E1.
+[[db_graph_allow]]
+manifest = "rust-backend/Cargo.toml"
+members = ["vezha-adapter-postgres", "vezha-backend"]
+packages = ["deadpool", "deadpool-runtime", "diesel", "diesel-async", "diesel_attribute_parser", "diesel_derives", "diesel_migrations",
+  "diesel_table_macro_syntax", "postgres-protocol", "postgres-types", "sqlstate", "tokio-postgres"]
+reason = "the Postgres adapter is the ONE crate that names the ORM and its pool; the backend reaches them through the adapter and still holds tokio-postgres itself (debt of S-RAW-18)"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+[[db_graph_allow]]
+manifest = "rust-backend/Cargo.toml"
+members = ["vezha-domain", "vezha-application", "vezha-adapter-crypto", "vezha-adapter-keycloak", "vezha-adapter-nats", "vezha-adapter-notify-http",
+  "vezha-adapter-redis", "vezha-adapter-smtp"]
+packages = ["postgres-protocol", "postgres-types"]
+reason = "exception E1 of VEZHA-34 D1: the optional `postgres` feature of vezha-domain (ToSql / FromSql of its two timestamp types) is unified on by the backend; goes with E1"
+approval = "VEZHA-34"
+owner = "platform owner"
+
+# [[db_dependents_allow]] (S-RAW-0e, QA finding 3 of round 3, rule `db-dependency-not-allowed`): EVERY package of the graph, a workspace member or
+# an external one, that depends DIRECTLY on a database-capable package (the heuristic of `db_crate_names`, `db_links`, `db_description_parts`).
+# The lists above judge the database packages themselves, and a neutral-name crate (a git or registry dependency named `quickfetch`) that wraps
+# a driver the backend already names passes both of them; with this closed list it is a package that depends on a driver and is not on the
+# list. Derived from `cargo metadata` and from Cargo.lock of rust-backend today (both readings give this set); a new line is a decision of the
+# owner (the PR guard refuses it). An entry for a package that no longer depends on a database package stops the run.
+[[db_dependents_allow]]
+manifest = "rust-backend/Cargo.toml"
+packages = ["deadpool", "diesel", "diesel-async", "diesel_derives", "diesel_migrations", "postgres-types", "tokio-postgres", "vezha-adapter-postgres", "vezha-backend",
+  "vezha-domain"]
+reason = "today's dependents of the database packages: the driver stack itself (diesel, diesel-async and their derive crate, diesel's own migration harness diesel_migrations of S-RAW-1, the pool, tokio-postgres, postgres-types) and the three workspace members that name it"
+approval = "VEZHA-29"
+owner = "platform owner"
+
+# [[inert_connection_impl]] (S-RAW-0f, rule `diesel-raw-escape`): the ONE `impl SimpleConnection` of the production code, an implementation whose
+# `batch_execute` runs NOTHING. `migrator.rs` reads which index a migration script builds by RUNNING the migration against `Recorder`, a
+# value that keeps the text it is handed in a `Vec` (`Migration::run` takes a `BoxableConnection`, which has `SimpleConnection` as a
+# supertrait, so a migration cannot be read without a type that implements the trait). There is no connection, socket or store behind
+# it, and no function of the adapter calls `batch_execute` on a real connection (the compiler guard reports every such call as a site of
+# `ci/baselines/sql-lint.txt`; none is there). The exemption is the narrowest the checker can express: file, `Self` type and the tokens of
+# the WHOLE impl (`visit::item_tokens`) are pinned; a body that does anything else, a second impl, another type or a `use` of the trait
+# (`.batch_execute(..)` needs it) is a finding again, and an entry that matches no impl stops the run. This is not a waiver
+# (`settings.no_sql_waivers` has nothing to say about it): it pins a structure, it does not silence a rule. A new or changed entry needs
+# the owner's label on the PR guard.
+[[inert_connection_impl]]
+file = "rust-backend/crates/vezha-adapter-postgres/src/migrator.rs"
+type = "Recorder"
+tokens = "impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; Ok ( ( ) ) } }"
+reason = "the migration reader of the migrator: records the text of a migration script and executes nothing (no connection behind it); needed because BoxableConnection requires SimpleConnection"
+approval = "VEZHA-29"
+owner = "platform owner"
 
 # VEZHA-36 O1a: the typed registry of the NATS subjects. `infra-literal-nats` (a "vezha." literal) is allowed in the adapters layer only and the
 # registry is application code that every layer shares; the checker has no notion of a registry file yet, so this one concrete file is a

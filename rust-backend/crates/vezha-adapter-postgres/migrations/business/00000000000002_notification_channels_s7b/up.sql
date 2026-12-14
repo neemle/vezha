@@ -1,0 +1,5 @@
+-- VEZHA-208 S7b-1 (channel storage of a cluster, the delivery log), VEZHA-29 S-RAW-1: NOTHING TO DO. The block is part of the baseline migration
+-- (00000000000001), which is the start-up schema script of the release that introduced the facility, byte for byte; the script is additive
+-- and idempotent, so applying the baseline to a database that already has the block changes nothing. This numbered migration exists so that
+-- the block has a DOWN in the facility (down.sql, the old owner-run script `notification-channels-s7b-down.sql`): `migrate revert` takes the
+-- blocks back newest first (00000000000009 .. 00000000000002) and stops at the baseline, which has no down.

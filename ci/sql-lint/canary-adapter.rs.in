@@ -1,0 +1,66 @@
+// GENERATED INTO crates/vezha-adapter-postgres/tests/zz_sql_lint_canary.rs by scripts/ci/check-sql-lint.sh (S-RAW-0c) and removed again.
+//
+// The canary of the diesel / diesel-async half of ci/sql-lint/clippy.toml (the tokio-postgres half is canary-backend.rs.in): at
+// least one use of EVERY listed diesel path, the function / method / trait-method kind under `--force-warn
+// clippy::disallowed_methods`, the type kind under `clippy::disallowed_types`, the macro kind under `clippy::disallowed_macros`.
+// The script requires that the report names every path of the list. The file is never run: clippy only compiles it.
+#![allow(unused, clippy::all)]
+
+use diesel::connection::SimpleConnection;
+use diesel::pg::{Pg, PgQueryBuilder};
+use diesel::query_builder::{AstPass, QueryBuilder, QueryFragment};
+use diesel::sql_types::{Bool, Integer};
+use diesel::{QueryResult, RunQueryDsl};
+use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
+
+async fn functions_and_methods(c: &mut AsyncPgConnection) {
+    let _ = diesel::sql_query("x");
+    let _ = diesel::dsl::sql::<Bool>("x");
+    let _ = diesel::dsl::sql::<Bool>("a").sql("b"); // SqlLiteral::sql
+    let _ = diesel::dsl::sql::<Bool>("a").bind::<Integer, _>(1).sql("b"); // expression::UncheckedBind::sql
+    let _ = diesel::sql_query("a").sql("b"); // SqlQuery::sql
+    let _ = diesel::sql_query("a").into_boxed::<Pg>().sql("b"); // BoxedSqlQuery::sql
+    let _ = diesel::sql_query("a").into_boxed_clone::<Pg>().sql("b"); // BoxedCloneSqlQuery::sql
+    let _ = diesel::query_builder::CollectedQuery::new(String::new(), false, ());
+    let mut qb = PgQueryBuilder::default();
+    let _ = QueryBuilder::<Pg>::push_sql(&mut qb, "x");
+    let _ = QueryBuilder::<Pg>::push_identifier(&mut qb, "x");
+    let _ = c.batch_execute("x");
+    let _ = diesel_async::AnsiTransactionManager::begin_transaction_sql(c, "BEGIN");
+}
+
+fn sync_simple_connection<C: SimpleConnection>(c: &mut C) {
+    let _ = SimpleConnection::batch_execute(c, "x");
+}
+
+struct Fragment;
+
+impl QueryFragment<Pg> for Fragment {
+    fn walk_ast<'b>(&'b self, mut pass: AstPass<'_, 'b, Pg>) -> QueryResult<()> {
+        pass.push_sql("x");
+        pass.push_identifier("y")?;
+        Ok(())
+    }
+}
+
+fn the_types() {
+    let _a: Option<diesel::expression::SqlLiteral<Bool>> = None;
+    let _b: Option<diesel::expression::UncheckedBind<(), ()>> = None;
+    let _c: Option<diesel::query_builder::SqlQuery> = None;
+    let _d: Option<diesel::query_builder::BoxedSqlQuery<'static, Pg, ()>> = None;
+    let _e: Option<diesel::query_builder::BoxedCloneSqlQuery<'static, Pg, ()>> = None;
+    let _g: Option<diesel::query_builder::CollectedQuery<()>> = None;
+}
+
+diesel::define_sql_function! { fn canary_define() -> Integer; }
+
+#[diesel::declare_sql_function]
+extern "SQL" {
+    fn canary_declare() -> Integer;
+}
+
+diesel::infix_operator!(CanaryInfix, " ~ ");
+diesel::postfix_operator!(CanaryPostfix, " IS TRUE");
+diesel::prefix_operator!(CanaryPrefix, "NOT ");
+// S-RAW-0e: the HIDDEN operator macro of diesel (a public, #[doc(hidden)] macro_export that splices any operator text)
+diesel::__diesel_infix_operator!(CanaryHidden, " ~ ", ConstantNullability diesel::sql_types::Bool);

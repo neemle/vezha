@@ -87,14 +87,46 @@ if git cat-file -e "${base}:ci/arch/architecture.toml" 2>/dev/null; then
   git show "${base}:ci/arch/architecture.toml" >"$work/base/$config_name"
 fi
 
+# the raw-SQL guard of the compiler (S-RAW-0c): ci/sql-lint/* is handed over under reserved names (kinds sql-config, sql-list,
+# sql-inventory in baseline_guard.py: a path that stops being disallowed, a new allow-list line, an entry point declared safe are weaker).
+# The pin ci/baselines/sql-lint.txt travels with the other baselines (kind arch: no new group, no higher count).
+sql_files="clippy.toml:sql-lint-config.toml uncompiled-allow.txt:sql-lint-uncompiled.txt compiled-data-allow.txt:sql-lint-data.txt inventory.txt:sql-lint-inventory.txt"
+for pair in $sql_files; do
+  src=${pair%%:*}
+  dst=${pair##*:}
+  if [ -e "$work/base/$dst" ]; then cannot "ci/baselines/$dst exists on the base: the name is reserved for ci/sql-lint/$src"; fi
+  if git cat-file -e "${base}:ci/sql-lint/$src" 2>/dev/null; then
+    git show "${base}:ci/sql-lint/$src" >"$work/base/$dst"
+  fi
+done
+# the released migration hashes (VEZHA-29 S-RAW-1b, QF-7): the list of every migration file of the Postgres adapter with its length and hash is
+# handed over as migration-hashes.txt (kind migration-hashes in baseline_guard.py: APPEND-ONLY, a line of the base that changed or went is a
+# released migration that was edited). Same rules: reserved name, a base without the file compares with nothing.
+hashes_name=migration-hashes.txt
+hashes_path=rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt
+if [ -e "$work/base/$hashes_name" ]; then cannot "ci/baselines/$hashes_name exists on the base: the name is reserved for $hashes_path"; fi
+if git cat-file -e "${base}:${hashes_path}" 2>/dev/null; then
+  git show "${base}:${hashes_path}" >"$work/base/$hashes_name"
+fi
+
 # the head side: the working tree, so an uncommitted refresh is checked as well
 if [ -d ci/baselines ]; then
   for f in ci/baselines/*; do
     [ -f "$f" ] || continue
     if [ "$(basename "$f")" = "$arch_name" ]; then cannot "ci/baselines/$arch_name exists: the name is reserved for ci/arch/baseline.txt"; fi
     if [ "$(basename "$f")" = "$config_name" ]; then cannot "ci/baselines/$config_name exists: the name is reserved for ci/arch/architecture.toml"; fi
+    if [ "$(basename "$f")" = "$hashes_name" ]; then cannot "ci/baselines/$hashes_name exists: the name is reserved for $hashes_path"; fi
     cp "$f" "$work/head/$(basename "$f")"
   done
+fi
+for pair in $sql_files; do
+  src=${pair%%:*}
+  dst=${pair##*:}
+  if [ -e "$work/head/$dst" ]; then cannot "ci/baselines/$dst exists: the name is reserved for ci/sql-lint/$src"; fi
+  if [ -f "ci/sql-lint/$src" ]; then cp "ci/sql-lint/$src" "$work/head/$dst"; fi
+done
+if [ -f "$hashes_path" ]; then
+  cp "$hashes_path" "$work/head/$hashes_name"
 fi
 if [ -f ci/arch/baseline.txt ]; then
   cp ci/arch/baseline.txt "$work/head/$arch_name"
@@ -102,6 +134,38 @@ fi
 if [ -f ci/arch/architecture.toml ]; then
   cp ci/arch/architecture.toml "$work/head/$config_name"
 fi
+
+# S-RAW-0e (QA finding 7 of round 3): the GUARD CODE and the DEPENDENCY SET are judged too. A pull request that edits a guard script, the scan
+# of the architecture checker, a canary or ci/sql-lint/**, that adds a dependency to a Cargo manifest of the backend / the agent / the checker, or
+# that adds a Cargo.lock package from a git repository, another registry or a path, changes what the gates MEAN without any baseline moving.
+# Three reserved names are handed to baseline_guard.py (kinds guard-paths, cargo-manifests, cargo-locks); every finding is accepted by the
+# label `baseline-accepted` like the others.
+for reserved in guard-paths.txt cargo-manifests.txt cargo-locks.txt; do
+  if [ -e "$work/base/$reserved" ] || [ -e "$work/head/$reserved" ]; then cannot "ci/baselines/$reserved exists: the name is reserved for the PR guard"; fi
+done
+guard_specs=(
+  'scripts/ci/check-*' scripts/ci/sql_lint.py scripts/ci/test_sql_lint_fake.py 'scripts/ci/test-check-sql-lint*' scripts/ci/baseline.py
+  scripts/ci/baseline_guard.py scripts/ci/baseline-guard.sh scripts/ci/test-baseline-guard.sh scripts/ci/arch-gate.sh 'scripts/ci/test-arch-gate*'
+  ci/sql-lint tools/arch-check/src tools/arch-check/Cargo.toml tools/arch-check/Cargo.lock
+)
+: >"$work/base/guard-paths.txt"
+{ git diff --name-only "$base" -- "${guard_specs[@]}"; git ls-files --others --exclude-standard -- "${guard_specs[@]}"; } | sort -u >"$work/head/guard-paths.txt"
+cargo_pattern='^(rust-backend|agent|tools/arch-check)/(.*/)?Cargo\.(toml|lock)$'
+cargo_skip='^tools/arch-check/(fixtures|qa)/'
+: >"$work/base/cargo-manifests.txt"
+: >"$work/base/cargo-locks.txt"
+: >"$work/head/cargo-manifests.txt"
+: >"$work/head/cargo-locks.txt"
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in *Cargo.toml) out=cargo-manifests.txt ;; *) out=cargo-locks.txt ;; esac
+  { printf '### %s\n' "$path"; git show "${base}:${path}"; printf '\n'; } >>"$work/base/$out"
+done < <(git ls-tree -r --name-only "$base" | grep -E "$cargo_pattern" | grep -Ev "$cargo_skip" | sort)
+while IFS= read -r path; do
+  [ -n "$path" ] && [ -f "$path" ] || continue
+  case "$path" in *Cargo.toml) out=cargo-manifests.txt ;; *) out=cargo-locks.txt ;; esac
+  { printf '### %s\n' "$path"; cat "$path"; printf '\n'; } >>"$work/head/$out"
+done < <({ git ls-files; git ls-files --others --exclude-standard; } | sort -u | grep -E "$cargo_pattern" | grep -Ev "$cargo_skip")
 
 echo "baseline-guard: ci/baselines at HEAD against ${base_ref} (merge base ${base:0:12})"
 rc=0

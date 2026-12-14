@@ -6,8 +6,8 @@
 26 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/alert_eval.rs
 8 forbidden-crate-use rust-backend/crates/vezha-backend/src/alert_eval.rs
 4 layer-edge rust-backend/crates/vezha-backend/src/alert_eval.rs
-21 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
-21 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
+20 raw-sql-call rust-backend/crates/vezha-backend/src/alert_eval.rs
+20 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/alert_eval.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/app_state.rs
 6 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/audit_retention.rs
@@ -22,10 +22,11 @@
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/modes.rs
 9 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 12 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
-14 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
+12 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
-2 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
+1 raw-sql-call rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
+1 sql-file-outside-migrations rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/ca.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/ca.rs
 2 raw-sql-call rust-backend/crates/vezha-backend/src/ca.rs
@@ -47,7 +48,7 @@
 1 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/agent_stream.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/agent_stream.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
-8 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
+9 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 10 raw-sql-literal rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/grpc_modes/enrolment.rs
 6 raw-sql-call rust-backend/crates/vezha-backend/src/grpc_modes/identity_rotation.rs
@@ -143,7 +144,6 @@
 6 raw-sql-call rust-backend/crates/vezha-backend/src/metrics_rollup.rs
 6 raw-sql-literal rust-backend/crates/vezha-backend/src/metrics_rollup.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_rollup.rs
-1 raw-sql-literal rust-backend/crates/vezha-backend/src/metrics_schema_partitioned.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_schema_partitioned.rs
 7 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/notify.rs
 5 layer-edge rust-backend/crates/vezha-backend/src/notify.rs
@@ -160,12 +160,12 @@
 3 raw-sql-literal rust-backend/crates/vezha-backend/src/owner_standing.rs
 3 sql-interpolated rust-backend/crates/vezha-backend/src/owner_standing.rs
 22 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/pg_pool.rs
-3 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
+4 raw-sql-call rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/pg_pool.rs
-4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/startup.rs
-4 raw-sql-call rust-backend/crates/vezha-backend/src/startup.rs
+3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/startup.rs
+1 raw-sql-call rust-backend/crates/vezha-backend/src/startup.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/startup.rs
 4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/storage_health.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/storage_health.rs

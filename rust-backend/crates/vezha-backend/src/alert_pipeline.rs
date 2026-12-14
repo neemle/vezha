@@ -93,6 +93,21 @@ impl Pipeline {
     /// Starts the stubs and spawns `alert_eval::run` on them; returns once the
     /// worker is subscribed.
     pub(crate) async fn start(business_url: &str, metrics_url: &str) -> Pipeline {
+        Self::start_with(
+            business_url,
+            metrics_url,
+            alert_eval::LegacyAdoption::Possible,
+        )
+        .await
+    }
+
+    /// [`Pipeline::start`] with the answer the composition root gives `run` (E-INC-4: whether an adoption of the
+    /// incidents of the release before the keys can still be needed).
+    pub(crate) async fn start_with(
+        business_url: &str,
+        metrics_url: &str,
+        adoption: alert_eval::LegacyAdoption,
+    ) -> Pipeline {
         let nats = NatsStub::start().await;
         let business = PgPool::new(business_url, "pipeline-business")
             .await
@@ -107,6 +122,7 @@ impl Pipeline {
             business,
             metrics,
             crate::nats_stub::bus_of(&client),
+            adoption,
         ));
         wait_until("the evaluator to subscribe", || {
             nats.subscriptions()

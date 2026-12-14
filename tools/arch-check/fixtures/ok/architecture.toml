@@ -8,6 +8,8 @@ informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 sql_adapter_globs = ["crates/core-adapter/**"]
 infra_allowed_layers = ["adapters"]
 workspace_manifests = ["Cargo.toml"]
+# S-RAW-0: the one place SQL files may live, and the operator scripts allowed by exact path
+sql_migration_globs = ["crates/core-adapter/migrations/**"]
 
 [[layer]]
 name = "domain"
@@ -120,3 +122,10 @@ rule = "raw-sql-call"
 reason = "Job::execute(a, b) runs a job, it is not a database call"
 owner = "fixture-owner"
 expires = "2026-08-01"
+
+# S-RAW-0: an operator script run by hand with psql, allowed by exact path
+[[sql_file_allow]]
+file = "scripts/ops/report.sql"
+reason = "fixture operator script run by hand with psql"
+approval = "VEZHA-29"
+owner = "fixture-owner"

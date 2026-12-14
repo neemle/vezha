@@ -1,0 +1,156 @@
+# The raw-SQL guard of the backend, as clippy resolves it (VEZHA-29 S-RAW-0c; owner decision 2026-12-13: NO RAW SQL, ZERO).
+#
+# This file is NOT read by the ordinary clippy gate (scripts/ci/clippy-gate.sh reads rust-backend/clippy.toml, the tonic::Status list of
+# VEZHA-253): its baseline is unchanged by one warning. scripts/ci/check-sql-lint.sh runs clippy with CLIPPY_CONF_DIR pointing HERE
+# and `--force-warn clippy::disallowed_{methods,types,macros}`, and compares the reports with ci/baselines/sql-lint.txt.
+#
+# `disallowed-*` resolves the PATH of an item through the type system, not the text of a call: `use tokio_postgres::Client as C;`,
+# `use tokio_postgres::*;`, `<Client>::query(c, ..)`, `GenericClient::query(c, ..)`, a method on a generic `G: GenericClient`, a function
+# value (`let f = Client::query::<str>;`), a type alias, a closure and a local macro all end at the listed definition (measured on the
+# worker, see rust-backend/TESTING.md `## VEZHA-29 S-RAW-0c`). A re-export resolves to the same item, so one path per item is enough.
+#
+# HOW THE LISTS WERE DERIVED (nothing here was copied from the QA's list): the public API of the versions in rust-backend/Cargo.lock
+# (tokio-postgres 0.7.18, diesel 2.4.0, diesel-async 0.10.0, postgres-protocol 0.6.12), read from the sources, by one rule: a function
+# or method that takes TEXT which reaches the server as SQL (a statement, a batch, a savepoint NAME that is spliced into
+# `SAVEPOINT {name}`, `BEGIN` with custom text), a constructor of a raw fragment, and the two `AstPass` / `QueryBuilder` methods that
+# splice text into a statement. The trait forms are listed beside the inherent ones (`GenericClient::query` is what a generic helper
+# calls). The types are the carriers of a raw fragment (`SqlQuery`, `SqlLiteral`, ...), the macros are the typed-binding declarations
+# whose text is spliced verbatim (`define_sql_function!`, the operator macros). The sync `diesel::connection::SimpleConnection` and
+# `AnsiTransactionManager` of diesel are listed although no sync connection is built (no libpq): a future `PgConnection` must not be
+# a way around the list.
+#
+# Not listed, on purpose: `tokio_postgres::Config::connect` / `tokio_postgres::connect` (the connection string is not SQL),
+# `Client::transaction` / `build_transaction` / `Transaction::commit|rollback|transaction` (the statements are fixed or typed;
+# `savepoint(name)` splices the name and IS listed), the typed DSL, `diesel::table!`. diesel's own `table!` expands to `push_identifier`
+# calls: check-sql-lint.sh ignores a report whose innermost expansion is defined in the source of diesel (the macros that carry
+# caller-chosen text are listed as macros and reported at the call site). `diesel::query_builder::UncheckedBind` of sql_query is not
+# nameable (a private module), so its `.sql` cannot be listed: it is reachable only after `sql_query`, which is.
+#
+# `allow-invalid = true` on every entry: a member crate that does not link tokio-postgres or diesel has nothing to resolve (the
+# rust-backend workspace has domain / application crates without either). The CANARY (ci/sql-lint/canary-*.rs.in, compiled by the
+# script under `--force-warn`) proves that every path still resolves where the crate IS linked, so a renamed or moved item after an
+# upgrade, a typo, a path deleted from this file and a config that clippy does not read each leave a path unreported and fail.
+# `check-sql-lint.sh` also requires this file to be EXACTLY the lists of scripts/ci/sql_lint.py (REQUIRED_*), and the PR guard
+# (baseline_guard.py, kind sql-config) refuses a change that loses a path.
+#
+# A legitimate use today (the legacy statements of vezha-backend, the typed-binding modules of the adapter) is NOT allowed by an
+# `#[allow]` in the source: it is a line of ci/baselines/sql-lint.txt, which can only shrink. Each is debt of the S-RAW slice that
+# owns the file (ci/README.md, "S-RAW-0c").
+
+disallowed-methods = [
+    { path = "tokio_postgres::Client::prepare", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::prepare_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_scalar", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_one_scalar", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_opt_scalar", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_typed_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_typed_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::query_typed_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::execute_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::execute_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::copy_in", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::copy_out", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::simple_query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::simple_query_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Client::batch_execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::prepare", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::prepare_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_typed_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_typed_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::query_typed_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::execute_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::execute_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::bind", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::bind_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::copy_in", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::copy_out", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::simple_query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::batch_execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::Transaction::savepoint", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
+    { path = "tokio_postgres::GenericClient::execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::execute_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::execute_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_typed_one", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_typed_opt", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::query_typed_raw", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::prepare", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::prepare_typed", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::batch_execute", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "tokio_postgres::GenericClient::simple_query", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT (the trait form: a generic client)" },
+    { path = "postgres_protocol::message::frontend::query", allow-invalid = true, reason = "the simple-query wire message carries SQL text" },
+    { path = "postgres_protocol::message::frontend::parse", allow-invalid = true, reason = "the parse wire message carries SQL text" },
+    { path = "diesel::sql_query", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::dsl::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::expression::SqlLiteral::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::expression::UncheckedBind::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::query_builder::SqlQuery::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::query_builder::BoxedSqlQuery::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::query_builder::BoxedCloneSqlQuery::sql", allow-invalid = true, reason = "raw SQL text through diesel: use the typed DSL (S-RAW-1..17); a typed binding of a SQL function belongs in a pinned module of the adapter" },
+    { path = "diesel::query_builder::CollectedQuery::new", allow-invalid = true, reason = "a query fragment made of a SQL string" },
+    { path = "diesel::query_builder::AstPass::push_sql", allow-invalid = true, reason = "splices text into the statement" },
+    { path = "diesel::query_builder::AstPass::push_identifier", allow-invalid = true, reason = "splices an identifier into the statement" },
+    { path = "diesel::query_builder::QueryBuilder::push_sql", allow-invalid = true, reason = "splices text into the statement (every backend's query builder, resolved as the trait method)" },
+    { path = "diesel::query_builder::QueryBuilder::push_identifier", allow-invalid = true, reason = "splices an identifier into the statement" },
+    { path = "diesel::connection::SimpleConnection::batch_execute", allow-invalid = true, reason = "runs a SQL string" },
+    { path = "diesel::connection::AnsiTransactionManager::begin_transaction_sql", allow-invalid = true, reason = "BEGIN with custom SQL text" },
+    { path = "diesel_async::SimpleAsyncConnection::batch_execute", allow-invalid = true, reason = "runs a SQL string" },
+    { path = "diesel_async::AnsiTransactionManager::begin_transaction_sql", allow-invalid = true, reason = "BEGIN with custom SQL text" },
+    { path = "std::process::Command::new", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "tokio::process::Command::new", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "std::os::unix::process::CommandExt::exec", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::execv", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::execve", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::execvp", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::execvpe", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::fexecve", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "nix::unistd::execveat", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "duct::cmd", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+    { path = "xshell::Shell::cmd", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
+]
+
+disallowed-types = [
+    { path = "diesel::expression::SqlLiteral", allow-invalid = true, reason = "a raw SQL fragment" },
+    { path = "diesel::expression::UncheckedBind", allow-invalid = true, reason = "a raw SQL fragment with binds" },
+    { path = "diesel::query_builder::SqlQuery", allow-invalid = true, reason = "a raw SQL statement" },
+    { path = "diesel::query_builder::BoxedSqlQuery", allow-invalid = true, reason = "a raw SQL statement" },
+    { path = "diesel::query_builder::BoxedCloneSqlQuery", allow-invalid = true, reason = "a raw SQL statement" },
+    { path = "diesel::query_builder::CollectedQuery", allow-invalid = true, reason = "a query made of a SQL string" },
+]
+
+disallowed-macros = [
+    { path = "diesel::define_sql_function", allow-invalid = true, reason = "a typed binding carries SQL text (a function or operator name spliced into the statement): only the pinned modules of the adapter declare them" },
+    { path = "diesel::declare_sql_function", allow-invalid = true, reason = "a typed binding carries SQL text (a function or operator name spliced into the statement): only the pinned modules of the adapter declare them" },
+    { path = "diesel::infix_operator", allow-invalid = true, reason = "a typed binding carries SQL text (a function or operator name spliced into the statement): only the pinned modules of the adapter declare them" },
+    { path = "diesel::postfix_operator", allow-invalid = true, reason = "a typed binding carries SQL text (a function or operator name spliced into the statement): only the pinned modules of the adapter declare them" },
+    { path = "diesel::prefix_operator", allow-invalid = true, reason = "a typed binding carries SQL text (a function or operator name spliced into the statement): only the pinned modules of the adapter declare them" },
+    { path = "diesel::__diesel_infix_operator", allow-invalid = true, reason = "diesel's HIDDEN operator macro: splices any operator text into the statement (S-RAW-0e); the public infix_operator! is the typed form" },
+    { path = "diesel::__diesel_operator_body", allow-invalid = true, reason = "diesel's HIDDEN operator macro: splices any operator text into the statement (S-RAW-0e)" },
+    { path = "diesel::__diesel_operator_to_sql", allow-invalid = true, reason = "diesel's HIDDEN operator macro: writes operator text with push_sql (S-RAW-0e)" },
+    { path = "diesel::__diesel_impl_allow_in_same_group_by_clause", allow-invalid = true, reason = "a hidden __diesel_* macro of diesel 2.4: not a public interface of the application (S-RAW-0e)" },
+    { path = "diesel::__diesel_with_dollar_sign", allow-invalid = true, reason = "a hidden __diesel_* macro of diesel 2.4: not a public interface of the application (S-RAW-0e)" },
+    { path = "diesel::__diesel_generate_ops_impls_if_numeric", allow-invalid = true, reason = "a hidden __diesel_* macro of diesel 2.4: not a public interface of the application (S-RAW-0e)" },
+    { path = "diesel::__diesel_generate_ops_impls_if_date_time", allow-invalid = true, reason = "a hidden __diesel_* macro of diesel 2.4: not a public interface of the application (S-RAW-0e)" },
+    { path = "diesel::__diesel_generate_ops_impls_if_network", allow-invalid = true, reason = "a hidden __diesel_* macro of diesel 2.4: not a public interface of the application (S-RAW-0e)" },
+    { path = "diesel::diesel_infix_operator", allow-invalid = true, reason = "the hidden, deprecated spelling of infix_operator!: splices any operator text (S-RAW-0e)" },
+    { path = "diesel::diesel_postfix_operator", allow-invalid = true, reason = "the hidden, deprecated spelling of postfix_operator!: splices any operator text (S-RAW-0e)" },
+    { path = "diesel::diesel_prefix_operator", allow-invalid = true, reason = "the hidden, deprecated spelling of prefix_operator!: splices any operator text (S-RAW-0e)" },
+    { path = "diesel::no_arg_sql_function_body", allow-invalid = true, reason = "the hidden body of no_arg_sql_function!: carries a SQL name (S-RAW-0e)" },
+    { path = "diesel::no_arg_sql_function_body_except_to_sql", allow-invalid = true, reason = "the hidden body of no_arg_sql_function!: carries a SQL name (S-RAW-0e)" },
+]

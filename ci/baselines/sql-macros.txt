@@ -1,0 +1,11 @@
+# the invocations of diesel's own macros whose expansion the compiler guard IGNORES (VEZHA-29 S-RAW-0e): '<invocations> <definition> <file>'.
+# A hit inside an expansion is ignored only when the macro the SOURCE invoked is on the closed list DIESEL_OUTER_ALLOW of
+# scripts/ci/sql_lint.py (table!, the typed-binding macros, the operator macros). This pins how many times each is invoked, per file: a new file,
+# one more invocation or a new macro is a diff that the PR guard refuses without the owner's label. Refresh: scripts/ci/check-sql-lint.sh --refresh.
+4 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/access.rs
+6 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/catalog.rs
+4 diesel::infix_operator rust-backend/crates/vezha-adapter-postgres/src/functions.rs
+1 diesel::postfix_operator rust-backend/crates/vezha-adapter-postgres/src/functions.rs
+32 diesel_derives::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/functions.rs
+40 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema.rs
+1 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs

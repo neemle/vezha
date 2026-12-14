@@ -146,6 +146,11 @@ mod corpus_guard_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
+    /// How many lines of `main.rs` the module-list scan of `a_new_production_module_is_a_decision_about_the_corpus` reads (S-RAW-1c QA:
+    /// named, and pinned by `the_module_list_scan_window_covers_every_module_declaration`, so that a list that grows past it is a red
+    /// test and not a module the scan silently never sees).
+    const MODULE_LIST_LINES: usize = 540;
+
     /// The directories and files `build.rs` (`source_corpus`) reads, mirrored here on purpose: a change to one
     /// list without the other is what the first test below catches.
     const FAMILY_FILES: [&str; 2] = ["app_state.rs", "compat.rs"];
@@ -310,7 +315,9 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        for line in main_rs.lines().take(500) {
+        // the module list of main.rs: it ended at line 494 on main and at 519 on the tree that holds the S-RAW-1/1b test modules too
+        // (S-RAW-1c: the merge pushed `verification_mail_guard` past the old limit of 500 lines); `mod tests {` is at 558
+        for line in main_rs.lines().take(MODULE_LIST_LINES) {
             if let Some(name) = line
                 .strip_prefix("mod ")
                 .and_then(|rest| rest.strip_suffix(';'))
@@ -347,6 +354,32 @@ mod corpus_guard_tests {
                 "the family module {name} is not declared in main.rs"
             );
         }
+    }
+
+    /// S-RAW-1c QA: the module-list scan reads the first `MODULE_LIST_LINES` lines of `main.rs`; a `mod name;` declared on a later line is a
+    /// module the scan never sees (a new production module there would pass the corpus guard unchecked). The window was raised from 500
+    /// to 540 by the merge of S-RAW-1/1b (the list ends at 519): this pins that EVERY module declaration of `main.rs` is inside it.
+    #[test]
+    fn the_module_list_scan_window_covers_every_module_declaration() {
+        let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
+        let last = main_rs
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.strip_prefix("mod ")
+                    .or_else(|| line.strip_prefix("pub mod "))
+                    .or_else(|| line.strip_prefix("pub(crate) mod "))
+                    .is_some_and(|rest| rest.ends_with(';'))
+            })
+            .map(|(index, line)| (index + 1, line.to_string()))
+            .last()
+            .expect("main.rs declares modules");
+        assert!(
+            last.0 <= MODULE_LIST_LINES,
+            "main.rs declares `{}` on line {}, past the {MODULE_LIST_LINES} lines the corpus guard scans: raise MODULE_LIST_LINES (and read why the list grew)",
+            last.1,
+            last.0
+        );
     }
 
     /// `qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it` (vezha33_f2_tests) reads `main.rs`

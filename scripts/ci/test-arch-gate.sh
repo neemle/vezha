@@ -100,6 +100,9 @@ if [ -s "$work/ok.txt" ]; then fail "ok fixture emitted findings: $(cat "$work/o
 expect_out '^raw-sql-literal-test +1 +1 ' "test-code SQL literal is counted separately (informational)"
 expect_out '^raw-sql-call-test +1 +1 ' "test-code database call is counted separately (informational)"
 expect_out '1 finding\(s\) dropped by \[\[ignore\]\]' "the [[ignore]] waiver silenced exactly its false positive"
+expect_out '^diesel-raw-escape-test +1 +1 ' "S-RAW-0: an escape hatch in test code is the informational twin (counted, printed, never failing)"
+expect_out '^embed-migrations-outside-adapter +0 +0 ' "S-RAW-0: the migration facility inside the adapter crate is not a finding"
+expect_out '^sql-file-outside-migrations +0 +0 ' "S-RAW-0: the migrations directory and the listed operator script hold SQL files and are not findings"
 
 # ---- 2. bad fixture: every rule fires, with the exact counts
 tool "$fixtures/bad" --emit "$work/bad.txt" --mode report
@@ -112,7 +115,7 @@ else
 fi
 for rule in crate-edge crate-cycle forbidden-crate banned-crate unmapped-file layer-edge forbidden-crate-use \
   banned-crate-use raw-sql-literal raw-sql-call sql-interpolated raw-sql-in-adapter db-handle-outside-adapter \
-  orm-escape-hatch infra-literal-nats infra-literal-redis infra-literal-url file-size; do
+  orm-escape-hatch diesel-raw-escape sql-file-outside-migrations embed-migrations-outside-adapter infra-literal-nats infra-literal-redis infra-literal-url file-size; do
   if grep -Eq "^[0-9]+ $rule " "$work/bad.txt"; then pass "rule $rule fires"; else fail "rule $rule did not fire on the bad fixture"; fi
 done
 tool "$fixtures/bad" --mode strict
@@ -257,6 +260,7 @@ allow() { # allow <name> <printf-body of one [[allow_sql]] table>
 allow a_ok 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 0 "a complete [[allow_sql]] waiver loads"
 if grep -q 'raw-sql.* crates/core-domain/src/leaky.rs$' "$work/a_ok.txt"; then fail "[[allow_sql]] did not silence the SQL of leaky.rs"; else pass "[[allow_sql]] silences the SQL of its file"; fi
+if grep -q '^3 diesel-raw-escape crates/core-domain/src/leaky.rs$' "$work/a_ok.txt"; then pass "S-RAW-0: [[allow_sql]] does not silence diesel-raw-escape (nothing allows an escape hatch)"; else fail "S-RAW-0: [[allow_sql]] silenced diesel-raw-escape of leaky.rs"; fi
 allow a_noapproval 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance statements without an ORM form"\napproval = ""\nowner = "team-core"\nexpires = "2026-08-01"\n'
 expect_rc 2 "an [[allow_sql]] without an approval"
 allow a_short 'file = "crates/core-domain/src/leaky.rs"\nreason = "maintenance"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n'
@@ -518,6 +522,9 @@ if [ -z "${ARCH_TEST_SKIP_REAL:-}" ] && [ -f "$root/ci/arch/architecture.toml" ]
   if [ -n "$unmapped_now" ] && [ "$unmapped_now" -le "$unmapped_base" ]; then pass "the repository holds $unmapped_now unmapped file(s), the baseline allows $unmapped_base (map new modules in ci/arch/architecture.toml)"; else fail "unmapped files: scan '$unmapped_now' against baseline $unmapped_base"; fi
   expect_out '^unmapped-crate +0 +0 ' "every workspace member of the repository is a [[crate]] of the map"
   expect_out '^waiver-expired +0 +0 ' "no waiver of the repository is expired"
+  # S-RAW-0: the adapter was the blind spot of the raw-SQL rules; the new rules find nothing in the production code today
+  expect_out '^diesel-raw-escape +0 +0 ' "S-RAW-0: no raw-string escape hatch of diesel in the production code of any crate, the adapter included"
+  expect_out '^embed-migrations-outside-adapter +0 +0 ' "S-RAW-0: no migration facility outside the adapter"
   expect_out '^parse-error +0 +0 ' "syn parses every file of the repository"
 fi
 
@@ -712,7 +719,9 @@ tool "$work/pd9" --emit "$work/pd9.txt" --mode report
 if grep -q '^1 raw-sql-literal crates/rogue/src/lib.rs$' "$work/pd9.txt" && ! grep -q 'unmapped-crate' "$work/pd9.txt"; then pass "QA3: mapped, the path-only crate is scanned (its SQL literal is found, no unmapped-crate)"; else fail "QA3: the mapped path-only crate was not scanned"; cat "$work/pd9.txt" >&2; fi
 pathdep pd10
 tool "$work/pd10" --emit "$work/pd10.txt" --mode report
-if grep -q 'rogue' "$work/pd10.txt"; then fail "QA3 control: a crate nobody depends on and that is not a member was reported"; else pass "QA3 control: a crate that is neither a member nor a path dependency is not reported"; fi
+if grep -q 'unmapped-crate' "$work/pd10.txt"; then fail "QA3 control: a crate nobody depends on and that is not a member was reported as unmapped-crate"; else pass "QA3 control: a crate that is neither a member nor a path dependency is not an unmapped-crate"; fi
+# S-RAW-0b: ... but its Rust files are reached by no module tree of any [[crate]], which is a finding of its own
+if grep -q '^1 unreachable-rust-file crates/rogue/src/lib.rs$' "$work/pd10.txt"; then pass "S-RAW-0b: the sources of that crate are an unreachable-rust-file (dead or hidden)"; else fail "S-RAW-0b: the sources of an unmapped, unreferenced crate were not reported as unreachable"; cat "$work/pd10.txt" >&2; fi
 fresh pd11 ok
 tool "$work/pd11" --mode strict
 expect_rc 0 "QA3 control: the compliant fixture (core-app depends on its siblings by path) stays strict-green"
@@ -800,6 +809,1218 @@ for n in 1 2 3; do printf 'pub fn f%s() {}\n' "$n" >"$work/al_three/crates/core-
 printf '\n[[allow_sql]]\nfile = "crates/core-domain/src/wide_?.rs"\nreason = "maintenance statements without an ORM form"\napproval = "VEZHA-29"\nowner = "team-core"\nexpires = "2026-08-01"\n' >>"$work/al_three/architecture.toml"
 tool "$work/al_three" --mode report
 expect_rc 0 "QA6 control: a glob that matches exactly 3 files is allowed"
+
+# ---- 16. S-RAW-0 (VEZHA-29, gate hardening; owner decision 2026-12-13: NO RAW SQL): the rules diesel-raw-escape,
+# sql-file-outside-migrations and embed-migrations-outside-adapter. Each one fails the gate AS CI RUNS IT (default mode, empty
+# baseline) on ONE planted case in a copy of the compliant fixture, and the compliant fixture stays green (section 14, a2ok).
+plant_rs() { # plant_rs <name> <file in the copy> <text>: a copy of ok/ with the text appended to that file
+  fresh "$1" ok
+  printf '%s\n' "$3" >>"$work/$1/$2"
+}
+plant_file() { # plant_file <name> <path in the copy> <text>: a copy of ok/ with a new file
+  fresh "$1" ok
+  mkdir -p "$(dirname "$work/$1/$2")"
+  printf '%s\n' "$3" >"$work/$1/$2"
+}
+# (a) diesel-raw-escape: every spelling is a finding in a domain file AND in the ADAPTER (the blind spot of the older rules: the
+# adapter was exempt from them, and none of these strings is statement-shaped, so raw-sql-in-adapter never saw them)
+n=0
+for spelling in \
+  'let _ = diesel::sql_query("x");' \
+  'let _ = sql_query("x");' \
+  'let _ = diesel::dsl::sql::<Bool>("x ~ 1");' \
+  'let _ = sql::<Bool>("x");' \
+  'let _ = l.sql("x");' \
+  'p.push_sql("x");' \
+  'let _ = Statement::from_string(b, "x");' \
+  'let _: Option<SqlLiteral<Bool>> = None;' \
+  'let _: Option<diesel::query_builder::SqlQuery> = None;' \
+  'use diesel::connection::SimpleConnection;' \
+  'use diesel_async::SimpleAsyncConnection;'; do
+  n=$((n + 1))
+  plant_rs "s0d$n" crates/core-domain/src/pure.rs "pub fn planted$n(l: L, p: P) { $spelling }"
+  a2 "s0d$n"
+  expect_rc 1 "S-RAW-0 planted (domain): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-domain/src/pure.rs' "S-RAW-0 (domain $n): the escape hatch is named"
+  plant_rs "s0a$n" crates/core-adapter/src/lib.rs "pub fn planted$n(l: L, p: P) { $spelling }"
+  a2 "s0a$n"
+  expect_rc 1 "S-RAW-0 planted (ADAPTER): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0 (adapter $n): the escape hatch is named"
+  expect_no_out '\+[0-9]+  raw-sql-in-adapter' "S-RAW-0 (adapter $n): the older adapter rule did not see it (the blind spot)"
+done
+plant_rs s0dq crates/core-domain/src/pure.rs 'pub fn quiet(a: A, sql_query: u32) -> u32 { a.sql(1, 2); sql_query + sql(1, 2) }'
+a2 s0dq
+expect_rc 0 "S-RAW-0 control: look-alike names (a two-argument sql, a variable called sql_query) are not escape hatches"
+plant_rs s0dt crates/core-domain/src/pure.rs '#[cfg(test)]
+mod more_tests {
+    fn t() {
+        let _ = diesel::sql_query("x");
+    }
+}'
+a2 s0dt
+expect_rc 0 "S-RAW-0 control: an escape hatch in #[cfg(test)] code never fails the gate"
+expect_out '^diesel-raw-escape-test +2 +2 ' "S-RAW-0 control: the test-code escape hatches are counted as the informational twin (2 files)"
+fresh s0dm ok
+printf 'pub fn m() { tokio::select! { v = async { sql_query("x") } => { drop(v) } } }\n' >>"$work/s0dm/crates/core-adapter/src/lib.rs"
+a2 s0dm
+expect_rc 1 "S-RAW-0 planted: an escape hatch inside a free-form macro body of the adapter"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0: the token scanner names it"
+# the same rule is a NEW group for the ratchet: a violation moved to another file fails the PR guard's comparison
+fresh s0mv
+cp "$fixtures/bad/expected.txt" "$work/s0mv-baseline.txt"
+printf 'pub fn m(l: L) { let _ = l.sql("x"); }\n' >"$work/s0mv/crates/core-adapter/src/engine2.rs"
+tool "$work/s0mv" --mode ratchet --baseline "$work/s0mv-baseline.txt"
+expect_rc 1 "S-RAW-0: a diesel-raw-escape in a new adapter file is a new group and fails the ratchet"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/engine2.rs  \(0 -> 1\)' "S-RAW-0: the new group is named"
+run_gate ARCH_GATE_ROOT="$work/s0mv" ARCH_GATE_CONFIG="$work/s0mv/architecture.toml" ARCH_GATE_BASELINE="$work/s0mv-baseline.txt" -- --refresh
+expect_rc 1 "S-RAW-0: --refresh refuses to record the new group (only an owner-accepted --allow-increase does)"
+expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/engine2.rs' "S-RAW-0: the refused increase is printed"
+
+# (b) sql-file-outside-migrations: a SQL file anywhere but the migrations directory and the listed operator scripts
+n=0
+for sqlfile in crates/core-domain/query.sql crates/core-adapter/sql/up.sql crates/core-adapter/migrations2/1.sql \
+  crates/core-domain/migrations/1.sql scripts/ops/other.sql docs/Q.PSQL docs/a.pgsql docs/b.plpgsql docs/c.ddl .hidden/x.sql q.sql; do
+  n=$((n + 1))
+  plant_file "s0f$n" "$sqlfile" '-- planted
+SELECT 1;'
+  a2 "s0f$n"
+  expect_rc 1 "S-RAW-0 planted: the SQL file $sqlfile"
+  expect_out "\\+1  sql-file-outside-migrations  $sqlfile" "S-RAW-0: $sqlfile is named"
+done
+plant_file s0fm crates/core-adapter/migrations/0002_more/up.sql '-- inside the migrations directory
+SELECT 1;'
+a2 s0fm
+expect_rc 0 "S-RAW-0 control: a SQL file inside the migrations directory is the one allowed place"
+for skipped in target/x.sql rust-backend/target/debug/x.sql node_modules/p/x.sql frontend/node_modules/p/y.sql; do
+  plant_file s0fs "$skipped" '-- build output'
+  # S-RAW-0b (QA finding 4d): `target` is build output only beside a Cargo.toml, `node_modules` only beside a package.json
+  case "$skipped" in
+    rust-backend/target/*) printf '[workspace]\n' >"$work/s0fs/rust-backend/Cargo.toml" ;;
+    node_modules/*) printf '{}\n' >"$work/s0fs/package.json" ;;
+    frontend/node_modules/*) printf '{}\n' >"$work/s0fs/frontend/package.json" ;;
+  esac
+  a2 s0fs
+  expect_rc 0 "S-RAW-0 control: $skipped is build output and is not entered"
+done
+plant_file s0fg vendored/q.sql '-- another tree'
+printf 'gitdir: elsewhere\n' >"$work/s0fg/vendored/.git"
+a2 s0fg
+expect_rc 0 "S-RAW-0 control: a nested git checkout (a directory with its own .git) is another tree and is not entered"
+plant_file s0fk tools/gen/a.sql '-- planted in a skipped directory'
+sed -i 's#^workspace_manifests = .*#&\nsql_file_skip_dirs = ["tools/gen"]#' "$work/s0fk/architecture.toml"
+a2 s0fk
+expect_rc 0 "S-RAW-0 control: a directory of settings.sql_file_skip_dirs is not entered"
+plant_file s0fk2 tools/gen/a.sql '-- planted, nothing skipped'
+a2 s0fk2
+expect_rc 1 "S-RAW-0 planted: the same file without the skip entry is a finding"
+# the listed operator script is the only operator script: its neighbour is not
+plant_file s0fo scripts/ops/report2.sql '-- a new operator script needs its own entry'
+a2 s0fo
+expect_rc 1 "S-RAW-0 planted: an operator script that is not on the list"
+expect_no_out '\+[0-9]+  sql-file-outside-migrations  scripts/ops/report.sql' "S-RAW-0: the listed script itself is not named"
+# a time-boxed [[ignore]] is the one waiver the rule has
+plant_file s0fi scripts/ops/report2.sql '-- waived'
+printf '\n[[ignore]]\nfile = "scripts/ops/report2.sql"\nrule = "sql-file-outside-migrations"\nreason = "a script under review for the migrations directory"\nowner = "fixture-owner"\nexpires = "2026-08-01"\n' >>"$work/s0fi/architecture.toml"
+a2 s0fi
+expect_rc 0 "S-RAW-0: an [[ignore]] waives a SQL file like any other finding"
+# the allow list is kept equal to reality and strict in shape (exit 2: a refused config, never a silent pass)
+fresh s0fs1 ok
+rm -f "$work/s0fs1/scripts/ops/report.sql"
+a2 s0fs1
+expect_rc 2 "S-RAW-0 planted: an allow entry whose file is gone (a dead allowance would admit it again unseen)"
+expect_out 'names no SQL file of the tree' "S-RAW-0: the refusal says so"
+sqlallow() { # sqlallow <name> <printf-body of one [[sql_file_allow]] table>
+  fresh "$1" ok
+  # shellcheck disable=SC2059
+  printf "\n[[sql_file_allow]]\n$2" >>"$work/$1/architecture.toml"
+  a2 "$1"
+}
+good_allow='reason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+sqlallow sa_dup "file = \"scripts/ops/report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: the same operator script listed twice"
+sqlallow sa_glob "file = \"scripts/ops/*.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a glob in [[sql_file_allow]] (an exact path only)"
+sqlallow sa_ext "file = \"scripts/ops/run.sh\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] file that is not a SQL file"
+sqlallow sa_root "file = \"report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] file at the repository root (no directory)"
+sqlallow sa_up "file = \"scripts/../scripts/ops/report.sql\"\n$good_allow"
+expect_rc 2 "S-RAW-0 planted: a [[sql_file_allow]] path with .."
+sqlallow sa_text 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "owner said so"\nowner = "fixture-owner"\n'
+expect_rc 2 "S-RAW-0 planted: a free-text approval in [[sql_file_allow]]"
+sqlallow sa_short 'file = "scripts/ops/other.sql"\nreason = "psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+expect_rc 2 "S-RAW-0 planted: a reason under 20 characters in [[sql_file_allow]]"
+sqlallow sa_noowner 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\n'
+expect_rc 2 "S-RAW-0 planted: no owner in [[sql_file_allow]]"
+sqlallow sa_exp 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\nexpires = "2026-08-01"\n'
+expect_rc 2 "S-RAW-0 planted: an expiry field in [[sql_file_allow]] (it is a decision, not a waiver: unknown field)"
+for glob in '**' 'crates/*/migrations/**' 'crates/core-adapter/migrations' 'migrations/**' 'crates/core-adapter/**/migrations/**'; do
+  fresh s0bg ok
+  sed -i "s#^sql_migration_globs = .*#sql_migration_globs = [\"$glob\"]#" "$work/s0bg/architecture.toml"
+  tool "$work/s0bg" --mode report
+  expect_rc 2 "S-RAW-0 planted: settings.sql_migration_globs '$glob' is too broad or not a directory"
+done
+fresh s0bs ok
+sed -i 's#^workspace_manifests = .*#&\nsql_file_skip_dirs = ["tools/*"]#' "$work/s0bs/architecture.toml"
+tool "$work/s0bs" --mode report
+expect_rc 2 "S-RAW-0 planted: a glob in settings.sql_file_skip_dirs"
+fresh s0bn ok
+sed -i '/^sql_migration_globs/d' "$work/s0bn/architecture.toml"
+a2 s0bn
+expect_rc 1 "S-RAW-0 planted: no migrations glob at all (the migrations directory is then a finding too)"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/migrations/0001_init/up.sql' "S-RAW-0: without sql_migration_globs the former migration is named"
+# a moved SQL file is a new group
+fresh s0fmv
+cp "$fixtures/bad/expected.txt" "$work/s0fmv-baseline.txt"
+mv "$work/s0fmv/crates/core-adapter/sql/stray-up.sql" "$work/s0fmv/crates/core-adapter/sql/stray-moved.sql"
+tool "$work/s0fmv" --mode ratchet --baseline "$work/s0fmv-baseline.txt"
+expect_rc 1 "S-RAW-0: a SQL file renamed or moved is a new group and fails the ratchet"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/sql/stray-moved.sql  \(0 -> 1\)' "S-RAW-0: the new name is a new group"
+# an include_str! / include_bytes! of a SQL file in production code: judged by where the path RESOLVES
+n=0
+for include in \
+  'include_str!("../sql/q.sql")' \
+  'include_bytes!("q.sql")' \
+  'include_str!("../migrations2/q.psql")' \
+  'include_str!("/etc/q.sql")' \
+  'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/sql/q.sql"))'; do
+  n=$((n + 1))
+  plant_rs "s0i$n" crates/core-adapter/src/lib.rs "pub const INC$n: &[u8] = $include;"
+  a2 "s0i$n"
+  expect_rc 1 "S-RAW-0 planted (adapter): $include"
+  expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/src/lib.rs' "S-RAW-0 (include $n): the including file is named"
+done
+for include in \
+  'include_str!("../migrations/0001_init/up.sql")' \
+  'include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/migrations/0001_init/up.sql"))' \
+  'include_str!("notes.txt")'; do
+  plant_rs s0ii crates/core-adapter/src/lib.rs "pub const INC: &str = $include;"
+  a2 s0ii
+  expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 control: $include is not an include of a SQL file outside the migrations"
+done
+plant_rs s0it crates/core-domain/src/pure.rs '#[cfg(test)]
+mod inc_tests {
+    const Q: &str = include_str!("../sql/q.sql");
+}'
+a2 s0it
+expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 control: an include of a SQL file in test code is judged by the informational raw-sql-literal-test only"
+
+# (c) embed-migrations-outside-adapter: the migration facility belongs to the adapter crate
+n=0
+for use in \
+  'use diesel_migrations::embed_migrations;' \
+  'use diesel_migrations::MigrationHarness;' \
+  'use diesel::migration::Migration;' \
+  'pub fn m() { embed_migrations!("migrations"); }' \
+  'pub fn m() { let _ = diesel_migrations::FileBasedMigrations::find_migrations_directory(); }' \
+  'pub fn m<H: MigrationHarness<Pg>>(_h: &mut H) {}' \
+  'extern crate diesel_migrations;'; do
+  n=$((n + 1))
+  plant_rs "s0e$n" crates/core-domain/src/pure.rs "$use"
+  a2 "s0e$n"
+  expect_rc 1 "S-RAW-0 planted (domain): $use"
+  expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/src/pure.rs' "S-RAW-0 (migrations $n): the facility is named"
+  plant_rs "s0ea$n" crates/core-adapter/src/lib.rs "$use"
+  a2 "s0ea$n"
+  expect_no_out '\+[0-9]+  embed-migrations-outside-adapter' "S-RAW-0 control (adapter): $use is where the facility belongs"
+done
+fresh s0ec ok
+sed -i 's#^\[dependencies\]#[dependencies]\ndiesel_migrations = "2"#' "$work/s0ec/crates/core-domain/Cargo.toml"
+a2 s0ec
+expect_rc 1 "S-RAW-0 planted: a dependency on diesel_migrations in a crate that is not the adapter"
+expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/Cargo.toml' "S-RAW-0: the manifest is named"
+fresh s0ecd ok
+printf '\n[dev-dependencies]\ndiesel_migrations = "2"\n' >>"$work/s0ecd/crates/core-domain/Cargo.toml"
+a2 s0ecd
+expect_rc 0 "S-RAW-0 control: a dev-dependency on diesel_migrations is test code (informational only)"
+fresh s0eca ok
+sed -i 's#^\[dependencies\]#[dependencies]\ndiesel_migrations = "2"#' "$work/s0eca/crates/core-adapter/Cargo.toml"
+a2 s0eca
+expect_rc 0 "S-RAW-0 control: the adapter crate may depend on diesel_migrations"
+plant_rs s0et crates/core-domain/src/pure.rs '#[cfg(test)]
+mod mig_tests {
+    use diesel_migrations::embed_migrations;
+}'
+a2 s0et
+expect_rc 0 "S-RAW-0 control: the migration facility in test code never fails the gate"
+expect_out '^embed-migrations-outside-adapter-test +1 +1 ' "S-RAW-0 control: it is counted as the informational twin"
+
+# ---- 17. S-RAW-0 independent QA (run8-sraw0-qa, rust-backend/TESTING.md "VEZHA-29 S-RAW-0 QA"): forms of the three rules that the
+# mutation run of the QA found NO check for (mutants 83 to 85, 89, 90, 92 and the ones it added later survived the checks above)
+# (a) more spellings of an escape hatch, in a domain file AND in the adapter
+n=0
+for spelling in \
+  'let _: Option<UncheckedBind<A, B>> = None;' \
+  'let _ = diesel::expression::sql_literal::sql::<Bool>("x");' \
+  'let _ = Statement::from_sql_and_values(b, "x", v);' \
+  'let _ = Expr::cust_with_expr("x", v);' \
+  'let _ = Func::cust(f);' \
+  'let _ = sql("x");' \
+  'let _ = alias::sql::<Bool>("x");' \
+  'let _ = sea_query::Query::select();'; do
+  n=$((n + 1))
+  plant_rs "s0q$n" crates/core-domain/src/pure.rs "pub fn planted_q$n(l: L, p: P) { $spelling }"
+  a2 "s0q$n"
+  expect_rc 1 "S-RAW-0 QA planted (domain): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-domain/src/pure.rs' "S-RAW-0 QA (domain $n): the escape hatch is named"
+  plant_rs "s0qa$n" crates/core-adapter/src/lib.rs "pub fn planted_q$n(l: L, p: P) { $spelling }"
+  a2 "s0qa$n"
+  expect_rc 1 "S-RAW-0 QA planted (ADAPTER): $spelling"
+  expect_out '\+1  diesel-raw-escape  crates/core-adapter/src/lib.rs' "S-RAW-0 QA (adapter $n): the escape hatch is named"
+done
+# (b) the names of the migration facility that no check listed
+n=0
+for use in \
+  'pub fn m(_h: HarnessWithOutput<A, B>) {}' \
+  'pub fn m(_h: &mut impl AsyncMigrationHarness<Pg>) {}' \
+  'pub fn m(_e: EmbeddedMigrations) {}'; do
+  n=$((n + 1))
+  plant_rs "s0qm$n" crates/core-domain/src/pure.rs "$use"
+  a2 "s0qm$n"
+  expect_rc 1 "S-RAW-0 QA planted (domain): $use"
+  expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/src/pure.rs' "S-RAW-0 QA (migrations $n): the facility is named"
+done
+# (c) an include that climbs out of the migrations directory again resolves OUTSIDE it; one that stays in is inside
+plant_rs s0qi1 crates/core-adapter/src/lib.rs 'pub const INC: &str = include_str!("../migrations/../sql/q.sql");'
+a2 s0qi1
+expect_rc 1 "S-RAW-0 QA planted (adapter): include_str! through migrations/.. resolves outside"
+expect_out '\+1  sql-file-outside-migrations  crates/core-adapter/src/lib.rs' "S-RAW-0 QA: the including file is named"
+plant_rs s0qi2 crates/core-adapter/src/lib.rs 'pub const INC: &str = include_str!("../migrations/0001_init/../0001_init/up.sql");'
+a2 s0qi2
+expect_no_out '\+[0-9]+  sql-file-outside-migrations' "S-RAW-0 QA control: a .. that stays inside the migrations directory is inside"
+# (d) a file whose path merely ENDS WITH a listed operator script is not that script (the allowance is by exact path)
+plant_file s0qe1 crates/core-domain/scripts/ops/report.sql '-- planted
+SELECT 1;'
+a2 s0qe1
+expect_rc 1 "S-RAW-0 QA planted: a SQL file whose path ends with the listed operator script is not the listed script"
+expect_out '\+1  sql-file-outside-migrations  crates/core-domain/scripts/ops/report.sql' "S-RAW-0 QA: the lookalike is named"
+# (e) the refusals of [[sql_file_allow]] above only check the exit code, and the plants name files that do not exist, so the
+# "names no SQL file of the tree" refusal fires first and hides whether the validation behind it works (the QA mutants 102 and
+# 104 survived for that reason). The same plants, now checked for the TEXT of the refusal that must come first:
+sqlallow sq_glob "file = \"scripts/ops/*.sql\"\n$good_allow"
+expect_out 'no wildcard' "S-RAW-0 QA: a glob is refused because it is a glob (not as a dead allowance)"
+sqlallow sq_ext "file = \"scripts/ops/run.sh\"\n$good_allow"
+expect_out 'it is not a SQL file' "S-RAW-0 QA: a non-SQL file is refused because of its extension"
+sqlallow sq_root "file = \"report.sql\"\n$good_allow"
+expect_out 'name the directory too' "S-RAW-0 QA: a file at the repository root is refused because it has no directory"
+sqlallow sq_up "file = \"scripts/../scripts/ops/report.sql\"\n$good_allow"
+expect_out 'no empty, `.` or `..` segment' "S-RAW-0 QA: a .. segment is refused as such"
+sqlallow sq_text 'file = "scripts/ops/other.sql"\nreason = "fixture operator script run by hand with psql"\napproval = "owner said so"\nowner = "fixture-owner"\n'
+expect_out 'must be a work item key' "S-RAW-0 QA: a free-text approval is refused because of the approval"
+sqlallow sq_short 'file = "scripts/ops/other.sql"\nreason = "psql"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+expect_out 'needs at least' "S-RAW-0 QA: a short reason is refused because of the reason"
+# a migrations glob of two literal directories is too broad (the loop of section 16 has one segment, wildcards and a missing /**)
+fresh s0bg2 ok
+sed -i 's#^sql_migration_globs = .*#sql_migration_globs = ["crates/migrations/**"]#' "$work/s0bg2/architecture.toml"
+tool "$work/s0bg2" --mode report
+expect_rc 2 "S-RAW-0 QA planted: settings.sql_migration_globs 'crates/migrations/**' (two directories) is too broad"
+expect_out 'at least three literal directories' "S-RAW-0 QA: the refusal names the rule"
+# a skip directory is a relative path without a trailing slash and without wildcards (the glob case is checked above)
+n=0
+for skip in '/etc' 'tools/' 'tools/../x' ' tools'; do
+  n=$((n + 1))
+  fresh "s0bs$n" ok
+  sed -i "s#^workspace_manifests = .*#&\nsql_file_skip_dirs = [\"$skip\"]#" "$work/s0bs$n/architecture.toml"
+  tool "$work/s0bs$n" --mode report
+  expect_rc 2 "S-RAW-0 QA planted: settings.sql_file_skip_dirs '$skip' is not a relative directory path"
+  expect_out 'a directory path relative to the root' "S-RAW-0 QA: the refusal names the rule ($n)"
+done
+# the migration facility in a BUILD dependency of a crate that is not the adapter is as much a finding as in [dependencies]
+fresh s0qb ok
+printf '\n[build-dependencies]\ndiesel_migrations = "2"\n' >>"$work/s0qb/crates/core-domain/Cargo.toml"
+a2 s0qb
+expect_rc 1 "S-RAW-0 QA planted: a build-dependency on diesel_migrations in a crate that is not the adapter"
+expect_out '\+1  embed-migrations-outside-adapter  crates/core-domain/Cargo.toml' "S-RAW-0 QA: the manifest is named"
+
+
+# ---- 18. S-RAW-0b (VEZHA-29): the holes the independent QA of S-RAW-0 found (rust-backend/TESTING.md "VEZHA-29 S-RAW-0 QA", findings
+# 1 to 10). Every plant is a COPY of ok/ with one change; the gate must go red and name the file, and each control must stay green.
+hit() { # hit <name> <file> <rule> <label>: arch-gate.sh in CI mode on the plant: exit 1 and a new group of <rule> in <file>
+  a2 "$1"
+  expect_rc 1 "$4"
+  expect_out "\\+[1-9][0-9]*  $3  $2" "$4: the file is named"
+}
+quiet() { # quiet <name> <label>: the plant is green
+  a2 "$1"
+  expect_rc 0 "$2"
+}
+setcfg() { # setcfg <name> <settings lines>: lines added to [settings] of the plant's map
+  sed -i "s#^workspace_manifests = .*#&\n$2#" "$work/$1/architecture.toml"
+}
+# the database-crate lists: the checker's own judgement of what a database crate is, plus the allowance of the one dependency the ok
+# fixture's adapter really has
+dbcfg() { # dbcfg <name>
+  setcfg "$1" 'db_crate_names = ["rusqlite", "postgres", "libpq", "pq-sys", "mysql", "tiberius", "bb8-postgres", "odbc-api", "scylla", "tokio-postgres", "sqlx"]\ndb_crate_name_parts = ["postgres", "sql", "pq", "odbc"]'
+  printf '\n[[db_crate_allow]]\nmanifest = "crates/core-adapter/Cargo.toml"\ncrates = ["tokio-postgres"]\nreason = "the fixture adapter names its driver"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/$1/architecture.toml"
+}
+
+# (a) hole 1: a path that RESOLVES to an escape hatch is flagged where it is used (module alias, rename, re-export, function value,
+# macro body), in a domain file AND in the adapter
+n=0
+for spelling in \
+  'use diesel::dsl as d; pub fn pa() { let _ = d::sql::<Bool>("x"); }' \
+  'use diesel::dsl as d; pub fn pa(t: T) { let _ = t.filter(d::sql("x = 1")); }' \
+  'use diesel::dsl as d; pub fn pa() { let _ = Some("x").map(d::sql::<Bool>); }' \
+  'use diesel::dsl::{self as d}; pub fn pa(t: T) { let _ = t.filter(d::sql("x")); }' \
+  'use diesel::{dsl as dd, sql_types::Bool}; pub fn pa(t: T) { let _ = t.filter(dd::sql("x")); }' \
+  'use diesel::expression::sql_literal as sl; pub fn pa(t: T) { let _ = t.filter(sl::sql("x")); }' \
+  'use diesel::query_builder::functions as fns; pub fn pa() { let _ = fns::sql_query("x"); }' \
+  'extern crate diesel as dz; pub fn pa(t: T) { let _ = t.filter(dz::dsl::sql("x")); }' \
+  'use diesel::*; use dsl as d; pub fn pa() { let _ = d::sql::<Bool>("x"); }' \
+  'use diesel::dsl as d; pub fn pa() { let _ = vec![d::sql::<Bool>("x")]; }' \
+  'use diesel::dsl as d; pub fn pa() { let _ = format!("{:?}", d::sql::<Bool>("x")); }' \
+  'use diesel::dsl as d; pub async fn pa() { tokio::select! { v = async { d::sql::<Bool>("x") } => { drop(v) } } }' \
+  'macro_rules! id { ($($t:tt)*) => { $($t)* } } id! { use diesel::dsl as d; pub fn pa() { let _ = d::sql::<Bool>("x"); } }' \
+  'use diesel::dsl::sql as raw; pub fn pa() { let _ = raw::<Bool>("x"); }' \
+  'use diesel as d; pub fn pa() { let _ = d::dsl::sql::<Bool>("x"); }'; do
+  n=$((n + 1))
+  plant_rs "s0b1$n" crates/core-domain/src/pure.rs "$spelling"
+  hit "s0b1$n" crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted (domain, alias $n): $spelling"
+  plant_rs "s0b1a$n" crates/core-adapter/src/lib.rs "$spelling"
+  hit "s0b1a$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted (ADAPTER, alias $n): $spelling"
+done
+# the alias is made in ANOTHER file (a `pub use` re-export of one module, the call in a second one)
+plant_rs s0b1x crates/core-domain/src/pure.rs 'pub mod reexport { pub use diesel::dsl as q; }'
+printf 'pub fn pb() { let _ = q::sql::<Bool>("x"); }\n' >>"$work/s0b1x/crates/core-domain/src/legacy.rs"
+hit s0b1x crates/core-domain/src/legacy.rs diesel-raw-escape "S-RAW-0b planted: an alias re-exported in one file and used in another"
+plant_rs s0b1y crates/core-adapter/src/lib.rs 'pub mod reexport { pub use diesel::dsl as q; }'
+printf 'pub fn pb() { let _ = crate::reexport::q::sql::<Bool>("x"); }\n' >>"$work/s0b1y/crates/core-adapter/src/maintenance.rs"
+hit s0b1y crates/core-adapter/src/maintenance.rs diesel-raw-escape "S-RAW-0b planted: the re-exported alias reached through its full path in a second adapter file"
+# a function alias re-exported in one file (flagged there) and CALLED in another one: only the alias table finds the call
+plant_rs s0b1z crates/core-domain/src/pure.rs 'pub mod rx { pub use diesel::dsl::sql as raw; }'
+printf 'use crate::pure::rx::raw;\npub fn pb(t: T) { let _ = t.filter(raw("x = 1")); }\n' >>"$work/s0b1z/crates/core-domain/src/legacy.rs"
+hit s0b1z crates/core-domain/src/legacy.rs diesel-raw-escape "S-RAW-0b planted: a call of an alias of diesel::dsl::sql that another file re-exports"
+# an alias made INSIDE a macro body (only a token walk can read it) and used OUTSIDE it, without a turbofish: only the alias table sees it
+plant_rs s0b1m crates/core-domain/src/pure.rs 'macro_rules! id { ($($t:tt)*) => { $($t)* } }
+id! { use diesel::dsl as d; }
+pub fn pa(t: T) { let _ = t.filter(d::sql("x = 1")); }'
+hit s0b1m crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted: an alias made inside a free-form macro body and used outside it"
+# the part no parser can read: a free-form macro body of a file that mentions diesel is read lexically (fail closed)
+plant_rs s0b1l crates/core-domain/src/pure.rs 'use diesel::prelude::*; macro_rules! m { () => { mystery::sql(x) } }'
+hit s0b1l crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted: an unreadable macro body that names \`mystery::sql\` in a diesel file"
+# controls: an alias of something harmless, a typed call, a local module called d, a file that does not mention diesel
+plant_rs s0b1q crates/core-domain/src/pure.rs 'use diesel::dsl as d; pub fn pa() { let _ = d::now; let _ = d::count_star(); }'
+quiet s0b1q "S-RAW-0b control: an alias of diesel::dsl used for typed functions is not an escape hatch"
+plant_rs s0b1r crates/core-domain/src/pure.rs 'mod d { pub fn sql(a: u8, b: u8) -> u8 { a + b } } pub fn pa() { let _ = d::sql(1, 2); }'
+quiet s0b1r "S-RAW-0b control: a local module d with a two-argument sql() is not an alias of anything"
+plant_rs s0b1s crates/core-domain/src/pure.rs 'macro_rules! m { () => { mystery::sql(x) } }'
+quiet s0b1s "S-RAW-0b control: the lexical reading applies to files that mention diesel only"
+plant_rs s0b1t crates/core-domain/src/pure.rs 'use diesel::prelude::*; macro_rules! m { () => { fn sql(a: u32) {} } }'
+quiet s0b1t "S-RAW-0b control: a macro body that DEFINES a helper called sql is not a use of the escape hatch"
+
+# (b) hole 2: AstPass / QueryBuilder text methods in path form, with a qualified self type, as a function value
+n=0
+for spelling in \
+  'pub fn pa(mut a: AstPass<Pg>) { AstPass::push_sql(&mut a, "x"); }' \
+  'pub fn pa(mut a: AstPass<Pg>) { <AstPass<Pg>>::push_sql(&mut a, "x"); }' \
+  'pub fn pa() { let _g = AstPass::<Pg>::push_sql; }' \
+  'pub fn pa(mut b: B) { <B as QueryBuilder<Pg>>::push_identifier(&mut b, "x").unwrap(); }' \
+  'pub fn pa(mut b: B) { b.push_identifier("x").unwrap(); }' \
+  'pub fn pa() { let _g = QueryBuilder::push_sql; }'; do
+  n=$((n + 1))
+  plant_rs "s0b2$n" crates/core-domain/src/pure.rs "$spelling"
+  hit "s0b2$n" crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted (domain, text method $n): $spelling"
+  plant_rs "s0b2a$n" crates/core-adapter/src/lib.rs "$spelling"
+  hit "s0b2a$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted (ADAPTER, text method $n): $spelling"
+done
+plant_rs s0b2q crates/core-adapter/src/lib.rs 'pub fn pa(mut p: P) { p.push_bind_param::<Int4, _>(&1).unwrap(); }'
+quiet s0b2q "S-RAW-0b control: push_bind_param is a typed bind, not a text method"
+
+# (c) hole 3: typed bindings that carry raw text: the place, the shape of a sql_name, the operator text
+n=0
+for decl in \
+  'diesel::define_sql_function! { fn lower(x: Text) -> Text; }' \
+  'diesel::sql_function! { fn lower(x: Text) -> Text; }' \
+  'diesel::infix_operator!(Match, " ~ ");' \
+  'diesel::postfix_operator!(Desc, " DESC");' \
+  'diesel::prefix_operator!(Neg, "NOT ");' \
+  '#[diesel::declare_sql_function] extern "SQL" { fn lower(x: Text) -> Text; }'; do
+  n=$((n + 1))
+  plant_rs "s0b3$n" crates/core-domain/src/pure.rs "$decl"
+  hit "s0b3$n" crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted (domain): a typed-binding declaration outside the listed modules: $decl"
+  plant_rs "s0b3a$n" crates/core-adapter/src/lib.rs "$decl"
+  hit "s0b3a$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted (ADAPTER): a typed-binding declaration outside the listed modules: $decl"
+done
+# inside a listed module a declaration with a plain name is fine
+plant_rs s0b3l crates/core-adapter/src/lib.rs 'diesel::define_sql_function! { #[sql_name = "now"] fn pg_now() -> Timestamptz; }
+diesel::define_sql_function! { fn lower(x: Text) -> Text; }
+diesel::infix_operator!(Match, " ~ ");
+diesel::infix_operator!(NotMatchCi, " !~* ", Bool);
+diesel::infix_operator!(Concat, "||");
+#[diesel::declare_sql_function] extern "SQL" { #[sql_name = "pg_catalog.length"] fn length(x: Text) -> Int4; }'
+setcfg s0b3l 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~", "!~", "~*", "!~*", "||"]'
+quiet s0b3l "S-RAW-0b control: plain names and listed operators in a listed module are typed bindings, not raw text"
+n=0
+for bad in \
+  '#[sql_name = "1) OR (true"]' \
+  '#[sql_name = "pg_sleep(1); --"]' \
+  '#[sql_name = "Upper"]' \
+  '#[sql_name = "a.b.c"]' \
+  '#[sql_name = ""]' \
+  '#[sql_name = "a b"]'; do
+  n=$((n + 1))
+  plant_rs "s0b3s$n" crates/core-adapter/src/lib.rs "diesel::define_sql_function! { $bad fn evil(x: Text) -> Text; }"
+  setcfg "s0b3s$n" 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]'
+  hit "s0b3s$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted: $bad in a LISTED module (the shape is checked wherever the declaration stands)"
+  plant_rs "s0b3t$n" crates/core-domain/src/pure.rs "diesel::table! { $bad evil (id) { id -> Int4, } }"
+  hit "s0b3t$n" crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted: $bad inside table! anywhere"
+  plant_rs "s0b3u$n" crates/core-domain/src/pure.rs "$bad pub struct Evil;"
+  hit "s0b3u$n" crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted: $bad as an attribute"
+done
+n=0
+for bad in \
+  '" = 1 OR true OR 1 = "' \
+  '" ; DROP TABLE t; SELECT "' \
+  '"  ~  "' \
+  '" LIKE "' \
+  '""' \
+  'concat!(" ", "~")'; do
+  n=$((n + 1))
+  plant_rs "s0b3o$n" crates/core-adapter/src/lib.rs "diesel::infix_operator!(Raw, $bad);"
+  setcfg "s0b3o$n" 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~", "!~", "~*", "!~*", "||"]'
+  hit "s0b3o$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted: infix_operator! with the text $bad in a listed module"
+done
+plant_rs s0b3p crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Eq, " = ");'
+setcfg s0b3p 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
+hit s0b3p crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b planted: an operator that is not in sql_operator_tokens (the list is closed)"
+plant_rs s0b3q crates/core-domain/src/pure.rs '#[cfg(test)] mod t { diesel::define_sql_function! { #[sql_name = "1) OR (true"] fn evil(x: Text) -> Text; } }'
+a2 s0b3q
+expect_rc 0 "S-RAW-0b control: the same declaration in test code is the informational twin"
+expect_out '^diesel-raw-escape-test +[1-9]' "S-RAW-0b control: ... counted as diesel-raw-escape-test"
+fresh s0b3g ok
+setcfg s0b3g 'sql_binding_globs = ["crates/core-adapter/*"]'
+tool "$work/s0b3g" --mode report
+expect_rc 2 "S-RAW-0b planted: a wide glob in settings.sql_binding_globs is refused"
+fresh s0b3h ok
+setcfg s0b3h 'sql_operator_tokens = ["LIKE"]'
+tool "$work/s0b3h" --mode report
+expect_rc 2 "S-RAW-0b planted: a letter in settings.sql_operator_tokens is refused (an operator is symbols only)"
+
+# (d) hole 4: production Rust the gate did not read, or read as test code
+# (4a) an include! of a file that a #[cfg(test)] mod also names: the file is production
+plant_rs s0b4a crates/core-domain/src/pure.rs '#[cfg(test)]
+mod hidden_inc;
+pub mod prod { include!("pure/hidden_inc.rs"); }'
+mkdir -p "$work/s0b4a/crates/core-domain/src/pure"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4a/crates/core-domain/src/pure/hidden_inc.rs"
+hit s0b4a crates/core-domain/src/pure/hidden_inc.rs diesel-raw-escape "S-RAW-0b planted: a file named by a #[cfg(test)] mod AND included by production code is production"
+plant_rs s0b4b crates/core-domain/src/pure.rs '#[cfg(test)]
+mod hidden_inc;'
+mkdir -p "$work/s0b4b/crates/core-domain/src/pure"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4b/crates/core-domain/src/pure/hidden_inc.rs"
+a2 s0b4b
+expect_rc 0 "S-RAW-0b control: the same file named by the #[cfg(test)] mod ALONE is test code (informational twin)"
+expect_out '^diesel-raw-escape-test +[1-9]' "S-RAW-0b control: ... counted as the twin"
+plant_rs s0b4c crates/core-domain/src/pure.rs 'include!("../tests_dir/helper.rs");'
+mkdir -p "$work/s0b4c/crates/core-domain/tests_dir"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4c/crates/core-domain/tests_dir/helper.rs"
+hit s0b4c crates/core-domain/tests_dir/helper.rs diesel-raw-escape "S-RAW-0b planted: include! of a file in an ordinary directory is read (and judged as production)"
+plant_rs s0b4d crates/core-domain/src/pure.rs 'include!("../tests/helper.rs");'
+mkdir -p "$work/s0b4d/crates/core-domain/tests"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4d/crates/core-domain/tests/helper.rs"
+hit s0b4d crates/core-domain/tests/helper.rs diesel-raw-escape "S-RAW-0b planted: production include! of a file under tests/ makes it production (it was classed test by its directory)"
+# (4b) #[path] / include! outside the crate directory
+plant_rs s0b4e crates/core-domain/src/pure.rs '#[path = "../../../outside/x.rs"] mod outside;'
+mkdir -p "$work/s0b4e/outside"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4e/outside/x.rs"
+hit s0b4e outside/x.rs diesel-raw-escape "S-RAW-0b planted: #[path] to a Rust file outside every crate directory is read"
+expect_out '\+1  unmapped-file  outside/x.rs' "S-RAW-0b: ... and, with no [[module]] for it, it is an unmapped file (fail closed)"
+plant_rs s0b4f crates/core-domain/src/pure.rs 'include!("../../../outside2/x.rs");'
+mkdir -p "$work/s0b4f/outside2"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4f/outside2/x.rs"
+hit s0b4f outside2/x.rs diesel-raw-escape "S-RAW-0b planted: include! of a Rust file outside every crate directory is read"
+# (4c) dot-directories and directories called target
+plant_rs s0b4g crates/core-domain/src/pure.rs '#[path = ".hidden/x.rs"] mod hidden;'
+mkdir -p "$work/s0b4g/crates/core-domain/src/.hidden"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4g/crates/core-domain/src/.hidden/x.rs"
+hit s0b4g crates/core-domain/src/.hidden/x.rs diesel-raw-escape "S-RAW-0b planted: a module in a dot-directory is read"
+plant_rs s0b4h crates/core-domain/src/pure.rs 'mod target;'
+mkdir -p "$work/s0b4h/crates/core-domain/src/target"
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4h/crates/core-domain/src/target/mod.rs"
+hit s0b4h crates/core-domain/src/target/mod.rs diesel-raw-escape "S-RAW-0b planted: a module called target (src/target/mod.rs) is read: only cargo's build directory is skipped"
+# an ORPHAN file (no mod names it) in a dot-directory or a directory called target is still read as production code of its crate
+plant_file s0b4s crates/core-domain/src/.orphan/y.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+hit s0b4s crates/core-domain/src/.orphan/y.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in a dot-directory is scanned"
+plant_file s0b4u crates/core-domain/src/sub/dir/orphan.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+hit s0b4u crates/core-domain/src/sub/dir/orphan.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in an ordinary subdirectory of a crate is scanned"
+plant_file s0b4t crates/core-domain/src/target/y.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+hit s0b4t crates/core-domain/src/target/y.rs diesel-raw-escape "S-RAW-0b planted: an orphan Rust file in a directory called target (no Cargo.toml beside it) is scanned"
+plant_file s0b4i crates/core-domain/target/debug/build/x/out/gen.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+quiet s0b4i "S-RAW-0b control: cargo's own target directory (beside the crate's Cargo.toml) is build output and is not read"
+# the same file TRACKED by git (git add -f) is part of the repository wherever it lies
+plant_file s0b4j crates/core-domain/target/debug/build/x/out/gen.rs 'pub fn f() { let _ = diesel::sql_query("x"); }'
+git -C "$work/s0b4j" init -q
+git -C "$work/s0b4j" add -f crates/core-domain/target/debug/build/x/out/gen.rs
+hit s0b4j crates/core-domain/target/debug/build/x/out/gen.rs unreachable-rust-file "S-RAW-0b planted: a TRACKED Rust file under a build directory is listed by git ls-files and no module tree reaches it"
+# (4d) the rule itself: a Rust file no module tree reaches is dead or hidden
+plant_file s0b4k crates/core-domain/src/ghost.rs 'pub fn f() {}'
+hit s0b4k crates/core-domain/src/ghost.rs unreachable-rust-file "S-RAW-0b planted: a Rust file in a crate that no mod declares"
+plant_file s0b4l scripts/gen.rs 'fn main() {}'
+hit s0b4l scripts/gen.rs unreachable-rust-file "S-RAW-0b planted: a Rust file outside every crate"
+plant_file s0b4m crates/core-domain/src/ghost.rs 'pub fn f() {}'
+printf '\n[[rust_out_of_scope]]\ndir = "crates/core-domain/src"\nreason = "planted: the whole crate is declared out of scope"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0b4m/architecture.toml"
+quiet s0b4m "S-RAW-0b control: a [[rust_out_of_scope]] directory is the one explicit exemption"
+plant_rs s0b4n crates/core-domain/src/pure.rs 'include!(concat!(env!("OUT_DIR"), "/gen.rs"));'
+hit s0b4n crates/core-domain/src/pure.rs unreachable-rust-file "S-RAW-0b planted: an include! the checker cannot locate (OUT_DIR) is a finding on the including file"
+plant_rs s0b4o crates/core-domain/src/pure.rs '#[cfg(test)] mod t { include!(concat!(env!("OUT_DIR"), "/gen.rs")); }'
+quiet s0b4o "S-RAW-0b control: an unlocatable include! in test code is not a finding"
+plant_rs s0b4p crates/core-domain/src/pure.rs 'include!(concat!(env!("CARGO_MANIFEST_DIR"), "/src/more.rs"));'
+printf 'pub fn more() {}\n' >"$work/s0b4p/crates/core-domain/src/more.rs"
+quiet s0b4p "S-RAW-0b control: include! through CARGO_MANIFEST_DIR is located and reached"
+plant_rs s0b4q crates/core-domain/src/pure.rs '#[cfg_attr(not(test), path = "viapath.rs")] mod viapath;'
+printf 'pub fn f() { let _ = diesel::sql_query("x"); }\n' >"$work/s0b4q/crates/core-domain/src/viapath.rs"
+hit s0b4q crates/core-domain/src/viapath.rs diesel-raw-escape "S-RAW-0b planted: a path hidden in cfg_attr is read"
+plant_rs s0b4r crates/core-domain/src/pure.rs 'pub mod no_such_file;'
+quiet s0b4r "S-RAW-0b control: a mod declaration with no file is the compiler's error, not a finding of the gate"
+
+# (e) hole 5: sinks no SQL rule knew
+n=0
+for spelling in \
+  'std::process::Command::new("psql").arg("-c").arg("x").status().unwrap();' \
+  'Command::new("/usr/bin/pg_dump").status().unwrap();' \
+  'tokio::process::Command::new("pg_restore").status();' \
+  'Command::new("PSQL.EXE").status().unwrap();' \
+  'Command::new(program).status().unwrap();' \
+  'Command::new("sh").arg("-c").arg(format!("psql -c {s}")).status().unwrap();' \
+  'Command::new("createdb").status().unwrap();' \
+  'Command::new("sqlite3").status().unwrap();' \
+  'Command::new("mysql").status().unwrap();'; do
+  n=$((n + 1))
+  plant_rs "s0b5$n" crates/core-domain/src/pure.rs "pub fn pa(program: &str, s: &str) { $spelling }"
+  hit "s0b5$n" crates/core-domain/src/pure.rs unknown-db-sink "S-RAW-0b planted (domain): $spelling"
+  plant_rs "s0b5a$n" crates/core-adapter/src/lib.rs "pub fn pa(program: &str, s: &str) { $spelling }"
+  hit "s0b5a$n" crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted (ADAPTER): $spelling"
+done
+plant_rs s0b5l crates/core-adapter/src/lib.rs 'use std::process::Command as Cmd; pub fn pa() { Cmd::new("psql").status().unwrap(); }'
+hit s0b5l crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted: Command renamed by a use is still Command::new"
+plant_rs s0b5m crates/core-adapter/src/lib.rs 'pub fn pa() { tokio::select! { _ = async { Command::new("psql").status() } => {} } }'
+hit s0b5m crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted: Command::new inside a free-form macro body"
+plant_rs s0b5p crates/core-adapter/src/lib.rs 'pub fn pa() { Command::new("tar").status().unwrap(); }'
+setcfg s0b5p 'process_spawn_globs = ["crates/core-adapter/src/lib.rs"]'
+quiet s0b5p "S-RAW-0b control: a spawn of an ordinary program in a module of process_spawn_globs is allowed"
+plant_rs s0b5q crates/core-adapter/src/lib.rs 'pub fn pa() { Command::new("psql").status().unwrap(); }'
+setcfg s0b5q 'process_spawn_globs = ["crates/core-adapter/src/lib.rs"]'
+hit s0b5q crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted: a database client is a finding even in a module that may spawn processes"
+plant_rs s0b5r crates/core-domain/src/pure.rs '#[cfg(test)] mod t { fn x() { Command::new("psql").status().unwrap(); } }'
+a2 s0b5r
+expect_rc 0 "S-RAW-0b control: a database client spawned in test code is the informational twin"
+expect_out '^unknown-db-sink-test +[1-9]' "S-RAW-0b control: ... counted as unknown-db-sink-test"
+n=0
+for spelling in \
+  'extern "C" { fn PQexec(c: *mut u8, q: *const i8) -> *mut u8; }' \
+  'unsafe extern "C" { pub fn sqlite3_exec(db: *mut u8) -> i32; }' \
+  '#[link(name = "pq")] extern "C" { fn other(); }' \
+  'extern { fn anything(); }' \
+  'pub fn pa() { let _ = libloading::Library::new("libpq.so.5"); }' \
+  'pub const LIB: &str = "libsqlite3.so.0";'; do
+  n=$((n + 1))
+  plant_rs "s0b5f$n" crates/core-domain/src/pure.rs "$spelling"
+  hit "s0b5f$n" crates/core-domain/src/pure.rs unknown-db-sink "S-RAW-0b planted (domain): $spelling"
+  plant_rs "s0b5g$n" crates/core-adapter/src/lib.rs "$spelling"
+  hit "s0b5g$n" crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted (ADAPTER): $spelling"
+done
+plant_rs s0b5h crates/core-adapter/src/lib.rs 'extern "C" { fn getpid() -> i32; }'
+setcfg s0b5h 'ffi_extern_globs = ["crates/core-adapter/src/lib.rs"]'
+quiet s0b5h "S-RAW-0b control: a foreign-function block of an ordinary function in a module of ffi_extern_globs is allowed"
+plant_rs s0b5i crates/core-adapter/src/lib.rs 'extern "C" { fn PQexec(c: *mut u8, q: *const i8) -> *mut u8; }'
+setcfg s0b5i 'ffi_extern_globs = ["crates/core-adapter/src/lib.rs"]'
+hit s0b5i crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted: a database client function in an extern block is a finding even in a listed module"
+plant_rs s0b5k crates/core-adapter/src/lib.rs '#[link(name = "pq")] extern "C" { fn other(); }'
+setcfg s0b5k 'ffi_extern_globs = ["crates/core-adapter/src/lib.rs"]'
+hit s0b5k crates/core-adapter/src/lib.rs unknown-db-sink "S-RAW-0b planted: #[link(name = \"pq\")] is a finding even in a listed module"
+plant_rs s0b5j crates/core-domain/src/pure.rs 'extern "SQL" { fn lower(x: Text) -> Text; }'
+quiet s0b5j "S-RAW-0b control: diesel's own extern \"SQL\" is not a foreign-function block"
+# the dependencies
+n=0
+for dep in 'rusqlite = "0.31"' 'postgres = "0.19"' 'libpq = "0.1"' 'pq-sys = "0.6"' 'mysql = "25"' 'tiberius = "0.12"' 'bb8-postgres = "0.8"' 'odbc-api = "9"' 'scylla = "0.13"' 'sqlx = "0.7"' 'my-postgres-thing = "1"' 'quiet-sqlstuff = "1"' 'renamed = { package = "rusqlite", version = "0.31" }'; do
+  n=$((n + 1))
+  fresh "s0b5d$n" ok
+  dbcfg "s0b5d$n"
+  sed -i "s#^\\[dependencies\\]#[dependencies]\\n$dep#" "$work/s0b5d$n/crates/core-domain/Cargo.toml"
+  hit "s0b5d$n" crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0b planted (domain manifest): $dep"
+  fresh "s0b5e$n" ok
+  dbcfg "s0b5e$n"
+  sed -i "s#^\\[dependencies\\]#[dependencies]\\n$dep#" "$work/s0b5e$n/crates/core-adapter/Cargo.toml"
+  hit "s0b5e$n" crates/core-adapter/Cargo.toml db-dependency-not-allowed "S-RAW-0b planted (adapter manifest): $dep"
+done
+fresh s0b5s ok
+dbcfg s0b5s
+printf '\n[dev-dependencies]\nrusqlite = "0.31"\n' >>"$work/s0b5s/crates/core-domain/Cargo.toml"
+hit s0b5s crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0b planted: a database crate as a dev-dependency (test code is raw SQL too)"
+fresh s0b5t ok
+dbcfg s0b5t
+printf '\n[target.%s.dependencies]\nrusqlite = "0.31"\n' "'cfg(unix)'" >>"$work/s0b5t/crates/core-domain/Cargo.toml"
+hit s0b5t crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0b planted: a database crate under [target.'cfg(unix)'.dependencies]"
+fresh s0b5u ok
+dbcfg s0b5u
+printf '\n[workspace.dependencies]\nrusqlite = "0.31"\n' >>"$work/s0b5u/Cargo.toml"
+hit s0b5u Cargo.toml db-dependency-not-allowed "S-RAW-0b planted: a database crate declared in [workspace.dependencies]"
+fresh s0b5v ok
+dbcfg s0b5v
+mkdir -p "$work/s0b5v/agent"
+printf '[package]\nname = "agent"\nversion = "0.0.0"\n\n[dependencies]\nrusqlite = "0.31"\n' >"$work/s0b5v/agent/Cargo.toml"
+hit s0b5v agent/Cargo.toml db-dependency-not-allowed "S-RAW-0b planted: a manifest outside the workspace (the host agent) is judged too"
+fresh s0b5w ok
+dbcfg s0b5w
+quiet s0b5w "S-RAW-0b control: the fixture's own driver dependency is allowed by its [[db_crate_allow]] entry, nothing else is a database crate"
+fresh s0b5x ok
+a2 s0b5x
+expect_rc 0 "S-RAW-0b control: without db_crate_names / db_crate_name_parts the rule is off (the fixtures' older maps)"
+fresh s0b5y ok
+dbcfg s0b5y
+printf '\n[[db_crate_allow]]\nmanifest = "crates/core-domain/Cargo.toml"\ncrates = ["rusqlite"]\nreason = "planted: an allowance for a crate the manifest does not name"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0b5y/architecture.toml"
+a2 s0b5y
+expect_rc 2 "S-RAW-0b planted: an allowance for a crate the manifest does not name stops the run (the list shrinks with the dependency)"
+expect_out 'which the manifest does not name' "S-RAW-0b: the refusal says why"
+fresh s0b5z ok
+dbcfg s0b5z
+printf '\n[[db_crate_allow]]\nmanifest = "crates/gone/Cargo.toml"\ncrates = ["rusqlite"]\nreason = "planted: an allowance for a manifest that is not there"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0b5z/architecture.toml"
+a2 s0b5z
+expect_rc 2 "S-RAW-0b planted: an allowance for a manifest that is not there stops the run"
+fresh s0b5za ok
+dbcfg s0b5za
+printf '\n[[db_crate_allow]]\nmanifest = "crates/core-adapter/Cargo.toml"\ncrates = ["tokio-postgres"]\nreason = "planted: the same manifest twice"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0b5za/architecture.toml"
+a2 s0b5za
+expect_rc 2 "S-RAW-0b planted: one manifest listed twice in [[db_crate_allow]]"
+fresh s0b5zb ok
+dbcfg s0b5zb
+printf '\n[[db_crate_allow]]\nmanifest = "crates/core-domain/Cargo.toml"\ncrates = ["serde"]\nreason = "planted: free-text approval"\napproval = "the owner said so"\nowner = "fixture-owner"\n' >>"$work/s0b5zb/architecture.toml"
+a2 s0b5zb
+expect_rc 2 "S-RAW-0b planted: a free-text approval in [[db_crate_allow]]"
+fresh s0b5zc ok
+printf '\n[[rust_out_of_scope]]\ndir = "crates/core-domain/src/*"\nreason = "planted: a wildcard directory"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0b5zc/architecture.toml"
+a2 s0b5zc
+expect_rc 2 "S-RAW-0b planted: a wildcard in [[rust_out_of_scope]]"
+
+# (f) the lower findings 6 to 10
+plant_rs s0b6a crates/core-adapter/src/lib.rs 'pub async fn pa() { let _g = tokio_postgres::Client::batch_execute; }'
+hit s0b6a crates/core-adapter/src/lib.rs raw-sql-in-adapter "S-RAW-0b planted (finding 6): a driver method path used as a function value is a database call"
+plant_rs s0b6b crates/core-domain/src/pure.rs 'pub fn pa() { let _ = diesel::r#sql_query("x"); let _ = r#sql::<Bool>("x"); }'
+hit s0b6b crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted (finding 7): raw identifiers are the same names"
+plant_rs s0b6c crates/core-domain/src/pure.rs '#[foo::test] pub fn pa() { let _ = diesel::sql_query("x"); }'
+hit s0b6c crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0b planted (finding 7): an attribute that merely ends in ::test does not make the item test code"
+plant_rs s0b6d crates/core-domain/src/pure.rs '#[tokio::test] pub fn pa() { let _ = diesel::sql_query("x"); }'
+quiet s0b6d "S-RAW-0b control: #[tokio::test] is test code (informational twin only)"
+n=0
+for sqlfile in docs/x.sql.txt docs/x.sql.j2 docs/x.dml docs/x.sqlx docs/x.sqlt docs/x.pls docs/x.SQL.bak; do
+  n=$((n + 1))
+  plant_file "s0b8$n" "$sqlfile" 'SELECT 1;'
+  hit "s0b8$n" "$sqlfile" sql-file-outside-migrations "S-RAW-0b planted (finding 8): $sqlfile is a SQL file"
+done
+plant_file s0b8t crates/core-domain/src/target/q.sql 'SELECT 1;'
+hit s0b8t crates/core-domain/src/target/q.sql sql-file-outside-migrations "S-RAW-0b planted (finding 4d): a SQL file below src/target is not build output"
+plant_file s0b8u docs/node_modules/q.sql 'SELECT 1;'
+hit s0b8u docs/node_modules/q.sql sql-file-outside-migrations "S-RAW-0b planted (finding 4d): a node_modules with no package.json beside it is not skipped"
+plant_file s0b8v docs/x.sqlite 'not sql'
+quiet s0b8v "S-RAW-0b control: a .sqlite file is a database, not a SQL file"
+plant_rs s0b8w crates/core-adapter/src/lib.rs 'pub fn pa() -> String { std::fs::read_to_string("migrations/seed.sql").unwrap() }'
+hit s0b8w crates/core-adapter/src/lib.rs sql-file-outside-migrations "S-RAW-0b planted (finding 8): a SQL file read at run time by a path literal (also from the migrations directory)"
+plant_rs s0b8x crates/core-adapter/src/lib.rs 'pub fn pa() { tokio::select! { v = async { include_str!("../sql/q.sql") } => {} } }'
+hit s0b8x crates/core-adapter/src/lib.rs sql-file-outside-migrations "S-RAW-0b planted: include_str! of a SQL file inside a free-form macro body"
+plant_rs s0b8y crates/core-adapter/src/lib.rs 'pub const HOST: &str = "db.sqlx.example.com"; pub const PROSE: &str = "the seed.sql file";'
+quiet s0b8y "S-RAW-0b control: a host name and a sentence that mention .sqlx / .sql are not paths of SQL files"
+
+# finding 10: the waiver switch
+fresh s0b10a ok
+setcfg s0b10a 'no_sql_waivers = true'
+tool "$work/s0b10a" --mode report
+expect_rc 2 "S-RAW-0b planted (finding 10): no_sql_waivers with a non-empty [[allow_sql]] (the adapter's maintenance.rs) stops the run"
+expect_out 'no_sql_waivers is on' "S-RAW-0b: the refusal says why"
+fresh s0b10b ok
+sed -i '/^\[\[allow_sql\]\]/,/^expires/d' "$work/s0b10b/architecture.toml"
+setcfg s0b10b 'no_sql_waivers = true'
+printf '\n[[ignore]]\nfile = "crates/core-adapter/src/lib.rs"\nrule = "diesel-raw-escape"\nreason = "planted: a waiver of the rule that closes the adapter"\nowner = "fixture-owner"\nexpires = "2026-08-01"\n' >>"$work/s0b10b/architecture.toml"
+tool "$work/s0b10b" --mode report
+expect_rc 2 "S-RAW-0b planted (finding 10): no_sql_waivers refuses an [[ignore]] of diesel-raw-escape"
+fresh s0b10c ok
+sed -i '/^\[\[allow_sql\]\]/,/^expires/d' "$work/s0b10c/architecture.toml"
+setcfg s0b10c 'no_sql_waivers = true'
+a2 s0b10c
+expect_rc 1 "S-RAW-0b control: no_sql_waivers with the other waivers of the fixture is accepted (the fixture's maintenance.rs, un-waived, is a raw-sql-in-adapter finding)"
+
+# ---- 19. S-RAW-0b QA (run8-sraw0b-qa): the three checks the first 173 mutants left unjudged (the QA's mutants 175, 180 and 191 SURVIVED).
+# A file the checker cannot read is a finding or a stop, never a skip; the operator text keeps its "one space each side at most".
+fresh s0q1 ok
+printf 'pub fn pq() {} // \xff\xfe\n' >>"$work/s0q1/crates/core-domain/src/pure.rs"
+hit s0q1 crates/core-domain/src/pure.rs parse-error "S-RAW-0c (flipped from S-RAW-0b QA, 701.1): a Rust file of a mapped crate that is not valid UTF-8 is a parse-error FINDING (never skipped, no longer a stop)"
+plant_file s0q2 outside/bad.rs 'pub fn ( {'
+printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0q2/crates/core-domain/src/pure.rs"
+hit s0q2 outside/bad.rs parse-error "S-RAW-0b QA planted: a .rs file loaded by #[path] that does not parse is a parse-error finding, not a silent drop"
+plant_rs s0q3 crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Raw, "  ~ ");'
+setcfg s0q3 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
+hit s0q3 crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0b QA planted: an operator text with TWO leading spaces is not the listed token (one space each side at most)"
+plant_rs s0q4 crates/core-adapter/src/lib.rs 'diesel::infix_operator!(Ok1, " ~ ");'
+setcfg s0q4 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_operator_tokens = ["~"]'
+a2 s0q4
+expect_no_out 'diesel-raw-escape +[1-9]' "S-RAW-0b QA control: the listed token with one space each side is accepted"
+
+# ---- 20. S-RAW-0c (the compiler-resolved guard is the primary one; the scan keeps the cheap holes the compiler does not cover):
+# (a) a repository whose file list cannot be read is a failure, never a walk-only pass; (b) a cargo target directory under any name is
+# build output; (c) the RESOLVED dependency graph (a driver that is only transitive); (d) a macro that leaves its crate; (e) a hand-written
+# QueryFragment; (f) the closed deny-list of dangerous SQL function names; (g) a place list that names a file that does not exist.
+fresh s0c1 ok
+mkdir "$work/s0c1/.git"
+tool "$work/s0c1" --mode report
+expect_rc 2 "S-RAW-0c planted (QA finding 8): a root with a .git whose file list cannot be read stops the run (not a walk-only pass)"
+expect_out 'git ls-files. failed|git cannot be run' "S-RAW-0c: the refusal names git"
+fresh s0c2 ok
+tool "$work/s0c2" --mode report --require-git
+expect_rc 2 "S-RAW-0c planted: --require-git on a root with no .git stops the run (the real run of arch-gate.sh passes it)"
+tool "$work/s0c2" --mode report
+expect_rc 0 "S-RAW-0c control: without --require-git a fixture tree without .git is judged by its walk (the self-tests, the export)"
+plant_file s0c3 qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+printf 'Signature: 8a477f597d28d172789f06886806bc55\n# This file is a cache directory tag created by cargo.\n' >"$work/s0c3/qa-build/CACHEDIR.TAG"
+quiet s0c3 "S-RAW-0c planted (QA finding 8): a CARGO_TARGET_DIR inside the tree under another name (it carries CACHEDIR.TAG) is build output, not an unreachable source"
+plant_file s0c4 qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+hit s0c4 qa-build/release/build/serde-1/out/private.rs unreachable-rust-file "S-RAW-0c control: the same directory WITHOUT the cache tag is an unreachable Rust file"
+plant_file s0c4b qa-build/release/build/serde-1/out/private.rs 'pub fn generated() {}'
+printf 'not the signature\n' >"$work/s0c4b/qa-build/CACHEDIR.TAG"
+hit s0c4b qa-build/release/build/serde-1/out/private.rs unreachable-rust-file "S-RAW-0c control: a CACHEDIR.TAG with a wrong signature hides nothing"
+
+# (c) the resolved graph: a neutral-named crate pulls rusqlite in. The fixture has no registry, so the graph is read from Cargo.lock.
+graph_lock() { # graph_lock <name>: a Cargo.lock in which core-domain reaches rusqlite through `neutral-store`
+  cat >"$work/$1/Cargo.lock" <<'LOCK'
+version = 4
+
+[[package]]
+name = "core-adapter"
+version = "0.1.0"
+
+[[package]]
+name = "core-app"
+version = "0.1.0"
+
+[[package]]
+name = "core-domain"
+version = "0.1.0"
+dependencies = [
+ "neutral-store",
+]
+
+[[package]]
+name = "neutral-store"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "rusqlite",
+]
+
+[[package]]
+name = "rusqlite"
+version = "0.31.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+LOCK
+}
+GRAPH='db_graph_manifests = ["Cargo.toml"]\ndb_crate_names = ["rusqlite"]'
+fresh s0c5 ok
+graph_lock s0c5
+setcfg s0c5 "$GRAPH"
+hit s0c5 crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0c planted (QA finding 7): a driver that is only TRANSITIVE (core-domain -> neutral-store -> rusqlite), named by no manifest, is a finding of the resolved graph"
+tool "$work/s0c5" --mode report --verbose
+expect_out 'core-domain 0.1.0 -> neutral-store 1.0.0 -> rusqlite 0.31.0' "S-RAW-0c: the finding shows the chain"
+expect_out 'read from Cargo.lock' "S-RAW-0c: the report says the graph came from Cargo.lock (cargo metadata could not resolve it)"
+fresh s0c5b ok
+graph_lock s0c5b
+setcfg s0c5b "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite"]\nreason = "planted: the fixture domain reaches its driver through a neutral crate"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5b/architecture.toml"
+printf '\n[[db_dependents_allow]]\nmanifest = "Cargo.toml"\npackages = ["neutral-store"]\nreason = "planted: the neutral crate that wraps the driver is the one dependent"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5b/architecture.toml"
+quiet s0c5b "S-RAW-0c control: the same package named in a [[db_graph_allow]] entry of that member is accepted (S-RAW-0e: and its one dependent in a [[db_dependents_allow]])"
+fresh s0c5c ok
+graph_lock s0c5c
+setcfg s0c5c "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite", "ghost-driver"]\nreason = "planted: an allowance for a package that is gone"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5c/architecture.toml"
+tool "$work/s0c5c" --mode report
+expect_rc 2 "S-RAW-0c planted: an allowance for a package that is not in the member's resolved graph stops the run (the list shrinks with the graph)"
+fresh s0c5d ok
+graph_lock s0c5d
+setcfg s0c5d "$GRAPH"
+printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["no-such-member"]\npackages = ["rusqlite"]\nreason = "planted: an allowance for a member that does not exist"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5d/architecture.toml"
+tool "$work/s0c5d" --mode report
+expect_rc 2 "S-RAW-0c planted: an allowance for a member that is not in the graph stops the run"
+fresh s0c5e ok
+setcfg s0c5e "$GRAPH"
+tool "$work/s0c5e" --mode report
+expect_rc 2 "S-RAW-0c planted (fail closed): no cargo metadata and no Cargo.lock: the graph cannot be read, which is not a pass"
+
+# (d) a macro that leaves its crate is invisible to the compiler guard (clippy does not lint external macro expansions)
+plant_rs s0c6 crates/core-domain/src/pure.rs '#[macro_export] macro_rules! qa_raw { ($c:expr) => { $c.batch_execute("x") }; }'
+hit s0c6 crates/core-domain/src/pure.rs exported-macro "S-RAW-0c planted: #[macro_export] in production code is a finding (a raw call inside would be invisible to the clippy guard)"
+fresh s0c7 ok
+dbcfg s0c7
+printf '\n[lib]\nproc-macro = true\n' >>"$work/s0c7/crates/core-domain/Cargo.toml"
+hit s0c7 crates/core-domain/Cargo.toml exported-macro "S-RAW-0c planted: a proc-macro crate is a finding"
+plant_rs s0c6b crates/core-domain/src/pure.rs '#[cfg(test)] mod t { #[macro_export] macro_rules! in_test { () => { 1 } } }'
+quiet s0c6b "S-RAW-0c control: a macro_export in test code is not production"
+plant_rs s0c6c crates/core-domain/src/pure.rs 'macro_rules! local_only { () => { 1 } }'
+quiet s0c6c "S-RAW-0c control: a macro that stays in its crate is fine"
+
+# (e) a hand-written QueryFragment writes SQL text
+FRAG='impl QueryFragment<Pg> for Raw { fn walk_ast<'"'"'b>(&'"'"'b self, pass: AstPass<'"'"'_, '"'"'b, Pg>) -> QueryResult<()> { Ok(()) } }'
+plant_rs s0c8 crates/core-domain/src/pure.rs "$FRAG"
+hit s0c8 crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0c planted: an impl QueryFragment outside the binding modules"
+plant_rs s0c8b crates/core-adapter/src/lib.rs "$FRAG"
+setcfg s0c8b 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]'
+quiet s0c8b "S-RAW-0c control: the same impl in a listed binding module"
+
+# (f) the closed deny-list of dangerous SQL function names, checked in the pinned module too
+for n in pg_sleep lo_import; do
+  plant_rs "s0c9$n" crates/core-adapter/src/lib.rs "diesel::define_sql_function! { fn $n(x: Text) -> Text; }"
+  setcfg "s0c9$n" 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+  hit "s0c9$n" crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted (QA finding 5): a binding of $n in a pinned module is refused by the deny-list (the shape check alone said identifier)"
+done
+plant_rs s0c9s crates/core-adapter/src/lib.rs 'diesel::define_sql_function! { #[sql_name = "pg_catalog.DBLINK_exec"] fn f(x: Text) -> Text; }'
+setcfg s0c9s 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["dblink*"]'
+hit s0c9s crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted: a schema-qualified, upper-cased sql_name is matched too"
+plant_rs s0c9ok crates/core-adapter/src/lib.rs 'diesel::define_sql_function! { fn lower(x: Text) -> Text; }'
+setcfg s0c9ok 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+quiet s0c9ok "S-RAW-0c control: a plain function in the pinned module with the deny-list on"
+
+# (g) a place list entry that names no file pre-authorises whoever creates it
+fresh s0c10 ok
+setcfg s0c10 'sql_binding_globs = ["crates/core-adapter/src/functions.rs"]'
+tool "$work/s0c10" --mode report
+expect_rc 2 "S-RAW-0c planted (QA finding 5): sql_binding_globs naming a file that does not exist stops the run"
+expect_out 'matches no file of the tree' "S-RAW-0c: the refusal says why"
+fresh s0c10b ok
+setcfg s0c10b 'process_spawn_globs = ["crates/core-adapter/src/spawn.rs"]'
+tool "$work/s0c10b" --mode report
+expect_rc 2 "S-RAW-0c planted: process_spawn_globs naming a file that does not exist stops the run"
+
+# (h) `workspace = true` inheritance of a renamed driver (QA finding 7a of S-RAW-0b): the member names a neutral key, the workspace table renames it
+fresh s0c11 ok
+setcfg s0c11 'db_crate_names = ["rusqlite"]'
+printf '\n[workspace.dependencies]\nneutral = { package = "rusqlite", version = "0.31" }\n' >>"$work/s0c11/Cargo.toml"
+printf 'neutral = { workspace = true }\n' >>"$work/s0c11/crates/core-domain/Cargo.toml"
+hit s0c11 crates/core-domain/Cargo.toml db-dependency-not-allowed "S-RAW-0c planted (QA finding 7a): a member that inherits a renamed driver with workspace = true (the key says nothing, the workspace table says rusqlite)"
+fresh s0c11b ok
+setcfg s0c11b 'db_crate_names = ["rusqlite"]'
+printf '\n[workspace.dependencies]\nneutral = { version = "1" }\n' >>"$work/s0c11b/Cargo.toml"
+printf 'neutral = { workspace = true }\n' >>"$work/s0c11b/crates/core-domain/Cargo.toml"
+quiet s0c11b "S-RAW-0c control: the same inheritance of a crate that is not a database crate"
+
+# (i) the verbs of tokio-postgres 0.7.18 that the call list did not name, and begin_transaction_sql (QA finding 3 of S-RAW-0b)
+n=0
+for call in 'c.execute_typed(stmt, &[])' 'c.query_scalar(stmt, &[])' 'c.query_one_scalar(stmt, &[])' 'c.query_opt_scalar(stmt, &[])' \
+  'c.query_typed_one(stmt, &[])' 'c.query_typed_opt(stmt, &[])' 'c.simple_query_raw(stmt)' 'tx.savepoint(name)'; do
+  n=$((n + 1))
+  plant_rs "s0c12v$n" crates/core-adapter/src/lib.rs "pub async fn v$n(c: &C, tx: &mut T, conn: &mut X, stmt: &str, name: &str) { let _ = $call; }"
+  hit "s0c12v$n" crates/core-adapter/src/lib.rs raw-sql-in-adapter "S-RAW-0c planted (QA finding 3): $call is a database call"
+done
+plant_rs s0c12b crates/core-adapter/src/lib.rs 'pub fn b(conn: &mut X, stmt: &str) { let _ = AnsiTransactionManager::begin_transaction_sql(conn, stmt); }'
+hit s0c12b crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0c planted (QA finding 3): AnsiTransactionManager::begin_transaction_sql(conn, stmt) is an escape hatch of diesel (flipped KNOWN-GAP e_qb_begin_tx_sql)"
+# a C-string literal is a literal (QA finding 12)
+plant_rs s0c13 crates/core-domain/src/pure.rs 'pub fn cs() { let _q = c"SELECT id, name FROM users WHERE id = 1"; }'
+hit s0c13 crates/core-domain/src/pure.rs raw-sql-literal "S-RAW-0c planted (QA finding 12): a C-string literal with a statement is a raw-SQL literal"
+# (j) a Rust file that cannot be read, loaded by #[path]
+plant_file s0c14 outside/bad.rs "$(printf 'pub fn f() {} // \xff\xfe')"
+printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0c14/crates/core-domain/src/pure.rs"
+hit s0c14 outside/bad.rs parse-error "S-RAW-0c planted: a #[path]-loaded .rs file that is not valid UTF-8 is a parse-error finding"
+
+# ---- 21. S-RAW-0d (VEZHA-29): the typed function LIBRARY (settings.sql_library_files) is the one explicit home of the typed-binding
+# macros and holds declarations ONLY. A library file is a plant of `functions.rs` in the adapter of ok/ (declared by `pub mod functions;`),
+# named by sql_binding_globs AND sql_library_files; each plant breaks the declarations-only rule in one way and must be a diesel-raw-escape
+# finding in that file. The cast token `::jsonb` is the one operator text that carries a letter (config unit tests pin `::text` refused).
+LIBF=crates/core-adapter/src/functions.rs
+LIBCFG='sql_binding_globs = ["crates/core-adapter/src/functions.rs"]\nsql_library_files = ["crates/core-adapter/src/functions.rs"]\nsql_operator_tokens = ["~", "::jsonb"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+LIBBODY='use diesel::sql_types::{BigInt, Text};
+diesel::define_sql_function! {
+    /// the key of a lock
+    fn pg_advisory_xact_lock(key: BigInt) -> BigInt;
+}
+diesel::define_sql_function! {
+    #[sql_name = "coalesce"]
+    fn coalesce_text(a: Text, b: Text) -> Text;
+}
+diesel::infix_operator!(RegexMatch, " ~ ", backend: Pg);
+diesel::postfix_operator!(TextAsJsonb, "::jsonb", Jsonb, backend: Pg);
+pub trait Glue: Sized {
+    fn glue(self) -> i32 { 1 }
+}'
+libplant() { # libplant <name> [text appended to the library file]: ok/ + a clean library file (+ the text) wired into the adapter
+  plant_file "$1" "$LIBF" "$LIBBODY"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" >>"$work/$1/$LIBF"
+  printf 'pub mod functions;\n' >>"$work/$1/crates/core-adapter/src/lib.rs"
+  setcfg "$1" "$LIBCFG"
+}
+libplant s0d1
+quiet s0d1 "S-RAW-0d control: a declarations-only library file (functions with the typed macros, an operator, a cast token, a glue method with a body) is green"
+libplant s0d1b
+sed -i 's#^sql_library_files = .*##' "$work/s0d1b/architecture.toml"
+sed -i 's#^sql_binding_globs = .*#sql_binding_globs = ["crates/core-adapter/src/functions.rs"]#' "$work/s0d1b/architecture.toml"
+quiet s0d1b "S-RAW-0d control: the same file as a plain binding module (not a library file) is green too"
+n=0
+for plant in \
+  'pub fn helper() -> i32 { 1 }' \
+  'fn main() {}' \
+  'pub fn nested() { fn inner() {} }' \
+  'pub const Q: &str = "SELECT id FROM users WHERE id = 1";' \
+  'pub const Q: &str = "hello";' \
+  'pub const Q: &[u8] = b"hello";' \
+  'impl QueryFragment<Pg> for Raw { fn walk_ast<'"'"'b>(&'"'"'b self, pass: AstPass<'"'"'_, '"'"'b, Pg>) -> QueryResult<()> { Ok(()) } }' \
+  'pub trait Fmt { fn q(&self) -> String { format!("{}", 1) } }' \
+  'pub const Q: &str = include_str!("q.txt");' \
+  'macro_rules! sneaky { () => {} }' \
+  'pub mod inner { pub struct S; }' \
+  'diesel::define_sql_function! { #[sql_name = "pg_sleep"] fn nap(a: Text) -> Text; }' \
+  'diesel::define_sql_function! { fn pg_sleep(a: Text) -> Text; }' \
+  'diesel::define_sql_function! { #[sql_name = "1) OR (true"] fn evil(a: Text) -> Text; }' \
+  'diesel::infix_operator!(Eq, " = ", backend: Pg);' \
+  'diesel::postfix_operator!(Cast, "::text", Text, backend: Pg);'; do
+  n=$((n + 1))
+  libplant "s0d2$n" "$plant"
+  hit "s0d2$n" "$LIBF" diesel-raw-escape "S-RAW-0d planted: $plant in a library file"
+done
+libplant s0d3 'pub fn helper() -> i32 { 1 }'
+sed -i 's#^sql_library_files = .*##' "$work/s0d3/architecture.toml"
+quiet s0d3 "S-RAW-0d control: a free function in a binding module that is NOT a library file is not a finding"
+# (b) the list is a list of files that exist, are binding modules, and are exact paths
+libplant s0d4
+printf 'diesel::infix_operator!(Raw, " = ", backend: Pg);\n' >>"$work/s0d4/$LIBF"
+sed -i 's#^sql_operator_tokens = .*#sql_operator_tokens = ["~", "::jsonb", "="]#' "$work/s0d4/architecture.toml"
+quiet s0d4 "S-RAW-0d control: an operator that IS on the closed list is green in a library file (the list is the whitelist)"
+libplant s0d5
+sed -i 's#^sql_library_files = .*#sql_library_files = ["crates/core-adapter/src/ghost.rs"]#' "$work/s0d5/architecture.toml"
+sed -i 's#^sql_binding_globs = .*#sql_binding_globs = ["crates/core-adapter/src/functions.rs", "crates/core-adapter/src/ghost.rs"]#' "$work/s0d5/architecture.toml"
+tool "$work/s0d5" --mode report
+expect_rc 2 "S-RAW-0d planted: sql_library_files naming a file that does not exist stops the run (no pre-authorisation of a file someone creates later)"
+expect_out 'sql_library_files .*ghost.rs.* is not a file of the tree' "S-RAW-0d: the refusal says why"
+libplant s0d6
+sed -i 's#^sql_library_files = .*#sql_library_files = ["crates/core-adapter/src/lib.rs"]#' "$work/s0d6/architecture.toml"
+tool "$work/s0d6" --mode report
+expect_rc 2 "S-RAW-0d planted: a library file that sql_binding_globs does not name is refused (a library file is a binding module first)"
+for bad in '"crates/core-adapter/src/*.rs"' '"crates/core-adapter/src/../src/functions.rs"' '"crates/core-adapter/src/functions.txt"' '"crates/core-adapter/src/functions.rs", "crates/core-adapter/src/functions.rs"'; do
+  libplant s0d7
+  sed -i "s#^sql_library_files = .*#sql_library_files = [$bad]#" "$work/s0d7/architecture.toml"
+  tool "$work/s0d7" --mode report
+  expect_rc 2 "S-RAW-0d planted: sql_library_files = [$bad] is refused (concrete .rs files, no glob, no duplicate)"
+done
+# (c) the same rules hold for the two entries the S-RAW-1 integration adds: accepted when the file exists, refused when it does not
+fresh s0d8 ok
+setcfg s0d8 'sql_binding_globs = ["crates/core-adapter/src/migrator.rs"]'
+quiet s0d8 "S-RAW-0d: a binding-module entry for migrator.rs is accepted when the file exists"
+fresh s0d8b ok
+setcfg s0d8b 'sql_binding_globs = ["crates/core-adapter/src/migrator_gone.rs"]'
+tool "$work/s0d8b" --mode report
+expect_rc 2 "S-RAW-0d: the same entry for a migrator.rs that is not in the tree stops the run (the S-RAW-1 integration adds it together with the file)"
+fresh s0d8c ok
+dbcfg s0d8c
+sed -i 's#^crates = \["tokio-postgres"\]#crates = ["tokio-postgres", "diesel_migrations"]#' "$work/s0d8c/architecture.toml"
+tool "$work/s0d8c" --mode report
+expect_rc 2 "S-RAW-0d: a [[db_crate_allow]] entry for diesel_migrations stops the run while the manifest does not name the crate (added with the dependency by the S-RAW-1 integration)"
+expect_out 'which the manifest does not name' "S-RAW-0d: the refusal says why"
+
+# ---- 19. S-RAW-0e (VEZHA-29): the holes of the third QA round that the scan can close (rust-backend/TESTING.md "VEZHA-29 S-RAW-0d QA", findings 1, 2, 3, 5)
+# (a) the database calls the scan had no entry for (`Transaction::bind` / `bind_raw`), and the two types of clippy.toml it did not list
+plant_rs s0e1 crates/core-domain/src/pure.rs 'async fn f(tx: &Tx, text: &str) { tx.bind(text, &[]).await.unwrap(); }'
+hit s0e1 crates/core-domain/src/pure.rs raw-sql-call "S-RAW-0e planted (QA finding 1): Transaction::bind(&text, &[]) is a database call (text built from bytes, no SQL-shaped literal)"
+plant_rs s0e1b crates/core-domain/src/pure.rs 'async fn f(tx: &Tx, text: &str, it: I) { tx.bind_raw(text, it).await.unwrap(); }'
+hit s0e1b crates/core-domain/src/pure.rs raw-sql-call "S-RAW-0e planted: Transaction::bind_raw"
+plant_rs s0e1c crates/core-domain/src/pure.rs 'fn f(q: Q) { let _ = q.bind::<Integer, _>(1); }'
+quiet s0e1c "S-RAW-0e control: diesel's one-argument .bind::<T, _>(value) is not a database call"
+plant_rs s0e1d crates/core-domain/src/pure.rs 'fn f() { let _x: Option<diesel::query_builder::CollectedQuery<()>> = None; }'
+hit s0e1d crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted (QA finding 1): CollectedQuery, a query made of a SQL string, is an escape type"
+plant_rs s0e1e crates/core-domain/src/pure.rs 'fn f() { let _x: Option<BoxedCloneSqlQuery<(), ()>> = None; }'
+hit s0e1e crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted: BoxedCloneSqlQuery"
+
+# (b) a raw-SQL finding under a cfg that no configuration of the compiler guard compiles gets a twin finding
+plant_rs s0e2 crates/core-domain/src/pure.rs '#[cfg(windows)] fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); }'
+hit s0e2 crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted (QA finding 1): a raw call under cfg(windows), which the guard's six configurations never compile"
+plant_rs s0e2b crates/core-domain/src/pure.rs '#[cfg(target_os = "macos")] fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); }'
+hit s0e2b crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted: the same under a macOS target"
+plant_rs s0e2c crates/core-domain/src/pure.rs 'fn f(c: &C) { #[cfg(feature = "extra")] { c.query("SELECT 1 FROM t", &[]); } }'
+hit s0e2c crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted: a block under a feature"
+for pred in 'unix' 'target_env = "musl"' 'not(debug_assertions)' 'all(target_arch = "aarch64", target_env = "musl")' 'not(test)'; do
+  plant_rs s0e2n crates/core-domain/src/pure.rs "#[cfg($pred)] fn f(c: &C) { c.query(\"SELECT 1 FROM t\", &[]); }"
+  tool "$work/s0e2n" --mode report --verbose
+  expect_no_out 'finding under a cfg\(\.\.\) predicate that no configuration' "S-RAW-0e control: cfg($pred) is compiled by a configuration of the guard: no twin finding"
+done
+plant_rs s0e2t crates/core-domain/src/pure.rs '#[cfg(windows)] #[cfg(test)] mod t { fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); } }'
+tool "$work/s0e2t" --mode report --verbose
+expect_no_out 'finding under a cfg\(\.\.\) predicate that no configuration' "S-RAW-0e control: test code under an uncompiled cfg is informational, no twin"
+fresh s0e2w ok
+printf '\n[[ignore]]\nrule = "raw-sql-under-uncompiled-cfg"\nfile = "crates/core-domain/src/pure.rs"\nreason = "planted"\napproval = "VEZHA-29"\nowner = "x"\nexpires = "2999-01-01"\n' >>"$work/s0e2w/architecture.toml"
+tool "$work/s0e2w" --mode report
+expect_rc 2 "S-RAW-0e planted: an [[ignore]] of raw-sql-under-uncompiled-cfg is refused (no_sql_waivers, the rule is of the program)"
+
+# (c) diesel's hidden macros are an escape hatch wherever they are written, a binding module included
+plant_rs s0e3 crates/core-domain/src/pure.rs 'diesel::__diesel_infix_operator!(Evil, " ; select 1 ; ", ConstantNullability diesel::sql_types::Bool);'
+hit s0e3 crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted (QA finding 2): diesel's hidden __diesel_infix_operator! splices any operator text"
+fresh s0e3b ok
+setcfg s0e3b 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]'
+printf '\ndiesel::__diesel_infix_operator!(Evil, " ; select 1 ; ", ConstantNullability diesel::sql_types::Bool);\n' >>"$work/s0e3b/crates/core-adapter/src/lib.rs"
+hit s0e3b crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0e planted: the hidden macro in a BINDING MODULE (the public infix_operator! is what a binding module may declare)"
+
+# (d) the closed list of the packages that may depend on a database package, and where a package may come from
+DEPS='[[db_dependents_allow]]\nmanifest = "Cargo.toml"\npackages = ["neutral-store"]\nreason = "planted: the neutral crate that wraps the driver is the one dependent"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+GALLOW='[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite"]\nreason = "planted: the fixture domain reaches its driver through a neutral crate"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+fresh s0e4 ok
+graph_lock s0e4
+setcfg s0e4 "$GRAPH"
+printf "\n$GALLOW" >>"$work/s0e4/architecture.toml"
+tool "$work/s0e4" --mode report --verbose
+expect_out 'neutral-store 1.0.0 depends directly on the database package rusqlite 0.31.0 and no \[\[db_dependents_allow\]\]' "S-RAW-0e planted (QA finding 3, D1): a neutral-name package that wraps a driver the member already names passes db_graph_allow, and is a finding of the dependents list"
+fresh s0e4b ok
+graph_lock s0e4b
+setcfg s0e4b "$GRAPH"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e4b/architecture.toml"
+quiet s0e4b "S-RAW-0e control: the same package named in [[db_dependents_allow]] is accepted"
+fresh s0e4c ok
+graph_lock s0e4c
+setcfg s0e4c "$GRAPH"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e4c/architecture.toml"
+sed -i 's#^packages = \["neutral-store"\]#packages = ["neutral-store", "ghost-wrapper"]#' "$work/s0e4c/architecture.toml"
+tool "$work/s0e4c" --mode report
+expect_rc 2 "S-RAW-0e planted: an entry for a package that depends on no database package stops the run (the list shrinks with the graph)"
+fresh s0e4d ok
+setcfg s0e4d "$GRAPH"
+printf '\n[[db_dependents_allow]]\nmanifest = "Other/Cargo.toml"\npackages = ["x"]\nreason = "planted: not a judged manifest"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0e4d/architecture.toml"
+tool "$work/s0e4d" --mode report
+expect_rc 2 "S-RAW-0e planted: a [[db_dependents_allow]] for a manifest that is not in settings.db_graph_manifests is refused"
+
+SOURCES='cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]'
+fresh s0e5 ok
+graph_lock s0e5
+setcfg s0e5 "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5/architecture.toml"
+quiet s0e5 "S-RAW-0e control: every package of the graph comes from crates.io (or is the workspace itself)"
+fresh s0e5b ok
+graph_lock s0e5b
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "git+https://example.invalid/neutral-store\#0123abc"#' "$work/s0e5b/Cargo.lock"
+setcfg s0e5b "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5b/architecture.toml"
+hit s0e5b Cargo.lock dependency-source-not-allowed "S-RAW-0e planted (QA finding 3): the neutral-name wrapper is a GIT dependency, a source no scan of this repository reads"
+tool "$work/s0e5b" --mode report --verbose
+expect_out 'neutral-store 1.0.0 comes from .git\+https://example.invalid/neutral-store' "S-RAW-0e: the finding names the package and its source"
+fresh s0e5c ok
+graph_lock s0e5c
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "registry+https://private.example.invalid/index"#' "$work/s0e5c/Cargo.lock"
+setcfg s0e5c "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5c/architecture.toml"
+hit s0e5c Cargo.lock dependency-source-not-allowed "S-RAW-0e planted: another registry"
+fresh s0e5d ok
+graph_lock s0e5d
+setcfg s0e5d "$GRAPH"
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "git+https://example.invalid/neutral-store\#0123abc"#' "$work/s0e5d/Cargo.lock"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5d/architecture.toml"
+tool "$work/s0e5d" --mode report --verbose
+expect_no_out 'comes from .git\+https' "S-RAW-0e control: without settings.cargo_allowed_sources sources are not judged (the fixtures)"
+# (e) the CONTENT of a counted statement is pinned (QA finding 5): a statement swapped for another of the same shape leaves every count as it was
+fresh s0e6 ok
+printf '%s\n' 'fn q() { let _ = "SELECT id FROM t WHERE a = 1"; }' >>"$work/s0e6/crates/core-domain/src/pure.rs"
+mkdir -p "$work/s0e6/ci/baselines"
+: >"$work/s0e6/ci/baselines/sql-text.txt"
+s0e6() { run_gate ARCH_GATE_ROOT="$work/s0e6" ARCH_GATE_CONFIG="$work/s0e6/architecture.toml" ARCH_GATE_BASELINE="$work/s0e6-baseline.txt" -- "$@"; }
+: >"$work/s0e6-baseline.txt"
+s0e6 --refresh --allow-increase
+expect_rc 0 "S-RAW-0e: --refresh writes the baseline and the pin of the statement texts"
+grep -q ' crates/core-domain/src/pure.rs$' "$work/s0e6/ci/baselines/sql-text.txt" \
+  && pass "S-RAW-0e: the pin names the file and holds a hash, never the text" || fail "S-RAW-0e: the text pin has no line for pure.rs"
+if grep -v '^#' "$work/s0e6/ci/baselines/sql-text.txt" | grep -q 'SELECT'; then fail "S-RAW-0e: the text pin holds the TEXT of a statement"; else pass "S-RAW-0e: the text pin holds no statement text"; fi
+s0e6
+expect_rc 0 "S-RAW-0e: the same statement against its pin is green in the ratchet"
+expect_out 'arch-gate \(statement text\): .* no slack|arch-gate \(statement text\): no slack' "S-RAW-0e: the text pin is compared and has no slack"
+sed -i 's#SELECT id FROM t WHERE a = 1#DELETE FROM t WHERE a = 1#' "$work/s0e6/crates/core-domain/src/pure.rs"
+s0e6
+expect_rc 1 "S-RAW-0e planted (QA finding 5): the pinned statement SELECT .. is swapped for DELETE .. (same shape: the count of raw-sql-literal is unchanged)"
+expect_out 'arch-gate \(statement text\)' "S-RAW-0e: the text pin is what names it"
+expect_out 'ratchet: .* groups now; baseline' "S-RAW-0e: the ordinary baseline of the same run saw nothing new (the counts alone could not)"
+s0e6 --refresh
+expect_rc 1 "S-RAW-0e: --refresh refuses to take a changed statement into the pin without --allow-increase"
+s0e6 --refresh --allow-increase
+expect_rc 0 "S-RAW-0e: --refresh --allow-increase takes it (the diff of the pin file is what the owner reviews)"
+printf '%s\n' 'fn q2() { let _ = "SELECT 1 FROM x"; }' >>"$work/s0e6/crates/core-domain/src/pure.rs"
+s0e6
+expect_rc 1 "S-RAW-0e planted: one more SQL literal in a pinned file is a new statement text (and a higher count)"
+sed -i '/fn q2()/d' "$work/s0e6/crates/core-domain/src/pure.rs"
+rm "$work/s0e6/ci/baselines/sql-text.txt"
+s0e6
+expect_rc 0 "S-RAW-0e: a fixture root without a text pin is not judged by it (the real repository is: scripts/ci/test-arch-gate-mutants.sh and test-check-sql-lint.sh read it)"
+
+fresh s0e5e ok
+setcfg s0e5e 'cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]'
+rm -f "$work/s0e5e/Cargo.lock"
+tool "$work/s0e5e" --mode report
+expect_rc 0 "S-RAW-0e control: sources are judged only for the manifests of db_graph_manifests (none here)"
+
+
+# ---- 22. S-RAW-0f (VEZHA-29): the ONE inert `impl SimpleConnection` (`[[inert_connection_impl]]`). `migrator.rs` reads a migration by running it
+# against a recorder that keeps the text and executes nothing; `BoxableConnection` needs the trait, so the trait's NAME stands in production code
+# once. The entry pins file, type and the tokens of the whole impl; every other spelling stays a finding, and a stale entry stops the run.
+INERTF=crates/core-adapter/src/recorder.rs
+INERTBODY='pub struct Recorder { scripts: Vec<String> }
+impl diesel::connection::SimpleConnection for Recorder {
+    fn batch_execute(&mut self, query: &str) -> QueryResult<()> {
+        self.scripts.push(query.to_string());
+        Ok(())
+    }
+}'
+INERTTOK='impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; Ok ( ( ) ) } }'
+inertplant() { # inertplant <name> [file body] [pinned tokens, "none" for no entry]
+  local body=${2:-$INERTBODY} tokens=${3:-$INERTTOK}
+  plant_file "$1" "$INERTF" "$body"
+  printf 'pub mod recorder;\n' >>"$work/$1/crates/core-adapter/src/lib.rs"
+  if [ "$tokens" != none ]; then
+    printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Recorder"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' \
+      "$INERTF" "$tokens" >>"$work/$1/architecture.toml"
+  fi
+}
+inertplant r0f "$INERTBODY" none
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: an impl of SimpleConnection with no entry is a finding (the trait that runs a SQL string)"
+inertplant r0f
+quiet r0f "S-RAW-0f control: the same impl pinned by [[inert_connection_impl]] (file, type, tokens) is green"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#/* nothing runs */ Ok(())#')"
+quiet r0f "S-RAW-0f control: a comment inside the impl is not a token: it is still the pinned one"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')"
+tool "$work/r0f" --mode report
+expect_rc 2 "S-RAW-0f planted: the body of the pinned impl changed (it now builds a sql_query): the entry is stale and the run stops"
+expect_out 'matches 0 impl' "S-RAW-0f: the refusal says the entry matches no impl"
+expect_out 'impl\(s\) found where the entry points: impl diesel' "S-RAW-0f: and it shows the tokens that are there instead"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Recorder#Renamed#g')"
+tool "$work/r0f" --mode report
+expect_rc 2 "S-RAW-0f planted: the pinned type was renamed: the entry is stale (the entry names the type)"
+inertplant r0f "$INERTBODY
+impl diesel::connection::SimpleConnection for Second {
+    fn batch_execute(&mut self, query: &str) -> QueryResult<()> { Ok(()) }
+}"
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: a SECOND impl of SimpleConnection next to the pinned one is a finding of its own"
+inertplant r0f "use diesel::connection::SimpleConnection;
+$INERTBODY"
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: a use of the trait in the file stays a finding (.batch_execute(..) needs it), the pinned impl notwithstanding"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')" 'impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; diesel : : sql_query ( query ) ; Ok ( ( ) ) } }'
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: the BODY of a pinned impl is still judged (a pin that names a body with a sql_query in it does not make the sql_query harmless)"
+inertplant r0f "pub fn nothing() {}"
+tool "$work/r0f" --mode report
+expect_rc 2 "S-RAW-0f planted: an entry for a file that holds no such impl stops the run (a pin never outlives what it was written for)"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#diesel::connection::SimpleConnection#diesel::connection::SimpleAsyncConnection#')"
+tool "$work/r0f" --mode report
+expect_rc 2 "S-RAW-0f planted: the async trait is not the one the entry pins (the entry matches nothing)"
+inertplant r0f "$INERTBODY" "$INERTTOK"
+printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Recorder"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' "$INERTF" "$INERTTOK" >>"$work/r0f/architecture.toml"
+tool "$work/r0f" --mode report
+expect_rc 2 "S-RAW-0f planted: the same (file, type) listed twice is refused"
+
+
+# the three survivors of the first run of the mutants 243 to 252 (244, 245, 248) each got a case:
+# (a) the entry names ONE file: the very same impl in a second file of the crate is a finding of its own, and the entry is used once
+inertplant r0f12
+printf '%s\n' "$INERTBODY" >"$work/r0f12/crates/core-adapter/src/recorder2.rs"
+printf 'pub mod recorder2;\n' >>"$work/r0f12/crates/core-adapter/src/lib.rs"
+hit r0f12 crates/core-adapter/src/recorder2.rs diesel-raw-escape "S-RAW-0f planted: the very same impl (same type, same tokens) in ANOTHER file is not the pinned one (the entry names its file)"
+# (b) the entry's `type` must be the Self type of the impl: an entry that says another type matches nothing, whatever the tokens are
+inertplant r0f13 "$INERTBODY" none
+printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Wrong"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' "$INERTF" "$INERTTOK" >>"$work/r0f13/architecture.toml"
+tool "$work/r0f13" --mode report
+expect_rc 2 "S-RAW-0f planted: an entry whose type is not the Self type of the impl (the tokens are the impl's) matches nothing and stops the run"
+# (c) one entry matches exactly ONE impl: the same impl twice in a file (two modules) is two matches, and the run stops
+inertplant r0f14 "pub mod a {
+$INERTBODY
+}
+pub mod b {
+$INERTBODY
+}"
+tool "$work/r0f14" --mode report
+expect_rc 2 "S-RAW-0f planted: one entry matching two identical impls stops the run (exactly one impl is the pinned one)"
+expect_out 'matches 2 impl' "S-RAW-0f: the refusal counts the matches"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

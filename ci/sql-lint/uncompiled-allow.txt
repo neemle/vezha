@@ -1,0 +1,5 @@
+# Tracked `*.rs` files of rust-backend that NO target of the workspace compiles (S-RAW-0c, scripts/ci/check-sql-lint.sh step 3).
+# A file the compiler never reads is a file the clippy guard cannot judge: it is dead code, or code that a `cfg` / a `#[path]` hides.
+# One repository-relative path per line, `#` comments. EMPTY today: measured on the tree, every tracked .rs file of rust-backend is
+# compiled (by the lib/bin, a test target, an example or the build script). An entry is DEBT with a reason on the line above it; the PR
+# guard (baseline_guard.py, kind sql-allow) refuses a new line.

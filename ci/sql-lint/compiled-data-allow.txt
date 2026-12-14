@@ -1,0 +1,31 @@
+# Files that are NOT `.rs` and that a PRODUCTION target compiles in (S-RAW-0c, scripts/ci/check-sql-lint.sh step 3): `include_str!`,
+# `include_bytes!`, `include!` of a fragment, `#[path]`. The dep-info of the production run lists them; a SQL text, a Rust fragment that
+# no source scan reads or a file that was not reviewed is a finding. One repository-relative path per line; the line above says why it
+# is not SQL and not code. The PR guard (kind sql-allow) refuses a new line.
+#
+# the workspace manifest: read by a production target (the dep-info of every member lists it: cargo tracks the manifest of the workspace)
+rust-backend/Cargo.toml
+# the OpenAPI document served by the backend (a JSON text, `include_str!` in the HTTP layer)
+rust-backend/crates/vezha-backend/src/swagger.json
+# S-RAW-0f (the integration of S-RAW-1): the MIGRATION FILES that the adapter embeds with embed_migrations! (the dep-info of the production run lists them: diesel_migrations
+# reads migrations/*/*/up.sql and down.sql at compile time). This is the one place SQL may live (owner decision D1); each file is named so that a SQL text compiled into the
+# binary is reviewed: a NEW migration adds its up.sql / down.sql lines here (the PR guard, kind sql-allow, asks the owner's label for it, as for any new line of this list).
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000001_baseline/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000002_notification_channels_s7b/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000002_notification_channels_s7b/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000003_notification_channels_s7b2/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000003_notification_channels_s7b2/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000006_notification_policy_s9b/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000006_notification_policy_s9b/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000007_notification_policy_s9b2_cluster_wake_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000007_notification_policy_s9b2_cluster_wake_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000009_vezha_interval_secs/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000009_vezha_interval_secs/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/metrics/00000000000001_timescale_baseline/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/metrics_partitioned/00000000000001_partitioned_baseline/up.sql

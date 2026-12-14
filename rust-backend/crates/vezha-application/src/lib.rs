@@ -31,6 +31,7 @@ pub mod event_bus;
 pub mod favorites;
 pub mod gateway;
 pub mod identity;
+pub mod incident_reads;
 pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
@@ -80,6 +81,7 @@ pub use identity::{
     IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
     UserProfile,
 };
+pub use incident_reads::{IncidentReads, LegacyIncident};
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use mcp_store::McpStore;
 pub use notification::{

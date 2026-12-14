@@ -99,7 +99,9 @@ judge "gate: BASELINE_NO_SLACK=0 does not hide a NEW violation" red "$(run_gate 
 
 # ------------------------------------------------------------------ 3. allowlist: how wide can a waiver be, what counts as an approval
 refused() { # refused <extra toml appended to the real config>: red when the checker rejects the config with 'too broad' or 'approval'
-  cp "$root/ci/arch/architecture.toml" "$tmp/cfg.toml"
+  # S-RAW-0b: the real config sets `no_sql_waivers = true` (every [[allow_sql]] is refused, see `refused_real` below); the shape rules
+  # of a waiver are judged with that switch off, as in the fixtures, so that each case below still says WHY a waiver is refused
+  grep -v '^no_sql_waivers' "$root/ci/arch/architecture.toml" >"$tmp/cfg.toml"
   printf '\n%s\n' "$1" >>"$tmp/cfg.toml"
   if "$bin" --root "$root" --config "$tmp/cfg.toml" --mode report >"$tmp/cfg.out" 2>&1; then echo green; else echo red; fi
 }
@@ -112,6 +114,31 @@ judge "allowlist: rust-backend/crates/**/main.rs (every main.rs, the 25k-line on
 judge "allowlist: src/*e*e*e*.rs (about 30 files) refused (more than 3 files)" red "$(refused "$(allow 'rust-backend/crates/vezha-backend/src/*e*e*e*.rs' 'VEZHA-29')")" 0
 judge "allowlist: a free-text approval 'n/a' on a file outside sql_adapter_globs refused" red "$(refused "$(allow rust-backend/crates/vezha-backend/src/main.rs 'n/a')")" 0
 judge "allowlist: the 25k-line vezha-backend/src/main.rs with a real approval refused (a main.rs may not be waived)" red "$(refused "$(allow rust-backend/crates/vezha-backend/src/main.rs 'VEZHA-29')")" 0
+refused_real() { # refused_real <extra toml>: the REAL config, switch included
+  cp "$root/ci/arch/architecture.toml" "$tmp/cfg.toml"
+  printf '\n%s\n' "$1" >>"$tmp/cfg.toml"
+  if "$bin" --root "$root" --config "$tmp/cfg.toml" --mode report >"$tmp/cfg.out" 2>&1; then echo green; else echo red; fi
+}
+# S-RAW-0b (QA finding 10 of S-RAW-0): the plan says [[allow_sql]] "is empty and stays empty"; the checker now enforces it for the repository's map
+judge "allowlist: the real config refuses ANY [[allow_sql]] (no_sql_waivers), also a well-formed one with a real approval" red "$(refused_real "$(allow rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs 'VEZHA-29')")" 0
+judge "allowlist: the real config refuses an [[ignore]] of diesel-raw-escape (no_sql_waivers)" red "$(refused_real '[[ignore]]
+file = "rust-backend/crates/vezha-adapter-postgres/src/pool.rs"
+rule = "diesel-raw-escape"
+reason = "planted by the QA: a waiver of the rule that closes the adapter"
+owner = "qa"
+expires = "2027-02-25"')" 0
+judge "allowlist: ... and of raw-sql-in-adapter" red "$(refused_real '[[ignore]]
+file = "rust-backend/crates/vezha-adapter-postgres/src/pool.rs"
+rule = "raw-sql-in-adapter"
+reason = "planted by the QA: a waiver of the rule that closes the adapter"
+owner = "qa"
+expires = "2027-02-25"')" 0
+judge "allowlist: ... while an [[ignore]] of a rule outside the program stays possible (control)" green "$(refused_real '[[ignore]]
+file = "rust-backend/crates/vezha-backend/src/startup.rs"
+rule = "infra-literal-url"
+reason = "planted by the QA as the control of the waiver switch"
+owner = "qa"
+expires = "2027-02-25"')" 0
 judge "allowlist: a missing approval refused" red "$(refused '[[allow_sql]]
 file = "rust-backend/crates/vezha-adapter-postgres/src/maintenance.rs"
 reason = "planted by QA to measure the width of the glob"

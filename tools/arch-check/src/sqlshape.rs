@@ -114,14 +114,21 @@ const UTILITY_ONE_NAME: &[&str] = &[
 /// A plain one-word name after a utility verb that is prose and not a table (`ANALYZE failed`, `LOCK poisoned`,
 /// `LISTEN port`). A word that ends in `ed` or `ing` is prose as well.
 const PROSE_NAMES: &[&str] = &[
-    "error", "errors", "ok", "done", "complete", "timeout", "port", "panic", "mutex", "guard", "state", "status",
-    "now", "again", "failure", "success", "this", "that", "them", "here", "there", "all", "none", "the", "not",
-    "yes", "first", "later", "next", "info", "data", "lock", "locks",
-    "a", "an", "i", "it", "is", "as", "at", "by", "in", "of", "on", "or", "so", "to", "up", "we", "if",
+    "error", "errors", "ok", "done", "complete", "timeout", "port", "panic", "mutex", "guard",
+    "state", "status", "now", "again", "failure", "success", "this", "that", "them", "here",
+    "there", "all", "none", "the", "not", "yes", "first", "later", "next", "info", "data", "lock",
+    "locks", "a", "an", "i", "it", "is", "as", "at", "by", "in", "of", "on", "or", "so", "to",
+    "up", "we", "if",
 ];
 
 /// Names `SHOW` takes without an underscore.
-const SHOW_NAMES: &[&str] = &["timezone", "datestyle", "intervalstyle", "role", "search_path"];
+const SHOW_NAMES: &[&str] = &[
+    "timezone",
+    "datestyle",
+    "intervalstyle",
+    "role",
+    "search_path",
+];
 
 /// What `SELECT <this>` can start with without a FROM: a SQL keyword value or function.
 const SELECT_VALUE_WORDS: &[&str] = &[
@@ -209,8 +216,8 @@ fn qualified_name(rest: &str) -> bool {
 
 /// `notify.rs` is a file name, not `schema.table`.
 const FILE_EXTENSIONS: &[&str] = &[
-    "rs", "toml", "json", "txt", "md", "yaml", "yml", "sql", "log", "conf", "cfg", "sh", "py", "js", "ts", "lock",
-    "proto", "env", "csv", "html", "css",
+    "rs", "toml", "json", "txt", "md", "yaml", "yml", "sql", "log", "conf", "cfg", "sh", "py",
+    "js", "ts", "lock", "proto", "env", "csv", "html", "css",
 ];
 
 /// A plain one-word name (`users`, `sessions`, `t1`) that is not prose.
@@ -218,7 +225,8 @@ fn plain_name(rest: &str) -> bool {
     one_name(rest).is_some_and(|n| {
         !n.is_empty()
             && n.chars().next().is_some_and(|c| c.is_ascii_lowercase())
-            && n.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
+            && n.chars()
+                .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit())
             && !n.ends_with("ed")
             && !n.ends_with("ing")
             && !PROSE_NAMES.contains(&n)
@@ -316,7 +324,10 @@ fn soft_shape(text: &str) -> bool {
         "refresh" if at(0) == "materialized" && at(1) == "view" => 2,
         "release" if at(0) == "savepoint" => 2,
         "set" if matches!(at(0), "local" | "session") => {
-            if rest.contains('=') || rest.to_ascii_lowercase().contains(" to '") || has("authorization") {
+            if rest.contains('=')
+                || rest.to_ascii_lowercase().contains(" to '")
+                || has("authorization")
+            {
                 2
             } else {
                 0
@@ -430,10 +441,7 @@ fn upper_shape(text: &str) -> bool {
             }
         }
         "DISCARD" if single => {
-            if matches!(
-                token,
-                "ALL" | "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY"
-            ) {
+            if matches!(token, "ALL" | "PLANS" | "SEQUENCES" | "TEMP" | "TEMPORARY") {
                 return true;
             }
         }
@@ -551,9 +559,15 @@ mod tests {
         assert!(is_sql("sElEcT id fRoM users wHeRe id = $1"));
         assert!(is_sql("Create Table t (a int)"));
         // MERGE, COMMENT, REFRESH, RELEASE, SET LOCAL, DO in every case
-        assert!(is_sql("MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"));
-        assert!(is_sql("merge into t using s on t.id = s.id when matched then delete"));
-        assert!(is_sql("Merge Into t Using s On t.id = s.id When Matched Then Delete"));
+        assert!(is_sql(
+            "MERGE INTO t USING s ON t.id = s.id WHEN MATCHED THEN DELETE"
+        ));
+        assert!(is_sql(
+            "merge into t using s on t.id = s.id when matched then delete"
+        ));
+        assert!(is_sql(
+            "Merge Into t Using s On t.id = s.id When Matched Then Delete"
+        ));
         assert!(is_sql("COMMENT ON TABLE t IS 'x'"));
         assert!(is_sql("comment on column t.a is 'x'"));
         assert!(is_sql("REFRESH MATERIALIZED VIEW mv"));

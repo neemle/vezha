@@ -1,0 +1,3 @@
+# VEZHA-29 S-RAW-1b (QF-3): down.sql carries its OWN BEGIN .. COMMIT, so that it is one transaction however it is run (psql -f, or the facility's
+# revert); the facility must not wrap it in a second one (the file's COMMIT would end that early). up.sql has nothing to do (a comment).
+run_in_transaction = false

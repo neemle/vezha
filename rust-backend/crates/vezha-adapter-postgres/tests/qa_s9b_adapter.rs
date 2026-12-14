@@ -25,7 +25,9 @@ use vezha_domain::notification_policy::{Alert, AlertKey, Decision, Event, HeldCl
 use vezha_domain::notification_policy::{PolicySet, Route};
 use vezha_domain::notification_policy::{Scope, Secs, Severity, Silence};
 
-const RUNBOOK_SQL: &str = include_str!("../sql/notification-policy-s9b2-up-concurrently.sql");
+const RUNBOOK_SQL: &str = include_str!(
+    "../migrations/business/00000000000007_notification_policy_s9b2_cluster_wake_index/up.sql"
+);
 
 /// A store that saves a policy right BEFORE the evaluator's read of the rows (`before_slice`) or right AFTER it
 /// (`after_slice`), and counts the reads of the policy by itself (the evaluator makes none: the policy comes with the

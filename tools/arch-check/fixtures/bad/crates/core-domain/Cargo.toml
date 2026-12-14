@@ -9,3 +9,4 @@ edition = "2024"
 core-adapter = { path = "../core-adapter" }
 sqlx = "0.8"
 chrono = "0.4"
+diesel_migrations = "2"

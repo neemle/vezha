@@ -21,7 +21,11 @@ license.workspace = true
 
 [dependencies]
 diesel = { version = "=2.4.0", default-features = false, features = ["postgres_backend", "time", "uuid", "serde_json", "32-column-tables"] }
-diesel-async = { version = "=0.10.0", default-features = false, features = ["postgres", "deadpool"] }
+diesel-async = { version = "=0.10.0", default-features = false, features = ["postgres", "deadpool", "migrations", "async-connection-wrapper"] }
+# VEZHA-29 S-RAW-1: the migrator (`src/migrator.rs`). `embed_migrations!` embeds `migrations/business/` and `migrations/metrics/` at
+# compile time; SQL appears ONLY under `migrations/**` (owner decision D1). No backend feature of its own (`postgres` would turn on
+# diesel's libpq): the macro reads the directories, the connection is diesel-async's.
+diesel_migrations = { version = "=2.4.0", default-features = false }
 # The pool crate diesel-async's `deadpool` feature already brings (0.13.1); the direct edge is for `Runtime`, `Timeouts`,
 # `Manager` (the single-flight gate wraps the manager), `Object::take` (the condemn guard).
 deadpool = { version = "0.13.1", default-features = false, features = ["managed", "rt_tokio_1"] }
