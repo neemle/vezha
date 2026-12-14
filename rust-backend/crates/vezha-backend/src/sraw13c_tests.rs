@@ -272,7 +272,7 @@ fn the_pages_of_the_audit_read_take_a_pinned_part_of_the_class_and_the_writes_ke
     // take the write p95 up by 121 % on the QA's 1.2 million row cell, one holds it (+0.3 %)
     assert_eq!(AUDIT_PAGE_CONCURRENCY, 1);
     assert!(
-        AUDIT_PAGE_CONCURRENCY * 4 <= AUDIT_POOL_MAX_SIZE,
+        std::hint::black_box(AUDIT_PAGE_CONCURRENCY) * 4 <= AUDIT_POOL_MAX_SIZE,
         "the pages never hold more than a quarter of the class: the writes keep at least {} of {AUDIT_POOL_MAX_SIZE}",
         AUDIT_POOL_MAX_SIZE - AUDIT_PAGE_CONCURRENCY
     );
