@@ -1517,16 +1517,16 @@ mod tests {
             |name: &str| format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON t (c)");
         assert_eq!(
             concurrent_index_names(&script(&sixty_three)),
-            [sixty_three.clone()]
+            vec![sixty_three.clone()]
         );
         // an unquoted name is folded (ASCII) first and cut after: the cut name is lower case
         assert_eq!(
             concurrent_index_names(&script(&long)),
-            [sixty_three.clone()]
+            vec![sixty_three.clone()]
         );
         assert_eq!(
             concurrent_index_names(&script(&long.replace("idx_", "IDX_"))),
-            [sixty_three.clone()]
+            vec![sixty_three.clone()]
         );
         // a quoted one keeps its case and is cut too
         let quoted = format!("\"Q{}\"", "b".repeat(70));
