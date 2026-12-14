@@ -7,7 +7,9 @@
 use crate::http::support::repo_api_error;
 use crate::*;
 use vezha_application::mail_guard::{SendDecision, SendKey};
-use vezha_application::personal_channels::{NewPersonalChannel, PersonalChannel};
+use vezha_application::personal_channels::{
+    CreateStep, DeleteStep, NewPersonalChannel, PersonalChannel, VerifyStep,
+};
 use vezha_application::{MailGuard, PersonalChannels};
 use vezha_domain::entities::NotificationChannel;
 
@@ -52,7 +54,24 @@ pub(crate) async fn insert_notification_channel(
             EMAIL_UNVERIFIED_CHANNELS_PER_USER,
         )
         .await
-        .map_err(|err| repo_api_error("failed to create notification channel", err))
+        .map_err(|failed| {
+            // a table with neither column of the configuration: the route's own 500, as ever
+            if failed.step == CreateStep::ConfigColumn {
+                return ApiError::internal(
+                    0x00060004,
+                    "notification_channels table is missing config/config_json column",
+                );
+            }
+            // the text each step of the unit always had
+            let message = match failed.step {
+                CreateStep::Probe | CreateStep::ConfigColumn => "failed to inspect table columns",
+                CreateStep::Begin => "failed to begin the notification channel insert",
+                CreateStep::Lock => "failed to lock the user for a notification channel",
+                CreateStep::Insert => "failed to create notification channel",
+                CreateStep::Commit => "failed to commit the notification channel insert",
+            };
+            repo_api_error(message, failed.error)
+        })
 }
 
 pub(crate) async fn create_notification_channel(
@@ -181,10 +200,16 @@ pub(crate) async fn delete_notification_channel(
     // code is not purged by anything else, so a channel that was added, mailed and deleted left
     // a row behind). VEZHA-33 D1: the two deletes are ONE transaction (the port's), so a channel is never
     // deleted with its code left behind, nor kept when the code cannot be removed.
-    store
-        .delete_channel(channel_id)
-        .await
-        .map_err(|err| repo_api_error("failed to delete notification channel", err))?;
+    store.delete_channel(channel_id).await.map_err(|failed| {
+        // the text each step of the unit always had
+        let message = match failed.step {
+            DeleteStep::Begin => "failed to begin the channel delete",
+            DeleteStep::Channel => "failed to delete notification channel",
+            DeleteStep::Code => "failed to remove the verification code of a deleted channel",
+            DeleteStep::Commit => "failed to commit the channel delete",
+        };
+        repo_api_error(message, failed.error)
+    })?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -870,10 +895,16 @@ pub(crate) async fn verify_channel_otp(
     // Mark channel as verified (and clear its lifetime failures and lock, VEZHA-201) and consume
     // the code: VEZHA-33 D1, ONE transaction (the port's). A code that cannot be consumed no longer leaves a
     // verified channel behind it (it used to: the result of the delete was ignored).
-    store
-        .verify_channel(channel_id)
-        .await
-        .map_err(|e| repo_api_error("failed to verify channel", e))?;
+    store.verify_channel(channel_id).await.map_err(|failed| {
+        // the text each step of the unit always had
+        let message = match failed.step {
+            VerifyStep::Begin => "failed to begin the channel verification",
+            VerifyStep::Channel => "failed to verify channel",
+            VerifyStep::Code => "failed to consume the verification code",
+            VerifyStep::Commit => "failed to commit the channel verification",
+        };
+        repo_api_error(message, failed.error)
+    })?;
 
     // Return updated channel
     Ok(Json(NotificationChannelResponse {

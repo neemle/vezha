@@ -42,8 +42,8 @@ use crate::mcp_store::{
     TokenListItem as McpTokenListItem, TokenRow as McpTokenRow,
 };
 use crate::personal_channels::{
-    ChannelInsert, DeadLetterRecord, LifetimeAttempt, NewPersonalChannel, PersonalChannel,
-    PersonalChannels, VerifyAttempt,
+    ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
+    PersonalChannel, PersonalChannels, StepError as UnitError, VerifyAttempt, VerifyStep,
 };
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
@@ -505,11 +505,11 @@ impl PersonalChannels for Unwired {
         &self,
         _channel: &NewPersonalChannel,
         _unverified_email_cap: i64,
-    ) -> Result<ChannelInsert, RepoError> {
-        Err(RepoError::NotWired(nw(
-            "personal_channels",
-            "create_channel",
-        )))
+    ) -> Result<ChannelInsert, UnitError<CreateStep>> {
+        Err(UnitError::new(
+            CreateStep::Probe,
+            RepoError::NotWired(nw("personal_channels", "create_channel")),
+        ))
     }
 
     async fn list_channels(&self, _user: Uuid) -> Result<Vec<PersonalChannel>, RepoError> {
@@ -542,11 +542,11 @@ impl PersonalChannels for Unwired {
         )))
     }
 
-    async fn delete_channel(&self, _id: Uuid) -> Result<(), RepoError> {
-        Err(RepoError::NotWired(nw(
-            "personal_channels",
-            "delete_channel",
-        )))
+    async fn delete_channel(&self, _id: Uuid) -> Result<(), UnitError<DeleteStep>> {
+        Err(UnitError::new(
+            DeleteStep::Begin,
+            RepoError::NotWired(nw("personal_channels", "delete_channel")),
+        ))
     }
 
     async fn resend_guard_expiry(&self, _channel: Uuid) -> Result<Option<Timestamp>, RepoError> {
@@ -593,11 +593,11 @@ impl PersonalChannels for Unwired {
         )))
     }
 
-    async fn verify_channel(&self, _channel: Uuid) -> Result<(), RepoError> {
-        Err(RepoError::NotWired(nw(
-            "personal_channels",
-            "verify_channel",
-        )))
+    async fn verify_channel(&self, _channel: Uuid) -> Result<(), UnitError<VerifyStep>> {
+        Err(UnitError::new(
+            VerifyStep::Begin,
+            RepoError::NotWired(nw("personal_channels", "verify_channel")),
+        ))
     }
 
     async fn sweep_expired_telegram_links(

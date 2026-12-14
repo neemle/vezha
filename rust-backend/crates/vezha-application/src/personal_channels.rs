@@ -85,6 +85,72 @@ pub enum ChannelInsert {
     CapReached,
 }
 
+/// The step of the create unit that failed (the route keeps the text it always had for each).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CreateStep {
+    /// Asking the table which columns it has.
+    Probe,
+    /// The table has neither a `config_json` nor a `config` column (not a channel table): nothing was stored and nothing was begun. The
+    /// route answers its own 500 (`0x00060004`), as it always did.
+    ConfigColumn,
+    /// `BEGIN` (and the bounds of the transaction).
+    Begin,
+    /// The user's advisory lock.
+    Lock,
+    /// The count and the insert.
+    Insert,
+    /// `COMMIT`.
+    Commit,
+}
+
+/// The step of the delete unit that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeleteStep {
+    /// `BEGIN`.
+    Begin,
+    /// The delete of the channel.
+    Channel,
+    /// The delete of its stored code.
+    Code,
+    /// `COMMIT`.
+    Commit,
+}
+
+/// The step of the verification unit that failed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VerifyStep {
+    /// `BEGIN`.
+    Begin,
+    /// The update of the channel.
+    Channel,
+    /// The delete of the consumed code.
+    Code,
+    /// `COMMIT`.
+    Commit,
+}
+
+/// A unit of work that failed, and the step it failed at (the route's text is chosen by the step; a failure is never an answer).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StepError<S> {
+    /// Where it failed.
+    pub step: S,
+    /// Why.
+    pub error: RepoError,
+}
+
+impl<S> StepError<S> {
+    /// A failure of `step`.
+    pub fn new(step: S, error: RepoError) -> Self {
+        StepError { step, error }
+    }
+}
+
+impl<S: std::fmt::Debug> std::fmt::Display for StepError<S> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:?}: {}", self.step, self.error)
+    }
+}
+
 /// What [`PersonalChannels::take_verify_attempt`] found.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum VerifyAttempt {
@@ -131,7 +197,7 @@ pub trait PersonalChannels: Send + Sync {
         &self,
         channel: &NewPersonalChannel,
         unverified_email_cap: i64,
-    ) -> Result<ChannelInsert, RepoError>;
+    ) -> Result<ChannelInsert, StepError<CreateStep>>;
 
     /// The personal channels of `user`, oldest first (a cluster channel is never listed, even one this user made).
     async fn list_channels(&self, user: Uuid) -> Result<Vec<PersonalChannel>, RepoError>;
@@ -152,7 +218,7 @@ pub trait PersonalChannels: Send + Sync {
 
     /// Deletes the personal channel `id` and its stored verification code, ONE unit (never a channel deleted with its code left behind,
     /// nor kept when the code cannot be removed). A cluster channel is not touched.
-    async fn delete_channel(&self, id: Uuid) -> Result<(), RepoError>;
+    async fn delete_channel(&self, id: Uuid) -> Result<(), StepError<DeleteStep>>;
 
     /// The expiry of the verification code stored for `channel` (the resend guard reads it), `None` when there is no code.
     async fn resend_guard_expiry(&self, channel: Uuid) -> Result<Option<Timestamp>, RepoError>;
@@ -185,7 +251,7 @@ pub trait PersonalChannels: Send + Sync {
     ) -> Result<LifetimeAttempt, RepoError>;
 
     /// Marks `channel` verified, clears its failure count and lock and consumes its code, ONE unit.
-    async fn verify_channel(&self, channel: Uuid) -> Result<(), RepoError>;
+    async fn verify_channel(&self, channel: Uuid) -> Result<(), StepError<VerifyStep>>;
 
     /// Deletes up to `limit` link tokens that expired more than `older_than_secs` ago (used or not; rows another sweeper holds are
     /// skipped); the number deleted.

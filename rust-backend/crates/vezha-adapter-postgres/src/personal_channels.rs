@@ -4,7 +4,7 @@
 //!
 //! | method | before (one literal each unless noted) | here |
 //! |---|---|---|
-//! | `create_channel` | `SELECT pg_advisory_xact_lock(hashtextextended('vezha:notification-channels:' \|\| $1::uuid::text, 0))` and a `format!`-built `INSERT INTO notification_channels (<columns the table really has>) SELECT <values> WHERE $3 <> 'Email' OR (SELECT count(*) .. WHERE user_id = $2 AND type = 'Email' AND verified = false) < $n`, in one transaction (`begin`, lock, insert, `commit`) | ONE transaction of this method: the lock (the SAME key text), the count, the insert. The two statements run under the lock a second creator of the same user waits for, so the count a creator reads is the count after every creator before it committed: exactly the old guarantee (the old statement took its snapshot after the lock too). The column set is the baseline's (the old code asked `information_schema` which of `created_at`, `verified`, `display_name`, `config_json` / `config` the table has: the baseline migration creates all of them, see the table in `TESTING.md`) |
+//! | `create_channel` | `SELECT pg_advisory_xact_lock(hashtextextended('vezha:notification-channels:' \|\| $1::uuid::text, 0))` and a `format!`-built `INSERT INTO notification_channels (<columns the table really has>) SELECT <values> WHERE $3 <> 'Email' OR (SELECT count(*) .. WHERE user_id = $2 AND type = 'Email' AND verified = false) < $n`, in one transaction (`begin`, lock, insert, `commit`) | ONE transaction of this method: the lock (the SAME key text), the count, the insert. The two statements run under the lock a second creator of the same user waits for, so the count a creator reads is the count after every creator before it committed: exactly the old guarantee (the old statement took its snapshot after the lock too). The column set: the old code asked `information_schema` which of `created_at`, `verified`, `display_name`, `config_json` / `config` the table has and built the `INSERT` from that; the typed form reads the same question once (`legacy_channel_shapes::read_shape`) and the baseline shape (all four, `config_json`) is the typed `notification_channels` declaration, the other fifteen shapes each a private `table!` of their own columns (`legacy_channel_shapes.rs`), so the two existing tests of the shapes run unchanged |
 //! | `list_channels` | `SELECT * FROM notification_channels WHERE user_id = $1 AND kind IS NULL ORDER BY created_at ASC` | the same, the id a second sort key (ties had no order) |
 //! | `find_channel`, `channel_owner` | `SELECT id, user_id, type, config_json, verified, verify_locked_until [, display_name, created_at] FROM notification_channels WHERE id = $1 AND kind IS NULL` (two texts), `SELECT user_id .. WHERE id = $1 AND kind IS NULL` | one typed read and one typed owner read |
 //! | `rename_channel` | `UPDATE notification_channels SET display_name = $3 WHERE id = $1 AND user_id = $2 AND kind IS NULL RETURNING ..` | the same |
@@ -21,6 +21,8 @@
 //! Timestamps: a `Timestamp` of the port is bound as `timestamptz` TRUNCATED to the microsecond (what the old text did: the driver sent the
 //! microseconds). One connection per call, taken from the pool this repository is built on (the favourites pool: see `repositories.rs`).
 
+use std::sync::{Mutex, PoisonError};
+
 use async_trait::async_trait;
 use diesel::pg::data_types::PgInterval;
 use diesel::prelude::*;
@@ -31,8 +33,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 use vezha_application::RepoError as PortError;
 use vezha_application::personal_channels::{
-    ChannelInsert, DeadLetterRecord, LifetimeAttempt, NewPersonalChannel, PersonalChannel,
-    PersonalChannels, VerifyAttempt,
+    ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
+    PersonalChannel, PersonalChannels, StepError, VerifyAttempt, VerifyStep,
 };
 use vezha_domain::datetime::{self, Timestamp};
 
@@ -41,7 +43,7 @@ use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{hashtextextended, pg_advisory_xact_lock};
 use crate::legacy_channel_shapes::{create_legacy, read_shape};
-use crate::pool::{Conn, PgPool};
+use crate::pool::{Conn, PgPool, PooledConn};
 use crate::schema::{
     notification_channels as nc, notification_dead_letters as dead, otps,
     telegram_link_tokens as links,
@@ -166,10 +168,12 @@ impl PersonalChannels for PgPersonalChannels {
         &self,
         channel: &NewPersonalChannel,
         unverified_email_cap: i64,
-    ) -> Result<ChannelInsert, PortError> {
-        let mut conn = checkout(&self.pool).await?;
+    ) -> Result<ChannelInsert, StepError<CreateStep>> {
+        let mut conn = checkout(&self.pool)
+            .await
+            .map_err(|error| StepError::new(CreateStep::Probe, error))?;
         let result = create(&mut conn, channel, unverified_email_cap).await;
-        finish(conn, result)
+        finish_step(conn, result)
     }
 
     async fn list_channels(&self, user: Uuid) -> Result<Vec<PersonalChannel>, PortError> {
@@ -256,10 +260,12 @@ impl PersonalChannels for PgPersonalChannels {
         finish(conn, result)
     }
 
-    async fn delete_channel(&self, id: Uuid) -> Result<(), PortError> {
-        let mut conn = checkout(&self.pool).await?;
+    async fn delete_channel(&self, id: Uuid) -> Result<(), StepError<DeleteStep>> {
+        let mut conn = checkout(&self.pool)
+            .await
+            .map_err(|error| StepError::new(DeleteStep::Begin, error))?;
         let result = delete_unit(&mut conn, id).await;
-        finish(conn, result)
+        finish_step(conn, result)
     }
 
     async fn resend_guard_expiry(&self, channel: Uuid) -> Result<Option<Timestamp>, PortError> {
@@ -401,10 +407,12 @@ impl PersonalChannels for PgPersonalChannels {
         finish(conn, result)
     }
 
-    async fn verify_channel(&self, channel: Uuid) -> Result<(), PortError> {
-        let mut conn = checkout(&self.pool).await?;
+    async fn verify_channel(&self, channel: Uuid) -> Result<(), StepError<VerifyStep>> {
+        let mut conn = checkout(&self.pool)
+            .await
+            .map_err(|error| StepError::new(VerifyStep::Begin, error))?;
         let result = verify_unit(&mut conn, channel).await;
-        finish(conn, result)
+        finish_step(conn, result)
     }
 
     async fn sweep_expired_telegram_links(
@@ -537,18 +545,47 @@ impl PersonalChannels for PgPersonalChannels {
     }
 }
 
+/// The step a unit has reached (shared with the transaction's closure, which must be `Send`: a `Mutex`, not a `Cell`).
+struct Step<S: Copy>(Mutex<S>);
+
+impl<S: Copy> Step<S> {
+    fn new(step: S) -> Self {
+        Step(Mutex::new(step))
+    }
+
+    fn set(&self, step: S) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = step;
+    }
+
+    fn get(&self) -> S {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 /// The create unit: the user's lock (Email), the count, the insert. The shape of the table is read first (`legacy_channel_shapes`): the
-/// baseline shape is the typed `notification_channels`, every other shape its own private declaration.
+/// baseline shape is the typed `notification_channels`, every other shape its own private declaration. A failure names the step it was at
+/// (the route keeps the text it always had for each).
 async fn create(
     conn: &mut Conn,
     channel: &NewPersonalChannel,
     cap: i64,
-) -> Result<ChannelInsert, RepoError> {
-    let created_at = instant(channel.created_at)?;
-    let shape = read_shape(conn).await?;
+) -> Result<ChannelInsert, (CreateStep, RepoError)> {
+    let at = |error: RepoError| (CreateStep::Probe, error);
+    let created_at = instant(channel.created_at).map_err(at)?;
+    let shape = read_shape(conn).await.map_err(at)?;
+    if !shape.config_json && !shape.config {
+        return Err((
+            CreateStep::ConfigColumn,
+            RepoError::Internal(
+                "notification_channels table is missing config/config_json column".into(),
+            ),
+        ));
+    }
+    let step = Step::new(CreateStep::Begin);
     conn.transaction::<ChannelInsert, RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
         if channel.channel_type == "Email" {
+            step.set(CreateStep::Lock);
             // the key text of the old statement: a replica still on the old code and one on this one exclude each other
             diesel::select(pg_advisory_xact_lock(hashtextextended(
                 format!("vezha:notification-channels:{}", channel.user_id),
@@ -557,14 +594,15 @@ async fn create(
             .execute(tx)
             .await?;
         }
+        step.set(CreateStep::Insert);
         if !shape.is_baseline() {
-            return Ok(
-                if create_legacy(tx, channel, cap, created_at, shape).await? {
-                    ChannelInsert::Created
-                } else {
-                    ChannelInsert::CapReached
-                },
-            );
+            let created = create_legacy(tx, channel, cap, created_at, shape).await?;
+            step.set(CreateStep::Commit);
+            return Ok(if created {
+                ChannelInsert::Created
+            } else {
+                ChannelInsert::CapReached
+            });
         }
         if channel.channel_type == "Email" {
             // (`kind IS NULL`: a channel of a cluster is the cluster's, never one of the user's unverified Email channels; since S7b-2
@@ -578,6 +616,7 @@ async fn create(
                 .get_result(tx)
                 .await?;
             if unverified >= cap {
+                step.set(CreateStep::Commit);
                 return Ok(ChannelInsert::CapReached);
             }
         }
@@ -593,19 +632,24 @@ async fn create(
             ))
             .execute(tx)
             .await?;
+        step.set(CreateStep::Commit);
         Ok(ChannelInsert::Created)
     })
     .await
+    .map_err(|error| (step.get(), error))
 }
 
 /// The delete unit: the channel and its stored code, ONE transaction (never a channel deleted with its code left behind, nor kept when the
 /// code cannot be removed).
-async fn delete_unit(conn: &mut Conn, id: Uuid) -> Result<(), RepoError> {
+async fn delete_unit(conn: &mut Conn, id: Uuid) -> Result<(), (DeleteStep, RepoError)> {
+    let step = Step::new(DeleteStep::Begin);
     conn.transaction::<(), RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
+        step.set(DeleteStep::Channel);
         diesel::delete(nc::table.filter(nc::id.eq(id)).filter(nc::kind.is_null()))
             .execute(tx)
             .await?;
+        step.set(DeleteStep::Code);
         diesel::delete(
             otps::table
                 .filter(otps::otp_type.eq(EMAIL_VERIFY))
@@ -613,16 +657,20 @@ async fn delete_unit(conn: &mut Conn, id: Uuid) -> Result<(), RepoError> {
         )
         .execute(tx)
         .await?;
+        step.set(DeleteStep::Commit);
         Ok(())
     })
     .await
+    .map_err(|error| (step.get(), error))
 }
 
 /// The verification unit: verified, the failures and the lock cleared, the code consumed: ONE transaction (a code that cannot be consumed
 /// leaves no verified channel behind it).
-async fn verify_unit(conn: &mut Conn, channel: Uuid) -> Result<(), RepoError> {
+async fn verify_unit(conn: &mut Conn, channel: Uuid) -> Result<(), (VerifyStep, RepoError)> {
+    let step = Step::new(VerifyStep::Begin);
     conn.transaction::<(), RepoError, _>(async |tx: &mut AsyncPgConnection| {
         set_local_timeouts(tx, TxOptions::default()).await?;
+        step.set(VerifyStep::Channel);
         diesel::update(
             nc::table
                 .filter(nc::id.eq(channel))
@@ -635,6 +683,7 @@ async fn verify_unit(conn: &mut Conn, channel: Uuid) -> Result<(), RepoError> {
         ))
         .execute(tx)
         .await?;
+        step.set(VerifyStep::Code);
         diesel::delete(
             otps::table
                 .filter(otps::otp_type.eq(EMAIL_VERIFY))
@@ -642,7 +691,29 @@ async fn verify_unit(conn: &mut Conn, channel: Uuid) -> Result<(), RepoError> {
         )
         .execute(tx)
         .await?;
+        step.set(VerifyStep::Commit);
         Ok(())
     })
     .await
+    .map_err(|error| (step.get(), error))
+}
+
+/// [`finish`] for a unit that names the step it failed at: a connection the error condemns is thrown away, any other is given back; the
+/// error leaves as the port's, with its step.
+fn finish_step<T, S>(
+    mut conn: PooledConn,
+    result: Result<T, (S, RepoError)>,
+) -> Result<T, StepError<S>> {
+    match result {
+        Ok(value) => {
+            conn.absolve();
+            Ok(value)
+        }
+        Err((step, error)) => {
+            if !error.condemns_the_connection() {
+                conn.absolve();
+            }
+            Err(StepError::new(step, error.into()))
+        }
+    }
 }

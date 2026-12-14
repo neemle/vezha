@@ -524,3 +524,86 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
         "a guess is handed out only when its count is committed: {compared} handed out, {stored} counted (the day-ceiling killer test of this slice found `get_result` answering before the COMMIT)"
     );
 }
+
+/// SKIP LOCKED, the claim semantics of the sweep: a sweeper that holds 100 rows locked in an open transaction is SKIPPED, not waited for
+/// (the other sweeper takes the 50 that are left at once), and when that sweeper is KILLED its transaction ends and its rows are there for
+/// the next sweep (nothing is lost with a dead worker, nothing is taken twice).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_killed_sweepers_rows_reappear_and_a_live_one_is_not_waited_for() {
+    use diesel::prelude::*;
+    use diesel_async::RunQueryDsl;
+    let db = FavoritesDb::create().await;
+    let (store, fixture) = world(&db, 4).await;
+    let user = fixture.user().await;
+    for n in 0..150 {
+        fixture
+            .put_link(user, &format!("old-{n}"), -3 * 86_400, false)
+            .await;
+    }
+    // the "other worker": an open transaction that has claimed 100 rows (the same select the sweep makes)
+    let mut holder = db.connection().await;
+    holder.batch_execute("BEGIN").await.expect("begin");
+    let held: Vec<(Uuid,)> = diesel::sql_query(
+        "SELECT id FROM telegram_link_tokens WHERE expires_at < now() - interval '1 day' ORDER BY id LIMIT 100 FOR UPDATE SKIP LOCKED",
+    )
+    .load::<IdRow>(&mut holder)
+    .await
+    .expect("the holder claims 100 rows")
+    .into_iter()
+    .map(|r| (r.id,))
+    .collect();
+    assert_eq!(held.len(), 100);
+    let pid: i32 = diesel::sql_query("SELECT pg_backend_pid() AS id")
+        .load::<PidRow>(&mut holder)
+        .await
+        .expect("pid")[0]
+        .id;
+    let taken = tokio::time::timeout(
+        Duration::from_secs(5),
+        store.sweep_expired_telegram_links(86_400, 100),
+    )
+    .await
+    .expect("a sweep does not wait for the rows another sweeper holds")
+    .expect("sweep");
+    assert_eq!(
+        taken, 50,
+        "the sweep takes the rows nobody holds and skips the held ones"
+    );
+    // the holder is killed: its transaction rolls back and the 100 rows are free again
+    let mut killer = db.connection().await;
+    diesel::sql_query(format!("SELECT pg_terminate_backend({pid})::int AS id"))
+        .load::<PidRow>(&mut killer)
+        .await
+        .expect("terminate");
+    let mut left = 0;
+    for _ in 0..40 {
+        left = fixture.links().await.len();
+        if left == 100 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert_eq!(left, 100, "the killed worker's rows are still there");
+    assert_eq!(
+        store
+            .sweep_expired_telegram_links(86_400, 100)
+            .await
+            .expect("sweep"),
+        100,
+        "and the next sweep takes them"
+    );
+    assert!(fixture.links().await.is_empty());
+}
+
+#[derive(diesel::QueryableByName)]
+struct IdRow {
+    #[diesel(sql_type = diesel::sql_types::Uuid)]
+    id: Uuid,
+}
+
+#[derive(diesel::QueryableByName)]
+struct PidRow {
+    #[diesel(sql_type = diesel::sql_types::Integer)]
+    id: i32,
+}

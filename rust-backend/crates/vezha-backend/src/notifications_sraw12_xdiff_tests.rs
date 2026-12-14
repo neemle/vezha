@@ -1207,14 +1207,8 @@ async fn qa_sraw12_the_personal_channel_path_answers_the_same_before_and_after_i
         return;
     }
     // The committed transcript is the one of the code BEFORE S-RAW-12 (`17ee4c99`): a line that differs is a line this slice owns, and the
-    // ones it owns are pinned here, each with its reason (TESTING.md `## VEZHA-29 S-RAW-12`, section "the differential"):
-    //
-    // 1. the TEXT of four fixed 500 answers whose statements the move merged into one unit of the port (the status and the code of the
-    //    answer are the same except the create's, whose 0x00060004 was the answer to a table with no config column): the delete of a
-    //    channel and of its code ("failed to remove the verification code of a deleted channel" -> "failed to delete notification
-    //    channel"), the verification ("failed to consume the verification code" -> "failed to verify channel"), the create on a table that
-    //    is gone;
-    // 2. the situation `column-missing-channels-display-name`: the OLD routes tolerated a table with no `display_name` column on the reads
+    // ones it owns are pinned here, each with its reason (TESTING.md `## VEZHA-29 S-RAW-12`, section "the differential"). ONE situation
+    // differs, `column-missing-channels-display-name`: the OLD routes tolerated a table with no `display_name` column on the reads
     //    (`try_get(..).ok()`); the typed reads select it, so every read of a channel of such a table is a FAILED READ (a 500), never an
     //    answer: they fail closed. The column is created by the baseline migration at every start (`ADD COLUMN IF NOT EXISTS`), so a
     //    service whose table lacks it did not start. The new answers are committed in `..._display_name_new.txt`.
@@ -1259,23 +1253,10 @@ const DISPLAY_NAME_NEW_FILE: &str = concat!(
 
 const DISPLAY_NAME_SITUATION: &str = "column-missing-channels-display-name |";
 
-/// A line with the text of the four answers the move changed (and nothing else of it) put into one spelling, whichever tree wrote it.
+/// A line of the transcript as it is compared. (The four fixed 500 texts of the delete, the verification and the create are the steps of
+/// the units of the port and are byte-identical to the old ones: nothing is neutralised.)
 fn known_difference(line: &str) -> String {
-    line.replace(
-        "failed to remove the verification code of a deleted channel",
-        "<delete failed>",
-    )
-    .replace("failed to delete notification channel", "<delete failed>")
-    .replace("failed to consume the verification code", "<verify failed>")
-    .replace("failed to verify channel", "<verify failed>")
-    .replace(
-        r#"{"code":"0x00060004","error":"notification_channels table is missing config/config_json column"}"#,
-        "<create failed>",
-    )
-    .replace(
-        r#"{"code":"0x00FF0002","error":"failed to create notification channel"}"#,
-        "<create failed>",
-    )
+    line.to_string()
 }
 
 /// What nothing about a run decides: an id nobody named is `<uuid>`, a SHA-256 that is not a known address key stays (the keys of the

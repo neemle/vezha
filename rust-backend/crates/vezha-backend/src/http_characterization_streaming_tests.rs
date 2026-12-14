@@ -15665,9 +15665,12 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
         .await
         .expect("block the member and the platform admin");
     endpoint.blackhole();
+    // (VEZHA-29 S-RAW-12: the ordinary request of this test is one that holds a connection of the IN-TREE pool, as the channel list did
+    // before it moved to the adapter's pool: `GET /api/alert-rules` is still on the in-tree pool (S-RAW-4 moves it: then this probe
+    // needs another route that is)
     let stuck_before = tokio::spawn({
         let headers = auth(&built, Who::Owner);
-        async move { get_status_line(addr, "/api/notifications/channels", &headers).await }
+        async move { get_status_line(addr, "/api/alert-rules", &headers).await }
     });
 
     // tick 1: its statements go into the hole and wait ... then the bound runs out
@@ -15712,7 +15715,7 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     let answered = http_request(
         addr,
         "GET",
-        "/api/notifications/channels",
+        "/api/alert-rules",
         &auth(&built, Who::Owner),
         &[],
     )

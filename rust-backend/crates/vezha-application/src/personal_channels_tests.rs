@@ -90,7 +90,7 @@ fn an_unwired_port_names_itself_and_the_operation() {
         nw("take_lifetime_attempt")
     );
     assert_eq!(
-        store.delete_channel(id).await_now().unwrap_err(),
+        store.delete_channel(id).await_now().unwrap_err().error,
         nw("delete_channel")
     );
     assert_eq!(

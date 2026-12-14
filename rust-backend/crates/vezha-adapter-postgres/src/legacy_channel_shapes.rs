@@ -31,12 +31,15 @@ pub(crate) struct Shape {
     pub(crate) created_at: bool,
     pub(crate) verified: bool,
     pub(crate) display_name: bool,
+    /// The column of a CLUSTER's channel (S7b-1): the baseline has it, the shapes the old create accepted have not.
+    pub(crate) kind: bool,
 }
 
 impl Shape {
-    /// The shape the baseline migration leaves: the typed `notification_channels` declaration.
+    /// The shape the baseline migration leaves: the typed `notification_channels` declaration (the four columns AND `kind`: the table of
+    /// the old test of the sixteenth shape has the four and not `kind`, and its create is `j_c_v_d` below).
     pub(crate) fn is_baseline(self) -> bool {
-        self.config_json && self.created_at && self.verified && self.display_name
+        self.config_json && self.created_at && self.verified && self.display_name && self.kind
     }
 }
 
@@ -51,6 +54,7 @@ pub(crate) async fn read_shape(conn: &mut AsyncPgConnection) -> Result<Shape, Re
             "created_at",
             "verified",
             "display_name",
+            "kind",
         ]))
         .select(columns::column_name)
         .load(conn)
@@ -62,6 +66,7 @@ pub(crate) async fn read_shape(conn: &mut AsyncPgConnection) -> Result<Shape, Re
         created_at: has("created_at"),
         verified: has("verified"),
         display_name: has("display_name"),
+        kind: has("kind"),
     })
 }
 
@@ -82,6 +87,7 @@ macro_rules! shape_table {
 }
 
 // config_json x created_at x verified x display_name (the baseline, all four, is the typed `schema::notification_channels`)
+shape_table!(j_c_v_d {config_json -> Text, created_at -> Timestamptz, verified -> Bool, display_name -> Nullable<Text>,});
 shape_table!(j_c_v_ {config_json -> Text, created_at -> Timestamptz, verified -> Bool,});
 shape_table!(j_c__d {config_json -> Text, created_at -> Timestamptz, display_name -> Nullable<Text>,});
 shape_table!(j_c___ {config_json -> Text, created_at -> Timestamptz,});
@@ -219,10 +225,11 @@ pub(crate) async fn create_legacy(
                 count: k_____::table.filter(k_____::user_id.eq(channel.user_id)).filter(k_____::type_.eq("Email")).count(),
                 extra: [])
         }
-        // the baseline shape never gets here; a table with neither config column is the old internal error
-        (true, _, true, true, true) => Err(RepoError::Internal(
-            "the baseline shape is created by the typed declaration".into(),
-        )),
+        // the four columns and no `kind` (a table older than the cluster channels: the baseline shape is the same four WITH `kind`)
+        (true, _, true, true, true) => create_in!(tx, channel, cap, j_c_v_d, config_json, text,
+            count: j_c_v_d::table.filter(j_c_v_d::user_id.eq(channel.user_id)).filter(j_c_v_d::type_.eq("Email")).filter(j_c_v_d::verified.eq(false)).count(),
+            extra: [j_c_v_d::created_at.eq(created_at), j_c_v_d::verified.eq(false), j_c_v_d::display_name.eq(name)]),
+        // a table with neither config column is answered before the transaction (`ChannelInsert::ConfigColumnMissing`)
         (false, false, ..) => Err(RepoError::Internal(
             "notification_channels table is missing config/config_json column".into(),
         )),

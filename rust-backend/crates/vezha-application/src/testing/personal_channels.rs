@@ -22,8 +22,8 @@ use super::contract_personal_channels::{
 };
 use crate::clock::Clock;
 use crate::personal_channels::{
-    ChannelInsert, DeadLetterRecord, LifetimeAttempt, NewPersonalChannel, PersonalChannel,
-    PersonalChannels, VerifyAttempt,
+    ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
+    PersonalChannel, PersonalChannels, StepError as UnitError, VerifyAttempt, VerifyStep,
 };
 use crate::repo::RepoError;
 
@@ -189,8 +189,9 @@ impl PersonalChannels for InMemoryPersonalChannels {
         &self,
         channel: &NewPersonalChannel,
         unverified_email_cap: i64,
-    ) -> Result<ChannelInsert, RepoError> {
-        self.check()?;
+    ) -> Result<ChannelInsert, UnitError<CreateStep>> {
+        self.check()
+            .map_err(|e| UnitError::new(CreateStep::Begin, e))?;
         let mut state = self.state();
         if channel.channel_type == "Email" {
             let unverified = state
@@ -212,9 +213,12 @@ impl PersonalChannels for InMemoryPersonalChannels {
             .iter()
             .any(|row| row.channel.id == channel.id)
         {
-            return Err(RepoError::Conflict {
-                constraint: Some("notification_channels_pkey".into()),
-            });
+            return Err(UnitError::new(
+                CreateStep::Insert,
+                RepoError::Conflict {
+                    constraint: Some("notification_channels_pkey".into()),
+                },
+            ));
         }
         state.channels.push(Row {
             channel: PersonalChannel {
@@ -277,8 +281,9 @@ impl PersonalChannels for InMemoryPersonalChannels {
             }))
     }
 
-    async fn delete_channel(&self, id: Uuid) -> Result<(), RepoError> {
-        self.check()?;
+    async fn delete_channel(&self, id: Uuid) -> Result<(), UnitError<DeleteStep>> {
+        self.check()
+            .map_err(|e| UnitError::new(DeleteStep::Begin, e))?;
         let mut state = self.state();
         state
             .channels
@@ -378,8 +383,9 @@ impl PersonalChannels for InMemoryPersonalChannels {
         Ok(LifetimeAttempt::Taken(next))
     }
 
-    async fn verify_channel(&self, channel: Uuid) -> Result<(), RepoError> {
-        self.check()?;
+    async fn verify_channel(&self, channel: Uuid) -> Result<(), UnitError<VerifyStep>> {
+        self.check()
+            .map_err(|e| UnitError::new(VerifyStep::Begin, e))?;
         let mut state = self.state();
         if let Some(row) = state.personal_mut(channel) {
             row.channel.verified = true;

@@ -207,10 +207,10 @@ async fn the_typed_statements_read_the_indexes_the_old_ones_read_on_100000_rows(
     let new_attempt = rendered(
         &attempt,
         &[
-            ("$1", "'email_verify'"),
-            ("$2", "'00000000-0000-4000-8000-000000000042'::uuid"),
-            ("$3", "5"),
-            ("$4", "1"),
+            ("$1", "1"),
+            ("$2", "'email_verify'"),
+            ("$3", "'00000000-0000-4000-8000-000000000042'::uuid"),
+            ("$4", "5"),
         ],
     );
     println!("typed attempt: {new_attempt}");

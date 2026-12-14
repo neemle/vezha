@@ -19,8 +19,8 @@ use vezha_adapter_postgres::{PgConfig, PgMailGuard, PgPersonalChannels, PgPool};
 use vezha_application::RepoError;
 use vezha_application::mail_guard::{MailGuard, SendDecision, SendKey};
 use vezha_application::personal_channels::{
-    ChannelInsert, DeadLetterRecord, LifetimeAttempt, NewPersonalChannel, PersonalChannel,
-    PersonalChannels, VerifyAttempt,
+    ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
+    PersonalChannel, PersonalChannels, StepError, VerifyAttempt, VerifyStep,
 };
 use vezha_domain::datetime::Timestamp;
 
@@ -68,7 +68,7 @@ impl PersonalChannels for StoreClient {
         &self,
         channel: &NewPersonalChannel,
         cap: i64,
-    ) -> Result<ChannelInsert, RepoError> {
+    ) -> Result<ChannelInsert, StepError<CreateStep>> {
         self.personal.create_channel(channel, cap).await
     }
 
@@ -93,7 +93,7 @@ impl PersonalChannels for StoreClient {
         self.personal.rename_channel(id, user, display_name).await
     }
 
-    async fn delete_channel(&self, id: Uuid) -> Result<(), RepoError> {
+    async fn delete_channel(&self, id: Uuid) -> Result<(), StepError<DeleteStep>> {
         self.personal.delete_channel(id).await
     }
 
@@ -135,7 +135,7 @@ impl PersonalChannels for StoreClient {
             .await
     }
 
-    async fn verify_channel(&self, channel: Uuid) -> Result<(), RepoError> {
+    async fn verify_channel(&self, channel: Uuid) -> Result<(), StepError<VerifyStep>> {
         self.personal.verify_channel(channel).await
     }
 

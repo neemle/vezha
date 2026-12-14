@@ -540,7 +540,8 @@ async fn two_concurrent_link_mints_over_a_backlog_sweep_different_rows() {
     let probe = probe_of(&built, "tl-mint-probe").await;
     let first = call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK_PATH, None);
     let second = async {
-        wait_parked(&probe, "DELETE FROM telegram_link_tokens").await;
+        // (S-RAW-12: the typed statement spells the table as the diesel builder does, quoted)
+        wait_parked(&probe, "DELETE FROM \"telegram_link_tokens\"").await;
         call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK_PATH, None).await
     };
     let (first, second) = futures_util::future::join(first, second).await;
