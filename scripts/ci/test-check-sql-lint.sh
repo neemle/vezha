@@ -123,6 +123,11 @@ build_tree() {
     echo "fn main() {}" >"$tmp/t/rust-backend/$f"
   done
   echo "{}" >"$tmp/t/rust-backend/crates/vezha-backend/src/swagger.json"
+  # S-RAW-0f: the embedded migration files that the allow list names (the fake production run lists them in its dep-info, like embed_migrations!)
+  grep '^rust-backend/crates/vezha-adapter-postgres/migrations/' "$root/ci/sql-lint/compiled-data-allow.txt" | while read -r mig; do
+    mkdir -p "$(dirname "$tmp/t/$mig")"
+    echo "-- migration" >"$tmp/t/$mig"
+  done
   # the fake registry: one source tree per inventory package, holding exactly the functions ci/sql-lint/inventory.txt pins
   awk '$1 !~ /^#/ && NF >= 3 { print $1, $2 }' "$tmp/t/ci/sql-lint/inventory.txt" | sort -u >"$tmp/inventory.pairs"
   for pkg in tokio-postgres diesel diesel-async postgres-protocol; do
@@ -621,7 +626,7 @@ fi
 
 build_tree
 run FAKE_EXPANSION=crates/vezha-backend/src/macro_user.rs FAKE_EXPANSION_SITES=3 FAKE_ONLY=prod
-check "PLANTED a macro_rules! with one raw call, INVOKED three times: three sites, not one (the span of every hit is the definition)" 1 '295 sites in 115'
+check "PLANTED a macro_rules! with one raw call, INVOKED three times: three sites, not one (the span of every hit is the definition)" 1 "$(awk '!/^#/ && NF >= 3 { n += $1; g++ } END { printf "%d sites in %d", n + 3, g + 1 }' "$root/ci/baselines/sql-lint.txt")"
 
 # --------------------------------------------------------------------------------- finding 2: diesel's hidden macros, the allow-list
 build_tree
@@ -720,7 +725,7 @@ check "PLANTED a binding added between two others" 1 'pg_advisory_lock_shared'
 build_tree
 printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/tx.rs"
 run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/tx.rs" FAKE_ONLY=prod
-check "PLANTED a binding in tx.rs, which is no binding module since S-RAW-0f (the compiler guard counts it as a site of the pin)" 1 'pg_other_function'
+check "PLANTED a binding in tx.rs, which is no binding module since S-RAW-0f (the compiler guard counts it as a site of the pin)" 1 'diesel::define_sql_function .*src/tx.rs'
 build_tree
 tedit ci/arch/architecture.toml 's#^(sql_binding_globs = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/channels.rs",#'
 printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/channels.rs"

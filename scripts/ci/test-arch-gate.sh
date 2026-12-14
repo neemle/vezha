@@ -1964,39 +1964,39 @@ inertplant() { # inertplant <name> [file body] [pinned tokens, "none" for no ent
       "$INERTF" "$tokens" >>"$work/$1/architecture.toml"
   fi
 }
-inertplant s0f1 "$INERTBODY" none
-hit s0f1 "$INERTF" diesel-raw-escape "S-RAW-0f planted: an impl of SimpleConnection with no entry is a finding (the trait that runs a SQL string)"
-inertplant s0f2
-quiet s0f2 "S-RAW-0f control: the same impl pinned by [[inert_connection_impl]] (file, type, tokens) is green"
-inertplant s0f3 "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#/* nothing runs */ Ok(())#')"
-quiet s0f3 "S-RAW-0f control: a comment inside the impl is not a token: it is still the pinned one"
-inertplant s0f4 "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')"
-tool "$work/s0f4" --mode report
+inertplant r0f "$INERTBODY" none
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: an impl of SimpleConnection with no entry is a finding (the trait that runs a SQL string)"
+inertplant r0f
+quiet r0f "S-RAW-0f control: the same impl pinned by [[inert_connection_impl]] (file, type, tokens) is green"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#/* nothing runs */ Ok(())#')"
+quiet r0f "S-RAW-0f control: a comment inside the impl is not a token: it is still the pinned one"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')"
+tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: the body of the pinned impl changed (it now builds a sql_query): the entry is stale and the run stops"
 expect_out 'matches 0 impl' "S-RAW-0f: the refusal says the entry matches no impl"
 expect_out 'impl\(s\) found where the entry points: impl diesel' "S-RAW-0f: and it shows the tokens that are there instead"
-inertplant s0f5 "$(printf '%s' "$INERTBODY" | sed 's#Recorder#Renamed#g')"
-tool "$work/s0f5" --mode report
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Recorder#Renamed#g')"
+tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: the pinned type was renamed: the entry is stale (the entry names the type)"
-inertplant s0f6 "$INERTBODY
+inertplant r0f "$INERTBODY
 impl diesel::connection::SimpleConnection for Second {
     fn batch_execute(&mut self, query: &str) -> QueryResult<()> { Ok(()) }
 }"
-hit s0f6 "$INERTF" diesel-raw-escape "S-RAW-0f planted: a SECOND impl of SimpleConnection next to the pinned one is a finding of its own"
-inertplant s0f7 "use diesel::connection::SimpleConnection;
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: a SECOND impl of SimpleConnection next to the pinned one is a finding of its own"
+inertplant r0f "use diesel::connection::SimpleConnection;
 $INERTBODY"
-hit s0f7 "$INERTF" diesel-raw-escape "S-RAW-0f planted: a use of the trait in the file stays a finding (.batch_execute(..) needs it), the pinned impl notwithstanding"
-inertplant s0f8 "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')" 'impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; diesel : : sql_query ( query ) ; Ok ( ( ) ) } }'
-hit s0f8 "$INERTF" diesel-raw-escape "S-RAW-0f planted: the BODY of a pinned impl is still judged (a pin that names a body with a sql_query in it does not make the sql_query harmless)"
-inertplant s0f9 "pub fn nothing() {}"
-tool "$work/s0f9" --mode report
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: a use of the trait in the file stays a finding (.batch_execute(..) needs it), the pinned impl notwithstanding"
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#Ok(())#diesel::sql_query(query); Ok(())#')" 'impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; diesel : : sql_query ( query ) ; Ok ( ( ) ) } }'
+hit r0f "$INERTF" diesel-raw-escape "S-RAW-0f planted: the BODY of a pinned impl is still judged (a pin that names a body with a sql_query in it does not make the sql_query harmless)"
+inertplant r0f "pub fn nothing() {}"
+tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: an entry for a file that holds no such impl stops the run (a pin never outlives what it was written for)"
-inertplant s0f10 "$(printf '%s' "$INERTBODY" | sed 's#diesel::connection::SimpleConnection#diesel::connection::SimpleAsyncConnection#')"
-tool "$work/s0f10" --mode report
+inertplant r0f "$(printf '%s' "$INERTBODY" | sed 's#diesel::connection::SimpleConnection#diesel::connection::SimpleAsyncConnection#')"
+tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: the async trait is not the one the entry pins (the entry matches nothing)"
-inertplant s0f11 "$INERTBODY" "$INERTTOK"
-printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Recorder"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' "$INERTF" "$INERTTOK" >>"$work/s0f11/architecture.toml"
-tool "$work/s0f11" --mode report
+inertplant r0f "$INERTBODY" "$INERTTOK"
+printf '\n[[inert_connection_impl]]\nfile = "%s"\ntype = "Recorder"\ntokens = "%s"\nreason = "a recorder that keeps the text and executes nothing"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' "$INERTF" "$INERTTOK" >>"$work/r0f/architecture.toml"
+tool "$work/r0f" --mode report
 expect_rc 2 "S-RAW-0f planted: the same (file, type) listed twice is refused"
 
 if [ "$failures" -ne 0 ]; then

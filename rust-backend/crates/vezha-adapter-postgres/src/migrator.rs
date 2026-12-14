@@ -46,6 +46,17 @@
 //!   finds 04, 05 and 07 built by the owner-run scripts and records them. A migration that is not a CONCURRENTLY index build (a block
 //!   whose down is its own `BEGIN .. COMMIT` and drops tables) is never checked and its down is never run by the check, whatever it is
 //!   called. When the build's connection is lost the statement's own words come first in the error and the read that failed comes after.
+//!   **What "its own name" means (S-RAW-0f, QC-2 and QC-3).** The name is read as the SERVER reads it ([`concurrent_indexes`]): an unquoted
+//!   name folds ASCII letters only, a quoted one keeps its case, both are cut to 63 BYTES at a character boundary; nested comments, dollar
+//!   quotes and `E'..'` strings are skipped. And an INVALID index with that name is the migration's own only when it is an index OF the
+//!   table the script builds on (`ON [ONLY] [schema.]table`, resolved by the server on the run's connection with `to_regclass`): the same
+//!   name on a table of ANOTHER schema is not a leftover of this migration (it used to make the down drop the VALID index and every
+//!   start fail). A script whose `ON` clause cannot be read falls back to the name alone.
+//!   **A build of the SAME name by another session that is still running (QC-4, documented, not changed):** it is an INVALID index of the
+//!   migration's name, so the check cannot tell it from a leftover; the start runs the migration's down (`DROP INDEX CONCURRENTLY IF EXISTS`),
+//!   which waits behind that build for `lock_timeout` and then FAILS the start ("canceling statement due to lock timeout"). The other build
+//!   is not broken (it ends VALID), nothing is recorded over an INVALID index, and the next start finds the VALID index and records the
+//!   migration. "Left alone" above holds for other NAMES only; `pg_stat_progress_create_index` would tell a running build from a leftover.
 //!   **What bounds a build:** the waits of a `CONCURRENTLY` build for older transactions and snapshots are LOCK waits, each ended by
 //!   `lock_timeout` (120 s in production), and the statement as a whole by `statement_timeout` (300 s): a report or an
 //!   idle-in-transaction session older than 120 s anywhere in the database stops the start of every replica (each restart retries) until it

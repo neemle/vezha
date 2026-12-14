@@ -251,6 +251,14 @@ if not os.environ.get("FAKE_NO_ARTIFACT"):
             listed.append("../ci/sql-lint/clippy.toml")
         listed.append("Cargo.toml")
         listed.append("crates/vezha-backend/src/swagger.json")
+        # S-RAW-0f: the migration files embed_migrations! reads (named in ci/sql-lint/compiled-data-allow.txt), as the real dep-info lists them
+        allow = os.path.join(repo, "ci", "sql-lint", "compiled-data-allow.txt")
+        if os.path.isfile(allow):
+            with open(allow, encoding="utf-8") as handle:
+                for line in handle:
+                    entry = line.strip()
+                    if entry.startswith("rust-backend/crates/vezha-adapter-postgres/migrations/"):
+                        listed.append(entry[len("rust-backend/"):])
         if os.environ.get("FAKE_DATA") and os.environ.get("FAKE_DATA_RUN", RUN) == RUN:
             listed.append(os.environ["FAKE_DATA"])
     stem = f"a-{mode}"
