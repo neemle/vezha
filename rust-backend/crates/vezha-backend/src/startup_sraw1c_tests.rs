@@ -57,7 +57,8 @@ fn a_role_that_may_not_change_the_schema_is_told_what_the_message_of_the_server_
             "the schema script",
             MigrateError::Migration {
                 name: "00000000000004_notification_deliveries_s7d1_cluster_id_index".into(),
-                cause: "must be owner of table notification_deliveries".into(),
+                // the words measured against a real server (adapter test `qb10_..`): diesel's own prefix, then the server's
+                cause: "Failed to run 00000000000004_notification_deliveries_s7d1_cluster_id_index with: must be owner of table notification_deliveries".into(),
             },
         )
     );

@@ -42,7 +42,10 @@
 //! right to change the schema when a migration is pending, and `CREATE` on the schema at every start: the migrator's bookkeeping table is
 //! created with `CREATE TABLE IF NOT EXISTS`, which asks for the right before it looks whether the table is there. A role without it reads
 //! `failed to ensure business database schema: the migration harness failed: permission denied for schema public` (adapter test
-//! `qb10_a_role_that_may_not_change_the_schema_reads_the_servers_words`); the stack's services are believed to share one owner role
+//! `qb10_a_role_that_may_not_change_the_schema_reads_the_servers_words`); a role that may create in the schema but does not own the tables
+//! reads, when a migration is pending, `failed to ensure business database schema: migration 00000000000004_notification_deliveries_s7d1_cluster_id_index
+//! failed: Failed to run 00000000000004_notification_deliveries_s7d1_cluster_id_index with: must be owner of table notification_deliveries`
+//! (measured); the stack's services are believed to share one owner role
 //! (`stack/` is owner-only and was not read: an owner question, `## VEZHA-29 S-RAW-1c` in `TESTING.md`).
 use std::time::Duration;
 

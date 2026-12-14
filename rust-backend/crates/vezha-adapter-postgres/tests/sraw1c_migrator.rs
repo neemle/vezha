@@ -380,6 +380,10 @@ async fn qb2_the_probe_connection_is_gone_when_the_migrations_run() {
     run.await.expect("joined").expect("the run");
 }
 
+async fn conn_of(db: &EmptyDb) -> AsyncPgConnection {
+    db.connect().await
+}
+
 /// QB-10: what a role that may not change the schema reads. The business API runs the schema step at start (S-RAW-1); the role of the
 /// stack's services is the owner (unverified here: `stack/` is owner-only), so this is what an operator would see if a role were NOT.
 /// Printed for the notes; asserted as the server's own words.
@@ -421,9 +425,31 @@ async fn qb10_a_role_that_may_not_change_the_schema_reads_the_servers_words() {
 
     // (the same words in (2): `CREATE TABLE IF NOT EXISTS __diesel_schema_migrations` asks for the right to create in the schema BEFORE it
     // looks whether the table is there, so a role without CREATE on the schema is refused at every start, up to date or not)
+
+    // (3) the role may create in the schema and use every table, but is not their OWNER, and a migration is pending (the first of the three
+    // index migrations): the server's own words about the owner
     exec(
-        &mut admin,
-        &format!("DROP OWNED BY {role}; DROP ROLE {role}"),
+        &mut conn_of(&db).await,
+        "DELETE FROM __diesel_schema_migrations WHERE version >= '00000000000004'",
     )
     .await;
+    exec(
+        &mut conn_of(&db).await,
+        &format!(
+            "GRANT CREATE ON SCHEMA public TO {role}; GRANT ALL ON ALL TABLES IN SCHEMA public TO {role}"
+        ),
+    )
+    .await;
+    let pending = migrate_up(&as_role, MigrationSet::Business, &limits())
+        .await
+        .expect_err("a role that does not own the tables cannot build their index");
+    eprintln!("qb10 (3) a pending migration, a role that is not the owner of the table: {pending}");
+    assert!(
+        matches!(&pending, MigrateError::Migration { name, cause }
+            if name.starts_with("00000000000004_") && cause.contains("must be owner of table")),
+        "{pending}"
+    );
+    // the grants of the role live in the test database: take them away THERE, then the role (a cluster object) goes
+    exec(&mut conn_of(&db).await, &format!("DROP OWNED BY {role}")).await;
+    exec(&mut admin, &format!("DROP ROLE {role}")).await;
 }
