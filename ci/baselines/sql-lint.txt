@@ -58,8 +58,6 @@
 7 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/clusters.rs
 2 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/http/clusters.rs
 1 tokio_postgres::Transaction::query_opt rust-backend/crates/vezha-backend/src/http/clusters.rs
-1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/health_docs.rs
-1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/http/health_docs.rs
 1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/licences.rs
 4 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/licences.rs
 2 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/http/licences.rs
@@ -72,8 +70,6 @@
 1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/http/notifications.rs
 8 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/notifications.rs
 6 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/http/notifications.rs
-13 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
-3 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
 1 tokio_postgres::Client::batch_execute rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 7 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
@@ -89,7 +85,6 @@
 1 tokio_postgres::Transaction::query_one rust-backend/crates/vezha-backend/src/http/servers.rs
 1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/http/ws.rs
 2 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/incident_visibility.rs
-1 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/integration/keycloak.rs
 1 tokio_postgres::Client::batch_execute rust-backend/crates/vezha-backend/src/metrics_partition.rs
 2 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/metrics_partition.rs
 3 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/metrics_partition.rs

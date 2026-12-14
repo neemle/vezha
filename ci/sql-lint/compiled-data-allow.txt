@@ -27,5 +27,15 @@ rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_in
 rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000008_incident_one_open/up.sql
 rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000009_vezha_interval_secs/down.sql
 rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000009_vezha_interval_secs/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000010_account_count_views/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000010_account_count_views/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000011_clusters_owner_id_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000011_clusters_owner_id_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000012_servers_cluster_id_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000012_servers_cluster_id_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000013_licenses_customer_id_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000013_licenses_customer_id_index/up.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000014_alert_rules_cluster_id_index/down.sql
+rust-backend/crates/vezha-adapter-postgres/migrations/business/00000000000014_alert_rules_cluster_id_index/up.sql
 rust-backend/crates/vezha-adapter-postgres/migrations/metrics/00000000000001_timescale_baseline/up.sql
 rust-backend/crates/vezha-adapter-postgres/migrations/metrics_partitioned/00000000000001_partitioned_baseline/up.sql
