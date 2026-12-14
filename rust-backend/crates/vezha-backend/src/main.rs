@@ -423,6 +423,8 @@ mod qa_pg2c9_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
+mod qa_sraw2c_tests;
+#[cfg(test)]
 mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
