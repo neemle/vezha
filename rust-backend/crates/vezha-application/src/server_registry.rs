@@ -76,11 +76,8 @@ pub trait ServerRegistry: Send + Sync {
     async fn get(&self, server: Uuid) -> Result<Option<Server>, RepoError>;
 
     /// Changes a server and answers it as it stands afterwards; `None` when there is no such server.
-    async fn update(
-        &self,
-        server: Uuid,
-        update: ServerUpdate,
-    ) -> Result<Option<Server>, RepoError>;
+    async fn update(&self, server: Uuid, update: ServerUpdate)
+    -> Result<Option<Server>, RepoError>;
 
     /// Stores the platform pause of a server and answers it as it stands afterwards; `None` when there is no such server.
     async fn set_platform_paused(

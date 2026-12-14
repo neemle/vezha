@@ -127,7 +127,9 @@ impl ServerRegistry for InMemoryServerRegistry {
         }
         // all or nothing: a step that fails changes nothing (the real unit rolls back, the legacy row with it)
         if let Some(step) = state.broken {
-            return Err(RepoError::Internal(format!("the {step:?} step of the delete failed")));
+            return Err(RepoError::Internal(format!(
+                "the {step:?} step of the delete failed"
+            )));
         }
         state.legacy.retain(|s| *s != server);
         state.incidents.retain(|i| i.server != server);
@@ -189,7 +191,11 @@ impl RegistryFixture for InMemoryServerRegistry {
         let state = self.lock();
         Held {
             server: state.servers.iter().any(|s| s.id == server),
-            incidents: state.incidents.iter().filter(|i| i.server == server).count(),
+            incidents: state
+                .incidents
+                .iter()
+                .filter(|i| i.server == server)
+                .count(),
             events: state
                 .incidents
                 .iter()

@@ -347,10 +347,8 @@ macro_rules! plant {
     ($name:ident, $flaw:expr, $needle:expr) => {
         #[test]
         fn $name() {
-            let text = red(Some($flaw)).expect(concat!(
-                "the contract must be red for ",
-                stringify!($flaw)
-            ));
+            let text = red(Some($flaw))
+                .expect(concat!("the contract must be red for ", stringify!($flaw)));
             assert!(
                 text.contains($needle),
                 "red, but not for the rule `{}`: {text}",

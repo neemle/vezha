@@ -4,8 +4,8 @@
 
 use std::sync::Arc;
 
-use crate::agent_runtime::AgentRuntime;
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
+use crate::agent_runtime::AgentRuntime;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;

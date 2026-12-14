@@ -76,9 +76,17 @@ async fn a_delete_waits_for_a_mint_that_holds_the_row_and_sweeps_its_code() {
         tokio::spawn(async move { registry.delete(server).await })
     };
     tokio::time::sleep(Duration::from_millis(400)).await;
-    assert!(!deleting.is_finished(), "the delete waits for the mint's lock");
-    mint.batch_execute("COMMIT").await.expect("the mint commits");
-    deleting.await.expect("the task").expect("the delete finishes");
+    assert!(
+        !deleting.is_finished(),
+        "the delete waits for the mint's lock"
+    );
+    mint.batch_execute("COMMIT")
+        .await
+        .expect("the mint commits");
+    deleting
+        .await
+        .expect("the task")
+        .expect("the delete finishes");
     let held = fixture.held(server).await;
     assert_eq!(
         (held.server, held.codes),
@@ -120,7 +128,10 @@ async fn forty_takers_over_two_pools_get_one_token() {
                 winners += 1;
             }
         }
-        assert_eq!(winners, 1, "round {round}: exactly one taker gets the token");
+        assert_eq!(
+            winners, 1,
+            "round {round}: exactly one taker gets the token"
+        );
         assert_eq!(fixture.bootstrap_rows(server).await, 0);
     }
 }
@@ -128,7 +139,8 @@ async fn forty_takers_over_two_pools_get_one_token() {
 /// Forty hellos from forty addresses race for the first pin of a server that must stay put: one address is stored, and every answer says it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn forty_first_pins_of_a_server_that_must_stay_put_store_one_address_and_every_answer_is_that_one() {
+async fn forty_first_pins_of_a_server_that_must_stay_put_store_one_address_and_every_answer_is_that_one()
+ {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let runtime = Arc::new(PgAgentRuntime::new(db.pool(8)));
@@ -143,7 +155,9 @@ async fn forty_first_pins_of_a_server_that_must_stay_put_store_one_address_and_e
     for n in 0..40 {
         let runtime = runtime.clone();
         pins.push(tokio::spawn(async move {
-            runtime.pin_address(server, &format!("198.51.100.{n}")).await
+            runtime
+                .pin_address(server, &format!("198.51.100.{n}"))
+                .await
         }));
     }
     let mut answers = Vec::new();
@@ -176,11 +190,16 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
     let owner = fixture.account(AccountMark::Active, "Reject").await;
     let cluster = fixture.cluster(owner, Some(r#"["cpu"]"#)).await;
     let server = fixture.server(cluster).await;
-    fixture.licence(server, "Total", -1, 30, -1, (true, false, false, false)).await;
+    fixture
+        .licence(server, "Total", -1, 30, -1, (true, false, false, false))
+        .await;
     fixture.geo_block(Some(owner), "Country", "US", "").await;
     fixture.geo_block(None, "Country", "RU", "Ingress").await;
     let setup = PgAgentRuntime::new(db.pool(2));
-    setup.revoke_cert("abc123", None, "hammer").await.expect("revoke");
+    setup
+        .revoke_cert("abc123", None, "hammer")
+        .await
+        .expect("revoke");
     let policy = setup.policy_row(server).await.unwrap().unwrap();
     let licence = setup.licence_facts(server).await.unwrap().unwrap();
     let geo = setup.geo_rules(owner).await.unwrap();
@@ -206,7 +225,8 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
     };
     let mut workers = Vec::new();
     for _ in 0..6 {
-        let (victim, policy, licence, geo) = (victim.clone(), policy.clone(), licence.clone(), geo.clone());
+        let (victim, policy, licence, geo) =
+            (victim.clone(), policy.clone(), licence.clone(), geo.clone());
         workers.push(tokio::spawn(async move {
             let (mut answers, mut errors) = (0u32, 0u32);
             for _ in 0..120 {
@@ -229,7 +249,11 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
                 }
                 match victim.geo_rules(owner).await {
                     Ok(rules) => {
-                        assert_eq!(rules.len(), geo.len(), "a failed geo read was read as fewer rules");
+                        assert_eq!(
+                            rules.len(),
+                            geo.len(),
+                            "a failed geo read was read as fewer rules"
+                        );
                         answers += 1;
                     }
                     Err(_) => errors += 1,
@@ -253,14 +277,22 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
     }
     let (mut answers, mut errors) = (0, 0);
     for worker in workers {
-        let (a, e) = worker.await.expect("a worker never panics: no wrong answer was seen");
+        let (a, e) = worker
+            .await
+            .expect("a worker never panics: no wrong answer was seen");
         answers += a;
         errors += e;
     }
     stop.store(true, Ordering::SeqCst);
     killer.await.expect("the killer");
-    assert!(answers > 0, "nothing was ever answered: the hammer proved nothing");
-    assert!(errors > 0, "the sessions were never killed under a call ({answers} answers)");
+    assert!(
+        answers > 0,
+        "nothing was ever answered: the hammer proved nothing"
+    );
+    assert!(
+        errors > 0,
+        "the sessions were never killed under a call ({answers} answers)"
+    );
     eprintln!("agent runtime gate hammer: {answers} answers, {errors} errors, no wrong answer");
 }
 
@@ -297,7 +329,11 @@ async fn a_token_taken_under_killed_sessions_is_taken_or_still_there() {
     for n in 0..60u8 {
         let hash = vec![n; 32];
         // the issue itself may fail under the killer: only a token that was stored is judged
-        if setup.issue_bootstrap_token(hash.clone(), server, 30).await.is_err() {
+        if setup
+            .issue_bootstrap_token(hash.clone(), server, 30)
+            .await
+            .is_err()
+        {
             continue;
         }
         match victim.take_bootstrap_token(hash.clone(), server).await {
@@ -343,11 +379,17 @@ async fn a_missing_table_is_an_error_of_every_read_and_never_an_empty_answer() {
         let failed = match table {
             "geo_blocks" | "global_geo_blocks" => runtime.geo_rules(owner).await.is_err(),
             "licenses" => runtime.licence_facts(server).await.is_err(),
-            "bootstrap_tokens" => runtime.take_bootstrap_token(vec![1; 32], server).await.is_err(),
+            "bootstrap_tokens" => runtime
+                .take_bootstrap_token(vec![1; 32], server)
+                .await
+                .is_err(),
             "ca_credentials" => runtime.load_ca().await.is_err(),
             _ => runtime.cert_revoked("abc").await.is_err(),
         };
-        assert!(failed, "with `{table}` missing the read is an error, not an empty answer");
+        assert!(
+            failed,
+            "with `{table}` missing the read is an error, not an empty answer"
+        );
         probe
             .batch_execute(&format!("ALTER TABLE {table}_x RENAME TO {table}"))
             .await
@@ -412,26 +454,49 @@ async fn the_licence_day_is_the_databases_in_a_zone_apart_from_utc() {
         let owner = fixture.account(AccountMark::Active, "Allow").await;
         let cluster = fixture.cluster(owner, None).await;
         let server = fixture.server(cluster).await;
-        fixture.licence(server, "Total", -1, 30, -1, (true, false, false, false)).await;
+        fixture
+            .licence(server, "Total", -1, 30, -1, (true, false, false, false))
+            .await;
         let of_the_database = PgAgentRuntime::new(
-            vezha_adapter_postgres::PgPool::build(&db.config(2).with_database_time_zone()).expect("a pool"),
+            vezha_adapter_postgres::PgPool::build(&db.config(2).with_database_time_zone())
+                .expect("a pool"),
         );
         let ordinary = PgAgentRuntime::new(db.pool(2));
         // the instant is read around the two reads: the day may turn between them, so the expectation is a set of two days
         let before = time::OffsetDateTime::now_utc();
-        let facts = of_the_database.licence_facts(server).await.expect("the read").expect("facts");
-        let plain = ordinary.licence_facts(server).await.expect("the read").expect("facts");
+        let facts = of_the_database
+            .licence_facts(server)
+            .await
+            .expect("the read")
+            .expect("facts");
+        let plain = ordinary
+            .licence_facts(server)
+            .await
+            .expect("the read")
+            .expect("facts");
         let after = time::OffsetDateTime::now_utc();
         let day_in = |at: time::OffsetDateTime, hours: i64| {
-            vezha_domain::datetime::Day::from_date((at + time::Duration::hours(hours)).date()).expect("a day")
+            vezha_domain::datetime::Day::from_date((at + time::Duration::hours(hours)).date())
+                .expect("a day")
         };
         let zone_days = [day_in(before, offset_hours), day_in(after, offset_hours)];
         let utc_days = [day_in(before, 0), day_in(after, 0)];
-        assert!(zone_days.contains(&facts.judged_on), "{zone}: the database's day {zone_days:?}, judged on {:?}", facts.judged_on);
-        assert!(utc_days.contains(&plain.judged_on), "{zone}: an ordinary pool of the adapter sees the driver's UTC day {utc_days:?}, judged on {:?}", plain.judged_on);
+        assert!(
+            zone_days.contains(&facts.judged_on),
+            "{zone}: the database's day {zone_days:?}, judged on {:?}",
+            facts.judged_on
+        );
+        assert!(
+            utc_days.contains(&plain.judged_on),
+            "{zone}: an ordinary pool of the adapter sees the driver's UTC day {utc_days:?}, judged on {:?}",
+            plain.judged_on
+        );
         if zone_days.iter().all(|day| !utc_days.contains(day)) {
             apart += 1;
         }
     }
-    assert!(apart >= 1, "one of the two zones is a day apart from UTC at every hour of the day");
+    assert!(
+        apart >= 1,
+        "one of the two zones is a day apart from UTC at every hour of the day"
+    );
 }

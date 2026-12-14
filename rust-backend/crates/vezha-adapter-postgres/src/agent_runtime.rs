@@ -241,14 +241,12 @@ async fn pin(conn: &mut Conn, server: Uuid, address: &str) -> Result<Option<PinS
     // snapshot is taken after the winner's commit (the update that lost waited for it)
     let stands = match wrote {
         Some(row) => Some(row),
-        None => {
-            servers::table
-                .find(server)
-                .select((coalesce(servers::pinned_ip, ""), servers::ip_stick_mode))
-                .first::<(String, bool)>(conn)
-                .await
-                .optional()?
-        }
+        None => servers::table
+            .find(server)
+            .select((coalesce(servers::pinned_ip, ""), servers::ip_stick_mode))
+            .first::<(String, bool)>(conn)
+            .await
+            .optional()?,
     };
     Ok(stands.map(|(pinned_ip, ip_stick_mode)| PinState {
         pinned_ip,
@@ -519,4 +517,3 @@ impl AgentRuntime for PgAgentRuntime {
         finish(conn, result)
     }
 }
-

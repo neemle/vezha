@@ -188,7 +188,11 @@ async fn call(
     let response = world.app.fetch(request).await;
     let text = response.text();
     let shown = compact(&text);
-    format!("{} {}", response.status.as_u16(), &shown[..shown.len().min(2600)])
+    format!(
+        "{} {}",
+        response.status.as_u16(),
+        &shown[..shown.len().min(2600)]
+    )
 }
 
 /// The rows the writes touch, as the probe reads them.
@@ -256,27 +260,92 @@ async fn situation_lines(situation: &Situation) -> String {
     out.push_str(&format!("   counts: {}\n", counts(&world).await));
     for (who, token) in callers(&world) {
         let writes = [
-            ("PUT name", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some(format!(r#"{{"name":"renamed-by-{who}"}}"#))),
-            ("PUT alias", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some(format!(r#"{{"alias":"alias-of-{who}"}}"#))),
-            ("PUT alias-empty", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some(r#"{"alias":""}"#.to_string())),
-            ("PUT name+mode", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some(format!(r#"{{"name":"both-{who}","ingestMode":"Ignore"}}"#))),
-            ("PUT mode-invalid", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some(r#"{"ingestMode":"bogus"}"#.to_string())),
-            ("PUT empty", "PUT", format!("/api/clusters/{c}/servers/{s}"), Some("{}".to_string())),
-            ("PUT other-cluster-path", "PUT", format!("/api/clusters/{other}/servers/{s}"), Some(r#"{"name":"x"}"#.to_string())),
-            ("PUT pause", "PUT", format!("/api/clusters/{c}/servers/{s}/pause"), Some(r#"{"platformPaused":true}"#.to_string())),
-            ("PUT unpause", "PUT", format!("/api/clusters/{c}/servers/{s}/pause"), Some(r#"{"platformPaused":false}"#.to_string())),
-            ("PUT unknown-server", "PUT", format!("/api/clusters/{c}/servers/{}", Uuid::new_v4()), Some(r#"{"name":"x"}"#.to_string())),
+            (
+                "PUT name",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some(format!(r#"{{"name":"renamed-by-{who}"}}"#)),
+            ),
+            (
+                "PUT alias",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some(format!(r#"{{"alias":"alias-of-{who}"}}"#)),
+            ),
+            (
+                "PUT alias-empty",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some(r#"{"alias":""}"#.to_string()),
+            ),
+            (
+                "PUT name+mode",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some(format!(r#"{{"name":"both-{who}","ingestMode":"Ignore"}}"#)),
+            ),
+            (
+                "PUT mode-invalid",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some(r#"{"ingestMode":"bogus"}"#.to_string()),
+            ),
+            (
+                "PUT empty",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}"),
+                Some("{}".to_string()),
+            ),
+            (
+                "PUT other-cluster-path",
+                "PUT",
+                format!("/api/clusters/{other}/servers/{s}"),
+                Some(r#"{"name":"x"}"#.to_string()),
+            ),
+            (
+                "PUT pause",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}/pause"),
+                Some(r#"{"platformPaused":true}"#.to_string()),
+            ),
+            (
+                "PUT unpause",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{s}/pause"),
+                Some(r#"{"platformPaused":false}"#.to_string()),
+            ),
+            (
+                "PUT unknown-server",
+                "PUT",
+                format!("/api/clusters/{c}/servers/{}", Uuid::new_v4()),
+                Some(r#"{"name":"x"}"#.to_string()),
+            ),
         ];
         out.push_str(&format!("-- caller {who}\n"));
         for (label, path) in [
             ("GET list", format!("/api/clusters/{c}/servers")),
-            ("GET list other-cluster", format!("/api/clusters/{other}/servers")),
+            (
+                "GET list other-cluster",
+                format!("/api/clusters/{other}/servers"),
+            ),
             ("GET one", format!("/api/clusters/{c}/servers/{s}")),
-            ("GET one secret-server", format!("/api/clusters/{c}/servers/{secret}")),
-            ("GET one other-cluster-path", format!("/api/clusters/{other}/servers/{s}")),
-            ("GET one unknown", format!("/api/clusters/{c}/servers/{}", Uuid::new_v4())),
+            (
+                "GET one secret-server",
+                format!("/api/clusters/{c}/servers/{secret}"),
+            ),
+            (
+                "GET one other-cluster-path",
+                format!("/api/clusters/{other}/servers/{s}"),
+            ),
+            (
+                "GET one unknown",
+                format!("/api/clusters/{c}/servers/{}", Uuid::new_v4()),
+            ),
         ] {
-            out.push_str(&format!("{label}: {}\n", call(&world, &token, "GET", &path, None).await));
+            out.push_str(&format!(
+                "{label}: {}\n",
+                call(&world, &token, "GET", &path, None).await
+            ));
         }
         for (label, method, path, body) in writes {
             out.push_str(&format!(
@@ -287,7 +356,14 @@ async fn situation_lines(situation: &Situation) -> String {
         }
         out.push_str(&format!(
             "POST upgrade: {}\n",
-            call(&world, &token, "POST", &format!("/api/clusters/{c}/servers/{s}/upgrade"), None).await
+            call(
+                &world,
+                &token,
+                "POST",
+                &format!("/api/clusters/{c}/servers/{s}/upgrade"),
+                None
+            )
+            .await
         ));
         out.push_str(&format!("   after the caller: {}\n", counts(&world).await));
     }
@@ -296,17 +372,36 @@ async fn situation_lines(situation: &Situation) -> String {
     for (who, token) in callers(&world).into_iter().take(4) {
         out.push_str(&format!(
             "DELETE as {who}: {}\n   counts: {}\n",
-            call(&world, &token, "DELETE", &format!("/api/clusters/{c}/servers/{s}"), None).await,
+            call(
+                &world,
+                &token,
+                "DELETE",
+                &format!("/api/clusters/{c}/servers/{s}"),
+                None
+            )
+            .await,
             counts(&world).await
         ));
     }
     let owner = Some(world.token_of("owner"));
     for (label, path) in [
-        ("DELETE as owner other-cluster-path", format!("/api/clusters/{other}/servers/{s}")),
-        ("DELETE as owner unknown", format!("/api/clusters/{c}/servers/{}", Uuid::new_v4())),
+        (
+            "DELETE as owner other-cluster-path",
+            format!("/api/clusters/{other}/servers/{s}"),
+        ),
+        (
+            "DELETE as owner unknown",
+            format!("/api/clusters/{c}/servers/{}", Uuid::new_v4()),
+        ),
         ("DELETE as owner", format!("/api/clusters/{c}/servers/{s}")),
-        ("DELETE as owner again", format!("/api/clusters/{c}/servers/{s}")),
-        ("DELETE as owner secret-server", format!("/api/clusters/{c}/servers/{secret}")),
+        (
+            "DELETE as owner again",
+            format!("/api/clusters/{c}/servers/{s}"),
+        ),
+        (
+            "DELETE as owner secret-server",
+            format!("/api/clusters/{c}/servers/{secret}"),
+        ),
     ] {
         out.push_str(&format!(
             "{label}: {}\n   counts: {}\n   row: {}\n",
@@ -331,9 +426,14 @@ async fn qa_sraw7_the_server_routes_answer_the_same_before_and_after_their_state
         return;
     }
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the recorded transcript");
-    let (recorded, now): (Vec<&str>, Vec<&str>) = (recorded.lines().collect(), transcript.lines().collect());
+    let (recorded, now): (Vec<&str>, Vec<&str>) =
+        (recorded.lines().collect(), transcript.lines().collect());
     for (i, (old, new)) in recorded.iter().zip(now.iter()).enumerate() {
         assert_eq!(old, new, "line {} of the transcript differs", i + 1);
     }
-    assert_eq!(recorded.len(), now.len(), "the transcripts differ in length");
+    assert_eq!(
+        recorded.len(),
+        now.len(),
+        "the transcripts differ in length"
+    );
 }

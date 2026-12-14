@@ -499,7 +499,10 @@ impl crate::server_registry::ServerRegistry for Unwired {
         &self,
         _cluster: Uuid,
     ) -> Result<Vec<vezha_domain::entities::Server>, RepoError> {
-        Err(RepoError::NotWired(nw("server_registry", "list_by_cluster")))
+        Err(RepoError::NotWired(nw(
+            "server_registry",
+            "list_by_cluster",
+        )))
     }
 
     async fn get(
@@ -522,7 +525,10 @@ impl crate::server_registry::ServerRegistry for Unwired {
         _server: Uuid,
         _paused: bool,
     ) -> Result<Option<vezha_domain::entities::Server>, RepoError> {
-        Err(RepoError::NotWired(nw("server_registry", "set_platform_paused")))
+        Err(RepoError::NotWired(nw(
+            "server_registry",
+            "set_platform_paused",
+        )))
     }
 
     async fn delete(&self, _server: Uuid) -> Result<(), RepoError> {
@@ -551,7 +557,10 @@ impl crate::agent_runtime::AgentRuntime for Unwired {
     }
 
     async fn ip_mismatch_policy(&self, _owner: Uuid) -> Result<Option<String>, RepoError> {
-        Err(RepoError::NotWired(nw("agent_runtime", "ip_mismatch_policy")))
+        Err(RepoError::NotWired(nw(
+            "agent_runtime",
+            "ip_mismatch_policy",
+        )))
     }
 
     async fn pin_address(
@@ -584,7 +593,10 @@ impl crate::agent_runtime::AgentRuntime for Unwired {
         _server: Uuid,
         _ttl_minutes: i32,
     ) -> Result<(), RepoError> {
-        Err(RepoError::NotWired(nw("agent_runtime", "issue_bootstrap_token")))
+        Err(RepoError::NotWired(nw(
+            "agent_runtime",
+            "issue_bootstrap_token",
+        )))
     }
 
     async fn take_bootstrap_token(
@@ -592,7 +604,10 @@ impl crate::agent_runtime::AgentRuntime for Unwired {
         _hash: Vec<u8>,
         _server: Uuid,
     ) -> Result<Option<crate::agent_runtime::BootstrapGrant>, RepoError> {
-        Err(RepoError::NotWired(nw("agent_runtime", "take_bootstrap_token")))
+        Err(RepoError::NotWired(nw(
+            "agent_runtime",
+            "take_bootstrap_token",
+        )))
     }
 
     async fn restore_bootstrap_token(
@@ -601,7 +616,10 @@ impl crate::agent_runtime::AgentRuntime for Unwired {
         _server: Uuid,
         _expires_at: vezha_domain::datetime::Timestamp,
     ) -> Result<bool, RepoError> {
-        Err(RepoError::NotWired(nw("agent_runtime", "restore_bootstrap_token")))
+        Err(RepoError::NotWired(nw(
+            "agent_runtime",
+            "restore_bootstrap_token",
+        )))
     }
 
     async fn load_ca(&self) -> Result<Option<crate::agent_runtime::CaRow>, RepoError> {

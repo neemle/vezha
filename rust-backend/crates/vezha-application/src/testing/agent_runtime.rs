@@ -125,7 +125,11 @@ impl InMemoryAgentRuntime {
 }
 
 fn server_mut(state: &mut State, id: Uuid) -> Option<&mut ServerRec> {
-    state.servers.iter_mut().find(|(s, _)| *s == id).map(|(_, r)| r)
+    state
+        .servers
+        .iter_mut()
+        .find(|(s, _)| *s == id)
+        .map(|(_, r)| r)
 }
 
 #[async_trait]
@@ -162,8 +166,11 @@ impl AgentRuntime for InMemoryAgentRuntime {
 
     async fn licence_facts(&self, server: Uuid) -> Result<Option<LicenceFacts>, RepoError> {
         let state = self.up()?;
-        let mut rows: Vec<&AssignmentRec> =
-            state.assignments.iter().filter(|a| a.server == server).collect();
+        let mut rows: Vec<&AssignmentRec> = state
+            .assignments
+            .iter()
+            .filter(|a| a.server == server)
+            .collect();
         if rows.is_empty() {
             return Ok(None);
         }
@@ -211,7 +218,11 @@ impl AgentRuntime for InMemoryAgentRuntime {
             .map(|(_, a)| a.policy.clone()))
     }
 
-    async fn pin_address(&self, server: Uuid, address: &str) -> Result<Option<PinState>, RepoError> {
+    async fn pin_address(
+        &self,
+        server: Uuid,
+        address: &str,
+    ) -> Result<Option<PinState>, RepoError> {
         let mut state = self.up()?;
         let Some(rec) = server_mut(&mut state, server) else {
             return Ok(None);
@@ -273,10 +284,14 @@ impl AgentRuntime for InMemoryAgentRuntime {
         let mut state = self.up()?;
         let now = self.clock.now();
         if state.tokens.iter().any(|t| t.hash == hash) {
-            return Err(RepoError::Conflict { constraint: Some("bootstrap_tokens_pkey".into()) });
+            return Err(RepoError::Conflict {
+                constraint: Some("bootstrap_tokens_pkey".into()),
+            });
         }
         // the cleanup and the insert are one unit: the cleanup is applied only when the insert can be
-        state.tokens.retain(|t| !(t.server == server && t.expires_at <= now));
+        state
+            .tokens
+            .retain(|t| !(t.server == server && t.expires_at <= now));
         state.tokens.push(Token {
             hash,
             server,
@@ -316,7 +331,11 @@ impl AgentRuntime for InMemoryAgentRuntime {
         if expires_at <= self.clock.now() || state.tokens.iter().any(|t| t.hash == hash) {
             return Ok(false);
         }
-        state.tokens.push(Token { hash, server, expires_at });
+        state.tokens.push(Token {
+            hash,
+            server,
+            expires_at,
+        });
         Ok(true)
     }
 
@@ -350,7 +369,9 @@ impl AgentRuntime for InMemoryAgentRuntime {
         if state.revoked.iter().any(|(s, ..)| s == serial_hex) {
             return Ok(false);
         }
-        state.revoked.push((serial_hex.to_string(), server, reason.to_string()));
+        state
+            .revoked
+            .push((serial_hex.to_string(), server, reason.to_string()));
         Ok(true)
     }
 }
@@ -361,7 +382,13 @@ impl AgentFixture for InMemoryAgentRuntime {
         let mut state = self.lock();
         state.issued += 1;
         let id = counter_id(0xa601, state.issued);
-        state.accounts.push((id, Account { mark, policy: policy.to_string() }));
+        state.accounts.push((
+            id,
+            Account {
+                mark,
+                policy: policy.to_string(),
+            },
+        ));
         id
     }
 
@@ -401,7 +428,14 @@ impl AgentFixture for InMemoryAgentRuntime {
         id
     }
 
-    async fn mark_server(&self, server: Uuid, paused: bool, ingest: &str, pinned: Option<&str>, stick: bool) {
+    async fn mark_server(
+        &self,
+        server: Uuid,
+        paused: bool,
+        ingest: &str,
+        pinned: Option<&str>,
+        stick: bool,
+    ) {
         let mut state = self.lock();
         let rec = server_mut(&mut state, server).expect("a server of the fixture");
         rec.paused = paused;
@@ -438,9 +472,12 @@ impl AgentFixture for InMemoryAgentRuntime {
     }
 
     async fn geo_block(&self, owner: Option<Uuid>, level: &str, code: &str, block_type: &str) {
-        self.lock()
-            .geo
-            .push((owner, level.to_string(), code.to_string(), block_type.to_string()));
+        self.lock().geo.push((
+            owner,
+            level.to_string(),
+            code.to_string(),
+            block_type.to_string(),
+        ));
     }
 
     async fn marks(&self, server: Uuid) -> Marks {
@@ -459,11 +496,17 @@ impl AgentFixture for InMemoryAgentRuntime {
 
     async fn seen_long_ago(&self, server: Uuid) {
         let mut state = self.lock();
-        server_mut(&mut state, server).expect("a server of the fixture").seen = false;
+        server_mut(&mut state, server)
+            .expect("a server of the fixture")
+            .seen = false;
     }
 
     async fn bootstrap_rows(&self, server: Uuid) -> usize {
-        self.lock().tokens.iter().filter(|t| t.server == server).count()
+        self.lock()
+            .tokens
+            .iter()
+            .filter(|t| t.server == server)
+            .count()
     }
 
     async fn age(&self, secs: i64) {

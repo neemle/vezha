@@ -972,12 +972,18 @@ impl PgPool {
     pub(crate) fn agent_runtime(&self) -> Option<Arc<dyn vezha_application::AgentRuntime>> {
         self.agent
             .get_or_init(|| {
-                let config =
-                    crate::bootstrap::config::agent_pool_config(&self.conn_str, self.shared.max_size)
-                        .map_err(|e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"))
-                        .ok()?;
+                let config = crate::bootstrap::config::agent_pool_config(
+                    &self.conn_str,
+                    self.shared.max_size,
+                )
+                .map_err(
+                    |e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"),
+                )
+                .ok()?;
                 let agent = vezha_adapter_postgres::PgAgentRepositories::lazy(&config)
-                    .map_err(|e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"))
+                    .map_err(
+                        |e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"),
+                    )
                     .ok()?;
                 Some(Arc::new(agent.runtime) as Arc<_>)
             })

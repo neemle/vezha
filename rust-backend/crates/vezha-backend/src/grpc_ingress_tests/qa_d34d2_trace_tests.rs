@@ -271,8 +271,8 @@ impl CountedRuntime {
     async fn connect(url: &str) -> CountedRuntime {
         let config = crate::bootstrap::config::agent_pool_config(url, 4)
             .expect("the agent pool's configuration");
-        let repositories = vezha_adapter_postgres::PgAgentRepositories::lazy(&config)
-            .expect("the agent runtime");
+        let repositories =
+            vezha_adapter_postgres::PgAgentRepositories::lazy(&config).expect("the agent runtime");
         CountedRuntime {
             activity: repositories.pool().activity(),
             client: repositories.runtime,

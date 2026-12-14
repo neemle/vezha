@@ -1209,7 +1209,12 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         // no `unwrap`, no span
         (
             "grpc_modes/runtime_state.rs",
-            &[(".spawn(", 1), ("Instant::now", 1), (".expect(", 2), ("format!(", 2)],
+            &[
+                (".spawn(", 1),
+                ("Instant::now", 1),
+                (".expect(", 2),
+                ("format!(", 2),
+            ],
         ),
         // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
         ("grpc_modes/agent_hub.rs", &[]),

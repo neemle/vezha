@@ -23,8 +23,8 @@ use diesel::result::Error as DieselError;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use time::OffsetDateTime;
 use uuid::Uuid;
-use vezha_application::server_registry::{AliasChange, ServerRegistry, ServerUpdate};
 use vezha_application::RepoError as PortError;
+use vezha_application::server_registry::{AliasChange, ServerRegistry, ServerUpdate};
 use vezha_domain::entities::Server;
 
 use crate::call::{checkout, finish};
@@ -166,9 +166,13 @@ async fn change(
             // the statement that clears the alias has three parameters (VEZHA-169): the alias is NULL, never a fourth bind
             diesel::update(servers::table.find(server))
                 .set((
-                    servers::name.eq(coalesce(name.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(), servers::name)),
+                    servers::name.eq(coalesce(
+                        name.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
+                        servers::name,
+                    )),
                     servers::ingest_mode.eq(coalesce(
-                        ingest_mode.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
+                        ingest_mode
+                            .into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
                         servers::ingest_mode,
                     )),
                     servers::alias.eq(None::<String>),
@@ -185,9 +189,13 @@ async fn change(
             };
             diesel::update(servers::table.find(server))
                 .set((
-                    servers::name.eq(coalesce(name.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(), servers::name)),
+                    servers::name.eq(coalesce(
+                        name.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
+                        servers::name,
+                    )),
                     servers::ingest_mode.eq(coalesce(
-                        ingest_mode.into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
+                        ingest_mode
+                            .into_sql::<diesel::sql_types::Nullable<diesel::sql_types::Text>>(),
                         servers::ingest_mode,
                     )),
                     servers::alias.eq(coalesce_nullable(

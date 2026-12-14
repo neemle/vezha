@@ -41,7 +41,13 @@ fn inline(statement: &str) -> String {
         .and_then(|b| b.strip_suffix(']'))
         .expect("a list of binds");
     let mut out = sql.to_string();
-    for (at, bind) in binds.split(", ").enumerate().collect::<Vec<_>>().into_iter().rev() {
+    for (at, bind) in binds
+        .split(", ")
+        .enumerate()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+    {
         // a text bind is shown quoted (`""`), a uuid as its text
         let literal = if let Some(text) = bind.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
             format!("'{text}'::text")
@@ -86,7 +92,11 @@ const EXPLAIN_FUNCTION: &str = "CREATE FUNCTION explain_json(q text, run_it bool
 
 async fn explain(conn: &mut AsyncPgConnection, sql: &str, analyse: bool) -> Plan {
     let escaped = sql.replace('\'', "''");
-    let json = text(conn, &format!("SELECT explain_json('{escaped}', {analyse}) AS text")).await;
+    let json = text(
+        conn,
+        &format!("SELECT explain_json('{escaped}', {analyse}) AS text"),
+    )
+    .await;
     let parsed: Value = serde_json::from_str(&json).expect("a JSON plan");
     let top = &parsed[0];
     let mut plan = Plan {
@@ -130,10 +140,19 @@ async fn the_hot_statements_of_the_agent_side_have_the_plans_of_the_old_text() {
                 )
             })
             .collect();
-        diesel::insert_into(app_users::table).values(&rows).execute(&mut conn).await.expect("accounts");
+        diesel::insert_into(app_users::table)
+            .values(&rows)
+            .execute(&mut conn)
+            .await
+            .expect("accounts");
     }
     let cluster_ids: Vec<Uuid> = (0..3000).map(|_| Uuid::new_v4()).collect();
-    for chunk in cluster_ids.iter().zip(&owners).collect::<Vec<_>>().chunks(1000) {
+    for chunk in cluster_ids
+        .iter()
+        .zip(&owners)
+        .collect::<Vec<_>>()
+        .chunks(1000)
+    {
         let rows: Vec<_> = chunk
             .iter()
             .map(|(cluster, owner)| {
@@ -145,7 +164,11 @@ async fn the_hot_statements_of_the_agent_side_have_the_plans_of_the_old_text() {
                 )
             })
             .collect();
-        diesel::insert_into(clusters::table).values(&rows).execute(&mut conn).await.expect("clusters");
+        diesel::insert_into(clusters::table)
+            .values(&rows)
+            .execute(&mut conn)
+            .await
+            .expect("clusters");
     }
     let mut server_ids = Vec::new();
     for chunk in cluster_ids.chunks(500) {
@@ -154,23 +177,47 @@ async fn the_hot_statements_of_the_agent_side_have_the_plans_of_the_old_text() {
             .flat_map(|cluster| (0..4).map(move |n| (*cluster, n)))
             .map(|(cluster, n)| {
                 let id = Uuid::new_v4();
-                (id, (servers::id.eq(id), servers::cluster_id.eq(cluster), servers::name.eq(format!("plans-{n}"))))
+                (
+                    id,
+                    (
+                        servers::id.eq(id),
+                        servers::cluster_id.eq(cluster),
+                        servers::name.eq(format!("plans-{n}")),
+                    ),
+                )
             })
             .collect();
         server_ids.extend(rows.iter().map(|(id, _)| *id));
         let values: Vec<_> = rows.into_iter().map(|(_, row)| row).collect();
-        diesel::insert_into(servers::table).values(&values).execute(&mut conn).await.expect("servers");
+        diesel::insert_into(servers::table)
+            .values(&values)
+            .execute(&mut conn)
+            .await
+            .expect("servers");
     }
     conn.batch_execute("ANALYZE").await.expect("analyze");
-    conn.batch_execute(EXPLAIN_FUNCTION).await.expect("the explain helper");
+    conn.batch_execute(EXPLAIN_FUNCTION)
+        .await
+        .expect("the explain helper");
 
     let server = server_ids[server_ids.len() / 2];
     // the policy read: the same plan, the same blocks
-    let old = explain(&mut conn, &OLD_POLICY.replace("{id}", &server.to_string()), true).await;
+    let old = explain(
+        &mut conn,
+        &OLD_POLICY.replace("{id}", &server.to_string()),
+        true,
+    )
+    .await;
     let new = explain(&mut conn, &inline(&policy_row_statement(server)), true).await;
     eprintln!("policy row: old {old:?}\n            new {new:?}");
-    assert_eq!(new.indexes, old.indexes, "the policy read reads the indexes the old text read");
-    assert_eq!(new.sequential, old.sequential, "the policy read scans what the old text scanned (nothing)");
+    assert_eq!(
+        new.indexes, old.indexes,
+        "the policy read reads the indexes the old text read"
+    );
+    assert_eq!(
+        new.sequential, old.sequential,
+        "the policy read scans what the old text scanned (nothing)"
+    );
     assert!(old.sequential.is_empty(), "a keyed read scans no table");
     assert!(
         new.blocks <= old.blocks + old.blocks / 10 + 1,
@@ -180,11 +227,23 @@ async fn the_hot_statements_of_the_agent_side_have_the_plans_of_the_old_text() {
     );
 
     // the refresh: a keyed update, the same plan (a write: planned, not executed)
-    let old = explain(&mut conn, &OLD_TOUCH.replace("{id}", &server.to_string()), false).await;
+    let old = explain(
+        &mut conn,
+        &OLD_TOUCH.replace("{id}", &server.to_string()),
+        false,
+    )
+    .await;
     let new = explain(&mut conn, &inline(&touch_statement(server)), false).await;
     eprintln!("last_seen update: old {old:?}\n                  new {new:?}");
-    assert_eq!(new.nodes, old.nodes, "the refresh has the plan shape of the old text");
+    assert_eq!(
+        new.nodes, old.nodes,
+        "the refresh has the plan shape of the old text"
+    );
     assert_eq!(new.indexes, old.indexes);
     assert!(new.sequential.is_empty(), "the refresh scans no table");
-    assert_eq!(new.indexes, vec!["servers_pkey".to_string()], "by the primary key");
+    assert_eq!(
+        new.indexes,
+        vec!["servers_pkey".to_string()],
+        "by the primary key"
+    );
 }

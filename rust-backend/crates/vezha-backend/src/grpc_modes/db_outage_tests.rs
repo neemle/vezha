@@ -446,13 +446,19 @@ async fn a_failing_ca_initialisation_answers_a_fixed_text_and_logs_the_error() {
     let app = TestApp::unconnected().await;
     // (VEZHA-29 S-RAW-7: the CA is the agent runtime's; a live connection whose statements all fail is a runtime whose calls all fail with a
     // statement error: the adapter's own connect would not survive an endpoint that answers every statement with an error)
-    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(Arc::new(
-        vezha_application::testing::ManualClock::at_unix(1_798_761_600),
-    )));
+    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
     failing.fail_with(Some(vezha_application::RepoError::Internal(
         "SQLSTATE 57014, constraint fault_check_name".to_string(),
     )));
-    let runtime = Arc::new((*runtime_over(&app, pool)).clone().with_agent_runtime(failing));
+    let runtime = Arc::new(
+        (*runtime_over(&app, pool))
+            .clone()
+            .with_agent_runtime(failing),
+    );
     let marker = Uuid::new_v4();
 
     let status = async { runtime.ca().await.err() }

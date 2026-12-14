@@ -34,8 +34,8 @@ use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
 use crate::mcp_store::PgMcpStore;
 use crate::policy::PgNotificationPolicy;
-use crate::server_registry::PgServerRegistry;
 use crate::pool::PgPool;
+use crate::server_registry::PgServerRegistry;
 
 /// The connections the notification pool needs: the channel writes and the delivery log (see [`PgNotificationRepositories`]). The sizes
 /// are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md` (`## VEZHA-208 S7b-1`) counts.
@@ -102,7 +102,6 @@ impl PgNotificationRepositories {
         &self.pool
     }
 }
-
 
 /// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded
 /// `last_seen_at` refresh. The sizes are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md`

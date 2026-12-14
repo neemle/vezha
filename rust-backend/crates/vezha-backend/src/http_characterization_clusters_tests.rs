@@ -4462,9 +4462,12 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         )
     };
     let licence_now = || async {
-        let held = crate::grpc_modes::load_licence_of_server(&*built.app.state.ports.agent_runtime, server)
-            .await
-            .expect("load the licence of the server");
+        let held = crate::grpc_modes::load_licence_of_server(
+            &*built.app.state.ports.agent_runtime,
+            server,
+        )
+        .await
+        .expect("load the licence of the server");
         (held.judged_on, held.licence)
     };
 
@@ -5942,30 +5945,52 @@ fn the_cluster_delete_is_one_statement_and_the_server_delete_is_one_unit_of_the_
     assert!(cluster.starts_with("WITH "), "{cluster}");
     assert!(!cluster.contains(';'), "one statement only: {cluster}");
     assert!(!cluster.to_uppercase().contains("BEGIN"), "{cluster}");
-    assert!(cluster.ends_with("DELETE FROM clusters WHERE id = $1"), "the row is the main statement: {cluster}");
+    assert!(
+        cluster.ends_with("DELETE FROM clusters WHERE id = $1"),
+        "the row is the main statement: {cluster}"
+    );
     assert_eq!(cluster.matches("DELETE FROM otps").count(), 1, "{cluster}");
     assert!(cluster.contains("otp_type = 'cluster_join' AND subject_id = $1"));
     assert!(!cluster.contains("enrollment_otps") && !cluster.contains("server_certificates"));
     let body = handler_source("delete_cluster");
-    assert_eq!(body.matches(".execute(DELETE_CLUSTER_SQL").count(), 1, "the handler runs its statement once");
+    assert_eq!(
+        body.matches(".execute(DELETE_CLUSTER_SQL").count(),
+        1,
+        "the handler runs its statement once"
+    );
     assert_eq!(body.matches(".execute(").count(), 1, "no second write");
     assert_eq!(body.matches("DELETE FROM").count(), 0);
     assert!(!body.contains(".begin()") && !body.contains("BEGIN"));
     assert_eq!(body.matches("enrollment_otps").count(), 0);
     for guard in ["0x0002000B", "0x0002000C", "0x0002000D"] {
-        assert!(body.contains(guard), "delete_cluster: the guard {guard} is gone");
+        assert!(
+            body.contains(guard),
+            "delete_cluster: the guard {guard} is gone"
+        );
     }
 
     // the server delete: the handler holds no statement, no connection and no transaction
     let handler = handler_source("delete_server");
-    assert!(handler.contains("require_server_cluster_admin_db"), "the gate is first");
+    assert!(
+        handler.contains("require_server_cluster_admin_db"),
+        "the gate is first"
+    );
     assert_eq!(
         handler.matches(".server_registry").count(),
         1,
         "one call of the registry port"
     );
     assert!(handler.contains(".delete(server_id)"));
-    for forbidden in [".execute(", ".query", "DELETE FROM", "enrollment_otps", ".begin()", ".commit()", "business_db", "_SQL"] {
+    for forbidden in [
+        ".execute(",
+        ".query",
+        "DELETE FROM",
+        "enrollment_otps",
+        ".begin()",
+        ".commit()",
+        "business_db",
+        "_SQL",
+    ] {
         assert!(
             !handler.contains(forbidden),
             "delete_server holds `{forbidden}`: the statements are the adapter's"
@@ -5976,17 +6001,28 @@ fn the_cluster_delete_is_one_statement_and_the_server_delete_is_one_unit_of_the_
     let adapter = include_str!("../../vezha-adapter-postgres/src/server_registry.rs");
     let unit = &adapter[adapter.find("async fn remove(").expect("the unit")..];
     let unit = &unit[..unit.find("\n}\n").expect("the end of the unit")];
-    assert_eq!(unit.matches("conn.transaction").count(), 1, "one transaction");
-    let at = |text: &str| unit.find(text).unwrap_or_else(|| panic!("`{text}` is gone from the unit"));
+    assert_eq!(
+        unit.matches("conn.transaction").count(),
+        1,
+        "one transaction"
+    );
+    let at = |text: &str| {
+        unit.find(text)
+            .unwrap_or_else(|| panic!("`{text}` is gone from the unit"))
+    };
     assert!(
         at("clear_legacy_rows(tx") < at(".for_update()")
             && at(".for_update()") < at("incident_events::table")
             && at("incident_events::table") < at("diesel::delete(incidents::table")
-            && at("diesel::delete(incidents::table") < at("otps::otp_type.eq(\"server_reconnect\")")
+            && at("diesel::delete(incidents::table")
+                < at("otps::otp_type.eq(\"server_reconnect\")")
             && at("otps::otp_type.eq(\"server_reconnect\")") < at("diesel::delete(servers::table"),
         "legacy cleanup, the row lock, events, incidents, the reconnect code, the server: the order the handler always used"
     );
-    assert!(adapter.contains("to_regclass(\"enrollment_otps\")"), "the legacy table is probed before it is named");
+    assert!(
+        adapter.contains("to_regclass(\"enrollment_otps\")"),
+        "the legacy table is probed before it is named"
+    );
 }
 
 /// Extra `otps` rows that must survive a delete: the same subject under another type, other

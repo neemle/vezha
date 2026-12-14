@@ -60,10 +60,17 @@ fn an_unwired_port_names_itself_and_the_operation() {
     };
     block_on(async {
         assert_eq!(
-            registry.list_by_cluster(Uuid::nil()).await.err().expect("an error"),
+            registry
+                .list_by_cluster(Uuid::nil())
+                .await
+                .err()
+                .expect("an error"),
             nw("list_by_cluster")
         );
-        assert_eq!(registry.get(Uuid::nil()).await.err().expect("an error"), nw("get"));
+        assert_eq!(
+            registry.get(Uuid::nil()).await.err().expect("an error"),
+            nw("get")
+        );
         assert_eq!(
             registry
                 .update(
@@ -75,17 +82,22 @@ fn an_unwired_port_names_itself_and_the_operation() {
                     }
                 )
                 .await
-                .err().expect("an error"),
+                .err()
+                .expect("an error"),
             nw("update")
         );
         assert_eq!(
             registry
                 .set_platform_paused(Uuid::nil(), true)
                 .await
-                .err().expect("an error"),
+                .err()
+                .expect("an error"),
             nw("set_platform_paused")
         );
-        assert_eq!(registry.delete(Uuid::nil()).await.err().expect("an error"), nw("delete"));
+        assert_eq!(
+            registry.delete(Uuid::nil()).await.err().expect("an error"),
+            nw("delete")
+        );
     });
 }
 
@@ -97,7 +109,11 @@ fn a_scripted_failure_fails_every_method_and_changes_nothing() {
         let server = registry.server(cluster, "scripted").await;
         registry.fail_with(Some(RepoError::ConnectionLost));
         assert_eq!(
-            registry.list_by_cluster(cluster).await.err().expect("an error"),
+            registry
+                .list_by_cluster(cluster)
+                .await
+                .err()
+                .expect("an error"),
             RepoError::ConnectionLost
         );
         assert_eq!(
@@ -112,7 +128,8 @@ fn a_scripted_failure_fails_every_method_and_changes_nothing() {
             registry
                 .set_platform_paused(server, true)
                 .await
-                .err().expect("an error"),
+                .err()
+                .expect("an error"),
             RepoError::ConnectionLost
         );
         registry.fail_with(None);
@@ -222,16 +239,17 @@ macro_rules! plant {
     ($name:ident, $flaw:expr) => {
         #[test]
         fn $name() {
-            let text = red(Some($flaw)).expect(concat!(
-                "the contract must be red for ",
-                stringify!($flaw)
-            ));
+            let text = red(Some($flaw))
+                .expect(concat!("the contract must be red for ", stringify!($flaw)));
             assert!(!text.is_empty(), "a red contract says why");
         }
     };
 }
 
-plant!(the_contract_is_red_on_a_list_newest_first, Flaw::NewestFirst);
+plant!(
+    the_contract_is_red_on_a_list_newest_first,
+    Flaw::NewestFirst
+);
 plant!(
     the_contract_is_red_on_a_list_that_drops_a_server,
     Flaw::ListDropsTheLast

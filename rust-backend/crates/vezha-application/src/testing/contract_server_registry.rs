@@ -70,7 +70,10 @@ fn same(a: &Server, b: &Server) -> bool {
 }
 
 /// Every section on a world of its own.
-pub async fn port_contract_server_registry(registry: &dyn ServerRegistry, world: &dyn RegistryFixture) {
+pub async fn port_contract_server_registry(
+    registry: &dyn ServerRegistry,
+    world: &dyn RegistryFixture,
+) {
     contract_reads(registry, world).await;
     contract_update_changes_only_what_is_given(registry, world).await;
     contract_alias_is_kept_set_and_cleared(registry, world).await;
@@ -109,15 +112,27 @@ pub async fn contract_reads(registry: &dyn ServerRegistry, world: &dyn RegistryF
         "an unknown cluster is an empty list"
     );
     let found = registry.get(b).await.expect("one").expect("the server");
-    assert_eq!((found.id, found.cluster_id, found.name.as_str()), (b, c1, "reads-b"));
+    assert_eq!(
+        (found.id, found.cluster_id, found.name.as_str()),
+        (b, c1, "reads-b")
+    );
     assert_eq!(found.ingest_mode, "Active", "a new server ingests");
     assert!(!found.platform_paused && found.alias.is_none());
     assert_eq!(
-        registry.get(other).await.expect("one").expect("the server").cluster_id,
+        registry
+            .get(other)
+            .await
+            .expect("one")
+            .expect("the server")
+            .cluster_id,
         c2
     );
     assert!(
-        registry.get(unknown()).await.expect("an unknown server").is_none(),
+        registry
+            .get(unknown())
+            .await
+            .expect("an unknown server")
+            .is_none(),
         "an unknown server is None, not an error"
     );
 }
@@ -143,7 +158,10 @@ pub async fn contract_update_changes_only_what_is_given(
         .expect("update")
         .expect("the row");
     assert_eq!(renamed.name, "upd-after");
-    assert_eq!(renamed.ingest_mode, "Active", "no mode given keeps the mode");
+    assert_eq!(
+        renamed.ingest_mode, "Active",
+        "no mode given keeps the mode"
+    );
     let moded = registry
         .update(
             id,
@@ -156,9 +174,15 @@ pub async fn contract_update_changes_only_what_is_given(
         .await
         .expect("update")
         .expect("the row");
-    assert_eq!((moded.name.as_str(), moded.ingest_mode.as_str()), ("upd-after", "Ignore"));
+    assert_eq!(
+        (moded.name.as_str(), moded.ingest_mode.as_str()),
+        ("upd-after", "Ignore")
+    );
     let stored = registry.get(id).await.expect("get").expect("row");
-    assert!(same(&stored, &moded), "the answer of an update is the row as it stands");
+    assert!(
+        same(&stored, &moded),
+        "the answer of an update is the row as it stands"
+    );
     let untouched = registry.get(other).await.expect("get").expect("row");
     assert_eq!(untouched.name, "upd-other", "another server is not touched");
     assert_eq!(untouched.ingest_mode, "Active");
@@ -187,15 +211,25 @@ pub async fn contract_alias_is_kept_set_and_cleared(
         .await
         .expect("keep")
         .expect("row");
-    assert_eq!(kept.alias.as_deref(), Some("the-alias"), "a rename keeps the alias");
-    assert_eq!(kept.name, "alias-renamed", "the clearing statement and the keeping one both rename");
+    assert_eq!(
+        kept.alias.as_deref(),
+        Some("the-alias"),
+        "a rename keeps the alias"
+    );
+    assert_eq!(
+        kept.name, "alias-renamed",
+        "the clearing statement and the keeping one both rename"
+    );
     let cleared = registry
         .update(id, change(Some("alias-cleared"), AliasChange::Clear))
         .await
         .expect("clear")
         .expect("row");
     assert_eq!(cleared.alias, None, "Clear stores NULL");
-    assert_eq!(cleared.name, "alias-cleared", "a clearing update still renames");
+    assert_eq!(
+        cleared.name, "alias-cleared",
+        "a clearing update still renames"
+    );
     let again = registry
         .update(id, change(None, AliasChange::Clear))
         .await
@@ -225,8 +259,15 @@ pub async fn contract_update_of_nothing_and_of_an_unknown_server(
         .await
         .expect("update")
         .expect("the row is answered");
-    assert!(same(&before, &after), "an update that gives nothing changes nothing");
-    for alias in [AliasChange::Keep, AliasChange::Set("x".to_string()), AliasChange::Clear] {
+    assert!(
+        same(&before, &after),
+        "an update that gives nothing changes nothing"
+    );
+    for alias in [
+        AliasChange::Keep,
+        AliasChange::Set("x".to_string()),
+        AliasChange::Clear,
+    ] {
         assert!(
             registry
                 .update(
@@ -256,9 +297,21 @@ pub async fn contract_pause(registry: &dyn ServerRegistry, world: &dyn RegistryF
         .expect("pause")
         .expect("row");
     assert!(paused.platform_paused);
-    assert!(registry.get(id).await.expect("get").expect("row").platform_paused);
     assert!(
-        !registry.get(other).await.expect("get").expect("row").platform_paused,
+        registry
+            .get(id)
+            .await
+            .expect("get")
+            .expect("row")
+            .platform_paused
+    );
+    assert!(
+        !registry
+            .get(other)
+            .await
+            .expect("get")
+            .expect("row")
+            .platform_paused,
         "another server stays unpaused"
     );
     let back = registry
@@ -291,22 +344,43 @@ pub async fn contract_delete_takes_the_dependents_and_only_them(
     }
     assert_eq!(
         world.held(victim).await,
-        Held { server: true, incidents: 2, events: 3, codes: 1, legacy: 0 }
+        Held {
+            server: true,
+            incidents: 2,
+            events: 3,
+            codes: 1,
+            legacy: 0
+        }
     );
     registry.delete(victim).await.expect("the delete");
     assert_eq!(
         world.held(victim).await,
-        Held { server: false, incidents: 0, events: 0, codes: 0, legacy: 0 },
+        Held {
+            server: false,
+            incidents: 0,
+            events: 0,
+            codes: 0,
+            legacy: 0
+        },
         "the server, its incidents, their events and its code are gone"
     );
     assert!(registry.get(victim).await.expect("get").is_none());
     assert_eq!(
         world.held(neighbour).await,
-        Held { server: true, incidents: 2, events: 3, codes: 1, legacy: 0 },
+        Held {
+            server: true,
+            incidents: 2,
+            events: 3,
+            codes: 1,
+            legacy: 0
+        },
         "another server's rows are not touched"
     );
     let left = registry.list_by_cluster(cluster).await.expect("list");
-    assert_eq!(left.iter().map(|s| s.id).collect::<Vec<_>>(), vec![neighbour]);
+    assert_eq!(
+        left.iter().map(|s| s.id).collect::<Vec<_>>(),
+        vec![neighbour]
+    );
 }
 
 /// Deleting what is not there is not an error (the route answers 204 as it always did).
@@ -316,11 +390,20 @@ pub async fn contract_delete_of_an_unknown_server_is_ok(
 ) {
     let cluster = world.cluster().await;
     let keep = world.server(cluster, "keep").await;
-    registry.delete(unknown()).await.expect("nothing to delete is not an error");
+    registry
+        .delete(unknown())
+        .await
+        .expect("nothing to delete is not an error");
     let victim = world.server(cluster, "twice").await;
     registry.delete(victim).await.expect("the first delete");
-    registry.delete(victim).await.expect("the second delete finds nothing");
-    assert!(world.held(keep).await.server, "the other server is still there");
+    registry
+        .delete(victim)
+        .await
+        .expect("the second delete finds nothing");
+    assert!(
+        world.held(keep).await.server,
+        "the other server is still there"
+    );
 }
 
 /// A failing step undoes every step before it: the server, the incidents, the events and the code all stay.
@@ -329,7 +412,12 @@ pub async fn contract_delete_is_all_or_nothing(
     world: &dyn RegistryFixture,
 ) {
     let cluster = world.cluster().await;
-    for step in [DeleteStep::Events, DeleteStep::Incidents, DeleteStep::Code, DeleteStep::Server] {
+    for step in [
+        DeleteStep::Events,
+        DeleteStep::Incidents,
+        DeleteStep::Code,
+        DeleteStep::Server,
+    ] {
         let server = world.server(cluster, &format!("atomic-{step:?}")).await;
         world.incident(server, 2).await;
         world.reconnect_code(server).await;
@@ -339,7 +427,10 @@ pub async fn contract_delete_is_all_or_nothing(
         world.break_step(step).await;
         let failed = registry.delete(server).await;
         world.repair().await;
-        assert!(failed.is_err(), "a delete whose {step:?} step fails is an error");
+        assert!(
+            failed.is_err(),
+            "a delete whose {step:?} step fails is an error"
+        );
         assert_eq!(
             world.held(server).await,
             before,
@@ -359,7 +450,10 @@ pub async fn contract_delete_clears_the_legacy_row(
     let server = world.server(cluster, "legacy").await;
     world.legacy_row(server).await;
     assert_eq!(world.held(server).await.legacy, 1);
-    registry.delete(server).await.expect("the delete clears the row that blocks it");
+    registry
+        .delete(server)
+        .await
+        .expect("the delete clears the row that blocks it");
     let held = world.held(server).await;
     assert_eq!((held.server, held.legacy), (false, 0));
 }

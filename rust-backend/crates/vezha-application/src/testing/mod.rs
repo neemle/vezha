@@ -28,10 +28,10 @@ pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
 pub mod contract_notification;
 pub mod contract_policy_repo;
-pub mod contract_server_registry;
 mod contract_policy_scenarios;
 pub mod contract_qa;
 pub mod contract_scenarios;
+pub mod contract_server_registry;
 pub mod directory;
 pub mod exec;
 pub mod favorites;
@@ -87,7 +87,6 @@ pub use contract_notification::{
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
 };
-pub use contract_server_registry::{DeleteStep, Held, RegistryFixture, port_contract_server_registry};
 pub use contract_policy_repo::{
     PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
     rich_state,
@@ -97,6 +96,9 @@ pub use contract_scenarios::{
     port_contract_agent_gateway_tunnel, port_contract_event_bus_timeout,
     port_contract_mailer_delivery, port_contract_mailer_disabled,
     port_contract_mailer_hostile_input, port_contract_token_lifetime,
+};
+pub use contract_server_registry::{
+    DeleteStep, Held, RegistryFixture, port_contract_server_registry,
 };
 pub use directory::InMemoryAgentDirectory;
 pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};

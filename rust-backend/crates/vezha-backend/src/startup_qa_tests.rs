@@ -908,8 +908,8 @@ async fn the_loser_of_the_ca_race_takes_the_authority_of_the_winner() {
     )
     .await
     .unwrap();
-    let loser_runtime = crate::bootstrap::config::open_agent_runtime(world.db.url(), 2)
-        .expect("the agent runtime");
+    let loser_runtime =
+        crate::bootstrap::config::open_agent_runtime(world.db.url(), 2).expect("the agent runtime");
     let loser = tokio::spawn(async move {
         crate::ca::ensure_ca_credentials(&*loser_runtime)
             .await

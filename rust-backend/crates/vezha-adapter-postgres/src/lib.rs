@@ -16,8 +16,8 @@
 
 pub mod access;
 pub mod activity;
-pub mod bounds;
 pub mod agent_runtime;
+pub mod bounds;
 mod call;
 pub mod catalog;
 mod channel_json;
@@ -44,8 +44,8 @@ pub mod server_registry;
 pub mod tx;
 
 pub use access::PgClusterAccess;
-pub use agent_runtime::{PgAgentRuntime, policy_row_statement, take_statement, touch_statement};
 pub use activity::{ActivityCounts, PoolActivity};
+pub use agent_runtime::{PgAgentRuntime, policy_row_statement, take_statement, touch_statement};
 pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds, disabled_bounds_for_pool};
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
@@ -69,6 +69,9 @@ pub use migrator::{
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
-pub use repositories::{AGENT_POOL_MAX_SIZE, NOTIFICATION_POOL_MAX_SIZE, PgAgentRepositories, PgNotificationRepositories, PgRepositories};
+pub use repositories::{
+    AGENT_POOL_MAX_SIZE, NOTIFICATION_POOL_MAX_SIZE, PgAgentRepositories,
+    PgNotificationRepositories, PgRepositories,
+};
 pub use server_registry::PgServerRegistry;
 pub use tx::{TxOptions, set_config, set_local_timeouts};

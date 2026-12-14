@@ -186,12 +186,12 @@ mod qa_o5a_mutants_tests;
 #[cfg(test)]
 mod qa_o5a_tl_tests;
 #[cfg(test)]
+#[cfg(test)]
+mod server_registry_tests;
+#[cfg(test)]
 mod subjects_registry_qa_tests;
 #[cfg(test)]
 mod subjects_registry_tests;
-#[cfg(test)]
-#[cfg(test)]
-mod server_registry_tests;
 #[cfg(test)]
 mod subjects_tests;
 #[cfg(test)]

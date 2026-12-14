@@ -51,7 +51,10 @@ fn median(mut values: Vec<f64>) -> f64 {
 
 /// The OLD statement of the refresh, on the in-tree pool, as `LastSeenRefresher` ran it.
 async fn old_touch(pool: &PgPool, server: Uuid) -> bool {
-    let Some(conn) = pool.usable_connection_within(Duration::from_millis(250)).await else {
+    let Some(conn) = pool
+        .usable_connection_within(Duration::from_millis(250))
+        .await
+    else {
         return false;
     };
     conn.execute(
@@ -117,13 +120,21 @@ async fn old_policy(pool: &PgPool, server: Uuid, owner: Uuid) -> bool {
     let ok = async {
         conn.query_opt(OLD_POLICY, &[&server]).await?;
         conn.query(OLD_LICENCE, &[&server]).await?;
-        conn.query("SELECT level, code FROM geo_blocks WHERE customer_id = $1", &[&owner]).await?;
+        conn.query(
+            "SELECT level, code FROM geo_blocks WHERE customer_id = $1",
+            &[&owner],
+        )
+        .await?;
         conn.query(
             "SELECT level, code FROM global_geo_blocks WHERE block_type IN ('Ingress', 'Total')",
             &[],
         )
         .await?;
-        conn.query_opt("SELECT ip_mismatch_policy FROM app_users WHERE id = $1", &[&owner]).await?;
+        conn.query_opt(
+            "SELECT ip_mismatch_policy FROM app_users WHERE id = $1",
+            &[&owner],
+        )
+        .await?;
         Ok::<(), tokio_postgres::Error>(())
     }
     .await;
@@ -142,7 +153,9 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
     let rounds = env_number("SRAW7_LAB_ROUNDS", 3);
     let hellos = env_number("SRAW7_LAB_HELLOS", 64) as usize;
     let db = TestDb::create().await.expect("the lab database");
-    let admin = crate::connect_postgres(db.url(), "sraw7-lab-seed").await.expect("seed connection");
+    let admin = crate::connect_postgres(db.url(), "sraw7-lab-seed")
+        .await
+        .expect("seed connection");
     let owner = Uuid::new_v4();
     let cluster = Uuid::new_v4();
     let licence = Uuid::new_v4();
@@ -168,10 +181,16 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
         .collect();
 
     // the old path: the in-tree pool as business-api builds it (10 connections); the new path: the agent pool as the composition builds it
-    let old_pool = PgPool::new(db.url(), "sraw7-lab-old").await.expect("the in-tree pool");
+    let old_pool = PgPool::new(db.url(), "sraw7-lab-old")
+        .await
+        .expect("the in-tree pool");
     // `SRAW7_LAB_POOL`: the size of the agent pool under test (default: the product's, `AGENT_POOL_MAX_SIZE`), for the sweep of the decision
-    let pool_size = env_number("SRAW7_LAB_POOL", vezha_adapter_postgres::AGENT_POOL_MAX_SIZE as u64) as usize;
-    let mut config = crate::bootstrap::config::agent_pool_config(db.url(), 10).expect("the agent pool's configuration");
+    let pool_size = env_number(
+        "SRAW7_LAB_POOL",
+        vezha_adapter_postgres::AGENT_POOL_MAX_SIZE as u64,
+    ) as usize;
+    let mut config = crate::bootstrap::config::agent_pool_config(db.url(), 10)
+        .expect("the agent pool's configuration");
     config.max_size = pool_size;
     let runtime: Arc<dyn vezha_application::AgentRuntime> = Arc::new(
         vezha_adapter_postgres::PgAgentRepositories::lazy(&config)
@@ -217,12 +236,28 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
         new_off += off;
         eprintln!(
             "SRAW7-LAB refresh round {round}: old p50 {:.2} p95 {:.2} p99 {:.2} ms | new p50 {:.2} p95 {:.2} p99 {:.2} ms",
-            old_p50[round as usize], old_p95[round as usize], old_p99[round as usize],
-            new_p50[round as usize], new_p95[round as usize], new_p99[round as usize]
+            old_p50[round as usize],
+            old_p95[round as usize],
+            old_p99[round as usize],
+            new_p50[round as usize],
+            new_p95[round as usize],
+            new_p99[round as usize]
         );
     }
-    rows.push(("refresh old".into(), old_p50.clone(), old_p95.clone(), old_p99.clone(), old_off));
-    rows.push(("refresh new".into(), new_p50.clone(), new_p95.clone(), new_p99.clone(), new_off));
+    rows.push((
+        "refresh old".into(),
+        old_p50.clone(),
+        old_p95.clone(),
+        old_p99.clone(),
+        old_off,
+    ));
+    rows.push((
+        "refresh new".into(),
+        new_p50.clone(),
+        new_p95.clone(),
+        new_p99.clone(),
+        new_off,
+    ));
 
     // the policy read of C concurrent hellos, repeated
     let (mut hold_p50, mut hold_p95, mut hold_p99, mut hnew_p50, mut hnew_p95, mut hnew_p99) =
@@ -240,7 +275,10 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
                         let ok = if arm == "old" {
                             old_policy(&pool, server, owner).await
                         } else {
-                            let line = crate::grpc_modes::resolve_server_policy_probe(&*runtime, server, None, None).await;
+                            let line = crate::grpc_modes::resolve_server_policy_probe(
+                                &*runtime, server, None, None,
+                            )
+                            .await;
                             !line.starts_with("status")
                         };
                         (ok, started.elapsed().as_secs_f64() * 1000.0)
@@ -253,7 +291,11 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
                     }
                 }
             }
-            let (p50, p95, p99) = (samples.percentile(0.5), samples.percentile(0.95), samples.percentile(0.99));
+            let (p50, p95, p99) = (
+                samples.percentile(0.5),
+                samples.percentile(0.95),
+                samples.percentile(0.99),
+            );
             if arm == "old" {
                 hold_p50.push(p50);
                 hold_p95.push(p95);

@@ -134,7 +134,8 @@ pub trait AgentRuntime: Send + Sync {
     async fn ip_mismatch_policy(&self, owner: Uuid) -> Result<Option<String>, RepoError>;
 
     /// Pins `address` (the text of an effective client address) when the row has to change; answers what stands afterwards.
-    async fn pin_address(&self, server: Uuid, address: &str) -> Result<Option<PinState>, RepoError>;
+    async fn pin_address(&self, server: Uuid, address: &str)
+    -> Result<Option<PinState>, RepoError>;
 
     /// Records what a hello says of its agent and stamps `last_seen_at`.
     async fn record_hello(&self, server: Uuid, record: HelloRecord) -> Result<(), RepoError>;

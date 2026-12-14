@@ -119,9 +119,11 @@ async fn a_mint_whose_take_statement_fails_answers_the_fixed_failure_text() {
     let app = TestApp::unconnected().await;
     // (VEZHA-29 S-RAW-7: the take is the agent runtime's statement; a live connection whose statements all fail is a runtime whose calls
     // all fail with a statement error: the adapter's own connect would not survive an endpoint that answers every statement with an error)
-    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(Arc::new(
-        vezha_application::testing::ManualClock::at_unix(1_798_761_600),
-    )));
+    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
     failing.fail_with(Some(vezha_application::RepoError::Internal(
         "SQLSTATE 22012".to_string(),
     )));
@@ -281,13 +283,24 @@ fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
     assert!(take_statement.contains(".returning("));
     let issue_unit = &adapter[adapter.find("async fn issue(").expect("the issue")..];
     let issue_unit = &issue_unit[..issue_unit.find("\n}\n").expect("its end")];
-    assert_eq!(issue_unit.matches("conn.transaction").count(), 1, "one unit");
+    assert_eq!(
+        issue_unit.matches("conn.transaction").count(),
+        1,
+        "one unit"
+    );
     assert!(
-        issue_unit.find("expires_at.le(clock!())").expect("the cleanup")
-            < issue_unit.find("insert_into(bootstrap_tokens::table)").expect("the insert"),
+        issue_unit
+            .find("expires_at.le(clock!())")
+            .expect("the cleanup")
+            < issue_unit
+                .find("insert_into(bootstrap_tokens::table)")
+                .expect("the insert"),
         "the cleanup of the expired rows first, then the insert"
     );
-    assert!(issue_unit.contains("clock!() + minutes(ttl)"), "the database clock");
+    assert!(
+        issue_unit.contains("clock!() + minutes(ttl)"),
+        "the database clock"
+    );
 }
 
 /// The shape of the fix in the production source: the token is taken before any database step of

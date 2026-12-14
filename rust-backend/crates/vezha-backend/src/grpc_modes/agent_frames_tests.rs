@@ -328,7 +328,11 @@ async fn no_statement_is_sent_while_the_store_is_backing_off() {
         refresher.alive();
     }
     tokio::time::sleep(StdDuration::from_millis(300)).await;
-    assert_eq!(runtime.touch_calls(), 0, "no call while the store backs off");
+    assert_eq!(
+        runtime.touch_calls(),
+        0,
+        "no call while the store backs off"
+    );
     let stats = hub.agent_frame_stats();
     assert_eq!(stats.last_seen_skipped_cooling, 1, "{stats:?}");
     assert_eq!(

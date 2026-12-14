@@ -37,7 +37,6 @@ struct Situation {
     set: &'static str,
 }
 
-
 const SITUATIONS: &[Situation] = &[
     Situation {
         label: "fixture",
@@ -131,7 +130,6 @@ const SITUATIONS: &[Situation] = &[
     },
 ];
 
-
 /// A hello row of the ingress tests, plus the PIN that stands afterwards (also for a refused hello: a refusal pins nothing).
 async fn row(
     world: &World,
@@ -150,7 +148,11 @@ async fn row(
         )
         .await
     {
-        Ok(Some(row)) => format!("{:?} stick={}", row.get::<_, String>(0), row.get::<_, bool>(1)),
+        Ok(Some(row)) => format!(
+            "{:?} stick={}",
+            row.get::<_, String>(0),
+            row.get::<_, bool>(1)
+        ),
         Ok(None) => "no row".to_string(),
         Err(_) => "unreadable".to_string(),
     };
@@ -165,23 +167,95 @@ async fn hello_lines(world: &World, ingress: &Ingress) -> String {
         out.push_str(&text);
         out.push('\n');
     };
-    add(row(world, ingress, "legacy hello", "s_total", hello_for(world, "s_total"), &[]).await);
+    add(row(
+        world,
+        ingress,
+        "legacy hello",
+        "s_total",
+        hello_for(world, "s_total"),
+        &[],
+    )
+    .await);
     let mut hello = hello_for(world, "s_total");
     hello.agent_version = "9.9.9".to_string();
     hello.arch = "aarch64".to_string();
     hello.has_gui = true;
     hello.agent_public_ip = "198.51.100.77".to_string();
-    add(row(world, ingress, "legacy hello with version, arch, gui and a public address", "s_total", hello, &[]).await);
+    add(row(
+        world,
+        ingress,
+        "legacy hello with version, arch, gui and a public address",
+        "s_total",
+        hello,
+        &[],
+    )
+    .await);
     let mut hello = hello_for(world, "s_total");
     hello.agent_version = String::new();
     hello.arch = String::new();
-    add(row(world, ingress, "legacy hello with no version and no arch (arch keeps its value)", "s_total", hello, &[]).await);
-    add(row(world, ingress, "valid proof", "s_secret", signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(701), now), &[]).await);
-    add(row(world, ingress, "wrong proof", "s_secret", wrong_proof_of(world, &nonce_of(702), now), &[]).await);
-    add(row(world, ingress, "expired proof", "s_secret", signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(703), now - 3600), &[]).await);
-    add(row(world, ingress, "valid proof again (a second nonce)", "s_secret", signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(704), now), &[]).await);
-    add(row(world, ingress, "the same proof replayed", "s_secret", signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(704), now), &[]).await);
-    add(row(world, ingress, "no proof for a server with a secret", "s_secret", hello_for(world, "s_secret"), &[]).await);
+    add(row(
+        world,
+        ingress,
+        "legacy hello with no version and no arch (arch keeps its value)",
+        "s_total",
+        hello,
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "valid proof",
+        "s_secret",
+        signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(701), now),
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "wrong proof",
+        "s_secret",
+        wrong_proof_of(world, &nonce_of(702), now),
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "expired proof",
+        "s_secret",
+        signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(703), now - 3600),
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "valid proof again (a second nonce)",
+        "s_secret",
+        signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(704), now),
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "the same proof replayed",
+        "s_secret",
+        signed_hello(world, "s_secret", SECRET_HEX, &nonce_of(704), now),
+        &[],
+    )
+    .await);
+    add(row(
+        world,
+        ingress,
+        "no proof for a server with a secret",
+        "s_secret",
+        hello_for(world, "s_secret"),
+        &[],
+    )
+    .await);
     let mut hello = hello_for(world, "s_total");
     hello.server_id = Uuid::new_v4().to_string();
     add(row(world, ingress, "unknown server", "s_total", hello, &[]).await);
@@ -190,7 +264,10 @@ async fn hello_lines(world: &World, ingress: &Ingress) -> String {
         ("server stored as Ignore", "s_ignore"),
         ("server without a licence", "s_paused_nolic"),
         ("licence 360", "s_360"),
-        ("expired licences, the newer one expired too", "s_two_expired_newer"),
+        (
+            "expired licences, the newer one expired too",
+            "s_two_expired_newer",
+        ),
         ("owner blocked", "s_blocked_owner"),
         ("owner deleted", "s_deleted_owner"),
         ("owner platform-paused", "s_owner_paused"),
@@ -199,38 +276,122 @@ async fn hello_lines(world: &World, ingress: &Ingress) -> String {
     }
     // addresses: the peer is the loopback, a trusted proxy; the effective address is the forwarded one
     for (label, server, xff) in [
-        ("pinned server, the pinned address", "s_pinned", "203.0.113.50"),
-        ("pinned server, another address (Allow)", "s_pinned", "198.51.100.9"),
-        ("pinned server of an owner who rejects, another address", "s_pinned_reject", "198.51.100.9"),
-        ("pinned server of an owner who ignores, another address", "s_pinned_ignore", "198.51.100.9"),
-        ("unpinned server, the first address", "s_total", "198.51.100.10"),
+        (
+            "pinned server, the pinned address",
+            "s_pinned",
+            "203.0.113.50",
+        ),
+        (
+            "pinned server, another address (Allow)",
+            "s_pinned",
+            "198.51.100.9",
+        ),
+        (
+            "pinned server of an owner who rejects, another address",
+            "s_pinned_reject",
+            "198.51.100.9",
+        ),
+        (
+            "pinned server of an owner who ignores, another address",
+            "s_pinned_ignore",
+            "198.51.100.9",
+        ),
+        (
+            "unpinned server, the first address",
+            "s_total",
+            "198.51.100.10",
+        ),
     ] {
-        add(row(world, ingress, label, server, hello_for(world, server), &[("x-forwarded-for", xff)]).await);
+        add(row(
+            world,
+            ingress,
+            label,
+            server,
+            hello_for(world, server),
+            &[("x-forwarded-for", xff)],
+        )
+        .await);
     }
     // the stick mode off: the address is kept, a different one is a mismatch, an empty pin takes the first address
     world
         .exec("UPDATE servers SET ip_stick_mode = FALSE WHERE name IN ('s_pinned', 's_pinned_reject', 's_pinned_ignore', 's_total')")
         .await;
     for (label, server, xff) in [
-        ("stick off, pinned, the same address", "s_pinned", "203.0.113.50"),
-        ("stick off, pinned, another address (Allow)", "s_pinned", "198.51.100.9"),
-        ("stick off, pinned, another address (Reject)", "s_pinned_reject", "198.51.100.9"),
-        ("stick off, pinned, another address (Ignore)", "s_pinned_ignore", "198.51.100.9"),
+        (
+            "stick off, pinned, the same address",
+            "s_pinned",
+            "203.0.113.50",
+        ),
+        (
+            "stick off, pinned, another address (Allow)",
+            "s_pinned",
+            "198.51.100.9",
+        ),
+        (
+            "stick off, pinned, another address (Reject)",
+            "s_pinned_reject",
+            "198.51.100.9",
+        ),
+        (
+            "stick off, pinned, another address (Ignore)",
+            "s_pinned_ignore",
+            "198.51.100.9",
+        ),
     ] {
-        add(row(world, ingress, label, server, hello_for(world, server), &[("x-forwarded-for", xff)]).await);
+        add(row(
+            world,
+            ingress,
+            label,
+            server,
+            hello_for(world, server),
+            &[("x-forwarded-for", xff)],
+        )
+        .await);
     }
     // an unpinned server with the stick mode off pins the first address (reset_server_row empties the pin)
-    add(row(world, ingress, "stick off, no pin yet, the first address", "s_total", hello_for(world, "s_total"), &[("x-forwarded-for", "198.51.100.10")]).await);
+    add(row(
+        world,
+        ingress,
+        "stick off, no pin yet, the first address",
+        "s_total",
+        hello_for(world, "s_total"),
+        &[("x-forwarded-for", "198.51.100.10")],
+    )
+    .await);
     // geo-ruled owners (rules exist in the geo situations: the hand-built database answers for the forwarded address)
     for (label, server, xff) in [
-        ("geo owner, an address the rules allow", "s_geo", "203.0.113.9"),
+        (
+            "geo owner, an address the rules allow",
+            "s_geo",
+            "203.0.113.9",
+        ),
         ("geo owner, a blocked country", "s_geo", "198.51.100.9"),
-        ("geo owner, no address the database knows", "s_geo", "10.9.9.9"),
-        ("second geo owner, a blocked continent", "s_geo2", "100.64.0.9"),
+        (
+            "geo owner, no address the database knows",
+            "s_geo",
+            "10.9.9.9",
+        ),
+        (
+            "second geo owner, a blocked continent",
+            "s_geo2",
+            "100.64.0.9",
+        ),
         ("globally blocked country", "s_total", "100.64.0.9"),
-        ("globally blocked (business type, not enforced) country", "s_total", "100.65.0.9"),
+        (
+            "globally blocked (business type, not enforced) country",
+            "s_total",
+            "100.65.0.9",
+        ),
     ] {
-        add(row(world, ingress, label, server, hello_for(world, server), &[("x-forwarded-for", xff)]).await);
+        add(row(
+            world,
+            ingress,
+            label,
+            server,
+            hello_for(world, server),
+            &[("x-forwarded-for", xff)],
+        )
+        .await);
     }
     out
 }
@@ -288,7 +449,9 @@ async fn enrolment_lines(world: &World) -> String {
 
     // a join, a mint, a second mint of the same token
     let otp = world.http_join_otp("c_main").await;
-    let join = client.join_with_otp(join_request(world.id("c_main"), &otp)).await;
+    let join = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await;
     let (server, token) = match &join {
         Ok(response) => (
             response.server_id.parse::<Uuid>().ok(),
@@ -310,7 +473,14 @@ async fn enrolment_lines(world: &World) -> String {
     out.push('\n');
     out.push_str(&enrolment_state(world, "the mint").await);
     out.push('\n');
-    let (text, _) = mint_row(world, &client, "mint again (the token was taken)", server, &token).await;
+    let (text, _) = mint_row(
+        world,
+        &client,
+        "mint again (the token was taken)",
+        server,
+        &token,
+    )
+    .await;
     out.push_str(&text);
     out.push('\n');
     out.push_str(&enrolment_state(world, "the second mint").await);
@@ -318,7 +488,9 @@ async fn enrolment_lines(world: &World) -> String {
 
     // a second join, aged past the lifetime of a token
     let otp = world.http_join_otp("c_main").await;
-    let join = client.join_with_otp(join_request(world.id("c_main"), &otp)).await;
+    let join = client
+        .join_with_otp(join_request(world.id("c_main"), &otp))
+        .await;
     let (server, token) = match &join {
         Ok(response) => (
             response.server_id.parse::<Uuid>().ok(),
@@ -335,7 +507,9 @@ async fn enrolment_lines(world: &World) -> String {
     ));
     // (the test seam that ages the tokens is itself a statement on the table: not called when the table is not there)
     if state_text(world, "SELECT count(*)::bigint FROM bootstrap_tokens").await != "n/a" {
-        enrollment.age_bootstrap_tokens(Duration::from_secs(40 * 60)).await;
+        enrollment
+            .age_bootstrap_tokens(Duration::from_secs(40 * 60))
+            .await;
     }
     out.push_str(&enrolment_state(world, "ageing the tokens by 40 minutes").await);
     out.push('\n');
@@ -382,7 +556,14 @@ async fn enrolment_lines(world: &World) -> String {
     ));
     out.push_str(&enrolment_state(world, "the reconnect").await);
     out.push('\n');
-    let (text, _) = mint_row(world, &client, "mint after the reconnect", Some(s_secret), &token).await;
+    let (text, _) = mint_row(
+        world,
+        &client,
+        "mint after the reconnect",
+        Some(s_secret),
+        &token,
+    )
+    .await;
     out.push_str(&text);
     out.push('\n');
     out.push_str(&enrolment_state(world, "the reconnect's mint").await);
@@ -440,9 +621,14 @@ async fn qa_sraw7_the_agent_runtime_answers_the_same_before_and_after_its_statem
         return;
     }
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the recorded transcript");
-    let (recorded, now): (Vec<&str>, Vec<&str>) = (recorded.lines().collect(), transcript.lines().collect());
+    let (recorded, now): (Vec<&str>, Vec<&str>) =
+        (recorded.lines().collect(), transcript.lines().collect());
     for (i, (old, new)) in recorded.iter().zip(now.iter()).enumerate() {
         assert_eq!(old, new, "line {} of the transcript differs", i + 1);
     }
-    assert_eq!(recorded.len(), now.len(), "the transcripts differ in length");
+    assert_eq!(
+        recorded.len(),
+        now.len(),
+        "the transcripts differ in length"
+    );
 }
