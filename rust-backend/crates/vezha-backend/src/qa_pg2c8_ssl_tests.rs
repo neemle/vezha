@@ -518,6 +518,10 @@ fn qa_pg2c8_every_place_that_connects_from_a_string_is_known_and_behind_the_gate
         // VEZHA-29 S-RAW-13: the audit retention's own connection of a run, dialled from `PgConfig::dial_url` (the same string the pools dial,
         // behind the same sslnegotiation and TLS refusals: `PgAuditRetention::new` fails on a string the adapter refuses)
         "vezha-adapter-postgres/src/audit_retention.rs :: ::establish(",
+        // VEZHA-29 S-RAW-1b: the migrator of the Postgres adapter dials from a string too. Decision: its string is `normalize_connection_string`
+        // (the same function that is the gate of `PgConfig::new`: `refuse_tls_in_url`, `sslnegotiation` included), applied BEFORE the dial
+        // (`migrator::tests::the_migrator_dials_behind_the_gate_of_the_string...` pins it)
+        "vezha-adapter-postgres/src/migrator.rs :: ::establish(",
         "vezha-adapter-postgres/src/pool.rs :: ::establish(",
         "vezha-backend/src/pg_pool.rs :: .connect(NoTls)",
         "vezha-backend/src/pg_pool.rs :: : tokio_postgres::Config = ",

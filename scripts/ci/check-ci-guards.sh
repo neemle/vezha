@@ -63,6 +63,9 @@
 #      `continue-on-error` on the step or its job. A weakened level, a dropped flag or a deleted step
 #      was invisible to every other check.
 #
+#   17. (VEZHA-29 S-RAW-0c) the compiler-resolved raw-SQL guard: job lint-rust has exactly one step that runs
+#      `bash scripts/ci/check-sql-lint.sh` (same rule as item 15), and runs its self-test (test-check-sql-lint.sh, in the item-15 list).
+#
 #   16. (VEZHA-26 E-VIEW-7 QA) the thread guard of the Windows-only code: job test-agent-windows has exactly one step that runs
 #      `bash scripts/ci/check-agent-thread-lint.sh` (same rule as item 15, except that the step may carry `shell:` and the job its
 #      `if:`), and job lint-rust runs the script's self-test (test-check-agent-thread-lint.sh, in the item-15 list).
@@ -1323,7 +1326,7 @@ thread_lint_steps=0
 if [ -f "$workflow" ]; then
   for st in test-baseline-guard.sh test-check-rust-version.sh test-start-postgres.sh test-ci-paths.sh test-ci-guard-calls.sh \
     test-domain-deps.sh test-application-deps.sh test-adapter-postgres-deps.sh test-adapter-nats-deps.sh test-adapter-redis-deps.sh \
-    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-adapter-crypto-deps.sh test-conformance-changes.sh test-check-agent-thread-lint.sh; do
+    test-adapter-keycloak-deps.sh test-adapter-smtp-deps.sh test-adapter-notify-http-deps.sh test-adapter-crypto-deps.sh test-conformance-changes.sh test-check-agent-thread-lint.sh test-check-sql-lint.sh; do
     if call_ok lint-rust "$st"; then
       selftest_steps=$((selftest_steps + 1))
     else
@@ -1365,8 +1368,20 @@ if [ -f "$workflow" ]; then
   fi
 fi
 
+# 17. (VEZHA-29 S-RAW-0c) the compiler-resolved raw-SQL guard: job lint-rust has exactly one step that runs `bash scripts/ci/check-sql-lint.sh`,
+# unconditionally and fatally (same rule as item 15: no continue-on-error, if, env, || true). A guard that the pipeline can skip, or
+# that runs only next to a decoy, is a gate that proves nothing, and this one is the primary proof of "no raw SQL".
+sql_lint_steps=0
+if [ -f "$workflow" ]; then
+  if call_ok lint-rust check-sql-lint.sh; then
+    sql_lint_steps=1
+  else
+    report "$workflow: $call_why [check-sql-lint.sh in job lint-rust (item 17): the raw-SQL guard must be a step there, without continue-on-error, if, env, || true or set +e]"
+  fi
+fi
+
 if [ "$status" -ne 0 ]; then
   echo "check-ci-guards: FAILED" >&2
   exit 1
 fi
-echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $thread_lint_steps thread-guard step of the Windows job (item 16) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"
+echo "check-ci-guards: OK: $steps guard steps, $setups setup-rust.sh steps and $audit_calls audit / waiver-scope / architecture-gate calls unconditional and $selftest_steps self-test steps (item 15) and $thread_lint_steps thread-guard step of the Windows job (item 16) and $sql_lint_steps raw-SQL guard step (item 17) and $pr_jobs pull-request jobs (baseline-guard, changes, agent-builds-ok) intact in $workflow;$setup runs $calls guards first; clippy canaries agree with large-error-threshold ($canaries); $pins uses: pinned by commit SHA ($locals local); npm audit gate (--omit=dev --audit-level=high) present: $audit_ok"

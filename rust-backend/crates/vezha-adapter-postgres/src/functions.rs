@@ -11,7 +11,9 @@
 //! | [`pg_advisory_lock`], [`pg_try_advisory_lock`], [`pg_advisory_unlock`] | `bigint` | `void`, `bool`, `bool` | a SESSION lock: it lives on ONE checked-out connection until unlocked or until the connection ends |
 //! | [`hashtextextended`] | `text, bigint` | `bigint` | the 64-bit key of a lock name (`hashtextextended('vezha:x:' || id, 0)`) |
 //! | [`hashtext`] | `text` | `integer` | the 32-bit key (the dead partition stack); `.cast::<BigInt>()` makes it a lock key |
-//! | [`set_config`] (re-exported from `tx`), [`current_setting`], [`current_setting_missing_ok`] | `text, text, bool`; `text`; `text, bool` | `text`; `text`; `text` or NULL | the per-transaction timeouts, and a read of a setting |
+//! | [`set_config`], [`current_setting`], [`current_setting_missing_ok`] | `text, text or NULL, bool`; `text`; `text, bool` | `text`; `text`; `text` or NULL | the per-transaction timeouts, the migrator's session limits and their RESET (a NULL value), and a read of a setting |
+//! | [`pg_backend_pid`], [`now`] | | `integer`; `timestamptz` | the migrator's direct-connection probe; the database's clock (channels, the incident reads) |
+//! | [`split_part`], [`translate`], [`chr`], [`lower_text`] | `text, text, integer`; `text, text, text`; `integer`; `text or NULL` | `text`; `text`; `text`; `text` or NULL | the incident key and judge reads (`lower_text` is SQL `lower`) |
 //! | [`to_regclass`] | `text` | `oid` or NULL | does a relation exist; `pg_class.oid = to_regclass(name)` |
 //! | [`gen_random_uuid`] | | `uuid` | the server-side id of an inserted row |
 //! | [`pg_input_is_valid`] | `text or NULL, text` | `bool` or NULL | is a text a valid `jsonb` (the incident metadata is free text) |
@@ -42,8 +44,6 @@ use diesel::sql_types::{
     BigInt, Bool, Integer, Interval, Jsonb, Nullable, Oid, SingleValue, SqlType, Text, Timestamptz,
     Uuid,
 };
-
-pub use crate::tx::set_config;
 
 /// The SQL type `void`, the result of the functions that return nothing (`pg_advisory_xact_lock`). A `void` travels as an
 /// empty value that is not NULL; the type needs no look-up of its oid. A statement that has nothing to read from it uses
@@ -99,6 +99,47 @@ diesel::define_sql_function! {
 diesel::define_sql_function! {
     /// `hashtext(value)`: the 32-bit hash of a text; as a lock key it needs `.cast::<BigInt>()`.
     fn hashtext(value: Text) -> Integer;
+}
+
+diesel::define_sql_function! {
+    /// `set_config(name, value, is_local)`: sets a run-time parameter and answers its new value, as text. With `is_local = true` the
+    /// setting ends with the transaction (the per-transaction bounds of [`crate::tx`]); with `false` it lasts for the session (the
+    /// migrator's run). A NULL `value` RESETs the parameter to the session's default. The function is not STRICT and the server answers
+    /// the parameter's text after the change, never NULL (`set_config_by_name`), which is why the result is a plain `Text` and the VALUE
+    /// is a `Nullable<Text>` (a `String` or a `&str` binds to it as well as an `Option`). ONE declaration for the SQL name (VEZHA-29
+    /// S-RAW-0f): the transaction helper's text-only form and the migrator's NULL-taking form were two before the merge.
+    fn set_config(name: Text, value: Nullable<Text>, is_local: Bool) -> Text;
+}
+
+diesel::define_sql_function! {
+    /// `pg_backend_pid()`: the process id of the server backend the statement runs in (the migrator's direct-connection probe).
+    fn pg_backend_pid() -> Integer;
+}
+
+diesel::define_sql_function! {
+    /// `now()`: the database's clock, as a `timestamptz` (the start of the transaction; of the statement outside one).
+    fn now() -> Timestamptz;
+}
+
+diesel::define_sql_function! {
+    /// `split_part(string, delimiter, position)`: the field of the key (`1` the kind, `2` the id, `3` the dimension; `''` past the end).
+    fn split_part(string: Text, delimiter: Text, position: Integer) -> Text;
+}
+
+diesel::define_sql_function! {
+    /// `translate(string, from, to)`: with an empty `to` it deletes the characters of `from`.
+    fn translate(string: Text, from: Text, to: Text) -> Text;
+}
+
+diesel::define_sql_function! {
+    /// `chr(code)`: the character of a code point (92 is the backslash).
+    fn chr(code: Integer) -> Text;
+}
+
+diesel::define_sql_function! {
+    /// `lower(text)` (the PostgreSQL module's `lower` of diesel is the range function, so the text one has another Rust name).
+    #[sql_name = "lower"]
+    fn lower_text(string: Nullable<Text>) -> Nullable<Text>;
 }
 
 diesel::define_sql_function! {

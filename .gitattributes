@@ -39,3 +39,6 @@ proto/** text eol=lf
 # (frontend/scripts/i18n-version.mjs). The hash folds CRLF to LF anyway, but a working tree that holds LF on every
 # platform means a Windows checkout with core.autocrlf=true serves exactly the bytes of the commit too.
 frontend/public/assets/i18n/*.json text eol=lf
+# The migrations of the Postgres adapter: the baselines are the old schema constants BYTE FOR BYTE (a test compares the hash a test database template is
+# keyed on), so a checkout with core.autocrlf=true must not turn one line ending into another.
+**/migrations/**/*.sql text eol=lf

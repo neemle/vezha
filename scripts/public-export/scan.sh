@@ -694,17 +694,30 @@ exc="$tmp/exc.tsv"
 legacy="$tmp/exc-legacy.tsv"
 : >"$exc"
 : >"$legacy"
-if [ -r "$exceptions" ]; then
-  awk -v exc="$exc" -v legacy="$legacy" '
+# The awk program that sorts the exceptions file into hash-bound entries and legacy ones. It must NOT use an interval expression
+# (`[0-9a-f]{64}`): mawk 1.3.4, the default awk of Debian bookworm, has none and reads `{64}` as literal text, so the pattern
+# never matched, EVERY hash-bound exception was read as a legacy (ignored) one and the 41 reviewed findings failed the export
+# (S-RAW-0 QA finding 12). The length and character checks below are POSIX awk and mean the same in every awk. The preflight that
+# follows feeds the program one valid line and REFUSES to go on when it does not come out as a hash-bound exception, so that no
+# awk (or no later edit of the program) can silently ignore the list.
+exc_awk='
     { sub(/\r$/, "") }
     /^[[:space:]]*(#|$)/ { next }
     {
       n = split($0, f, /[[:space:]]+/)
-      if (n >= 4 && f[4] ~ /^hash=[0-9a-f]{64}$/ && f[3] ~ /^[0-9]+$/) { print f[1] "\t" f[2] "\t" f[3] "\t" substr(f[4], 6) > exc; next }
+      if (n >= 4 && length(f[4]) == 69 && substr(f[4], 1, 5) == "hash=" && substr(f[4], 6) ~ /^[0-9a-f]+$/ && f[3] ~ /^[0-9]+$/) { print f[1] "\t" f[2] "\t" f[3] "\t" substr(f[4], 6) > exc; next }
       reason = $0
       for (i = 0; i < 3; i++) sub(/^[[:space:]]*[^[:space:]]+[[:space:]]*/, "", reason)
       print f[1] "\t" f[2] "\t" f[3] "\t" reason > legacy
-    }' "$exceptions"
+    }'
+preflight_hash=$(printf '%064d' 0)
+preflight=$(printf 'C01  a/b  7  hash=%s  why\n' "$preflight_hash" | awk -v exc=/dev/stdout -v legacy=/dev/null "$exc_awk" 2>/dev/null || true)
+if [ "$preflight" != "$(printf 'C01\ta/b\t7\t%s' "$preflight_hash")" ]; then
+  echo "scan.sh: FAIL: the awk on PATH ($(awk -W version 2>&1 | head -n 1 || true)) does not read a hash-bound entry of the exceptions file as one, so every exception would be ignored silently and the reviewed findings would fail the export. Install gawk (or a POSIX awk) and run again." >&2
+  exit 2
+fi
+if [ -r "$exceptions" ]; then
+  awk -v exc="$exc" -v legacy="$legacy" "$exc_awk" "$exceptions"
 fi
 
 # --suggest-exception: complete the hash-less entries, template the other FAIL findings, report nothing else

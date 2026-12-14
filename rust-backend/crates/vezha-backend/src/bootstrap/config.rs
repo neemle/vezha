@@ -498,6 +498,30 @@ pub(crate) fn notification_pool_config_with(
     )
 }
 
+/// The most connections the INCIDENT READS pool may open (VEZHA-208 E-INC-8): the pool of the alert evaluator's reads that are not in its
+/// transaction (the lookup of an incident the release before the keys stored without a key, and the database's clock of the offline
+/// pass). Two: the reads are rare (one lookup per condition that has no incident yet, one clock reading per 15 s tick) and short, the
+/// evaluator is ONE process (VEZHA-21), and a call that finds both connections taken waits for the in-tree acquire bound and then fails
+/// as `Unavailable` (the evaluator keeps the incident quiet on a failed lookup and skips a tick on a failed clock). The pool is built
+/// lazily by the first read (`PgPool::incident_reads`) and is the in-tree pool's own, not a repository of the composition root: an
+/// evaluator process holds at most its in-tree pool + 2.
+pub(crate) const INCIDENT_READS_POOL_MAX_SIZE: usize = 2;
+
+/// The adapter's configuration of the INCIDENT READS pool from the business connection string: the in-tree string, the in-tree bounds,
+/// at most [`INCIDENT_READS_POOL_MAX_SIZE`] connections (and at most the in-tree pool's size), the repositories' statement bound.
+pub(crate) fn incident_reads_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(
+        connection,
+        business_pool_size.min(INCIDENT_READS_POOL_MAX_SIZE),
+        REPOSITORY_STATEMENT_TIMEOUT,
+        None,
+        "incident reads",
+    )
+}
+
 /// The server-side `statement_timeout` of EVERY connection of the repositories' pool (VEZHA-35 PG2b, PG2a QA F-1): the one bound of a
 /// repository READ, which runs in no transaction and so has no `lock_timeout` or `SET LOCAL` of its own. Without it a read waited for
 /// ever behind an `ACCESS EXCLUSIVE` lock on its table (a migration, a `TRUNCATE`), and four such reads held the whole pool of the
@@ -901,9 +925,29 @@ fn open_pg_adapters_on(
 /// transactions behind one advisory lock and bounded; a database that is not there ends the start
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
+///
+/// ORDER (VEZHA-29 S-RAW-1b, S-RAW-1c): 1. the PG2c-8 / PG2c-9 warning of a connection string that disables the pool's bounds (accepted, as
+/// before): since PG2c-9 `PgPool` writes it itself, BEFORE its own first dial, through the process's gate (one line per hour per pool kind
+/// and set of settings); since S-RAW-1 the first dial of this start is the MIGRATOR's, which comes before the pool, so the SAME function
+/// is called here first, with the same label and the same gate: the line is written before any dial of the process, and the pool's own
+/// call, a moment later, is held back by the gate (one line, not two); 2. the schema step, the migrator of the Postgres adapter, once per
+/// start, on a connection of its own, BEFORE the pool opens (a pool connection never sees a half-migrated database of this start); 3. the
+/// pool. (The S-RAW-1 QA's merge note put 2 before 1; the PG2c-8 test caught it.)
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
-    // (VEZHA-35 PG2c-8 / PG2c-9: a connection string that disables the pool's bounds is accepted, as before, and `PgPool` says so, once
-    // per hour, before it dials: this start and every other start of an in-tree pool)
+    warn_in_tree_pool_disabled_bounds(
+        connection,
+        "business",
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
+    let limits = startup::StartupLimits::production();
+    startup::migrate_database(
+        connection,
+        "business",
+        vezha_adapter_postgres::MigrationSet::Business,
+        &limits,
+    )
+    .await?;
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;
@@ -913,7 +957,6 @@ pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
             .get()
             .await
             .map_err(|_| anyhow!("could not take a connection from the new business pool"))?;
-        let limits = startup::StartupLimits::production();
         startup::prepare_business_database(&mut conn, "business", &limits).await?;
     }
     // VEZHA-33 F2 TL review: a pool that starts with one connection meets its first crowd (the

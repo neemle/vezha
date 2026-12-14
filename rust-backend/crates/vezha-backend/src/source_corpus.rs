@@ -146,6 +146,12 @@ mod corpus_guard_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
+    /// The line of `main.rs` that ends the module declarations, where the module-list scan of
+    /// `a_new_production_module_is_a_decision_about_the_corpus` stops (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: it replaces the
+    /// fixed window `MODULE_LIST_LINES` of the S-RAW-1c QA, 500 then 540 lines, which every slice that registers a test module moved;
+    /// `the_module_list_scan_covers_every_module_declaration` pins that EVERY declaration is before it).
+    const END_OF_THE_DECLARATIONS: &str = "use compat::*;";
+
     /// The directories and files `build.rs` (`source_corpus`) reads, mirrored here on purpose: a change to one
     /// list without the other is what the first test below catches.
     const FAMILY_FILES: [&str; 2] = ["app_state.rs", "compat.rs"];
@@ -310,10 +316,9 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        // (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: the scan read a fixed number of lines (500, then 560 in S-RAW-13b), a window that
-        // every slice that registers a test module moves. It reads up to the line that ends the declarations instead: `use compat::*;`,
-        // the first item after the last `mod` of `main.rs`, which the file itself needs to stay where it is.)
-        const END_OF_THE_DECLARATIONS: &str = "use compat::*;";
+        // (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: the scan read a fixed number of lines (500, 560, then the named 540 of the S-RAW-1c
+        // QA), a window that every slice that registers a test module moves. It reads up to the line that ends the declarations instead:
+        // `use compat::*;`, the first item after the last `mod` of `main.rs`, which the file itself needs to stay where it is.)
         assert!(
             main_rs.lines().any(|line| line == END_OF_THE_DECLARATIONS),
             "main.rs must keep `{END_OF_THE_DECLARATIONS}` after its last `mod` (the scan stops there)"
@@ -358,6 +363,45 @@ mod corpus_guard_tests {
                 "the family module {name} is not declared in main.rs"
             );
         }
+    }
+
+    /// S-RAW-1c QA: the module-list scan reads `main.rs` up to a line; a `mod name;` declared after it is a module the scan never sees (a
+    /// new production module there would pass the corpus guard unchecked). The window was 500 lines, then 540 (the merge of S-RAW-1/1b),
+    /// and since S-RAW-13c (QF-8c) it is the line that ends the declarations, `use compat::*;`: this pins that EVERY module declaration of
+    /// `main.rs` is before it, and that the line is there once.
+    #[test]
+    fn the_module_list_scan_covers_every_module_declaration() {
+        let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
+        let last = main_rs
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| {
+                line.strip_prefix("mod ")
+                    .or_else(|| line.strip_prefix("pub mod "))
+                    .or_else(|| line.strip_prefix("pub(crate) mod "))
+                    .is_some_and(|rest| rest.ends_with(';'))
+            })
+            .map(|(index, line)| (index + 1, line.to_string()))
+            .last()
+            .expect("main.rs declares modules");
+        let ends = main_rs
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| *line == END_OF_THE_DECLARATIONS)
+            .map(|(index, _)| index + 1)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ends.len(),
+            1,
+            "`{END_OF_THE_DECLARATIONS}` must be in main.rs exactly once: {ends:?}"
+        );
+        assert!(
+            last.0 < ends[0],
+            "main.rs declares `{}` on line {}, after `{END_OF_THE_DECLARATIONS}` (line {}), where the corpus guard stops scanning: keep every `mod` above it",
+            last.1,
+            last.0,
+            ends[0]
+        );
     }
 
     /// `qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it` (vezha33_f2_tests) reads `main.rs`

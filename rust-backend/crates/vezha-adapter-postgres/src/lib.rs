@@ -31,7 +31,9 @@ pub mod error;
 pub mod favorites;
 pub mod functions;
 pub mod gate;
+pub mod incident_reads;
 pub mod mcp_store;
+pub mod migrator;
 pub mod plan_cache;
 pub mod policy;
 mod policy_json;
@@ -57,8 +59,14 @@ pub use deliveries::{cluster_page_statement, last_per_channel_statement};
 pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
+pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
 pub use mcp_store::{
     PgMcpStore, call_facts_statement, token_by_hash_statement, unfinished_statement,
+};
+pub use migrator::{
+    BUSINESS_LOCK_NAME, BuiltIndex, CLIENT_CHECK_INTERVAL, LOCK_POLL_INTERVAL, METRICS_LOCK_NAME,
+    MigrateError, MigrationLimits, MigrationOutcome, MigrationSet, concurrent_index_names,
+    concurrent_indexes, migrate_up, migrate_up_with,
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};

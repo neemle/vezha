@@ -19,3 +19,9 @@ mod tests {
         let _ = client.query("SELECT 1 FROM t", &[]);
     }
 }
+
+// S-RAW-0 look-alikes that are not escape hatches: a local `sql` helper with two arguments, a variable and a typed call
+pub fn sql(a: i32, b: i32) -> i32 {
+    let sql_query = a + b;
+    sql_query
+}

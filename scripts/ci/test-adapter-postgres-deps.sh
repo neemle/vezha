@@ -103,7 +103,7 @@ rm -rf "$d"
 check "a tree without the adapter crate is skipped" green
 
 # ---- red: a banned crate in every place a dependency can hide
-for crate in chrono aws-lc-rs openssl openssl-sys native-tls pq-sys tokio-postgres sqlx sea-orm bb8 deadpool-postgres diesel-migrations reqwest; do
+for crate in chrono aws-lc-rs openssl openssl-sys native-tls pq-sys tokio-postgres sqlx sea-orm bb8 deadpool-postgres sea-orm-migration reqwest; do
   reset
   add_line "$adapter" dependencies "$crate = \"1\""
   check "$crate in [dependencies]" red "'$crate'"
@@ -264,8 +264,33 @@ reset
 sed -i '/^diesel = /s|default-features = false, ||' "$adapter"
 check "diesel with default features on" red "default-features = false"
 reset
-sed -i '/^diesel-async = /s|"deadpool"\]|"deadpool", "bb8"]|' "$adapter"
+sed -i '/^diesel-async = /s|"async-connection-wrapper"\]|"async-connection-wrapper", "bb8"]|' "$adapter"
 check "diesel-async with the bb8 feature" red "diesel-async: effective features"
+# VEZHA-29 S-RAW-1: the migration facility's two diesel-async features and diesel_migrations are PINNED, not merely allowed
+reset
+sed -i '/^diesel-async = /s|, "migrations"||' "$adapter"
+check "diesel-async without the migrations feature (a feature of the pinned set removed)" red "missing"
+reset
+sed -i '/^diesel-async = /s|, "async-connection-wrapper"||' "$adapter"
+check "diesel-async without the async-connection-wrapper feature" red "missing"
+reset
+sed -i '/^diesel-async = /s|"async-connection-wrapper"\]|"async-connection-wrapper", "mysql"]|' "$adapter"
+check "diesel-async with a second backend" red "diesel-async: effective features"
+reset
+sed -i '/^diesel_migrations = /s|default-features = false|default-features = false, features = ["postgres"]|' "$adapter"
+check "diesel_migrations with its postgres feature (libpq)" red "diesel-migrations: effective features"
+reset
+sed -i '/^diesel_migrations = /s|, default-features = false||' "$adapter"
+check "diesel_migrations with default features on" red "default-features = false"
+reset
+sed -i '/^diesel_migrations = /s|^diesel_migrations = .*$|diesel_migrations = "2"|' "$adapter"
+check "diesel_migrations as a bare version" red "diesel-migrations"
+reset
+sed -i '/^diesel_migrations = /d' "$adapter"
+check "the manifest without diesel_migrations (the facility's crate is part of the closed list, not required by it)" green
+reset
+printf '\n[dependencies.diesel_migrations]\nversion = "2"\nfeatures = ["sqlite"]\n' >>"$p/rust-backend/crates/mock-agent/Cargo.toml"
+check "another workspace crate naming diesel_migrations (only the adapter may)" red "diesel-migrations"
 reset
 sed -i '/^deadpool = /s|"rt_tokio_1"\]|"rt_tokio_1", "rt_async-std_1"]|' "$adapter"
 check "deadpool with another runtime" red "deadpool: effective features"

@@ -70,7 +70,8 @@ impl Qa {
 
     async fn public_tables(&self) -> String {
         self.scalar(
-            "SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public'",
+            // VEZHA-29 S-RAW-1: the facility's own bookkeeping table is created before the first migration runs and is kept when one fails
+            "SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public' \n             AND table_name <> '__diesel_schema_migrations'",
         )
         .await
     }
@@ -91,13 +92,17 @@ impl Qa {
         .await
     }
 
-    /// Sessions of this database that wait for the start-up lock right now.
+    /// Sessions of this database that wait for the start-up lock right now. VEZHA-29 S-RAW-1b (QF-1): a start of the facility does not sit
+    /// inside a lock statement any more, it POLLS `pg_try_advisory_lock` (nothing open between two polls), so the waiting start is the session
+    /// whose last statement is the poll and which does not hold the lock itself; an old start-up still waits inside `pg_advisory_xact_lock`.
     async fn parked_on_the_lock(&self) -> i64 {
         self.admin
             .query_one(
-                "SELECT count(*) FROM pg_stat_activity \
-                 WHERE datname = current_database() AND pid <> pg_backend_pid() \
-                   AND wait_event_type = 'Lock' AND query LIKE 'SELECT pg_advisory_xact_lock%'",
+                "SELECT count(*) FROM pg_stat_activity a \
+                 WHERE a.datname = current_database() AND a.pid <> pg_backend_pid() \
+                   AND ((a.wait_event_type = 'Lock' AND a.query LIKE 'SELECT pg_advisory_xact_lock%') \
+                     OR (a.query LIKE 'SELECT pg_try_advisory_lock(%' \
+                         AND NOT EXISTS (SELECT 1 FROM pg_locks l WHERE l.pid = a.pid AND l.locktype = 'advisory' AND l.granted)))",
                 &[],
             )
             .await
@@ -195,7 +200,10 @@ fn spawn_starts(url: &str, private: usize, pooled: usize) -> Vec<Start> {
     for _ in 0..private {
         let url = url.to_string();
         starts.push(tokio::spawn(async move {
-            apply_business_schema(&url, "business", &roomy()).await
+            // (E-INC-6: the step hands back its start-up read; these starts only need it to have succeeded)
+            apply_business_schema(&url, "business", &roomy())
+                .await
+                .map(|_| ())
         }));
     }
     for _ in 0..pooled {
@@ -289,13 +297,15 @@ async fn eight_starts_parked_on_the_lock_run_one_after_the_other_and_exactly_one
 }
 
 /// What a database that an earlier release (or a half-finished start) left looks like: tables,
-/// columns and indexes of the script are missing, so the starts have real work to do.
+/// columns and indexes of the script are missing, so the starts have real work to do. VEZHA-29 S-RAW-1: a start of a database whose baseline is
+/// RECORDED applies nothing and repairs nothing (the facility does not re-run the script at every start), so the half-migrated database is one
+/// the baseline was never recorded for: what an earlier release leaves (it never had the bookkeeping table).
 const DAMAGE_SQL: &str = "\
     DROP TABLE otps, telegram_link_tokens, server_license_assignments, global_geo_blocks; \
     DROP INDEX idx_licenses_one_trial_per_customer; \
     DROP INDEX idx_geo_blocks_customer_level_code; \
     DROP INDEX idx_process_favorites_cluster_pattern; \
-    ALTER TABLE servers DROP COLUMN alias, DROP COLUMN arch";
+    ALTER TABLE servers DROP COLUMN alias, DROP COLUMN arch; \n    DELETE FROM __diesel_schema_migrations WHERE version = '00000000000001'";
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
@@ -406,31 +416,34 @@ async fn a_script_that_fails_in_the_middle_leaves_nothing_frees_the_lock_and_the
         .expect("the next start applies the script");
     assert_eq!(world.fingerprint().await, wanted);
 
-    // on the pool (the business API): the pooled connection is still open after the failure, so the
-    // lock must go with the ROLLBACK, not with the socket
+    // the business API's schema step (VEZHA-29 S-RAW-1: `migrate_database`, before its pool opens): the failure ends the start the same way, the
+    // migrator's connection is dropped with the failure and the lock goes with it
     let world = qa_world().await;
     world.admin.batch_execute(PLANT_SQL).await.unwrap();
-    let pool = PgPool::with_config(world.db.url(), "startup-qa", PoolConfig::new(2))
-        .await
-        .unwrap();
-    {
-        let mut conn = pool.get().await.unwrap();
-        let error = prepare_business_database(&mut conn, "business", &roomy())
-            .await
-            .expect_err("the planted failure must stop the start");
-        assert!(format!("{error:#}").contains("planted failure"));
-        assert_eq!(world.public_tables().await, "0");
-        world.wait_until_no_advisory_lock("pool").await;
-    }
+    let error = crate::startup::migrate_database(
+        world.db.url(),
+        "business",
+        vezha_adapter_postgres::MigrationSet::Business,
+        &roomy(),
+    )
+    .await
+    .expect_err("the planted failure must stop the start");
+    assert!(format!("{error:#}").contains("planted failure"));
+    assert_eq!(world.public_tables().await, "0");
+    world.wait_until_no_advisory_lock("pool").await;
     world
         .admin
         .batch_execute("DROP EVENT TRIGGER qa_planted")
         .await
         .unwrap();
-    let mut conn = pool.get().await.unwrap();
-    prepare_business_database(&mut conn, "business", &roomy())
-        .await
-        .expect("the next start on the same pool applies the script");
+    crate::startup::migrate_database(
+        world.db.url(),
+        "business",
+        vezha_adapter_postgres::MigrationSet::Business,
+        &roomy(),
+    )
+    .await
+    .expect("the next start applies the script");
     assert_eq!(world.fingerprint().await, wanted);
 }
 
@@ -971,7 +984,7 @@ async fn the_start_up_says_once_that_the_one_open_index_is_absent_and_names_the_
         "one line per start: {text}"
     );
     assert!(
-        text.contains("sql/incident-one-open-up-concurrently.sql"),
+        text.contains(crate::bootstrap::utility::ONE_OPEN_RUNBOOK_PATH),
         "{text}"
     );
     assert!(text.contains("(10001 open incidents"), "{text}");

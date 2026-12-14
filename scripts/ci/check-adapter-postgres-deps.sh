@@ -13,7 +13,7 @@
 # Default mode (static; no cargo; Python 3.11+ for tomllib; check-ci-guards.sh runs it in every Rust job):
 #   1. every entry of EVERY dependency table of the manifest (`dependencies`, `build-dependencies`, `dev-dependencies`, the
 #      same under `[target.<cfg>.*]`, the underscore spellings, a multi-line or dotted entry: the manifest is parsed, not
-#      grepped) is on the allowed list: normal `diesel diesel-async deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json`,
+#      grepped) is on the allowed list: normal `diesel diesel-async diesel_migrations deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json`,
 #      dev the same (the double of the ports lives in vezha-application behind its `test-support` feature, a dev feature only), build none. An entry that renames a package (`package = ".."`: the real
 #      name would be hidden), points at git / a registry or a path other than the two sibling crates, or is `optional`
 #      (a feature-gated dependency) is refused. The names that must never appear are listed with their reason (chrono,
@@ -88,7 +88,7 @@ lock_path = os.path.join(root, "rust-backend", "Cargo.lock")
 # mappings name them: `OffsetDateTime`, `Uuid`) and `serde_json` (the audit detail is a jsonb value) joined the normal list with
 # the first repository; they carry no feature beyond the workspace entries (NORMAL_FEATURES): in particular no `v4` on `uuid` (a
 # random source in the production build: ids come in as arguments) and no `preserve_order` / `arbitrary_precision` on `serde_json`.
-NORMAL = {"diesel", "diesel-async", "deadpool", "tokio", "tracing", "vezha-domain", "vezha-application",
+NORMAL = {"diesel", "diesel-async", "diesel-migrations", "deadpool", "tokio", "tracing", "vezha-domain", "vezha-application",
           "async-trait", "time", "uuid", "serde-json"}
 DEV_EXTRA = set()
 # the features a NORMAL entry may carry (the effective set: the workspace entry's and the member's together)
@@ -111,7 +111,11 @@ LOCAL_FEATURES = {"tokio": {"time", "sync"}}
 SIBLING_PATHS = {"vezha-domain": "../vezha-domain", "vezha-application": "../vezha-application"}
 PINNED = {
     "diesel": {"postgres_backend", "time", "uuid", "serde_json", "32-column-tables"},
-    "diesel-async": {"postgres", "deadpool"},
+    # VEZHA-29 S-RAW-1 (the migration facility, rust-backend/TESTING.md `## VEZHA-29 S-RAW-1`): diesel-async gains the two features of the
+    # migrator, `migrations` (it brings diesel_migrations) and `async-connection-wrapper` (the blocking harness over the async connection, driven on
+    # a `spawn_blocking` thread); diesel_migrations carries NO feature of its own: its `postgres` feature would turn on diesel's libpq (`pq-sys`)
+    "diesel-async": {"postgres", "deadpool", "migrations", "async-connection-wrapper"},
+    "diesel-migrations": set(),
     "deadpool": {"managed", "rt_tokio_1"},
 }
 # only the adapter may name these (rule 5), whatever the table
@@ -135,7 +139,6 @@ BANNED = {
     "sea-orm-migration": "the ORM decision is diesel (VEZHA-35)",
     "sea-query": "the ORM decision is diesel (VEZHA-35)",
     "rusqlite": "a second store",
-    "diesel-migrations": "not taken before PG2 (dependency intake: +8 packages); extend this list with its slice",
     "bb8": "the pool is deadpool (the SP spike measured it)",
     "mobc": "the pool is deadpool",
     "r2d2": "the pool is deadpool",
@@ -380,7 +383,7 @@ violation() {
   echo "check-adapter-postgres-deps FAIL: $*" >&2
   status=1
 }
-allowed=" diesel diesel-async deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json "
+allowed=" diesel diesel-async diesel_migrations deadpool tokio tracing vezha-domain vezha-application async-trait time uuid serde_json "
 banned="chrono aws-lc-rs aws-lc-sys openssl openssl-sys native-tls pq-sys tokio-postgres-rustls deadpool-postgres bb8 mobc r2d2 sqlx sea-orm sea-query rusqlite libsqlite3-sys"
 tree() { (cd "$root/rust-backend" && cargo tree --locked --target all "$@"); }
 # direct dependencies of the crate, every kind
@@ -404,7 +407,9 @@ expect_features() { # expect_features <crate> <space separated expected features
   [ "$got" = "$want" ] || violation "cargo tree: $crate resolves the features [${got% }] for the adapter; expected [${want% }]"
 }
 expect_features diesel "32-column-tables i-implement-a-third-party-backend-and-opt-into-breaking-changes postgres_backend serde_json std time uuid"
-expect_features diesel-async "deadpool pool postgres tokio tokio-postgres"
+expect_features diesel-async "async-connection-wrapper deadpool diesel_migrations migrations pool postgres tokio tokio-postgres"
+# VEZHA-29 S-RAW-1: the migration crate resolves its empty default set only (a backend feature of it would bring libpq)
+expect_features diesel_migrations "default"
 expect_features deadpool "managed rt_tokio_1"
 # F-7: the two crates whose features the adapter's graph must not grow. `vezha-domain` resolves only its (empty) default set for the
 # adapter: `postgres` would bring the driver's trait crate, `test-support` the test helpers. `tracing` resolves its defaults and no

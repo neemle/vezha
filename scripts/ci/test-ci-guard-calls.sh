@@ -78,7 +78,8 @@ guards() {
 
 fresh; guards
 check "PASS the real tree: 6 audit / waiver-scope / architecture-gate / export-standalone calls found" 0 "6 audit / waiver-scope / architecture-gate calls"
-check "PASS the real tree: the 22 split self-test steps (item 15: 16 scripts and the 6 case groups of the agent ports self-test) found" 0 "22 self-test steps \(item 15\)"
+check "PASS the real tree: the 23 split self-test steps (item 15: 17 scripts and the 6 case groups of the agent ports self-test) found" 0 "23 self-test steps \(item 15\)"
+check "PASS the real tree: the raw-SQL guard step of job lint-rust (item 17) found" 0 "1 raw-SQL guard step \(item 17\)"
 check "PASS the real tree: the thread guard step of the Windows job (item 16) found" 0 "1 thread-guard step of the Windows job \(item 16\)"
 
 # batch integration 3, item 15b: the agent ports self-test is split into case groups, ONE STEP PER GROUP (`bash scripts/ci/test-agent-ports.sh GROUP`)

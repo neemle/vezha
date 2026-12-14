@@ -49,6 +49,38 @@ bash "$here/scan.sh" --selftest >"$tmp/scan-selftest.out" 2>&1 || rc=$?
 tail -1 "$tmp/scan-selftest.out"
 if [ "$rc" = 0 ]; then ok "scan.sh --selftest"; else cat "$tmp/scan-selftest.out"; bad "scan.sh --selftest"; fi
 
+# S-RAW-0b (QA finding 12 of S-RAW-0): an awk that cannot read a hash-bound entry of the exceptions file used to ignore EVERY
+# exception silently (mawk has no `{64}` interval). scan.sh must now give the SAME answer under mawk and refuse, with a message,
+# under an awk that does not parse the entries at all.
+printf '[2b] scan.sh and the awk that reads its exceptions\n'
+awk_dir="$tmp/awk-shim"
+mkdir -p "$awk_dir/tree"
+printf 'plain text\n' >"$awk_dir/tree/a.txt"
+real_awk=$(command -v awk)
+{
+  printf '#!/bin/sh\n'
+  printf 'for a in "$@"; do case "$a" in *"length(f[4]) == 69"*) cat >/dev/null; exit 0 ;; esac; done\n'
+  printf 'exec %s "$@"\n' "$real_awk"
+} >"$awk_dir/awk"
+chmod +x "$awk_dir/awk"
+rc=0
+PATH="$awk_dir:$PATH" bash "$here/scan.sh" --denylist /nonexistent --exceptions /nonexistent "$awk_dir/tree" >"$tmp/awk-bad.out" 2>&1 || rc=$?
+if [ "$rc" = 2 ] && grep -q 'does not read a hash-bound entry' "$tmp/awk-bad.out"; then
+  ok "scan.sh REFUSES (exit 2, with a message) under an awk that ignores every hash-bound exception"
+else
+  cat "$tmp/awk-bad.out"
+  bad "scan.sh under an awk that ignores the exceptions: exit $rc"
+fi
+if command -v mawk >/dev/null 2>&1; then
+  mkdir -p "$awk_dir/mawk"
+  ln -s "$(command -v mawk)" "$awk_dir/mawk/awk"
+  rc=0
+  PATH="$awk_dir/mawk:$PATH" bash "$here/scan.sh" --denylist /nonexistent --exceptions /nonexistent "$awk_dir/tree" >"$tmp/awk-mawk.out" 2>&1 || rc=$?
+  if ! grep -q 'does not read a hash-bound entry' "$tmp/awk-mawk.out"; then ok "scan.sh runs under mawk (no interval expression in the exceptions parser)"; else cat "$tmp/awk-mawk.out"; bad "scan.sh under mawk was refused"; fi
+else
+  printf '  skip  mawk is not installed here\n'
+fi
+
 printf '[3] export.sh on synthetic repositories\n'
 mk_repo() { # mk_repo DIR : an empty repository with a fixed identity
   mkdir -p "$1"

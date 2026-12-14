@@ -502,7 +502,8 @@ for st in 'Baseline guard self-test:test-baseline-guard.sh' 'Dockerfile Rust-tag
   'Keycloak adapter dependency guard self-test:test-adapter-keycloak-deps.sh' 'SMTP adapter dependency guard self-test:test-adapter-smtp-deps.sh' \
   'Notify HTTP adapter dependency guard self-test:test-adapter-notify-http-deps.sh' \
   'Crypto adapter dependency guard self-test:test-adapter-crypto-deps.sh' \
-  'Conformance guard self-test:test-conformance-changes.sh' 'Agent thread guard self-test:test-check-agent-thread-lint.sh'; do
+  'Conformance guard self-test:test-conformance-changes.sh' 'Agent thread guard self-test:test-check-agent-thread-lint.sh' \
+  'Raw-SQL guard self-test:test-check-sql-lint.sh'; do
   st_name=${st%%:*}; st_script=${st#*:}; st_esc=${st_script//./\\.}
   fresh; edit $ci "/^      - name: ${st_name}/,/^        run: bash scripts\/ci\/${st_esc}\$/d"; meta "item 15: the whole step of $st_script deleted from ci.yml" 1
   meta_says "no step of job lint-rust calls .bash scripts/ci/${st_esc}." "item 15: the deleted step of $st_script is named"
@@ -535,6 +536,19 @@ fresh; edit $ci 's|^      - name: Agent thread guard (clippy disallowed-methods,
 fresh; edit $ci 's|^      - name: Agent thread guard (clippy disallowed-methods, Windows code)$|&\n        working-directory: agent|'; meta "item 16: the thread guard step moved to another working directory" 1
 fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/check-agent-thread-lint.sh|'; meta "item 16: a second step calling the thread guard (a decoy next to the real one)" 1
 fresh; edit $ci 's|^        run: bash scripts/ci/check-agent-thread-lint\.sh$|        run: bash scripts/ci/check-agent-thread-lint.sh --help|'; meta "item 16: the thread guard step called with an option (a plain call only, as item 15)" 1
+# item 17 (VEZHA-29 S-RAW-0c): the compiler-resolved raw-SQL guard is a step of job lint-rust. Deleted in whole, commented out, made
+# non-fatal, conditional, given an env, or a decoy next to a neutered step: red and named.
+fresh; meta "item 17: the tree as committed passes (the raw-SQL guard step of job lint-rust)" 0
+fresh; edit $ci '/^      - name: raw-SQL guard (clippy, compiler-resolved, baseline)$/,/^        run: bash scripts\/ci\/check-sql-lint\.sh$/d'; meta "item 17: the whole raw-SQL guard step deleted from ci.yml" 1
+meta_says 'no step of job lint-rust calls .bash scripts/ci/check-sql-lint\.sh.' "item 17: the deleted step is named"
+fresh; edit $ci 's|^        run: bash scripts/ci/check-sql-lint\.sh$|        run: # bash scripts/ci/check-sql-lint.sh|'; meta "item 17: the call of the raw-SQL guard commented out" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-sql-lint\.sh$|        run: bash scripts/ci/check-sql-lint.sh \|\| true|'; meta "item 17: the raw-SQL guard step made non-fatal with || true" 1
+fresh; edit $ci 's|^      - name: raw-SQL guard (clippy, compiler-resolved, baseline)$|&\n        continue-on-error: true|'; meta "item 17: the raw-SQL guard step continue-on-error" 1
+fresh; edit $ci 's|^      - name: raw-SQL guard (clippy, compiler-resolved, baseline)$|&\n        if: false|'; meta "item 17: the raw-SQL guard step conditional (if: false)" 1
+fresh; edit $ci 's|^      - name: raw-SQL guard (clippy, compiler-resolved, baseline)$|&\n        env:\n          RUSTFLAGS: --cap-lints=allow|'; meta "item 17: the raw-SQL guard step given an env (a RUSTFLAGS cap)" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-sql-lint\.sh$|&\n\n      - name: A decoy\n        run: bash scripts/ci/check-sql-lint.sh|'; meta "item 17: a second step calling the raw-SQL guard (a decoy next to the real one)" 1
+fresh; edit $ci 's|^        run: bash scripts/ci/check-sql-lint\.sh$|        run: bash scripts/ci/check-sql-lint.sh --refresh|'; meta "item 17: the raw-SQL guard step called with --refresh (it would rewrite the pin and pass)" 1
+fresh; edit $ci 's|^        timeout-minutes: 40$|        timeout-minutes: 45|'; meta "item 17 control: a changed limit of the raw-SQL guard step passes" 0
 fresh; edit $ci 's|^        timeout-minutes: 15$|        timeout-minutes: 20|'; meta "item 16 control: a changed limit of the thread guard step passes" 0
 fresh; edit $ci 's|^        timeout-minutes: 3$|        timeout-minutes: 4|'; meta "item 15 control: a changed limit of a step passes" 0
 fresh; : >"$tmp/t/scripts/ci/check-adapter-zzplant-deps.sh";                      meta "item 14: a new dependency-rule guard that the table does not list" 1

@@ -115,9 +115,25 @@ fn statement_after(text: &str, head: &str) -> String {
 /// keyword), so building them by either route gives the same index and the start-up `IF NOT EXISTS` finds the one built by the other.
 #[test]
 fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_up_script_does() {
-    const SCHEMA: &str = include_str!("../../vezha-backend/src/bootstrap/schema.rs");
-    const RUNBOOK: &str = include_str!("../sql/notification-deliveries-s7d1-up-concurrently.sql");
-    const DOWN: &str = include_str!("../sql/notification-deliveries-s7d1-down.sql");
+    // VEZHA-29 S-RAW-1: the start-up script is the baseline migration; the owner-run script is the `up.sql` of two migrations (one
+    // CONCURRENTLY statement each), the down is theirs
+    const SCHEMA: &str = include_str!("../migrations/business/00000000000001_baseline/up.sql");
+    const RUNBOOK: &str = concat!(
+        include_str!(
+            "../migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/up.sql"
+        ),
+        include_str!(
+            "../migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/up.sql"
+        )
+    );
+    const DOWN: &str = concat!(
+        include_str!(
+            "../migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/down.sql"
+        ),
+        include_str!(
+            "../migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/down.sql"
+        )
+    );
     for name in [
         "idx_notification_deliveries_cluster_id",
         "idx_notification_deliveries_channel_cluster",
@@ -137,8 +153,8 @@ fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_
             "{name}: a partial index: {startup}"
         );
         assert!(
-            DOWN.contains(&format!("DROP INDEX IF EXISTS {name};")),
-            "{name}: the down script drops it"
+            DOWN.contains(&format!("DROP INDEX CONCURRENTLY IF EXISTS {name};")),
+            "{name}: the down script drops it (S-RAW-1b: CONCURRENTLY, no lock that stops a writer)"
         );
     }
     // and the script builds nothing else
@@ -158,12 +174,19 @@ fn the_owner_run_concurrent_script_defines_the_two_indexes_exactly_as_the_start_
     );
 }
 
-/// The down script is ONE transaction: `BEGIN`, the two drops, `COMMIT`, nothing else. `psql` ends a session that has an open transaction by
-/// rolling it back, so a script without its `COMMIT` drops nothing and says nothing (the author's plant that removed it survived: no test read
-/// it), and one without its `BEGIN` is two separate drops.
+/// The down is the two drops and nothing else, newest migration first. VEZHA-29 S-RAW-1: it is the `down.sql` of two migrations now (the old
+/// script was one transaction with its own `BEGIN` and `COMMIT`: the facility wraps a down in the transaction itself, and a `COMMIT` of the
+/// script's own would end it early, so neither is there any more; the two-migration split exists because a CONCURRENTLY build is one statement).
 #[test]
-fn the_down_script_is_one_transaction_that_drops_the_two_indexes_and_commits() {
-    const DOWN: &str = include_str!("../sql/notification-deliveries-s7d1-down.sql");
+fn the_down_is_the_two_drops_and_nothing_else() {
+    const DOWN: &str = concat!(
+        include_str!(
+            "../migrations/business/00000000000005_notification_deliveries_s7d1_channel_cluster_index/down.sql"
+        ),
+        include_str!(
+            "../migrations/business/00000000000004_notification_deliveries_s7d1_cluster_id_index/down.sql"
+        )
+    );
     let statements: Vec<&str> = DOWN
         .lines()
         .map(str::trim)
@@ -172,10 +195,8 @@ fn the_down_script_is_one_transaction_that_drops_the_two_indexes_and_commits() {
     assert_eq!(
         statements,
         [
-            "BEGIN;",
-            "DROP INDEX IF EXISTS idx_notification_deliveries_channel_cluster;",
-            "DROP INDEX IF EXISTS idx_notification_deliveries_cluster_id;",
-            "COMMIT;",
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_channel_cluster;",
+            "DROP INDEX CONCURRENTLY IF EXISTS idx_notification_deliveries_cluster_id;",
         ]
     );
 }

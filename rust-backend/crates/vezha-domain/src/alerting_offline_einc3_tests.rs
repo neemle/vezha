@@ -1,6 +1,7 @@
 //! VEZHA-208 E-INC-3 (the follow-ups of the E-INC-2 QA review): the installation-wide cap of the mass-flip guard
 //! (QF-2), the start of the watch on the database's clock (QF-6, the skew test is in `alerting_offline_qa_tests`), and
-//! the closing words of a deleted rule and of a group incident (QF-5). Pure: every second is an argument, no test waits.
+//! the closing words of a deleted rule and of a group incident (QF-5). Pure: every second is an argument, no test
+//! waits.
 use super::alerting_incident::{MetricClose, RuleNow, group_close_reason, metric_close_reason};
 use super::alerting_offline::*;
 use std::collections::HashMap;

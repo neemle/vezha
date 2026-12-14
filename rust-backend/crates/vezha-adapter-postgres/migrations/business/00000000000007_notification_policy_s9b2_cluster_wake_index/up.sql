@@ -1,0 +1,26 @@
+-- VEZHA-208 S9b-2 (S9b QA F-8), as a numbered migration of the facility (VEZHA-29 S-RAW-1): the NON-BLOCKING form of the index added to the
+-- S9b block of the baseline migration (00000000000001). The baseline builds it with a plain `CREATE INDEX` inside its one transaction
+-- (what the start-up script did before the facility existed): a plain build takes a SHARE lock on `notification_policy_rows` that no write
+-- passes, so on a table that already holds many rows every commit of the policy evaluator waits for it. A deployment whose evaluator is not
+-- wired yet has an empty table and the plain build takes no time. This migration is `run_in_transaction = false` (see metadata.toml:
+-- `CREATE INDEX CONCURRENTLY` cannot run in a transaction block, and it is ONE statement because a multi-statement string is one implicit
+-- transaction to the server); on every database that went through the baseline the name exists and it builds nothing.
+--
+-- What the index is for: the refresh of `notification_policy_clusters.next_wakeup` after a commit is `min(wake_at)` over every row of the
+-- cluster. The earlier index starts with `(cluster_id, family, ..)` and cannot answer a minimum across families, so the refresh scanned the
+-- cluster (97 ms at 150 000 rows); this one is a single probe.
+--
+-- A deployment with a big table that has NOT run the baseline yet can run this statement by hand first, outside any transaction
+-- (`psql -v ON_ERROR_STOP=1 -f <this file> "$BUSINESS_DB_URL"`), before the release starts: the baseline's `IF NOT EXISTS` then finds the name
+-- and builds nothing. The definition below is the baseline's, word for word (a test of the adapter compares them).
+--
+-- A build that was interrupted leaves an INVALID index under the same name, which `IF NOT EXISTS` (here and in the baseline) takes for
+-- present and the planner ignores. Look for one, drop it and run the statement again:
+--
+--     SELECT indexrelid::regclass FROM pg_index
+--         WHERE NOT indisvalid AND indrelid = 'notification_policy_rows'::regclass;
+--     DROP INDEX CONCURRENTLY idx_notification_policy_rows_cluster_wake;
+--
+-- The down migration of the S9b block (00000000000006) removes the table with this index, whichever way it was built.
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_notification_policy_rows_cluster_wake
+    ON notification_policy_rows (cluster_id, wake_at) WHERE wake_at IS NOT NULL;

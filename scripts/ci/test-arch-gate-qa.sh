@@ -46,7 +46,10 @@ judge() { # judge <label> <ideal> <actual> <known-gap 0|1>
     echo "FAIL: $label  ideal [${ideal:-none}]  actual [${actual:-none}]"; failures=$((failures + 1))
   fi
 }
-actual_of() { awk -v r="$1" '$3 == r { print $2 "=" $1 }' "$work/qa.txt" | norm; }
+# S-RAW-0e: the twin finding of a raw-SQL finding under a cfg that the compiler guard never compiles (raw-sql-under-uncompiled-cfg) is not
+# part of what these cases judge (the cfg predicate cases d2_cfg_names / d_cfg_any_test are about test / production, not about the guard's
+# configurations); section 19 of test-arch-gate.sh holds the cases of the twin
+actual_of() { awk -v r="$1" '$3 == r && $2 != "raw-sql-under-uncompiled-cfg" { print $2 "=" $1 }' "$work/qa.txt" | norm; }
 
 for f in "$fx"/crates/qa/src/*.rs; do
   name=$(basename "$f")
@@ -65,6 +68,22 @@ for f in "$fx"/crates/qa/src/*.rs; do
 done
 # the manifest: a renamed dependency and a target-specific table, both forbidden for the domain layer
 judge "Cargo.toml (rename + [target.*.dependencies])" "forbidden-crate=2" "$(actual_of crates/qa/Cargo.toml)" 0
+# S-RAW-0 sql-file-outside-migrations (the walk of the tree, not a Rust file): outside the migrations glob is a finding,
+# inside it is not, the extension is compared case-insensitively and `.sqlite` is not a SQL file
+judge "sql file outside the migrations directory (crates/qa/sql/stray.sql)" "sql-file-outside-migrations=1" "$(actual_of crates/qa/sql/stray.sql)" 0
+judge "sql file inside the migrations directory (crates/qa/migrations/0001.sql)" "" "$(actual_of crates/qa/migrations/0001.sql)" 0
+judge "sql file with a mixed-case extension (crates/qa/docs/Notes.PsqL)" "sql-file-outside-migrations=1" "$(actual_of crates/qa/docs/Notes.PsqL)" 0
+judge "a .sqlite file is not a SQL file (crates/qa/docs/data.sqlite)" "" "$(actual_of crates/qa/docs/data.sqlite)" 0
+# S-RAW-0 independent QA (run8-sraw0-qa): production Rust the checker never reads, or reads as test code. Each is a hole of the
+# gate for "NO RAW SQL" (the code compiles into production); the KNOWN-GAP flag turns into a FAIL the day the hole is closed.
+judge "Rust reached by include! that a #[cfg(test)] mod also names is production code (crates/qa/src/e_qa_incl/hid_inner.rs)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qa_incl/hid_inner.rs)" 0
+judge "Rust under a dot-directory reached by #[path] (crates/qa/src/.e_qa_hid/x.rs)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/.e_qa_hid/x.rs)" 0
+judge "Rust outside every crate directory reached by #[path] (outside/x.rs)" "diesel-raw-escape=1" "$(actual_of outside/x.rs)" 0
+
+# run8-sraw0b-qa: payloads that are not read at all (the walk of the tree never reaches them and they are not *.rs files), each a hole of the gate:
+# KNOWN-GAP, and a FAIL the day the hole is closed (flip the last argument to 0)
+judge "production module in a non-.rs file loaded by a #[path] mod in a fn body (crates/qa/src/e_qb_hid_payload.txt)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qb_hid_payload.txt)" 1
+judge "include! of an expression fragment in an .inc file (crates/qa/src/e_qb_incl_expr.inc)" "diesel-raw-escape=1" "$(actual_of crates/qa/src/e_qb_incl_expr.inc)" 1
 
 echo "test-arch-gate-qa: $oks ok, $gaps known gap(s), $failures failure(s)"
 [ "$failures" -eq 0 ]

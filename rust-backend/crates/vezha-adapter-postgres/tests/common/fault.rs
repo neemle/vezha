@@ -51,6 +51,24 @@ struct Shared {
     /// One entry per accepted connection: its task (aborted by `cut`) and the switch a
     /// blackhole flips to make a relayed connection stop relaying.
     connections: Mutex<Vec<(tokio::task::JoinHandle<()>, Arc<AtomicBool>)>>,
+    /// A tap on what clients send through a forwarding endpoint ([`FaultyPostgres::tap_statement`]).
+    tap: Mutex<Option<Tap>>,
+}
+
+/// VEZHA-29 S-RAW-1b: what the E-INC-8 QA did with a global diesel instrumentation (see a statement go by, pause it, let a writer commit)
+/// cannot be done that way any more: since PG2c-8 every pool puts its OWN counting instrumentation on each connection after it is
+/// established, which replaces the global default, so a hook installed with `set_default_instrumentation` sees the connection's setup
+/// statements and nothing after. The endpoint sees the bytes of every statement instead: it records what clients send and, the first time ONE
+/// chunk holds all the needles, runs `on_match` (blocking, off the runtime) BEFORE that chunk is relayed to the server.
+struct Tap {
+    seen: Vec<u8>,
+    needles: Vec<Vec<u8>>,
+    fired: bool,
+    on_match: Arc<dyn Fn() + Send + Sync>,
+}
+
+fn contains(haystack: &[u8], needle: &[u8]) -> bool {
+    !needle.is_empty() && haystack.windows(needle.len()).any(|w| w == needle)
 }
 
 pub(crate) struct FaultyPostgres {
@@ -134,6 +152,7 @@ impl FaultyPostgres {
             relayed: AtomicUsize::new(0),
             release: tokio::sync::watch::channel(false).0,
             connections: Mutex::new(Vec::new()),
+            tap: Mutex::new(None),
         });
         let acceptor = tokio::spawn(accept_loop(listener, shared.clone()));
         FaultyPostgres {
@@ -222,6 +241,30 @@ impl FaultyPostgres {
     pub(crate) fn restore(&self) {
         self.shared.mode.store(MODE_UP, Ordering::SeqCst);
         self.shared.serve_limit.store(usize::MAX, Ordering::SeqCst);
+    }
+
+    /// Records everything clients send through this forwarding endpoint from now on and, the first time one chunk of it holds every
+    /// `needles` text (the statement of a step, whose bytes the driver sends as they are), calls `on_match` and waits for it before the
+    /// chunk goes on to the server: the test's pause between two statements.
+    pub(crate) fn tap_statement(
+        &self,
+        needles: &[&str],
+        on_match: impl Fn() + Send + Sync + 'static,
+    ) {
+        *self.shared.tap.lock().unwrap() = Some(Tap {
+            seen: Vec::new(),
+            needles: needles.iter().map(|n| n.as_bytes().to_vec()).collect(),
+            fired: false,
+            on_match: Arc::new(on_match),
+        });
+    }
+
+    /// What the tap has seen the clients send (lossy text), and whether it fired.
+    pub(crate) fn tapped(&self) -> (String, bool) {
+        match self.shared.tap.lock().unwrap().as_ref() {
+            Some(tap) => (String::from_utf8_lossy(&tap.seen).into_owned(), tap.fired),
+            None => (String::new(), false),
+        }
     }
 
     /// Chunks the endpoint has read and dropped on purpose (a blackhole, or a fake that
@@ -321,8 +364,8 @@ async fn forward(
     let (mut client_read, mut client_write) = client.into_split();
     let (mut server_read, mut server_write) = server.into_split();
     tokio::join!(
-        pump(&mut client_read, &mut server_write, &frozen, &shared),
-        pump(&mut server_read, &mut client_write, &frozen, &shared),
+        pump(&mut client_read, &mut server_write, &frozen, &shared, true),
+        pump(&mut server_read, &mut client_write, &frozen, &shared, false),
     );
 }
 
@@ -331,12 +374,38 @@ async fn pump(
     to: &mut tokio::net::tcp::OwnedWriteHalf,
     frozen: &AtomicBool,
     shared: &Shared,
+    from_client: bool,
 ) {
     let mut buf = [0_u8; 8192];
     loop {
         match from.read(&mut buf).await {
             Ok(0) | Err(_) => break,
             Ok(n) => {
+                if from_client {
+                    let pause = {
+                        let mut guard = shared.tap.lock().unwrap();
+                        match guard.as_mut() {
+                            Some(tap) => {
+                                if tap.seen.len() < (4 << 20) {
+                                    tap.seen.extend_from_slice(&buf[..n]);
+                                }
+                                if !tap.fired
+                                    && tap.needles.iter().all(|needle| contains(&buf[..n], needle))
+                                {
+                                    tap.fired = true;
+                                    Some(tap.on_match.clone())
+                                } else {
+                                    None
+                                }
+                            }
+                            None => None,
+                        }
+                    };
+                    if let Some(on_match) = pause {
+                        // the callback blocks (a channel of the test): off the runtime, and the chunk waits for it
+                        let _ = tokio::task::spawn_blocking(move || on_match()).await;
+                    }
+                }
                 if frozen.load(Ordering::SeqCst) {
                     shared.swallowed.fetch_add(1, Ordering::SeqCst);
                 } else if to.write_all(&buf[..n]).await.is_err() {

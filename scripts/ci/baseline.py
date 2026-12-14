@@ -25,6 +25,7 @@ Used by clippy-gate.sh, fmt-gate.sh and audit-gate.sh; not meant to be run by ha
 """
 import collections
 import datetime
+import hashlib
 import json
 import os
 import re
@@ -563,6 +564,17 @@ def main(argv):
         with open(baseline, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(text)
         print(f"wrote {baseline}: {sum(current.values())} in {len(current)} groups")
+    elif command == "text-fingerprints":  # <texts.tsv> <out>: `<file>\t<normalised literal>` lines -> `<count> <hash16> <file>` (S-RAW-0e)
+        counts = collections.Counter()
+        with open(argv[2], encoding="utf-8") as handle:
+            for line in handle:
+                file, sep, text = line.rstrip("\n").partition("\t")
+                if not sep or not file:
+                    die(f"{argv[2]}: not a '<file><TAB><text>' line: {line[:80]!r}")
+                counts[(hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], file)] += 1
+        with open(argv[3], "w", encoding="utf-8", newline="\n") as handle:
+            for (digest, file), count in sorted(counts.items(), key=lambda kv: (kv[0][1], kv[0][0])):
+                handle.write(f"{count} {digest} {file}\n")
     elif command == "audit-summary":  # stdin: cargo audit --json
         document = json.load(sys.stdin)
         for (identity, crate), (kind, title) in sorted(audit_summary(document).items(), key=lambda kv: (kv[0][1], kv[0][0])):

@@ -16,7 +16,9 @@ use vezha_application::NotificationPolicyRepo;
 use vezha_application::testing::POLICY_T0;
 use vezha_domain::notification_policy::PolicySet;
 
-const RUNBOOK_SQL: &str = include_str!("../sql/notification-policy-s9b2-up-concurrently.sql");
+const RUNBOOK_SQL: &str = include_str!(
+    "../migrations/business/00000000000007_notification_policy_s9b2_cluster_wake_index/up.sql"
+);
 const INDEX: &str = "idx_notification_policy_rows_cluster_wake";
 const OLD: i64 = POLICY_T0 - 40 * 86_400;
 const PER_CLUSTER: i64 = 7_500;

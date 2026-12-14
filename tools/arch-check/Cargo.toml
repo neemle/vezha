@@ -17,6 +17,8 @@ proc-macro2 = { version = "1.0.107", features = ["span-locations"] }
 syn = { version = "2.0.119", default-features = false, features = ["full", "visit", "parsing"] }
 serde = { version = "1.0.229", features = ["derive"] }
 toml = { version = "0.8.23", default-features = false, features = ["parse"] }
+# S-RAW-0c: reads the output of `cargo metadata` (the resolved dependency graph, dbgraph.rs). Already in rust-backend/Cargo.lock.
+serde_json = "1.0.149"
 
 [profile.release]
 opt-level = 2

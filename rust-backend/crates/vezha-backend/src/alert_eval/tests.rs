@@ -1346,6 +1346,19 @@ impl World {
         self.fixture.id(name)
     }
 
+    /// The lookup of the open incident of `key` on the fixture's server, as `existing` runs it: the keyed statement on the world's
+    /// client and, for a legacy incident, the adapter's typed lookup on the incident reads of the world's pool (E-INC-8).
+    async fn find(
+        &self,
+        key: &str,
+        adoption: LegacyAdoption,
+        cap: i64,
+    ) -> Result<Option<OpenIncident>, ()> {
+        let reads = self.biz_pool.incident_reads();
+        let condition = (self.id("cluster_id"), self.id("server_id"), key);
+        find_open(&self.biz, reads.as_deref(), condition, (adoption, cap)).await
+    }
+
     /// ONE offline pass of the world's evaluator at `now` (the watch is the world's, so the sightings carry over).
     async fn offline_once(&self, now: Timestamp) {
         let mut watch = std::mem::replace(&mut *self.offline.lock().unwrap(), OfflineWatch::new(0));
@@ -4033,9 +4046,17 @@ mod einc;
 // VEZHA-208 E-INC QA: the attacks on the one-open rule, the severity and the offline pass
 mod einc2;
 mod einc3;
+mod einc4;
+mod einc5;
+mod einc6;
+mod einc8;
 mod qa_einc;
 mod qa_einc2;
 mod qa_einc3;
+mod qa_einc4;
+mod qa_einc5;
+mod qa_einc6;
+mod qa_einc8;
 mod qa_einc_survivors;
 mod qa_einc_wiring;
 

@@ -7,6 +7,16 @@ size_limit_lines = 400
 informational_rules = ["raw-sql-literal-test", "raw-sql-call-test"]
 infra_allowed_layers = ["adapters"]
 workspace_manifests = ["Cargo.toml"]
+sql_migration_globs = ["crates/qa/migrations/**"]
+# S-RAW-0b: the cases that DECLARE a typed binding (the look-alike control, and the two that carry raw text) sit in the modules a
+# binding may be declared in; the place rule is checked by test-arch-gate.sh, the shape of the text is what these cases judge
+sql_binding_globs = [
+  "crates/qa/src/e_diesel_quiet.rs",
+  "crates/qa/src/e_qa_infix.rs",
+  "crates/qa/src/e_qa_sql_name.rs",
+  "crates/qa/src/e_qb_operator_rename.rs",
+]
+sql_operator_tokens = ["~", "!~", "~*", "!~*"]
 
 [[layer]]
 name = "domain"
@@ -78,4 +88,22 @@ layer = "domain"
 
 [[module]]
 glob = "crates/qa/src/d2_*.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/qa/src/e_*.rs"
+layer = "domain"
+
+# S-RAW-0 QA: module files below the case files (what a fixed checker would have to judge as production code)
+[[module]]
+glob = "crates/qa/src/e_qa_incl/*.rs"
+layer = "domain"
+
+[[module]]
+glob = "crates/qa/src/.e_qa_hid/*.rs"
+layer = "domain"
+
+# S-RAW-0b: the file outside every crate directory that `#[path]` reaches (judged as production code of the crate that names it)
+[[module]]
+glob = "outside/*.rs"
 layer = "domain"
