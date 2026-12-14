@@ -1139,3 +1139,244 @@ async fn qac_db_a_second_reader_waits_for_the_place_and_is_served() {
         .expect("task")
         .expect("the second reader waited for the place and is served, not refused");
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// QF-2 residual, from the user's side: how long a session end is held in a black hole
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The end of a terminal session, step by step as `ws.rs` runs it: `finish()` (the queue of typed-line rows is drained, for at most
+/// `TERMINAL_AUDIT_DRAIN_LIMIT`), THEN the `TerminalClose` row, and only then the socket is released. In a black hole that follows a warm
+/// write, each row is held to the client's bound (15.1 s) one after the other, so a session with typed lines still queued is held by the
+/// drain (30 s) AND by the close row (15.1 s): the virtual second at which the whole end was seen finished is printed. (The developer's
+/// note says "a session end can still be held 15.1 s": that is the session with nothing queued.)
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_the_close_row() {
+    let db = TestDb::create().await.expect("a test database");
+    let (_probe, owner, cluster) = seeded(&db).await;
+    let endpoint = FaultyPostgres::forwarding(db.url()).await;
+    // (queued typed lines, the production hold-off of 3 s after a failed connect kept: the fault harnesses remove it)
+    for (queued, production_hold_off) in [(0usize, false), (3, false), (10, false), (0, true), (3, true), (10, true)] {
+        let mut config = audit_pool_config(endpoint.url(), 10).expect("class");
+        if !production_hold_off {
+            config.reconnect_backoff = Duration::ZERO;
+        }
+        let pool = PgPool::build(&config).expect("pool");
+        let port: Arc<dyn AuditLog> = Arc::new(PgAuditLog::new(pool.clone()));
+        write_audit_log(&*port, cluster, owner, "QacSessionWarm", "Server", None, None, None).await;
+        let mut audit = crate::TerminalAuditCtx {
+            pool: Some(port.clone()),
+            cluster_id: cluster,
+            user_id: owner,
+            server_id: Uuid::new_v4(),
+            ip: None,
+            user_email: "op@vezha.test".to_string(),
+            cmd_buf: String::new(),
+            cmd_over: Default::default(),
+            in_escape: false,
+            writer: None,
+            input: Default::default(),
+        };
+        endpoint.blackhole();
+        for n in 0..queued {
+            audit.feed(format!("echo line{n}\r").as_bytes());
+        }
+        let finished = Arc::new(AtomicBool::new(false));
+        let end = {
+            let (port, finished) = (port.clone(), finished.clone());
+            async move {
+                audit.finish().await;
+                write_audit_log_on_pool(&*port, cluster, owner, "TerminalClose", "Server", None, None, None).await;
+                finished.store(true, Ordering::SeqCst);
+            }
+        };
+        let driver = async {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            ladder_until(&finished, 70).await
+        };
+        let (_, seen) = tokio::join!(end, driver);
+        let seen = seen.expect("the end of the session is bounded");
+        eprintln!(
+            "QAC-LAB session end in a black hole with {queued} typed lines queued, production hold-off {production_hold_off}: finished at virtual +{seen} s (drain limit {:?}, close-row bound {:?})",
+            crate::http::ws_terminal::TERMINAL_AUDIT_DRAIN_LIMIT,
+            pool.statement_bound()
+        );
+        assert!(seen <= 50, "{queued} queued: {seen} s");
+        endpoint.restore();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// QF-1 on a real server: every adapter class of the composition root saturated at once
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The directory (6), account (2), favourites (2) and audit (8) classes of `open_pg_adapters` are driven past their sizes AT ONCE (the
+/// notification class, 2, has no port that is cheap to saturate here and is counted in the budget by its constant): the sessions of the
+/// database, sampled every 5 ms, never exceed the sum of those four sizes (18), which with the in-tree pool (10) and the notification
+/// class (2) is the 30 of a business-api replica. A slow trigger keeps the audit inserts in flight.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() {
+    use crate::bootstrap::config::{
+        ACCOUNT_POOL_MAX_SIZE, AUDIT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
+    };
+    let db = TestDb::create().await.expect("a test database");
+    let (probe, owner, cluster) = seeded(&db).await;
+    let ports = crate::bootstrap::config::open_pg_adapters(db.url(), 10).expect("the adapters");
+    probe
+        .batch_execute(
+            "CREATE FUNCTION qac_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0.25); RETURN NEW; END $$; \
+             CREATE TRIGGER qac_slow BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION qac_slow()",
+        )
+        .await
+        .expect("slow trigger");
+    let sampler = crate::connect_postgres(db.url(), "qac13c-sampler").await.expect("sampler");
+    // the sessions that are there before any pool has been used (the harness's own; the adapters' pools are lazy)
+    let resting: i64 = sampler
+        .query_one(
+            "SELECT count(*)::BIGINT FROM pg_stat_activity WHERE datname = current_database() \
+             AND backend_type = 'client backend' AND pid <> pg_backend_pid() \
+             AND application_name NOT IN ('qac13c-probe', 'qac13c-sampler')",
+            &[],
+        )
+        .await
+        .expect("count")
+        .get(0);
+    let stop = Arc::new(AtomicBool::new(false));
+    let peak = Arc::new(AtomicU64::new(0));
+    let sample = {
+        let (stop, peak) = (stop.clone(), peak.clone());
+        tokio::spawn(async move {
+            while !stop.load(Ordering::SeqCst) {
+                if let Ok(row) = sampler
+                    .query_one(
+                        "SELECT count(*)::BIGINT FROM pg_stat_activity WHERE datname = current_database() \
+                         AND backend_type = 'client backend' AND pid <> pg_backend_pid() \
+                         AND application_name NOT IN ('qac13c-probe', 'qac13c-sampler')",
+                        &[],
+                    )
+                    .await
+                {
+                    peak.fetch_max(row.get::<_, i64>(0).max(0) as u64, Ordering::SeqCst);
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+    };
+    let mut crowd = Vec::new();
+    for n in 0..64 {
+        let audit = ports.audit_log.clone();
+        let e = entry(cluster, owner, &format!("QacSat{n}"));
+        crowd.push(tokio::spawn(async move {
+            for _ in 0..3 {
+                let _ = audit.append(&e).await;
+            }
+        }));
+    }
+    for _ in 0..8 {
+        let audit = ports.audit_log.clone();
+        crowd.push(tokio::spawn(async move {
+            for _ in 0..20 {
+                let _ = audit.page(cluster, &all_rows(), 50, 0).await;
+            }
+        }));
+    }
+    for _ in 0..40 {
+        let access = ports.cluster_access.clone();
+        crowd.push(tokio::spawn(async move {
+            for _ in 0..200 {
+                let _ = access.owner(cluster).await;
+                let _ = access.member_role(cluster, owner).await;
+            }
+        }));
+    }
+    for _ in 0..20 {
+        let access = ports.cluster_access.clone();
+        crowd.push(tokio::spawn(async move {
+            for _ in 0..300 {
+                let _ = access.account_standing(owner).await;
+            }
+        }));
+    }
+    for _ in 0..20 {
+        let store = ports.mcp_store.clone();
+        crowd.push(tokio::spawn(async move {
+            for _ in 0..300 {
+                let _ = store.is_explicit_owner(cluster, owner).await;
+            }
+        }));
+    }
+    for task in crowd {
+        task.await.expect("a crowd task");
+    }
+    stop.store(true, Ordering::SeqCst);
+    sample.await.ok();
+    let adapters = REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE + AUDIT_POOL_MAX_SIZE;
+    let peak = peak.load(Ordering::SeqCst).saturating_sub(resting as u64);
+    eprintln!("QAC-LAB budget: peak sessions of the four saturated classes {peak} beyond the {resting} resting session(s) of the harness (the sum of their sizes is {adapters}; with the in-tree pool 10 and notification 2 a replica is {})", adapters + 12);
+    assert!(
+        peak <= adapters as u64,
+        "{peak} sessions against four classes that add up to {adapters}"
+    );
+    assert!(peak >= AUDIT_POOL_MAX_SIZE as u64, "the crowd must have saturated at least the audit class: {peak}");
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// per-caller identity: every caller of the audit write is fail-open, whatever the port answers (the new `Unanswered` path included)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// A port whose every write ends as `error`.
+struct Failing(PortError);
+
+#[async_trait::async_trait]
+impl AuditLog for Failing {
+    async fn append(&self, _entry: &AuditEntry) -> Result<(), PortError> {
+        Err(self.0.clone())
+    }
+    async fn page(
+        &self,
+        _cluster_id: Uuid,
+        _window: &AuditWindow,
+        _limit: i64,
+        _offset: i64,
+    ) -> Result<vezha_application::audit_log::AuditPage, vezha_application::audit_log::PageError> {
+        unreachable!("no page in this test")
+    }
+}
+
+/// What the callers of the audit write do with the port's answer: nothing that can fail them. `write_audit_log` (the clusters, server
+/// operations and OTP callers) and `write_audit_log_on_pool` (the terminal rows) return `()` for EVERY error the port can answer, the
+/// connection lost under the statement (what an unanswered statement is mapped to) included; each lost row is ONE counted line of its
+/// kind (a refusal of the pool says so, anything else is a failed write); and the row's own content is never in the line. A fail-closed
+/// caller of the audit table does not exist behind this port: the MCP intent row goes through the store (`McpStore::insert_audit_row`,
+/// a different adapter, untouched by the bound) and keeps its own 503.
+#[tokio::test]
+async fn qac_every_caller_of_the_audit_write_stays_fail_open_for_every_answer_of_the_port() {
+    let (log, _guard) = capture_warnings();
+    let answers: Vec<(&str, PortError, &str)> = vec![
+        ("connection-lost", PortError::ConnectionLost, "insert failed: the database connection was lost under the statement"),
+        ("timeout", PortError::Timeout, "insert failed: the database gave up on the statement"),
+        ("unavailable", PortError::Unavailable("pool exhausted".into()), "no database connection (code 0x"),
+        ("overloaded", PortError::Overloaded, "no database connection (code 0x"),
+        ("lock", PortError::LockNotAvailable, "insert failed"),
+        ("internal", PortError::Internal("sqlstate 22P02".into()), "insert failed: database error: sqlstate 22P02"),
+    ];
+    for (label, answer, words) in answers {
+        let port = Failing(answer);
+        let (cluster, actor) = (Uuid::new_v4(), Uuid::new_v4());
+        let marker = "QAC-ROW-CONTENT-MARKER";
+        let plain = format!("QacCallerPlain-{label}");
+        let on_pool = format!("QacCallerPool-{label}");
+        // both spellings return the unit: nothing to fail the action over
+        let () = write_audit_log(&port, cluster, actor, &plain, "Server", None, Some(&format!("{{\"typed\":\"{marker}\"}}")), None).await;
+        let () = write_audit_log_on_pool(&port, cluster, actor, &on_pool, "Server", None, Some(&format!("{{\"typed\":\"{marker}\"}}")), None).await;
+        let text = log.text();
+        for action in [&plain, &on_pool] {
+            let lines = lines_with(&text, action);
+            assert_eq!(lines.len(), 1, "{label}: one counted line for {action}: {text}");
+            assert!(lines[0].contains(words), "{label}: {}", lines[0]);
+        }
+        assert!(!text.contains(marker), "{label}: the row's content is in the log");
+    }
+}
