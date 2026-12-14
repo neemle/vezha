@@ -579,17 +579,17 @@ add 168 "the PR guard does not read [[rust_out_of_scope]]" bg \
   '("rust_out_of_scope", ("dir",)),' \
   '("rust_out_of_scope_off", ("dir",)),'
 add 169 "the PR guard does not compare settings.sql_binding_globs" bg \
-  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
-  '                "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):'
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):' \
+  '                "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):'
 add 170 "the PR guard does not compare settings.sql_operator_tokens" bg \
-  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
-  '                "sql_binding_globs", "process_spawn_globs", "ffi_extern_globs"):'
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):' \
+  '                "sql_binding_globs", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):'
 add 171 "the PR guard does not compare settings.process_spawn_globs" bg \
-  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
-  '                "sql_binding_globs", "sql_operator_tokens", "ffi_extern_globs"):'
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):' \
+  '                "sql_binding_globs", "sql_operator_tokens", "ffi_extern_globs", "cargo_allowed_sources"):'
 add 172 "the PR guard does not compare settings.ffi_extern_globs" bg \
-  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):' \
-  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs"):'
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs", "cargo_allowed_sources"):' \
+  '                "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "cargo_allowed_sources"):'
 
 # ---- S-RAW-0b QA (run8-sraw0b-qa): 19 mutants of the QA, one per rule the first 173 did not break at this spot. A survivor is a gap
 # of the self-test (see rust-backend/TESTING.md, "VEZHA-29 S-RAW-0b QA").
@@ -607,10 +607,14 @@ add 177 "QA: unreachable-rust-file may be waived by an [[ignore]] (it leaves NO_
     rules::UNREACHABLE_RUST,
     rules::DB_DEPENDENCY,
     rules::EXPORTED_MACRO,
+    rules::CFG_UNCOMPILED,
+    rules::DEPENDENCY_SOURCE,
 ];' \
   '    rules::UNKNOWN_DB_SINK,
     rules::DB_DEPENDENCY,
     rules::EXPORTED_MACRO,
+    rules::CFG_UNCOMPILED,
+    rules::DEPENDENCY_SOURCE,
 ];'
 add 178 "QA: the database-crate rule judges a renamed dependency by its key, not by its package" tool/src/main.rs \
   '            let mut name = dep
@@ -947,6 +951,10 @@ copy_ci_tree() { # copy_ci_tree <dir>: a throwaway copy of the CI scripts and th
   cp "$root/rust-backend/crates/vezha-backend/tests/clippy_threshold_canary.rs" "$d/rust-backend/crates/vezha-backend/tests/"
   cp "$root/agent/clippy.toml" "$root/agent/Cargo.toml" "$d/agent/"
   cp "$root/agent/tests/clippy_threshold_canary.rs" "$d/agent/tests/"
+  # test-baseline-guard.sh reads the released migration hashes of the adapter (S-RAW-1b, handed over as migration-hashes.txt); the integration
+  # of S-RAW-0f found the copy without it (the control run of the bg mutants was red on the UNMUTATED copy)
+  mkdir -p "$d/rust-backend/crates/vezha-adapter-postgres/migrations"
+  cp "$root/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt" "$d/rust-backend/crates/vezha-adapter-postgres/migrations/"
 }
 ci_selftest() { # ci_selftest <dir> <bg|bgsh|cg>
   if [ "$2" = cg ]; then

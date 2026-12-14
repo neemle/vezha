@@ -37,8 +37,8 @@ use crate::call::{checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{
-    RegexExpressionMethods, char_length, chr, coalesce, jsonb_typeof, lower_text, now as database_clock,
-    pg_input_is_valid, split_part, translate,
+    RegexExpressionMethods, char_length, chr, coalesce, jsonb_typeof, lower_text,
+    now as database_clock, pg_input_is_valid, split_part, translate,
 };
 use crate::pool::{Conn, PgPool};
 use crate::schema::incidents;

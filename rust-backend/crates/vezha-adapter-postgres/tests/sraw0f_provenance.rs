@@ -192,10 +192,9 @@ fn the_adapter_defines_one_simple_connection_that_runs_nothing_and_calls_batch_e
         "a call of `batch_execute` in the adapter (the text of a statement run on a connection)"
     );
     // the recorder has no connection to run anything on: its one field is the list of the texts it was given
-    let migrator = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migrator.rs"),
-    )
-    .expect("migrator.rs");
+    let migrator =
+        std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migrator.rs"))
+            .expect("migrator.rs");
     let recorder = &migrator[migrator.find("struct Recorder {").expect("Recorder")..];
     let recorder = &recorder[..recorder.find("}\n").expect("end of struct")];
     assert_eq!(

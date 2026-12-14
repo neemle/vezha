@@ -375,7 +375,9 @@ async fn set_config_with_a_null_value_resets_the_session_setting_and_answers_a_t
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_functions_moved_into_the_library_by_s_raw_0f_run_against_a_server() {
     let _ = NEEDS_DATABASE;
-    use vezha_adapter_postgres::functions::{chr, lower_text, now, pg_backend_pid, split_part, translate};
+    use vezha_adapter_postgres::functions::{
+        chr, lower_text, now, pg_backend_pid, split_part, translate,
+    };
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;
     let pid_a: i32 = diesel::select(pg_backend_pid())
@@ -405,10 +407,7 @@ async fn the_functions_moved_into_the_library_by_s_raw_0f_run_against_a_server()
         .await
         .unwrap();
     assert_eq!(cleaned, "abc");
-    let backslash: String = diesel::select(chr(92))
-        .get_result(&mut conn)
-        .await
-        .unwrap();
+    let backslash: String = diesel::select(chr(92)).get_result(&mut conn).await.unwrap();
     assert_eq!(backslash, "\\");
     let lowered: Option<String> = diesel::select(lower_text(Some("AbC".to_string())))
         .get_result(&mut conn)

@@ -425,13 +425,9 @@ async fn reset_session_limits(conn: &mut AsyncPgConnection) {
         tracing::debug!(error = %e, "could not put the migration session limits back; closing the connection ends the session");
     }
     // the connection check is a separate statement: a server that never took it (QF-2) refuses its reset too
-    let _ = diesel::select(set_config(
-        SESSION_SETTINGS[3],
-        None::<String>,
-        false,
-    ))
-    .execute(conn)
-    .await;
+    let _ = diesel::select(set_config(SESSION_SETTINGS[3], None::<String>, false))
+        .execute(conn)
+        .await;
 }
 
 /// Releases the start-up lock at the end of the run.
@@ -1517,10 +1513,17 @@ mod tests {
         assert_eq!(sixty_three.len(), 63);
         // exactly 63 bytes stays, 64 is cut to 63, a long name is cut whatever it is quoted or not
         let long = format!("{sixty_three}XYZ");
-        let script = |name: &str| format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON t (c)");
-        assert_eq!(concurrent_index_names(&script(&sixty_three)), [sixty_three.clone()]);
+        let script =
+            |name: &str| format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON t (c)");
+        assert_eq!(
+            concurrent_index_names(&script(&sixty_three)),
+            [sixty_three.clone()]
+        );
         // an unquoted name is folded (ASCII) first and cut after: the cut name is lower case
-        assert_eq!(concurrent_index_names(&script(&long)), [sixty_three.clone()]);
+        assert_eq!(
+            concurrent_index_names(&script(&long)),
+            [sixty_three.clone()]
+        );
         assert_eq!(
             concurrent_index_names(&script(&long.replace("idx_", "IDX_"))),
             [sixty_three.clone()]
@@ -1642,7 +1645,9 @@ mod tests {
             [one(Some("other"), Some("t"))]
         );
         assert_eq!(
-            read("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx ON \"Other\".\"T\" USING btree (a)"),
+            read(
+                "CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx ON \"Other\".\"T\" USING btree (a)"
+            ),
             [one(Some("Other"), Some("T"))]
         );
         // a catalogue qualification: the schema is the identifier just before the table
@@ -1651,10 +1656,7 @@ mod tests {
             [one(Some("s"), Some("t"))]
         );
         // no readable ON clause: the table is unknown (the check falls back to the name alone)
-        assert_eq!(
-            read("CREATE INDEX CONCURRENTLY idx (a)"),
-            [one(None, None)]
-        );
+        assert_eq!(read("CREATE INDEX CONCURRENTLY idx (a)"), [one(None, None)]);
     }
 
     /// The PG2c-8 rule (every place that connects from a string is behind the gate of that string: no TLS requirement, no

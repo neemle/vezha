@@ -136,9 +136,15 @@ fn set_config_takes_two_texts_and_a_bool_and_returns_a_text() {
     pin!(set_config("statement_timeout", "5000", true), Text);
     // the value is a `Nullable<Text>` since S-RAW-0f (one declaration for the transaction helper and the migrator's RESET): an owned
     // String, a `&str` and an `Option` all bind to it, and the result stays a plain text
-    pin!(set_config("statement_timeout", "5000".to_string(), true), Text);
+    pin!(
+        set_config("statement_timeout", "5000".to_string(), true),
+        Text
+    );
     pin!(set_config("statement_timeout", None::<String>, false), Text);
-    pin!(set_config("statement_timeout", Some("5000".to_string()), false), Text);
+    pin!(
+        set_config("statement_timeout", Some("5000".to_string()), false),
+        Text
+    );
     let text = built!(set_config("statement_timeout", "5000", true));
     assert!(text.contains("set_config("), "{text}");
     assert!(text.contains("$3"), "three arguments: {text}");
@@ -160,7 +166,10 @@ fn the_functions_moved_into_the_library_by_s_raw_0f_have_their_types() {
     pin!(lower_text(Some("ABC".to_string())), Nullable<Text>);
     pin!(lower_text(None::<String>), Nullable<Text>);
     let text = built!(split_part("a:b:c", ":", 2));
-    assert!(text.contains("split_part(") && text.contains("$3"), "{text}");
+    assert!(
+        text.contains("split_part(") && text.contains("$3"),
+        "{text}"
+    );
     let text = built!(translate("abc", "b", ""));
     assert!(text.contains("translate("), "{text}");
     let text = built!(chr(92));

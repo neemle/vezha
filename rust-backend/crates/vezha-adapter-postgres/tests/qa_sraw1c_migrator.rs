@@ -178,7 +178,10 @@ async fn qb1_the_names_read_from_a_script_are_the_names_the_server_creates() {
     ));
     scripts.push((
         "four-byte characters at the cut".to_string(),
-        format!("CREATE INDEX CONCURRENTLY \"{}\" ON qa_t (b, a)", "\u{1f600}".repeat(18)),
+        format!(
+            "CREATE INDEX CONCURRENTLY \"{}\" ON qa_t (b, a)",
+            "\u{1f600}".repeat(18)
+        ),
     ));
     for (label, script) in &scripts {
         let before = names_of_indexes_on_qa_t(&mut conn).await;
@@ -205,7 +208,8 @@ async fn qb1_the_names_read_from_a_script_are_the_names_the_server_creates() {
 /// index (the QF-2 hazard, back for a long name). Now the name read is the cut one, the leftover is seen and dropped, the build runs again.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qc2_a_name_longer_than_63_bytes_is_read_as_the_server_cut_it_and_the_leftover_is_not_recorded_over() {
+async fn qc2_a_name_longer_than_63_bytes_is_read_as_the_server_cut_it_and_the_leftover_is_not_recorded_over()
+ {
     let _ = NEEDS_DATABASE;
     let long = format!("qa_{}", "x".repeat(70));
     let cut: String = long.chars().take(63).collect();
@@ -232,7 +236,11 @@ async fn qc2_a_name_longer_than_63_bytes_is_read_as_the_server_cut_it_and_the_le
         .await
         .is_err()
     );
-    assert_eq!(state(&mut conn, &cut).await, "false", "the leftover is INVALID under the cut name");
+    assert_eq!(
+        state(&mut conn, &cut).await,
+        "false",
+        "the leftover is INVALID under the cut name"
+    );
     // the next start sees it, drops it, builds again (and fails again on the duplicates): never recorded over the INVALID index
     let second = migrate_up_with(db.url(), source(vec![migration()]), LOCK_NAME, &limits()).await;
     let recorded = text(
@@ -242,7 +250,9 @@ async fn qc2_a_name_longer_than_63_bytes_is_read_as_the_server_cut_it_and_the_le
     .await;
     let after = state(&mut conn, &cut).await;
     assert!(
-        matches!(second, Err(MigrateError::Migration { .. })) && recorded == "0" && after == "absent",
+        matches!(second, Err(MigrateError::Migration { .. }))
+            && recorded == "0"
+            && after == "absent",
         "the leftover must not be taken for the index: second {second:?}, recorded {recorded}, state {after}"
     );
     drop(db);
@@ -295,13 +305,7 @@ async fn qc3_an_invalid_index_of_the_same_name_in_another_schema_is_not_the_migr
             "qa_t_a_idx",
         )
     };
-    let outcome = migrate_up_with(
-        db.url(),
-        source(vec![migration()]),
-        LOCK_NAME,
-        &limits(),
-    )
-    .await;
+    let outcome = migrate_up_with(db.url(), source(vec![migration()]), LOCK_NAME, &limits()).await;
     assert!(
         outcome.is_ok(),
         "the foreign INVALID index is not this migration's: the start goes through: {outcome:?}"
@@ -372,8 +376,7 @@ async fn qc3_the_schema_of_the_scripts_table_picks_the_invalid_index_that_is_the
         "DROP INDEX CONCURRENTLY IF EXISTS other.qa_t_u_idx",
         false,
     );
-    let outcome =
-        migrate_up_with(db.url(), source(vec![migration]), LOCK_NAME, &limits()).await;
+    let outcome = migrate_up_with(db.url(), source(vec![migration]), LOCK_NAME, &limits()).await;
     assert!(outcome.is_ok(), "{outcome:?}");
     // the one on other.qa_t was the migration's leftover: dropped, then built VALID; the one on public.qa_t was left
     assert_eq!(

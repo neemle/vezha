@@ -322,7 +322,8 @@ mutant_root() { # mutant_root DIR: a copy of the files the self-test builds its 
   # S-RAW-0d: the arch map (settings.sql_library_files) and the files the self-test copies into its tree from the root
   mkdir -p "$d/ci/arch" "$d/rust-backend/crates/vezha-adapter-postgres/src"
   cp "$root/ci/arch/architecture.toml" "$d/ci/arch/architecture.toml"
-  for f in functions.rs catalog.rs tx.rs channels.rs; do cp "$root/rust-backend/crates/vezha-adapter-postgres/src/$f" "$d/rust-backend/crates/vezha-adapter-postgres/src/$f"; done
+  # (S-RAW-0f: migrator.rs too: the self-test pins that the map allows diesel_migrations exactly when the file is in the tree)
+  for f in functions.rs catalog.rs tx.rs channels.rs migrator.rs; do cp "$root/rust-backend/crates/vezha-adapter-postgres/src/$f" "$d/rust-backend/crates/vezha-adapter-postgres/src/$f"; done
 }
 
 # dry pass: every target text must exist (a stale mutant is an error before anything runs)
