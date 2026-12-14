@@ -84,7 +84,7 @@ impl Ports {
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
-            mcp_store: unwired,
+            mcp_store: unwired.clone(),
             audit_log: unwired.clone(),
             audit_retention: unwired,
         }

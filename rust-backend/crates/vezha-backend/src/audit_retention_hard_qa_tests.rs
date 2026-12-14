@@ -825,15 +825,22 @@ async fn qa_the_optional_partial_index_builds_is_valid_and_serves_the_ordinary_s
     for mode in ["force_custom_plan", "force_generic_plan"] {
         let new_plan = plan_typed(mode).await;
         if mode == "force_custom_plan" {
+            // VEZHA-29 S-RAW-13b (QF-4 of the S-RAW-13 QA): the strong assertion of the original test, restored for the mode the retention
+            // run PINS on its session (`PINNED_PLAN_CACHE_MODE`, read back by `RetentionRun::plan_cache_mode`): a custom plan sees the
+            // bound `3` and `'Mcp'` as constants and uses the owner's partial index exactly as the old text did.
             assert!(
                 new_plan.contains("idx_audit_log_created_at_not_mcp"),
                 "{mode}: the ordinary selection does not use the partial index:\n{new_plan}"
             );
         } else {
+            // the CONTROL that the pin is needed: a generic plan cannot prove the partial predicate from parameters and falls back to the
+            // ordinary index (never a scan of the table). No run is ever on this plan any more: the run pins `force_custom_plan`
+            // (`qa13_the_ordinary_batch_with_many_retained_mcp_rows_under_each_plan_mode` reads the partial index's scans over a run).
             assert!(
                 new_plan.contains("idx_audit_log_created_at")
+                    && !new_plan.contains("idx_audit_log_created_at_not_mcp")
                     && !new_plan.contains("Seq Scan on audit_log"),
-                "{mode}: the ordinary selection reads an index of created_at and never the whole table:\n{new_plan}"
+                "{mode}: the control (a generic plan) reads the ordinary index of created_at only:\n{new_plan}"
             );
         }
         let old_plan = plan_of(mode, OLD_DELETE_BATCH_SQL, "30, 500").await;

@@ -102,6 +102,46 @@ impl PgNotificationRepositories {
     }
 }
 
+/// The audit log (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA) on a pool of ITS OWN: the audit write is the hottest write of the platform
+/// (one row per mutating request and per typed line of a terminal session; the in-tree pool of ten carried 1,000 to 1,500 a second and
+/// the favourites class of two connections about 300) and it WRITES, so by the rule of the bulkhead above it gets a pool no read of
+/// another repository waits on; and the favourites pool, which it shared in S-RAW-13, carries the MCP store's writes, which a burst of
+/// audit rows would have queued. A type of its own, like [`PgNotificationRepositories`], so that the constructors of [`PgRepositories`]
+/// keep their signatures and a process that writes no audit row builds no pool for it. The size is the composition root's policy
+/// (`AUDIT_POOL_MAX_SIZE` of the backend, measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`).
+#[derive(Clone)]
+pub struct PgAuditRepositories {
+    /// The audit log: the write of every audit row and the cluster audit read.
+    pub audit: PgAuditLog,
+    pool: PgPool,
+}
+
+impl PgAuditRepositories {
+    /// The audit repositories over `pool` (the audit pool: not the directory pool, not the favourites pool).
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            audit: PgAuditLog::new(pool.clone()),
+            pool,
+        }
+    }
+
+    /// The audit repositories on a NEW pool built from `config`, with its first connection open.
+    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::connect(config).await?))
+    }
+
+    /// The audit repositories on a new pool built from `config` WITHOUT dialling: the first call connects and the pool grows on demand up
+    /// to its configuration's size.
+    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::build(config)?))
+    }
+
+    /// The audit pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 /// Every repository of the crate, on three pools (VEZHA-35 PG2c-4: the account standing has a small pool of its own, F-4 of the PG2c-3 QA).
 #[derive(Clone)]
 pub struct PgRepositories {
@@ -117,10 +157,6 @@ pub struct PgRepositories {
     /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
     /// writes may wait for a lock. No connection is added to a process.
     pub mcp: PgMcpStore,
-    /// The audit log (VEZHA-29 S-RAW-13): the write of every audit row of the remote actions, the OTP mints and the terminal, and the
-    /// cluster audit read, on the FAVOURITES pool: it WRITES (an insert waits for a table lock like any write), so by the rule above it
-    /// must not share the directory pool the cluster routes read through. No connection is added to a process.
-    pub audit: PgAuditLog,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -140,7 +176,6 @@ impl PgRepositories {
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
             mcp: PgMcpStore::new(favorites_pool.clone()),
-            audit: PgAuditLog::new(favorites_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,

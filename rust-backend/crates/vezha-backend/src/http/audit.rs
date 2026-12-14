@@ -150,6 +150,17 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
 /// caller since VEZHA-142 / VEZHA-214: the typed lines and the sessions of the platform are evidence of a past action, and losing the
 /// row must not undo or block it). The row is written ONCE: there is no retry here (a retry after an answer lost on the way back would
 /// be a second row).
+///
+/// **Known limit, judged and kept (VEZHA-29 S-RAW-13b, QF-7 of the S-RAW-13 QA; the same on the tree before the move):** the write runs in
+/// the future of the caller. A request that is DROPPED (the client went away) while its row is being written leaves the row absent and
+/// nothing counted, because a dropped future runs no more code. The window is the checkout of a connection and the one statement: the
+/// sweep of `qa_sraw13_cancel_sweep` (the future dropped after its n-th poll) finds the row absent for polls 1 to 3 and the call complete
+/// at poll 4 on a pool whose connection is still to be opened, never a row twice, the pool serving the next call (the tree before the
+/// move: absent at poll 1, PRESENT at poll 2 because the statement had been sent, complete at poll 3; S-RAW-2c's window removes the
+/// verifying round trip of a hot connection, which is the one await the QA counted that the old path never had). Detaching the write (a
+/// spawned task) would close the window, at a price this move does not make: a stalled database would then hold the audit pool's
+/// connection to the statement bound (15 s) for every dropped request instead of releasing it at the drop. Recorded as a hardening for
+/// the owner.
 pub(crate) async fn write_audit_log(
     audit: &dyn AuditLog,
     cluster_id: Uuid,
@@ -173,16 +184,26 @@ pub(crate) async fn write_audit_log(
         // a refusal to give a connection is told apart from a statement that failed (the two causes an operator reads differently), and
         // keeps the words and the code the logs and the alerts already name (the platform's one "no connection" code, 0x00090001);
         // `RepoError`'s text holds the SQLSTATE and the driver's error kind, never a bound value
-        let cause = if e.is_unavailable() {
-            format!(
+        if e.is_unavailable() {
+            let cause = format!(
                 "no database connection (code 0x{:08X})",
                 crate::http::api_error::ERR_POOL_UNAVAILABLE
-            )
+            );
+            record_audit_write_unavailable(action, &cause);
         } else {
-            format!("insert failed: {e}")
-        };
-        record_audit_write_failure(action, &cause);
+            record_audit_write_failure(action, &format!("insert failed: {e}"));
+        }
     }
+}
+
+/// [`record_audit_write_failure`] for a row lost because the audit pool gave no connection (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA):
+/// the same count and the same ERROR line (same words, same fields, still one line per row), with the running count of THIS cause
+/// (`unavailable_total`) and `metrics::audit_write_pool_unavailable` beside it, so that a pool that is too small for its load shows as a rate
+/// of its own and not as a statement that failed. Content-free like its sibling.
+pub(crate) fn record_audit_write_unavailable(action: &str, cause: &str) {
+    let unavailable = metrics::audit_write_pool_unavailable().inc() + 1;
+    let total = metrics::audit_write_failures().inc() + 1;
+    error!(%action, %cause, failures_total = total, unavailable_total = unavailable, "audit row NOT written");
 }
 
 /// An audit row that could not be written (VEZHA-214): counted (`metrics::audit_write_failures`,

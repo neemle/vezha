@@ -97,4 +97,13 @@ pub trait RetentionRun: Send {
     /// The `(statement_timeout, lock_timeout)` this session runs under, as the server prints them (`300ms`, `5s`, `1min`): what the
     /// database will enforce on the next statement, which is the one fact of a run's bounds that is not the caller's own word.
     async fn bounds(&mut self) -> Result<(String, String), String>;
+
+    /// The `plan_cache_mode` this session plans its statements under, as the server prints it (VEZHA-29 S-RAW-13b, QF-4 of the S-RAW-13
+    /// QA). The contract is `force_custom_plan`: every batch is planned with its own values, because the ordinary batch uses the owner's
+    /// partial index only when the planner can prove its predicate from constants (a generic plan scans the whole `created_at` index
+    /// past every retained `Mcp` row: 285 ms a batch against 15 ms). A store that has no planner (the in-memory double) cannot say and
+    /// answers `Err` (the default); the property is asserted on the real adapter by its own tests, not by the shared contract.
+    async fn plan_cache_mode(&mut self) -> Result<String, String> {
+        Err("this session does not report its plan cache mode".to_string())
+    }
 }

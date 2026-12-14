@@ -502,18 +502,59 @@ async fn qa13_a_cancelled_or_killed_batch_is_all_or_nothing() {
     keys.sort();
     eprintln!("QA13-RET cancel/kill: {keys:?}");
 
-    // (3) the footgun: a run REUSED after a batch future was dropped half way. The backend never does (the run ends with the cycle);
-    // what the port does if somebody did, is recorded here, not asserted as a requirement.
+    // (3) the footgun: a run REUSED after a batch future was dropped half way. The backend never does (the run ends with the cycle).
+    // VEZHA-29 S-RAW-13b (QF-5), FLIPPED from the recording of what the port answered (it answered `Ok(100)` for a batch that deleted
+    // nothing: the abandoned transaction was still open and the next call became a savepoint inside it): the run is now UNUSABLE after a
+    // dropped call. Every later call of every kind is an `Err` that says so, and the rows really gone after the run ended are what the
+    // dropped batch left, never what a false `Ok` claimed.
+    for method in 0..4 {
+        let mut run = store.open_run(bounds()).await.expect("open");
+        let before = count(&mut conn).await;
+        let dropped = cancelled_after(run.delete_batch(RowClass::Ordinary, 30, limit), 3).await;
+        assert!(
+            dropped.is_none(),
+            "the batch was cut off after its third poll"
+        );
+        let next = match method {
+            0 => run
+                .delete_batch(RowClass::Ordinary, 30, limit)
+                .await
+                .map(|n| format!("batch {n}")),
+            1 => run
+                .delete_batch(RowClass::Mcp, 30, limit)
+                .await
+                .map(|n| format!("batch {n}")),
+            2 => run.count_due(30).await.map(|d| format!("count {}", d.rows)),
+            _ => run.bounds().await.map(|b| format!("bounds {b:?}")),
+        };
+        let error = next.expect_err(
+            "a run whose call was dropped half way is not reused: every later call is an error",
+        );
+        assert!(
+            error.contains("unusable") && error.contains("open a new run"),
+            "the cause says what to do: {error}"
+        );
+        drop(run);
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let delta = before - count(&mut conn).await;
+        assert!(
+            delta == 0 || delta == limit,
+            "the dropped batch left nothing or a whole batch, never a part of one, and the refused calls deleted nothing: {delta}"
+        );
+    }
+    // a run that FINISHED its calls (with a value or an error) is reusable: the poison is the drop, not the use
     let mut run = store.open_run(bounds()).await.expect("open");
-    let before = count(&mut conn).await;
-    let _ = cancelled_after(run.delete_batch(RowClass::Ordinary, 30, limit), 3).await;
-    let next = run.delete_batch(RowClass::Ordinary, 30, limit).await;
-    drop(run);
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let delta = before - count(&mut conn).await;
-    eprintln!(
-        "QA13-RET reuse after a dropped batch: next batch answered {next:?}; rows really gone after the run ended: {delta} (two batches = {})",
-        2 * limit
+    assert_eq!(
+        run.delete_batch(RowClass::Ordinary, 30, 10).await,
+        Ok(10),
+        "an ordinary run serves call after call"
+    );
+    assert!(run.count_due(30).await.is_ok());
+    assert!(run.bounds().await.is_ok());
+    assert_eq!(
+        run.delete_batch(RowClass::Mcp, 30, 10).await,
+        Ok(10),
+        "and the other class"
     );
 }
 
@@ -572,6 +613,16 @@ async fn qa13_the_ordinary_batch_with_many_retained_mcp_rows_under_each_plan_mod
             .await
             .expect("mode");
             let mut run = store.open_run(bounds()).await.expect("open");
+            // VEZHA-29 S-RAW-13b (QF-4), FLIPPED from the recording of how the batch behaved under each mode: the run PINS its own
+            // `plan_cache_mode` on its session, so whatever the database's default is (`auto`, `force_generic_plan`) the batches are
+            // planned with their values, and with the owner's partial index built EVERY batch of the run reads it (the index's
+            // `idx_scan` rises by at least one per batch: a generic plan, which cannot prove the predicate, would leave it at 5)
+            assert_eq!(
+                run.plan_cache_mode().await.as_deref(),
+                Ok("force_custom_plan"),
+                "the database default is {mode}: the run's session plans with its values anyway"
+            );
+            let scans_before = partial_index_scans(&mut conn).await;
             let mut taken = Vec::new();
             for _ in 0..batches {
                 let at = Instant::now();
@@ -583,6 +634,21 @@ async fn qa13_the_ordinary_batch_with_many_retained_mcp_rows_under_each_plan_mod
                 assert_eq!(n, 500);
             }
             drop(run);
+            if index {
+                let mut gained = 0;
+                for _ in 0..100 {
+                    // (the session's counters reach the shared statistics when it ends, within a moment)
+                    gained = partial_index_scans(&mut conn).await - scans_before;
+                    if gained >= batches as i64 {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                }
+                assert!(
+                    gained >= batches as i64,
+                    "database default {mode}: {batches} batches read the owner's partial index {gained} times (a batch on a generic plan scans the whole created_at index)"
+                );
+            }
             let (p50, p95, max) = summarize(taken);
             timings.push((format!("typed  index={index} mode={mode}"), p50, p95, max));
             refill(&mut conn, cluster, owner, 500 * batches as i64).await;
@@ -614,6 +680,26 @@ async fn qa13_the_ordinary_batch_with_many_retained_mcp_rows_under_each_plan_mod
     for (label, p50, p95, max) in &timings {
         eprintln!("QA13-RET F1 {label}: p50 {p50:.1} ms  p95 {p95:.1} ms  max {max:.1} ms");
     }
+}
+
+/// How many scans the cumulative statistics hold for the owner's partial index, after this session's own pending counters are flushed.
+async fn partial_index_scans(conn: &mut AsyncPgConnection) -> i64 {
+    #[derive(QueryableByName)]
+    struct N {
+        #[diesel(sql_type = BigInt)]
+        n: i64,
+    }
+    conn.batch_execute("SELECT pg_stat_force_next_flush()")
+        .await
+        .expect("flush");
+    conn.batch_execute("SELECT 1").await.expect("flush");
+    sql_query(
+        "SELECT coalesce(max(idx_scan), 0)::BIGINT AS n FROM pg_stat_user_indexes WHERE indexrelname = 'idx_audit_log_created_at_not_mcp'",
+    )
+    .get_result::<N>(conn)
+    .await
+    .expect("idx_scan")
+    .n
 }
 
 async fn db_name(conn: &mut AsyncPgConnection) -> String {

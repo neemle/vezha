@@ -9,8 +9,9 @@
 //! | `page`, count | `SELECT COUNT(*)::BIGINT FROM audit_log WHERE cluster_id = $1 AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)` | the same filters, a bound only when it is given (a boxed query: four shapes) |
 //! | `page`, rows | `SELECT a.id::TEXT, a.actor_type, a.actor_id::TEXT, a.action, a.resource_type, a.resource_id::TEXT, COALESCE(a.metadata::TEXT, '{}'), a.ip, a.created_at, EXTRACT(EPOCH FROM (now() - a.created_at))::BIGINT, u.email FROM audit_log a LEFT JOIN app_users u ON u.id = a.actor_id WHERE a.cluster_id = $1 AND (window) ORDER BY a.created_at DESC LIMIT $4 OFFSET $5` | the same join, filters, order, limit and offset; the ids are read as uuids (their text form is the same), the metadata is cast to text and coalesced by the server as before, the age is the store's `now()` read beside `created_at` and subtracted here ([`vezha_application::audit_log::age_secs_between`]: the same rounding as `numeric` to `bigint`) |
 //!
-//! One connection per call, taken from the pool this repository is built on (the FAVOURITES pool: the audit write is a write, and a
-//! table lock on `audit_log` must not hold a connection of the directory pool every cluster route reads through). The statements run in
+//! One connection per call, taken from the pool this repository is built on (since S-RAW-13b the AUDIT pool, a class of its own, see
+//! [`crate::PgAuditRepositories`]: the audit write is the hottest write of the platform, and a table lock on `audit_log` must not hold a
+//! connection of the directory pool every cluster route reads through, nor queue the MCP store's writes on the favourites pool). The statements run in
 //! no transaction, as before (the count and the page are two snapshots, as they always were). A failed statement is the port's error;
 //! the write is never retried here (a retry after a lost answer would be a second row: the caller decides).
 

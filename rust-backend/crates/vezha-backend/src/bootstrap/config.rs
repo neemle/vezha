@@ -399,6 +399,42 @@ pub(crate) fn favorites_pool_config(
     favorites_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
 }
 
+/// The most connections the AUDIT pool may open (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA): the pool of the audit log alone, the write
+/// of one row for every mutating request, OTP mint, remote session and typed terminal line, and the cluster audit read. A class of its own
+/// by the rule of the bulkhead (a write that can wait for a table lock must not hold a connection another repository needs) and because it
+/// is the one write of the platform whose rate is set by the CROWD: the favourites class of two connections carried about 300 inserts a
+/// second and above that every row waited for the 5 s acquire bound and was lost (counted, fail-open: the policy of the audit pipeline).
+/// The number is measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`, section 2; the per-replica budget is
+/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this = **22 + this**; the pool is lazy and opens
+/// only what the concurrency asks for, and the in-tree pool, which carried the audit rows before S-RAW-13, no longer does.
+pub(crate) const AUDIT_POOL_MAX_SIZE: usize = 8;
+
+/// The configuration of the AUDIT pool (VEZHA-29 S-RAW-13b): the same string and bounds as the favourites (the statement bound, the
+/// in-tree acquire bound, no lock bound: the audit insert waits for no lock of its own), at most [`AUDIT_POOL_MAX_SIZE`] connections
+/// (and at most the in-tree pool's size), built by [`pool_config_with`] like every class, so it carries the plan cache mode, the verify
+/// window and the socket guard.
+pub(crate) fn audit_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    audit_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// [`audit_pool_config`] with the statement bound given (the seam of the tests).
+pub(crate) fn audit_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(
+        connection,
+        business_pool_size.min(AUDIT_POOL_MAX_SIZE),
+        statement_timeout,
+        None,
+        "audit",
+    )
+}
+
 /// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
 /// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
@@ -487,6 +523,17 @@ pub(crate) fn favorites_pool_config_with(
     )
 }
 
+/// An adapter pool's configuration of `size` connections, built as every class is built ([`pool_config_with`]: the statement bound, the
+/// socket guard, the plan cache mode, the verify window; no lock bound, the in-tree acquire bound): the seam of the pool-class lab
+/// (`sraw13b_pool_lab`), which measures sizes the production classes do not have.
+#[cfg(test)]
+pub(crate) fn lab_pool_config(
+    connection: &str,
+    size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(connection, size, REPOSITORY_STATEMENT_TIMEOUT, None, "lab")
+}
+
 /// The one place that builds the adapter's configuration of a repositories' pool: `size` connections at most, the statement bound (and
 /// the lock bound, when the pool has one) in the connection string, or, for a string that sets `options` itself, the string as it is and
 /// no bound (the one WARN for the four pools is [`warn_repositories_disabled_bounds`]).
@@ -499,10 +546,7 @@ fn pool_config_with(
 ) -> Result<vezha_adapter_postgres::PgConfig> {
     // VEZHA-35 PG2c-5 (F-A of the PG2c-4 QA): every connection of every repositories' pool carries the kernel-level guard
     // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
-    let config = vezha_adapter_postgres::PgConfig::new(connection, size)
-        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
-        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE)
+    let config = adapter_config(connection, size)?
         // (VEZHA-29 S-RAW-2c: no verifying round trip for a connection handed out within the last 5 s, the in-tree pool's own rule)
         .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER);
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
@@ -604,7 +648,8 @@ pub(crate) struct PgPorts {
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
     /// The MCP module's store (VEZHA-29 S-RAW-3), on the FAVOURITES pool (it writes: see `PgRepositories::mcp`).
     pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
-    /// The audit log (VEZHA-29 S-RAW-13), on the FAVOURITES pool (it writes: see `PgRepositories::audit`).
+    /// The audit log (VEZHA-29 S-RAW-13), on the AUDIT pool, a class of its own since S-RAW-13b (it writes the hottest rows of the platform:
+    /// see [`AUDIT_POOL_MAX_SIZE`] and `PgAuditRepositories`).
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
     /// The store side of the audit retention worker (VEZHA-29 S-RAW-13): no pool, a connection of its own for each run.
     pub(crate) audit_retention: Arc<dyn vezha_application::AuditRetention>,
@@ -692,20 +737,37 @@ pub(crate) fn open_pg_adapters_warning_to(
         favorites_pool_config(connection, business_pool_size)?,
         account_pool_config(connection, business_pool_size)?,
         notification_pool_config(connection, business_pool_size)?,
+        audit_pool_config(connection, business_pool_size)?,
         audit_retention_config(connection)?,
     );
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
-    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3, configs.4)
+    open_pg_adapters_on(
+        configs.0, configs.1, configs.2, configs.3, configs.4, configs.5,
+    )
 }
 
 /// The configuration the audit retention worker dials with (VEZHA-29 S-RAW-13): the business connection string and the production socket
 /// guard, nothing else. The worker holds no pool: each run opens ONE connection of its own and sets the bounds of the run on it
 /// (`statement_timeout` and `lock_timeout`, enforced by the database), so the pools' own bounds do not apply and a string that sets
 /// `options` itself is used as it is.
+///
+/// VEZHA-29 S-RAW-13b (QF-4 of the S-RAW-13 QA): the configuration carries the same `plan_cache_mode` as every pool class
+/// ([`ADAPTER_PLAN_CACHE_MODE`], in the startup `options` of the connection, so the connection plans with its values from its first
+/// statement) and the run asks for it once more on the session (`PINNED_PLAN_CACHE_MODE`), so that a string with `options` of its own
+/// cannot take it away from the retention batch: the ordinary batch uses the owner's partial index only under custom plans.
 pub(crate) fn audit_retention_config(connection: &str) -> Result<vezha_adapter_postgres::PgConfig> {
-    Ok(vezha_adapter_postgres::PgConfig::new(connection, 1)
+    adapter_config(connection, 1)
+}
+
+/// What every connection the adapter dials starts from (the ONE builder: a source guard pins that no other function of this file calls
+/// `PgConfig::new`, `sraw2c_tests`): the business string, the production socket guard and the plan cache mode ([`ADAPTER_PLAN_CACHE_MODE`]).
+/// A pool class adds its size, its bounds and its verify window on top ([`pool_config_with`]); the retention's run adds nothing (it sets
+/// its own bounds on its session).
+fn adapter_config(connection: &str, size: usize) -> Result<vezha_adapter_postgres::PgConfig> {
+    Ok(vezha_adapter_postgres::PgConfig::new(connection, size)
         .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production()))
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE))
 }
 
 /// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
@@ -720,6 +782,7 @@ pub(crate) fn open_pg_adapters_with(
         favorites_pool_config_with(connection, business_pool_size, statement_timeout)?,
         account_pool_config_with(connection, business_pool_size, statement_timeout)?,
         notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
+        audit_pool_config_with(connection, business_pool_size, statement_timeout)?,
         audit_retention_config(connection)?,
     )
 }
@@ -737,6 +800,7 @@ pub(crate) fn open_pg_adapters_for_each_pool(
         favorites_pool_config(favorites_connection, business_pool_size)?,
         account_pool_config(directory_connection, business_pool_size)?,
         notification_pool_config(directory_connection, business_pool_size)?,
+        audit_pool_config(directory_connection, business_pool_size)?,
         audit_retention_config(directory_connection)?,
     )
 }
@@ -746,9 +810,13 @@ fn open_pg_adapters_on(
     favorites: vezha_adapter_postgres::PgConfig,
     account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
+    audit: vezha_adapter_postgres::PgConfig,
     retention: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
     let repositories = lazy_repositories(&directory, &favorites, &account)?;
+    // VEZHA-29 S-RAW-13b (QF-2): the audit log on a pool of its own (see `AUDIT_POOL_MAX_SIZE`)
+    let audit_repositories = vezha_adapter_postgres::PgAuditRepositories::lazy(&audit)
+        .map_err(|e| anyhow!("the audit pool cannot be built: {e}"))?;
     // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
     // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is
     // no CIDR) ends the start here, naming the problem and never a key.
@@ -783,7 +851,7 @@ fn open_pg_adapters_on(
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
-        audit_log: Arc::new(repositories.audit),
+        audit_log: Arc::new(audit_repositories.audit),
         audit_retention: Arc::new(audit_retention),
         channels,
     })

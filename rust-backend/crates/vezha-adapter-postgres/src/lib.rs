@@ -62,5 +62,7 @@ pub use mcp_store::{
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
-pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};
+pub use repositories::{
+    NOTIFICATION_POOL_MAX_SIZE, PgAuditRepositories, PgNotificationRepositories, PgRepositories,
+};
 pub use tx::{TxOptions, set_config, set_local_timeouts};

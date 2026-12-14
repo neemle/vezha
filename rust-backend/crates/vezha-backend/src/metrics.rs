@@ -126,6 +126,16 @@ pub fn audit_write_failures() -> &'static Counter<u64, AtomicU64> {
     FAILURES.get_or_init(Counter::default)
 }
 
+/// Audit rows lost because the audit pool could not give a connection (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA): the pool was
+/// exhausted for the whole acquire bound, the database could not be dialled, or the pool's connect hold-off was running. A subset of
+/// [`audit_write_failures`] (every such row is counted there too), told apart because it is the symptom of a pool that is too small for
+/// the load and not of a statement that failed. Process-wide and NOT in the scrape registry, for the same reason as `audit_write_failures`;
+/// the running value is the `unavailable_total` of the ERROR line of the lost row, so a rate is the difference of two lines.
+pub fn audit_write_pool_unavailable() -> &'static Counter<u64, AtomicU64> {
+    static UNAVAILABLE: OnceLock<Counter<u64, AtomicU64>> = OnceLock::new();
+    UNAVAILABLE.get_or_init(Counter::default)
+}
+
 // The three counters of the audit retention worker (VEZHA-206). Process-wide and NOT in the scrape
 // registry, like `audit_write_failures` and for the same reason (a registry series changes the
 // recorded `/metrics` snapshots, and the only per-instance pattern, `IngestModeDrops`, needs a

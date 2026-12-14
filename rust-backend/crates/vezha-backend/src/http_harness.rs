@@ -567,6 +567,11 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
     // pool after 3 s as an unanswered read, which is what regressed the first ordinary request after the heal, F-1, and no test saw it).
     // Every test that cuts or black-holes a database (the tick-bound tests included: they passed with the product's bounds) runs them; the
     // hold-off alone is removed here, for the reason above.
+    // (VEZHA-29 S-RAW-13b: the audit log's pool of its own, as the composition root builds it)
+    let mut audit = crate::bootstrap::config::audit_pool_config(url, size)
+        .expect("the audit pool's configuration");
+    audit.reconnect_backoff = std::time::Duration::ZERO;
+    let audit = vezha_adapter_postgres::PgAuditRepositories::lazy(&audit).expect("the audit pool");
     let repositories =
         vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
             .expect("the repositories");
@@ -575,7 +580,7 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
-        audit_log: Arc::new(repositories.audit),
+        audit_log: Arc::new(audit.audit),
         mcp_store: Arc::new(repositories.mcp),
         ..(*owned.ports).clone()
     });

@@ -364,6 +364,10 @@ mod qa_sraw13_faults;
 #[cfg(test)]
 mod qa_sraw13_latency;
 #[cfg(test)]
+mod sraw13b_pool_lab;
+#[cfg(test)]
+mod sraw13b_tests;
+#[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
 pub(crate) use pg_pool::{BackoffClock, ReconnectBackoff};
