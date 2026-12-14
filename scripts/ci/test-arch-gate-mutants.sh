@@ -728,8 +728,8 @@ add 211 "S-RAW-0c: a path-loaded .rs that cannot be read is not reported" tool/s
   'if path.extension().is_some_and(|x| x == "rs") {' \
   'if false && path.extension().is_some_and(|x| x == "rs") {'
 
-# ---- S-RAW-0d: the typed function library (settings.sql_library_files). 216, 221, 222 and 223 are killed by the unit tests of the checker
-# (cargo test, the harness default), the others by section 21 of test-arch-gate.sh or by test-baseline-guard.sh. The mutants of the
+# ---- S-RAW-0d: the typed function library (settings.sql_library_files). 220 and 223 are killed by the unit tests of the checker
+# (cargo test, the harness default: "no FAIL line"), the others by section 21 of test-arch-gate.sh or by test-baseline-guard.sh. The mutants of the
 # compiler-guard side (the exemption list read by check-sql-lint.sh) are 32 to 50 of scripts/ci/test-check-sql-lint-mutants.sh.
 add 212 "S-RAW-0d: the PR guard does not notice sql_library_files gaining a file" bg \
   '    for entry in sorted(set(str_list(head_path, hs, "sql_library_files")) - set(str_list(base_path, bs, "sql_library_files"))):' \
