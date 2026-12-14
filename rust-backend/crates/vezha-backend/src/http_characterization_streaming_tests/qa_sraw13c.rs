@@ -50,7 +50,10 @@ async fn qac_the_unauthorised_never_reach_the_gate_and_a_second_reader_gets_a_re
     let driver = async {
         let net = WallInstant::now() + Duration::from_secs(20);
         while waiting_on_the_audit_table(&probe).await < 1 {
-            assert!(WallInstant::now() < net, "the first page never reached the lock");
+            assert!(
+                WallInstant::now() < net,
+                "the first page never reached the lock"
+            );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
         // the unauthorised, hammered while the place is held: refused by the authorisation, at once, in order, never the pool's 503
@@ -66,7 +69,10 @@ async fn qac_the_unauthorised_never_reach_the_gate_and_a_second_reader_gets_a_re
             ] {
                 let response = call(&built, who, "GET", path, None).await;
                 *statuses
-                    .entry((who.map_or("anonymous", Who::short).to_string(), response.status.as_u16()))
+                    .entry((
+                        who.map_or("anonymous", Who::short).to_string(),
+                        response.status.as_u16(),
+                    ))
                     .or_default() += 1;
                 assert_ne!(
                     response.status.as_u16(),
@@ -102,7 +108,15 @@ async fn qac_the_unauthorised_never_reach_the_gate_and_a_second_reader_gets_a_re
             "a retryable refusal says when to retry"
         );
         let body = second.text().to_lowercase();
-        for word in ["gate", "place", "audit_log", "postgres", "pool", "select", "semaphore"] {
+        for word in [
+            "gate",
+            "place",
+            "audit_log",
+            "postgres",
+            "pool",
+            "select",
+            "semaphore",
+        ] {
             assert!(!body.contains(word), "the 503 leaks `{word}`: {body}");
         }
         // the lock goes: the first page is served, then the next one at once (the place was given back)

@@ -90,15 +90,19 @@ async fn the_statement_future_is_dropped_at_the_bound() {
     let polls = Arc::new(AtomicU32::new(0));
     let (flag, counter) = (DropFlag(dropped.clone()), polls.clone());
     let bound = Duration::from_secs(15);
-    let outcome = within(bound, async move {
-        let _held = flag;
-        counter.fetch_add(1, Ordering::SeqCst);
-        std::future::pending::<Result<(), RepoError>>().await
-    })
+    // (the outer timeout is only the net of the test: a missing bound fails the assertion instead of hanging the run)
+    let outcome = tokio::time::timeout(
+        bound * 3,
+        within(bound, async move {
+            let _held = flag;
+            counter.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<Result<(), RepoError>>().await
+        }),
+    )
     .await;
     assert_eq!(
         outcome,
-        Err(RepoError::Unavailable(Unavailable::Unanswered))
+        Ok(Err(RepoError::Unavailable(Unavailable::Unanswered)))
     );
     assert!(dropped.load(Ordering::SeqCst), "dropped at the bound");
     assert_eq!(polls.load(Ordering::SeqCst), 1, "started once");
@@ -203,7 +207,10 @@ async fn the_waiters_for_a_place_are_served_in_the_order_they_asked() {
     for n in 0..8u32 {
         let (gate, order) = (gate.clone(), order.clone());
         tasks.push(tokio::spawn(async move {
-            let place = gate.admit(Duration::from_secs(3600)).await.expect("a place");
+            let place = gate
+                .admit(Duration::from_secs(3600))
+                .await
+                .expect("a place");
             order.lock().expect("order").push(n);
             drop(place);
         }));
@@ -228,7 +235,14 @@ async fn the_refusal_of_a_page_is_the_pools_unavailable_with_no_detail_of_the_da
     assert!(refused.is_unavailable());
     assert!(refused.to_string().len() < 120, "{refused}");
     let text = refused.to_string().to_lowercase();
-    for word in ["postgres", "select", "audit_log", "app_users", "connection string", "password"] {
+    for word in [
+        "postgres",
+        "select",
+        "audit_log",
+        "app_users",
+        "connection string",
+        "password",
+    ] {
         assert!(!text.contains(word), "{text}");
     }
 }

@@ -154,7 +154,8 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_one_thread() {
     const FAILED: u64 = 6_000;
     const UNAVAILABLE: u64 = 4_000;
     let (log, _guard) = capture_warnings();
-    let gate: KeyedGate<&'static str> = KeyedGate::new(AUDIT_LOSS_LOG_INTERVAL, AUDIT_LOSS_KINDS_FOR_QA);
+    let gate: KeyedGate<&'static str> =
+        KeyedGate::new(AUDIT_LOSS_LOG_INTERVAL, AUDIT_LOSS_KINDS_FOR_QA);
     let start = Instant::now();
     let mut clock = 0u64;
     let (mut failed, mut unavailable) = (0u64, 0u64);
@@ -162,7 +163,12 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_one_thread() {
         clock += 3; // ms per row: 10,000 rows = 30 s
         let now = start + Duration::from_millis(clock);
         if failed < FAILED && (clock % 5 != 0 || unavailable >= UNAVAILABLE) {
-            record_audit_write_failure_gated(&gate, now, "QacStormFailed", "insert failed: planted");
+            record_audit_write_failure_gated(
+                &gate,
+                now,
+                "QacStormFailed",
+                "insert failed: planted",
+            );
             failed += 1;
         } else if unavailable < UNAVAILABLE {
             record_audit_write_unavailable_gated(
@@ -195,14 +201,23 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_one_thread() {
         u.held_back,
         UNAVAILABLE + 1
     );
-    assert_eq!(f.lines + f.held_back, FAILED + 1, "every failed row is a line or held back");
+    assert_eq!(
+        f.lines + f.held_back,
+        FAILED + 1,
+        "every failed row is a line or held back"
+    );
     assert_eq!(
         u.lines + u.held_back,
         UNAVAILABLE + 1,
         "every refused row is a line or held back"
     );
     // ~30 s of storm and a 10 s window: a handful of lines, not thousands
-    assert!(f.lines <= 6 && u.lines <= 6, "{} / {} lines", f.lines, u.lines);
+    assert!(
+        f.lines <= 6 && u.lines <= 6,
+        "{} / {} lines",
+        f.lines,
+        u.lines
+    );
     assert!(f.totals_monotonic && u.totals_monotonic);
     assert!(
         text.lines()
@@ -218,8 +233,10 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_one_thread() {
 fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_eight_threads() {
     const PER_THREAD: u64 = 1_250;
     let (log, _guard) = capture_warnings();
-    let gate: Arc<KeyedGate<&'static str>> =
-        Arc::new(KeyedGate::new(AUDIT_LOSS_LOG_INTERVAL, AUDIT_LOSS_KINDS_FOR_QA));
+    let gate: Arc<KeyedGate<&'static str>> = Arc::new(KeyedGate::new(
+        AUDIT_LOSS_LOG_INTERVAL,
+        AUDIT_LOSS_KINDS_FOR_QA,
+    ));
     let start = Instant::now();
     let tick = Arc::new(AtomicU64::new(0));
     let handles: Vec<_> = (0..8)
@@ -256,8 +273,14 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_eight_threads() {
     for handle in handles {
         handle.join().expect("a storm thread");
     }
-    let flush = start + Duration::from_millis(tick.load(Ordering::SeqCst)) + AUDIT_LOSS_LOG_INTERVAL * 2;
-    record_audit_write_failure_gated(&gate, flush, "QacStormThreadsFailed", "insert failed: planted");
+    let flush =
+        start + Duration::from_millis(tick.load(Ordering::SeqCst)) + AUDIT_LOSS_LOG_INTERVAL * 2;
+    record_audit_write_failure_gated(
+        &gate,
+        flush,
+        "QacStormThreadsFailed",
+        "insert failed: planted",
+    );
     record_audit_write_unavailable_gated(
         &gate,
         flush,
@@ -271,7 +294,10 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_eight_threads() {
         "QAC-LAB storm x8: failed lines {} held_back {}, unavailable lines {} held_back {}",
         f.lines, f.held_back, u.lines, u.held_back
     );
-    assert_eq!(f.lines + f.held_back + u.lines + u.held_back, 8 * PER_THREAD + 2);
+    assert_eq!(
+        f.lines + f.held_back + u.lines + u.held_back,
+        8 * PER_THREAD + 2
+    );
     assert_eq!(f.lines + f.held_back, 4 * PER_THREAD + 1);
     assert_eq!(u.lines + u.held_back, 4 * PER_THREAD + 1);
 }
@@ -288,7 +314,8 @@ async fn qac_db_the_line_of_a_lost_row_holds_nothing_of_the_row() {
     let (log, _guard) = capture_warnings();
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
-    let pool = PgPool::build(&audit_pool_config(db.url(), 10).expect("the audit class")).expect("pool");
+    let pool =
+        PgPool::build(&audit_pool_config(db.url(), 10).expect("the audit class")).expect("pool");
     let port: Arc<dyn AuditLog> = Arc::new(PgAuditLog::new(pool));
     let marker = "QAC-SECRET-MARKER-7f3a";
     let cases: Vec<(&str, AuditEntry)> = vec![
@@ -335,8 +362,14 @@ async fn qac_db_the_line_of_a_lost_row_holds_nothing_of_the_row() {
         .await;
         let text = log.text();
         let lines = lines_with(&text, &e.action);
-        eprintln!("QAC-LAB cause {label}: {}", lines.first().copied().unwrap_or("(no line: stored)"));
-        assert!(!text.contains(marker), "{label}: the marker of the row is in the log: {text}");
+        eprintln!(
+            "QAC-LAB cause {label}: {}",
+            lines.first().copied().unwrap_or("(no line: stored)")
+        );
+        assert!(
+            !text.contains(marker),
+            "{label}: the marker of the row is in the log: {text}"
+        );
     }
     let _ = &probe;
 }
@@ -364,7 +397,17 @@ async fn qac_db_a_black_hole_at_every_idle_gap_ends_inside_the_ladder_is_counted
     assert_eq!(bound, Duration::from_millis(15_100));
     let port: Arc<dyn AuditLog> = Arc::new(PgAuditLog::new(pool.clone()));
     for (n, gap_ms) in [100u64, 300, 900, 1300, 5000].into_iter().enumerate() {
-        write_audit_log(&*port, cluster, owner, &format!("QacWarm{n}"), "Server", None, None, None).await;
+        write_audit_log(
+            &*port,
+            cluster,
+            owner,
+            &format!("QacWarm{n}"),
+            "Server",
+            None,
+            None,
+            None,
+        )
+        .await;
         assert_eq!(rows_of(&probe, &format!("QacWarm{n}")).await, 1);
         tokio::time::sleep(Duration::from_millis(gap_ms)).await;
         endpoint.blackhole();
@@ -381,15 +424,24 @@ async fn qac_db_a_black_hole_at_every_idle_gap_ends_inside_the_ladder_is_counted
             tokio::time::sleep(Duration::from_millis(200)).await;
             ladder_until(&finished, 20).await
         };
-        let (_, ended) = tokio::join!(write, driver);
-        let ended = ended.expect("the write ends by itself inside 20 virtual seconds, the hole still up");
+        // (the outer timeout is the net of the test: a write that nothing bounds never ends, and must fail the test, not hang the run)
+        let (_, ended) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(write, driver)
+        })
+        .await
+        .expect("the write and the ladder end inside the net: an unbounded write never does");
+        let ended =
+            ended.expect("the write ends by itself inside 20 virtual seconds, the hole still up");
         let text = log.text();
         let lines = lines_with(&text, &action);
         eprintln!(
             "QAC-LAB gap {gap_ms} ms: ended at virtual +{ended} s (bound {bound:?}), line: {}",
             lines.first().copied().unwrap_or("(none)")
         );
-        assert!(ended <= 16, "gap {gap_ms}: ended at +{ended} s, past the bound of {bound:?} + a step");
+        assert!(
+            ended <= 16,
+            "gap {gap_ms}: ended at +{ended} s, past the bound of {bound:?} + a step"
+        );
         // (the steps carry the real time of the sleeps between them, a little under a second in all: a write cut by the STATEMENT bound
         // is seen at the 15th step, never before the 14th; one that the pool refused at its verification, at the acquire bound, by the 6th)
         if gap_ms <= 900 {
@@ -398,7 +450,10 @@ async fn qac_db_a_black_hole_at_every_idle_gap_ends_inside_the_ladder_is_counted
                 "gap {gap_ms}: inside the verify window the write is held to the statement bound ({bound:?}), not to a shorter one: ended at +{ended} s"
             );
         } else {
-            assert!(ended <= 6, "gap {gap_ms}: past the window the pool's own bound answers: ended at +{ended} s");
+            assert!(
+                ended <= 6,
+                "gap {gap_ms}: past the window the pool's own bound answers: ended at +{ended} s"
+            );
         }
         assert_eq!(lines.len(), 1, "gap {gap_ms}: ONE counted loss: {text}");
         assert_eq!(rows_of(&probe, &action).await, 0, "the hole ate it");
@@ -413,8 +468,16 @@ async fn qac_db_a_black_hole_at_every_idle_gap_ends_inside_the_ladder_is_counted
         .expect("the pool must not wait on a connection that was cut")
         .expect("a write after the heal is stored");
         assert_eq!(rows_of(&probe, &after).await, 1);
-        assert_eq!(rows_of(&probe, &action).await, 0, "never written twice either");
-        assert!(pool.stats().size <= 2, "gap {gap_ms}: pool {}", pool.stats().size);
+        assert_eq!(
+            rows_of(&probe, &action).await,
+            0,
+            "never written twice either"
+        );
+        assert!(
+            pool.stats().size <= 2,
+            "gap {gap_ms}: pool {}",
+            pool.stats().size
+        );
     }
 }
 
@@ -452,7 +515,8 @@ async fn qac_db_after_twenty_black_hole_events_the_pool_has_all_its_places() {
                 let (port, done) = (port.clone(), done.clone());
                 let action = format!("QacRecH{event}-{k}");
                 async move {
-                    write_audit_log(&port, cluster, owner, &action, "Server", None, None, None).await;
+                    write_audit_log(&port, cluster, owner, &action, "Server", None, None, None)
+                        .await;
                     done.fetch_add(1, Ordering::SeqCst);
                 }
             })
@@ -468,7 +532,11 @@ async fn qac_db_after_twenty_black_hole_events_the_pool_has_all_its_places() {
             }
             false
         };
-        let (_, ended) = tokio::join!(futures_util::future::join_all(writers), driver);
+        let (_, ended) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(futures_util::future::join_all(writers), driver)
+        })
+        .await
+        .expect("the four writes and the ladder end inside the net");
         assert!(ended, "event {event}: the four writes end by themselves");
         endpoint.restore();
         sizes.push(pool.stats().size);
@@ -483,7 +551,10 @@ async fn qac_db_after_twenty_black_hole_events_the_pool_has_all_its_places() {
         "every one of the 80 rows is ONE counted loss"
     );
     let stored: i64 = probe
-        .query_one("SELECT count(*)::BIGINT FROM audit_log WHERE action LIKE 'QacRecH%'", &[])
+        .query_one(
+            "SELECT count(*)::BIGINT FROM audit_log WHERE action LIKE 'QacRecH%'",
+            &[],
+        )
         .await
         .expect("count")
         .get(0);
@@ -497,9 +568,12 @@ async fn qac_db_after_twenty_black_hole_events_the_pool_has_all_its_places() {
             async move { port.append(&entry(cluster, owner, &action)).await }
         })
         .collect();
-    let results = tokio::time::timeout(Duration::from_secs(60), futures_util::future::join_all(burst))
-        .await
-        .expect("the burst ends");
+    let results = tokio::time::timeout(
+        Duration::from_secs(60),
+        futures_util::future::join_all(burst),
+    )
+    .await
+    .expect("the burst ends");
     assert!(results.iter().all(Result::is_ok), "{results:?}");
     assert!(pool.stats().size <= 4, "{}", pool.stats().size);
 }
@@ -515,22 +589,50 @@ async fn qac_db_after_twenty_black_hole_events_the_pool_has_all_its_places() {
 /// an `Ok` is a stored row exactly once, a `Timeout` a row never stored.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qac_db_the_servers_cancellation_comes_before_the_clients_bound_and_the_boundary_has_one_outcome() {
+async fn qac_db_the_servers_cancellation_comes_before_the_clients_bound_and_the_boundary_has_one_outcome()
+ {
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
-    let locker = crate::connect_postgres(db.url(), "qac13c-locker").await.expect("locker");
-    let config = audit_pool_config_with(db.url(), 8, Duration::from_secs(1)).expect("the audit class");
+    let locker = crate::connect_postgres(db.url(), "qac13c-locker")
+        .await
+        .expect("locker");
+    // `QAC_STATEMENT_SECS=15` runs the production bound (the server's 15 s, the client's 15.1 s) in real time, six rounds around it
+    let secs: u64 = std::env::var("QAC_STATEMENT_SECS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(1);
+    let bound_ms = secs * 1000;
+    let config =
+        audit_pool_config_with(db.url(), 8, Duration::from_secs(secs)).expect("the audit class");
     let pool = PgPool::build(&config).expect("pool");
-    assert_eq!(pool.statement_bound(), Duration::from_millis(1_100));
+    assert_eq!(
+        pool.statement_bound(),
+        Duration::from_millis(bound_ms + 100)
+    );
     let port = PgAuditLog::new(pool.clone());
-    port.append(&entry(cluster, owner, "QacBoundWarm")).await.expect("warm");
+    port.append(&entry(cluster, owner, "QacBoundWarm"))
+        .await
+        .expect("warm");
     let (mut ok, mut timeout, mut lost) = (0, 0, 0);
-    for (round, hold_ms) in [200u64, 600, 900, 950, 990, 1000, 1010, 1050, 1090, 1150, 1300, 1600]
+    let holds: Vec<u64> = if secs == 1 {
+        [
+            200u64, 600, 900, 950, 990, 1000, 1010, 1050, 1090, 1150, 1300, 1600,
+        ]
         .into_iter()
         .cycle()
         .take(24)
-        .enumerate()
-    {
+        .collect()
+    } else {
+        vec![
+            bound_ms - 1000,
+            bound_ms - 100,
+            bound_ms,
+            bound_ms + 50,
+            bound_ms + 200,
+            bound_ms + 1000,
+        ]
+    };
+    for (round, hold_ms) in holds.into_iter().enumerate() {
         let action = format!("QacBound{round}-{hold_ms}");
         locker
             .batch_execute("BEGIN; LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
@@ -578,10 +680,13 @@ async fn qac_db_the_servers_cancellation_comes_before_the_clients_bound_and_the_
             }
             other => panic!("hold {hold_ms}: {other:?}"),
         }
-        if hold_ms <= 600 {
-            assert!(result.is_ok(), "a lock gone long before the bounds is waited out: {result:?}");
+        if hold_ms + 400 <= bound_ms {
+            assert!(
+                result.is_ok(),
+                "a lock gone long before the bounds is waited out: {result:?}"
+            );
         }
-        if hold_ms >= 1300 {
+        if hold_ms >= bound_ms + 300 {
             assert_eq!(
                 result,
                 Err(PortError::Timeout),
@@ -602,11 +707,13 @@ async fn qac_db_the_servers_cancellation_comes_before_the_clients_bound_and_the_
 /// and told so, a counted failure (told so; stored or not), never "told stored, absent" (a silent loss), never two rows.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silently_and_duplicate_nothing() {
+async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silently_and_duplicate_nothing()
+ {
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
     let endpoint = Arc::new(FaultyPostgres::forwarding(db.url()).await);
-    let mut config = audit_pool_config_with(endpoint.url(), 8, Duration::from_secs(1)).expect("class");
+    let mut config =
+        audit_pool_config_with(endpoint.url(), 8, Duration::from_secs(1)).expect("class");
     config.reconnect_backoff = Duration::ZERO;
     let pool = PgPool::build(&config).expect("pool");
     let port = PgAuditLog::new(pool.clone());
@@ -649,7 +756,8 @@ async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silentl
         .into_iter()
         .map(|row| (row.get(0), row.get(1)))
         .collect();
-    let (mut ok_present, mut err_absent, mut err_present, mut silent, mut duplicate) = (0, 0, 0, 0, 0);
+    let (mut ok_present, mut err_absent, mut err_present, mut silent, mut duplicate) =
+        (0, 0, 0, 0, 0);
     for (action, ok) in &calls {
         let n = stored.get(action).copied().unwrap_or(0);
         if n > 1 {
@@ -668,7 +776,10 @@ async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silentl
     );
     assert_eq!(silent, 0, "a call told it stored a row that is not there");
     assert_eq!(duplicate, 0, "a row stored twice");
-    assert!(err_absent > 0, "the hole must have cost rows, or the test tested nothing");
+    assert!(
+        err_absent > 0,
+        "the hole must have cost rows, or the test tested nothing"
+    );
     assert!(ok_present > 0);
     assert!(pool.stats().size <= 8);
 }
@@ -682,7 +793,8 @@ async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silentl
 /// and the pool serves the very next call.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_pool_serves_the_next() {
+async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_pool_serves_the_next()
+{
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
     let pool = PgPool::build(&audit_pool_config(db.url(), 4).expect("class")).expect("pool");
@@ -701,7 +813,10 @@ async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_po
             Ok(Err(error)) => panic!("round {round}: {error:?}"),
             Err(_) => {
                 dropped += 1;
-                assert!(present <= 1, "round {round}: dropped but stored {present} times");
+                assert!(
+                    present <= 1,
+                    "round {round}: dropped but stored {present} times"
+                );
                 stored_after_drop += u32::from(present == 1);
             }
         }
@@ -714,7 +829,9 @@ async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_po
         .expect("the pool serves the next call")
         .expect("and stores it");
     }
-    eprintln!("QAC-LAB cancel sweep: completed {done}, dropped {dropped} (of which stored {stored_after_drop})");
+    eprintln!(
+        "QAC-LAB cancel sweep: completed {done}, dropped {dropped} (of which stored {stored_after_drop})"
+    );
     assert!(done > 0 && dropped > 0, "the sweep must cover both sides");
     assert!(pool.stats().size <= 4);
 }
@@ -736,7 +853,10 @@ async fn pages_blocked_on_the_server(probe: &tokio_postgres::Client) -> i64 {
 }
 
 fn all_rows() -> AuditWindow {
-    AuditWindow { from: None, to: None }
+    AuditWindow {
+        from: None,
+        to: None,
+    }
 }
 
 /// 1,000 pages are asked at once while a lock keeps the first in flight, and are all cancelled (the clients went away): the gate leaks no
@@ -751,7 +871,9 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
     let (probe, _owner, cluster) = seeded(&db).await;
     let ports = crate::bootstrap::config::open_pg_adapters(db.url(), 10).expect("the adapters");
     let audit = ports.audit_log.clone();
-    let locker = crate::connect_postgres(db.url(), "qac13c-locker").await.expect("locker");
+    let locker = crate::connect_postgres(db.url(), "qac13c-locker")
+        .await
+        .expect("locker");
 
     // (1) 1,000 asked, all cancelled
     locker
@@ -778,16 +900,22 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
     locker.batch_execute("ROLLBACK").await.expect("unlock");
     // the place is free: eight pages in a row are served
     for round in 0..8 {
-        let served = tokio::time::timeout(Duration::from_secs(20), audit.page(cluster, &all_rows(), 50, 0))
-            .await
-            .unwrap_or_else(|_| panic!("round {round}: the gate leaked its place"));
+        let served = tokio::time::timeout(
+            Duration::from_secs(20),
+            audit.page(cluster, &all_rows(), 50, 0),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the gate leaked its place"));
         served.unwrap_or_else(|e| panic!("round {round}: {e:?}"));
     }
 
     // (2) eight cancelled in flight, one after the other: the server's view
     let net = Instant::now() + Duration::from_secs(20);
     while pages_blocked_on_the_server(&probe).await > 0 {
-        assert!(Instant::now() < net, "the zombies of the first part never ended");
+        assert!(
+            Instant::now() < net,
+            "the zombies of the first part never ended"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     locker
@@ -800,7 +928,10 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
         let page = tokio::spawn(async move { audit.page(cluster, &all_rows(), 50, 0).await });
         let net = Instant::now() + Duration::from_secs(20);
         while pages_blocked_on_the_server(&probe).await < round {
-            assert!(Instant::now() < net, "round {round}: the next page was not admitted after the cancel");
+            assert!(
+                Instant::now() < net,
+                "round {round}: the next page was not admitted after the cancel"
+            );
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         page.abort();
@@ -813,10 +944,16 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
     locker.batch_execute("ROLLBACK").await.expect("unlock");
     let net = Instant::now() + Duration::from_secs(20);
     while pages_blocked_on_the_server(&probe).await > 0 {
-        assert!(Instant::now() < net, "the server's pages never ended after the lock went");
+        assert!(
+            Instant::now() < net,
+            "the server's pages never ended after the lock went"
+        );
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    audit.page(cluster, &all_rows(), 50, 0).await.expect("a page after it all");
+    audit
+        .page(cluster, &all_rows(), 50, 0)
+        .await
+        .expect("a page after it all");
 }
 
 /// A page in a network black hole has NO bound of the client's own: `page_on` runs its three statements bare (the bound of S-RAW-13c is
@@ -835,7 +972,9 @@ async fn qac_db_a_page_in_a_black_hole_has_no_client_bound_and_holds_the_only_pl
     config.reconnect_backoff = Duration::ZERO;
     let pool = PgPool::build(&config).expect("pool");
     let log = PgAuditLog::new(pool.clone());
-    log.page(cluster, &all_rows(), 50, 0).await.expect("a warm page");
+    log.page(cluster, &all_rows(), 50, 0)
+        .await
+        .expect("a warm page");
     endpoint.blackhole();
     let window = all_rows();
     let first = log.page(cluster, &window, 50, 0);
@@ -864,14 +1003,32 @@ async fn qac_db_a_page_in_a_black_hole_has_no_client_bound_and_holds_the_only_pl
     };
     let (outcome, stepped) = tokio::join!(&mut second, waiter);
     let refused = outcome.expect_err("the second reader is refused");
-    eprintln!("QAC-LAB second reader refused after {stepped} virtual s: {:?}", refused.error);
+    eprintln!(
+        "QAC-LAB second reader refused after {stepped} virtual s: {:?}",
+        refused.error
+    );
     assert!(refused.error.is_unavailable(), "{:?}", refused.error);
-    assert!(refused.error.to_string().contains("places of the audit read"));
+    assert!(
+        refused
+            .error
+            .to_string()
+            .contains("places of the audit read")
+    );
     // an hour later the first page is still waiting: no bound of the client's ends it
     jump(Duration::from_secs(3600)).await;
     let still = tokio::time::timeout(Duration::from_millis(500), &mut first).await;
-    eprintln!("QAC-LAB first page an hour later: {}", if still.is_err() { "STILL WAITING" } else { "ended" });
-    assert!(still.is_err(), "a page has no client bound: if this fails the bound was added, flip this test");
+    eprintln!(
+        "QAC-LAB first page an hour later: {}",
+        if still.is_err() {
+            "STILL WAITING"
+        } else {
+            "ended"
+        }
+    );
+    assert!(
+        still.is_err(),
+        "a page has no client bound: if this fails the bound was added, flip this test"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -886,14 +1043,18 @@ struct PacketFilter {
 impl PacketFilter {
     fn drop_all_to(host: &str) -> Self {
         let rules: Vec<Vec<String>> = vec![
-            ["OUTPUT", "-d", host, "-p", "tcp", "--dport", "5432", "-j", "DROP"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
-            ["INPUT", "-s", host, "-p", "tcp", "--sport", "5432", "-j", "DROP"]
-                .into_iter()
-                .map(String::from)
-                .collect(),
+            [
+                "OUTPUT", "-d", host, "-p", "tcp", "--dport", "5432", "-j", "DROP",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
+            [
+                "INPUT", "-s", host, "-p", "tcp", "--sport", "5432", "-j", "DROP",
+            ]
+            .into_iter()
+            .map(String::from)
+            .collect(),
         ];
         for rule in &rules {
             let status = std::process::Command::new("iptables")
@@ -949,16 +1110,25 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
     let pool = PgPool::build(&audit_pool_config(db.url(), 8).expect("class")).expect("pool");
     let log = PgAuditLog::new(pool.clone());
     for (n, gap_ms) in [0u64, 300, 900, 1300, 5000].into_iter().enumerate() {
-        log.append(&entry(cluster, owner, &format!("QacRealWarm{n}"))).await.expect("warm");
+        log.append(&entry(cluster, owner, &format!("QacRealWarm{n}")))
+            .await
+            .expect("warm");
         tokio::time::sleep(Duration::from_millis(gap_ms)).await;
         let action = format!("QacReal{gap_ms}");
         let started = Instant::now();
         let outcome = {
             let _hole = PacketFilter::drop_all_to(&address);
-            tokio::time::timeout(Duration::from_secs(90), log.append(&entry(cluster, owner, &action))).await
+            tokio::time::timeout(
+                Duration::from_secs(90),
+                log.append(&entry(cluster, owner, &action)),
+            )
+            .await
         };
         let elapsed = started.elapsed();
-        eprintln!("QAC-LAB real hole, gap {gap_ms} ms: write ended after {elapsed:?} with {outcome:?}; pool size {}", pool.stats().size);
+        eprintln!(
+            "QAC-LAB real hole, gap {gap_ms} ms: write ended after {elapsed:?} with {outcome:?}; pool size {}",
+            pool.stats().size
+        );
         // the next write after the heal: stored on a NEW connection. A pool whose connect timed out in the hole holds callers off for the
         // 3 s of its single-flight gate (production's, the same on every class): those refusals are counted and printed, then it is stored
         let mut refused = 0;
@@ -980,24 +1150,36 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
             "QAC-LAB real hole, gap {gap_ms} ms: the next write {next:?} after {refused} held-off refusals, stored rows of the cut one {}",
             rows_of(&probe, &action).await
         );
-        assert!(matches!(next, Ok(Ok(()))), "the next write is stored on a new connection: {next:?}");
+        assert!(
+            matches!(next, Ok(Ok(()))),
+            "the next write is stored on a new connection: {next:?}"
+        );
         assert_eq!(rows_of(&probe, &action).await, 0);
     }
     // a page in the real hole: how long is the only place held, and what does a second reader see
-    log.page(cluster, &all_rows(), 50, 0).await.expect("a warm page");
+    log.page(cluster, &all_rows(), 50, 0)
+        .await
+        .expect("a warm page");
     let _hole = PacketFilter::drop_all_to(&address);
     let started = Instant::now();
     let first = {
         let log = log.clone();
         tokio::spawn(async move {
             let outcome = log.page(cluster, &all_rows(), 50, 0).await;
-            (outcome.map(|_| ()).map_err(|e| format!("{:?}", e.error)), Instant::now())
+            (
+                outcome.map(|_| ()).map_err(|e| format!("{:?}", e.error)),
+                Instant::now(),
+            )
         })
     };
     tokio::time::sleep(Duration::from_millis(500)).await;
     let asked = Instant::now();
     let second = log.page(cluster, &all_rows(), 50, 0).await;
-    eprintln!("QAC-LAB real hole, page: second reader answered after {:?}: {:?}", asked.elapsed(), second.map(|_| ()).map_err(|e| e.error));
+    eprintln!(
+        "QAC-LAB real hole, page: second reader answered after {:?}: {:?}",
+        asked.elapsed(),
+        second.map(|_| ()).map_err(|e| e.error)
+    );
     let (outcome, ended) = tokio::time::timeout(Duration::from_secs(150), first)
         .await
         .expect("the first page ends")
@@ -1018,7 +1200,8 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
 #[test]
 fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
     use crate::ServiceMode::{
-        AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView, Notifications,
+        AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
+        Notifications,
     };
     use crate::bootstrap::config::{
         ACCOUNT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
@@ -1053,11 +1236,21 @@ fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
     let one_per_mode = in_tree + adapter_pools;
     assert_eq!(replica, 30, "per business-api replica (documented as 30)");
     assert_eq!(in_tree, 31, "the in-tree defaults of the eight modes");
-    assert_eq!(one_per_mode, 51, "one container of every mode (documented as 51)");
+    assert_eq!(
+        one_per_mode, 51,
+        "one container of every mode (documented as 51)"
+    );
     // what a default server (100, 3 kept for superusers) carries
     let replicas_that_fit = 1 + (100 - 3 - one_per_mode) / replica;
-    assert_eq!(replicas_that_fit, 2, "two business-api replicas fit, the third does not");
-    assert!(one_per_mode + 2 * replica > 100 - 3, "three replicas ({}) do not", one_per_mode + 2 * replica);
+    assert_eq!(
+        replicas_that_fit, 2,
+        "two business-api replicas fit, the third does not"
+    );
+    assert!(
+        one_per_mode + 2 * replica > 100 - 3,
+        "three replicas ({}) do not",
+        one_per_mode + 2 * replica
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1079,9 +1272,14 @@ async fn qac_db_a_page_that_fails_gives_its_place_back() {
         .await
         .expect("break the table");
     for round in 0..3 {
-        let failed = tokio::time::timeout(Duration::from_secs(3), audit.page(cluster, &all_rows(), 50, 0))
-            .await
-            .unwrap_or_else(|_| panic!("round {round}: the page waited for a place that never came back"));
+        let failed = tokio::time::timeout(
+            Duration::from_secs(3),
+            audit.page(cluster, &all_rows(), 50, 0),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("round {round}: the page waited for a place that never came back")
+        });
         let failure = failed.expect_err("the rows query fails on the broken table");
         assert!(
             !failure.error.is_unavailable(),
@@ -1093,10 +1291,13 @@ async fn qac_db_a_page_that_fails_gives_its_place_back() {
         .await
         .expect("mend the table");
     for round in 0..3 {
-        tokio::time::timeout(Duration::from_secs(3), audit.page(cluster, &all_rows(), 50, 0))
-            .await
-            .unwrap_or_else(|_| panic!("round {round}: the place was never given back"))
-            .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            audit.page(cluster, &all_rows(), 50, 0),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("round {round}: the place was never given back"))
+        .unwrap_or_else(|e| panic!("round {round}: {e:?}"));
     }
 }
 
@@ -1110,7 +1311,9 @@ async fn qac_db_a_second_reader_waits_for_the_place_and_is_served() {
     let (probe, owner, cluster) = seeded(&db).await;
     let ports = crate::bootstrap::config::open_pg_adapters(db.url(), 10).expect("the adapters");
     let audit = ports.audit_log.clone();
-    let locker = crate::connect_postgres(db.url(), "qac13c-locker").await.expect("locker");
+    let locker = crate::connect_postgres(db.url(), "qac13c-locker")
+        .await
+        .expect("locker");
     locker
         .batch_execute("BEGIN; LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
         .await
@@ -1121,7 +1324,10 @@ async fn qac_db_a_second_reader_waits_for_the_place_and_is_served() {
     };
     let net = Instant::now() + Duration::from_secs(20);
     while pages_blocked_on_the_server(&probe).await < 1 {
-        assert!(Instant::now() < net, "the first page never reached the lock");
+        assert!(
+            Instant::now() < net,
+            "the first page never reached the lock"
+        );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
     let second = {
@@ -1133,7 +1339,10 @@ async fn qac_db_a_second_reader_waits_for_the_place_and_is_served() {
     assert_eq!(pages_blocked_on_the_server(&probe).await, 1);
     let _ = owner;
     locker.batch_execute("ROLLBACK").await.expect("unlock");
-    first.await.expect("task").expect("the first page is served");
+    first
+        .await
+        .expect("task")
+        .expect("the first page is served");
     second
         .await
         .expect("task")
@@ -1156,14 +1365,31 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
     let (_probe, owner, cluster) = seeded(&db).await;
     let endpoint = FaultyPostgres::forwarding(db.url()).await;
     // (queued typed lines, the production hold-off of 3 s after a failed connect kept: the fault harnesses remove it)
-    for (queued, production_hold_off) in [(0usize, false), (3, false), (10, false), (0, true), (3, true), (10, true)] {
+    for (queued, production_hold_off) in [
+        (0usize, false),
+        (3, false),
+        (10, false),
+        (0, true),
+        (3, true),
+        (10, true),
+    ] {
         let mut config = audit_pool_config(endpoint.url(), 10).expect("class");
         if !production_hold_off {
             config.reconnect_backoff = Duration::ZERO;
         }
         let pool = PgPool::build(&config).expect("pool");
         let port: Arc<dyn AuditLog> = Arc::new(PgAuditLog::new(pool.clone()));
-        write_audit_log(&*port, cluster, owner, "QacSessionWarm", "Server", None, None, None).await;
+        write_audit_log(
+            &*port,
+            cluster,
+            owner,
+            "QacSessionWarm",
+            "Server",
+            None,
+            None,
+            None,
+        )
+        .await;
         let mut audit = crate::TerminalAuditCtx {
             pool: Some(port.clone()),
             cluster_id: cluster,
@@ -1186,7 +1412,17 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
             let (port, finished) = (port.clone(), finished.clone());
             async move {
                 audit.finish().await;
-                write_audit_log_on_pool(&*port, cluster, owner, "TerminalClose", "Server", None, None, None).await;
+                write_audit_log_on_pool(
+                    &*port,
+                    cluster,
+                    owner,
+                    "TerminalClose",
+                    "Server",
+                    None,
+                    None,
+                    None,
+                )
+                .await;
                 finished.store(true, Ordering::SeqCst);
             }
         };
@@ -1194,7 +1430,10 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
             tokio::time::sleep(Duration::from_millis(200)).await;
             ladder_until(&finished, 70).await
         };
-        let (_, seen) = tokio::join!(end, driver);
+        let (_, seen) =
+            tokio::time::timeout(Duration::from_secs(90), async { tokio::join!(end, driver) })
+                .await
+                .expect("the end of the session ends inside the net");
         let seen = seen.expect("the end of the session is bounded");
         eprintln!(
             "QAC-LAB session end in a black hole with {queued} typed lines queued, production hold-off {production_hold_off}: finished at virtual +{seen} s (drain limit {:?}, close-row bound {:?})",
@@ -1219,7 +1458,8 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() {
     use crate::bootstrap::config::{
-        ACCOUNT_POOL_MAX_SIZE, AUDIT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
+        ACCOUNT_POOL_MAX_SIZE, AUDIT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE,
+        REPOSITORY_POOL_MAX_SIZE,
     };
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
@@ -1231,7 +1471,9 @@ async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() 
         )
         .await
         .expect("slow trigger");
-    let sampler = crate::connect_postgres(db.url(), "qac13c-sampler").await.expect("sampler");
+    let sampler = crate::connect_postgres(db.url(), "qac13c-sampler")
+        .await
+        .expect("sampler");
     // the sessions that are there before any pool has been used (the harness's own; the adapters' pools are lazy)
     let resting: i64 = sampler
         .query_one(
@@ -1312,14 +1554,23 @@ async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() 
     }
     stop.store(true, Ordering::SeqCst);
     sample.await.ok();
-    let adapters = REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE + AUDIT_POOL_MAX_SIZE;
+    let adapters = REPOSITORY_POOL_MAX_SIZE
+        + ACCOUNT_POOL_MAX_SIZE
+        + FAVORITES_POOL_MAX_SIZE
+        + AUDIT_POOL_MAX_SIZE;
     let peak = peak.load(Ordering::SeqCst).saturating_sub(resting as u64);
-    eprintln!("QAC-LAB budget: peak sessions of the four saturated classes {peak} beyond the {resting} resting session(s) of the harness (the sum of their sizes is {adapters}; with the in-tree pool 10 and notification 2 a replica is {})", adapters + 12);
+    eprintln!(
+        "QAC-LAB budget: peak sessions of the four saturated classes {peak} beyond the {resting} resting session(s) of the harness (the sum of their sizes is {adapters}; with the in-tree pool 10 and notification 2 a replica is {})",
+        adapters + 12
+    );
     assert!(
         peak <= adapters as u64,
         "{peak} sessions against four classes that add up to {adapters}"
     );
-    assert!(peak >= AUDIT_POOL_MAX_SIZE as u64, "the crowd must have saturated at least the audit class: {peak}");
+    assert!(
+        peak >= AUDIT_POOL_MAX_SIZE as u64,
+        "the crowd must have saturated at least the audit class: {peak}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1340,7 +1591,8 @@ impl AuditLog for Failing {
         _window: &AuditWindow,
         _limit: i64,
         _offset: i64,
-    ) -> Result<vezha_application::audit_log::AuditPage, vezha_application::audit_log::PageError> {
+    ) -> Result<vezha_application::audit_log::AuditPage, vezha_application::audit_log::PageError>
+    {
         unreachable!("no page in this test")
     }
 }
@@ -1355,12 +1607,32 @@ impl AuditLog for Failing {
 async fn qac_every_caller_of_the_audit_write_stays_fail_open_for_every_answer_of_the_port() {
     let (log, _guard) = capture_warnings();
     let answers: Vec<(&str, PortError, &str)> = vec![
-        ("connection-lost", PortError::ConnectionLost, "insert failed: the database connection was lost under the statement"),
-        ("timeout", PortError::Timeout, "insert failed: the database gave up on the statement"),
-        ("unavailable", PortError::Unavailable("pool exhausted".into()), "no database connection (code 0x"),
-        ("overloaded", PortError::Overloaded, "no database connection (code 0x"),
+        (
+            "connection-lost",
+            PortError::ConnectionLost,
+            "insert failed: the database connection was lost under the statement",
+        ),
+        (
+            "timeout",
+            PortError::Timeout,
+            "insert failed: the database gave up on the statement",
+        ),
+        (
+            "unavailable",
+            PortError::Unavailable("pool exhausted".into()),
+            "no database connection (code 0x",
+        ),
+        (
+            "overloaded",
+            PortError::Overloaded,
+            "no database connection (code 0x",
+        ),
         ("lock", PortError::LockNotAvailable, "insert failed"),
-        ("internal", PortError::Internal("sqlstate 22P02".into()), "insert failed: database error: sqlstate 22P02"),
+        (
+            "internal",
+            PortError::Internal("sqlstate 22P02".into()),
+            "insert failed: database error: sqlstate 22P02",
+        ),
     ];
     for (label, answer, words) in answers {
         let port = Failing(answer);
@@ -1369,14 +1641,41 @@ async fn qac_every_caller_of_the_audit_write_stays_fail_open_for_every_answer_of
         let plain = format!("QacCallerPlain-{label}");
         let on_pool = format!("QacCallerPool-{label}");
         // both spellings return the unit: nothing to fail the action over
-        let () = write_audit_log(&port, cluster, actor, &plain, "Server", None, Some(&format!("{{\"typed\":\"{marker}\"}}")), None).await;
-        let () = write_audit_log_on_pool(&port, cluster, actor, &on_pool, "Server", None, Some(&format!("{{\"typed\":\"{marker}\"}}")), None).await;
+        let () = write_audit_log(
+            &port,
+            cluster,
+            actor,
+            &plain,
+            "Server",
+            None,
+            Some(&format!("{{\"typed\":\"{marker}\"}}")),
+            None,
+        )
+        .await;
+        let () = write_audit_log_on_pool(
+            &port,
+            cluster,
+            actor,
+            &on_pool,
+            "Server",
+            None,
+            Some(&format!("{{\"typed\":\"{marker}\"}}")),
+            None,
+        )
+        .await;
         let text = log.text();
         for action in [&plain, &on_pool] {
             let lines = lines_with(&text, action);
-            assert_eq!(lines.len(), 1, "{label}: one counted line for {action}: {text}");
+            assert_eq!(
+                lines.len(),
+                1,
+                "{label}: one counted line for {action}: {text}"
+            );
             assert!(lines[0].contains(words), "{label}: {}", lines[0]);
         }
-        assert!(!text.contains(marker), "{label}: the row's content is in the log");
+        assert!(
+            !text.contains(marker),
+            "{label}: the row's content is in the log"
+        );
     }
 }
