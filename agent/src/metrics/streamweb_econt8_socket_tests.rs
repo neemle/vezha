@@ -85,7 +85,7 @@ async fn a_line_over_the_read_cap_is_stepped_over_and_the_lines_after_it_are_cou
         rig.fake.set_piece_long_lines(true);
         rig.reconcile().await;
         rig.state.containers.get_mut(KEY).unwrap().cursor.since_unix = first - 1;
-        let steps = log_lines_oversize();
+        let steps = log_oversize_steps();
         let mut counted = 0;
         for _ in 0..6 {
             counted += rig.poll().await;
@@ -95,7 +95,7 @@ async fn a_line_over_the_read_cap_is_stepped_over_and_the_lines_after_it_are_cou
             "tty {tty}: the line before the long one and the 15 after it, each once"
         );
         assert!(
-            log_lines_oversize() > steps,
+            log_oversize_steps() > steps,
             "tty {tty}: the step is counted"
         );
         assert!(rig.entry().oversize_warned);

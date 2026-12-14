@@ -381,11 +381,6 @@ note = "interim home of the mail client until VEZHA-36 O4, and of the Keycloak f
 # port of the application crate and PgMcpStore of the Postgres adapter (mcp_routes_tests::the_module_holds_no_sql_and_no_database_handle).
 # One entry per file on purpose: a file a later slice adds is `unmapped-file` until it is decided here.
 [[module]]
-glob = "rust-backend/crates/vezha-backend/src/mcp/repo.rs"
-layer = "backend"
-note = "EMPTY since VEZHA-29 S-RAW-3 (the module's 26 statements are the McpStore port and PgMcpStore); the file is to be deleted with `git rm` (the move session's hook refused it)"
-
-[[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/mod.rs"
 layer = "backend"
 note = "the MCP module root: the switch, the runtime state, the module map (VEZHA-25 A3; reserved by VEZHA-37 H0)"

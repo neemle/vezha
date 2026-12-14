@@ -1270,6 +1270,10 @@ pub(crate) async fn build_database_app_in_zone(
         builder = builder.metrics_database(metrics_db);
     }
     let app = builder.build().await;
+    // VEZHA-35 PG2c-9 (F-6 of the PG2c-8 QA): the repositories' pools are lazy and the first checkout of each is bounded at 3 s, so a
+    // connect that stalls makes the FIRST request of an app a 503 `0x00010028` that no test is about (the streaming snapshot test builds
+    // 23 fresh apps): each pool serves one read before the test's first request
+    crate::http_harness::warm_adapter_pools(&app.state).await;
     let mut agent_rx = None;
     if matches!(
         env,

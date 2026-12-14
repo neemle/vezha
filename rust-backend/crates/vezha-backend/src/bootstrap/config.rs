@@ -543,8 +543,25 @@ pub(crate) fn warn_repositories_disabled_bounds(
 /// The bounds the in-tree business pool would set (the kernel guard and the server's dead-client detection of
 /// [`vezha_adapter_postgres::SocketGuard::production`], no statement or lock bound) that its connection string disables, and the WARN for
 /// them (once per start, as for the repositories' pools). The string is read as the in-tree pool dials it (the .NET form converted).
+/// The business API's pool is the `business` label of [`warn_in_tree_pool_disabled_bounds`], the one `PgPool` writes; this wrapper is
+/// the tests' name for it.
+#[cfg(test)]
 pub(crate) fn warn_in_tree_disabled_bounds(
     connection: &str,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+    now: std::time::Instant,
+) -> bool {
+    warn_in_tree_pool_disabled_bounds(connection, "business", gate, now)
+}
+
+/// [`warn_in_tree_disabled_bounds`] for the in-tree pool `label` (`business`, `metrics`, `alert-business`, `alert-metrics`,
+/// `notify-business`: the labels `PgPool::with_config` is given). VEZHA-35 PG2c-9 (F-2 of the PG2c-8 QA): written by `PgPool` itself,
+/// before it dials, so that EVERY start of an in-tree pool says it (the PG2c-8 call was in `open_business_pool` alone: the API's metrics
+/// pool, the gRPC runtime's business pool and the pools of the alert-evaluator and notification modes dialled with the same guard and the
+/// same `options` and stayed silent). The pool kind of the line is `in-tree <label> pool`.
+pub(crate) fn warn_in_tree_pool_disabled_bounds(
+    connection: &str,
+    label: &str,
     gate: &crate::pg_bounds_warning::BoundsGate,
     now: std::time::Instant,
 ) -> bool {
@@ -554,7 +571,7 @@ pub(crate) fn warn_in_tree_disabled_bounds(
     crate::pg_bounds_warning::warn_disabled_bounds(
         gate,
         now,
-        "in-tree business pool",
+        &format!("in-tree {label} pool"),
         &vezha_adapter_postgres::disabled_bounds(
             &normalized,
             Some(&vezha_adapter_postgres::SocketGuard::production()),
@@ -586,15 +603,38 @@ pub(crate) struct PgPorts {
 /// capabilities of an agent): the store of the repositories of [`open_pg_adapters`] on their lazy pools (the pools are built by
 /// `PgRepositories` and nowhere else; none dials until it is used, and the store is on the FAVOURITES class, at most
 /// [`FAVORITES_POOL_MAX_SIZE`] connections).
+///
+/// VEZHA-35 PG2c-9 x VEZHA-29 S-RAW-3 (batch 15 integration, QF-6 of the S-RAW-3 QA): this start writes the same start-up WARN for the
+/// bounds an operator's connection string disables as [`open_pg_adapters`] does (through the process's own gate): the store's pool is
+/// one of the repositories' pools, and a standalone `MODE=ingress` process used to hold it with its bounds unreported. The line is the one
+/// of the repositories' pools (it names the lock bound of the directory and account pools, which this store does not use, as well:
+/// the three lazy pools are built by `PgRepositories` together and nothing is dialled but the favourites pool).
 pub(crate) fn open_mcp_store(
     connection: &str,
     business_pool_size: usize,
 ) -> Result<Arc<dyn vezha_application::McpStore>> {
-    let repositories = lazy_repositories(
-        &repository_pool_config(connection, business_pool_size)?,
-        &favorites_pool_config(connection, business_pool_size)?,
-        &account_pool_config(connection, business_pool_size)?,
-    )?;
+    open_mcp_store_warning_to(
+        connection,
+        business_pool_size,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+    )
+}
+
+/// [`open_mcp_store`] with the gate of the start-up WARN given (the seam of the tests, as [`open_pg_adapters_warning_to`]): the
+/// configuration of the pools is checked first (a string the adapter refuses is refused before anything is written), the WARN comes next,
+/// the lazy pools are built last.
+pub(crate) fn open_mcp_store_warning_to(
+    connection: &str,
+    business_pool_size: usize,
+    gate: &crate::pg_bounds_warning::BoundsGate,
+) -> Result<Arc<dyn vezha_application::McpStore>> {
+    let configs = (
+        repository_pool_config(connection, business_pool_size)?,
+        favorites_pool_config(connection, business_pool_size)?,
+        account_pool_config(connection, business_pool_size)?,
+    );
+    warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
+    let repositories = lazy_repositories(&configs.0, &configs.1, &configs.2)?;
     Ok(Arc::new(repositories.mcp))
 }
 
@@ -720,12 +760,8 @@ fn open_pg_adapters_on(
 /// with a clear error. Nothing is loaded into memory (VEZHA-33 F1 and F2: the database is the
 /// only store, every request that needs a row reads it).
 pub(crate) async fn open_business_pool(connection: &str) -> Result<PgPool> {
-    // VEZHA-35 PG2c-8: a connection string that disables the pool's bounds is accepted, as before, and now says so (once per start)
-    warn_in_tree_disabled_bounds(
-        connection,
-        &crate::pg_bounds_warning::PROCESS_GATE,
-        std::time::Instant::now(),
-    );
+    // (VEZHA-35 PG2c-8 / PG2c-9: a connection string that disables the pool's bounds is accepted, as before, and `PgPool` says so, once
+    // per hour, before it dials: this start and every other start of an in-tree pool)
     let pool = PgPool::new(connection, "business")
         .await
         .map_err(|e| startup::unreachable_at_start("business", e))?;
