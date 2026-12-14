@@ -788,6 +788,43 @@ mod tests {
         assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
     }
 
+    /// QA of S-RAW-2c (plant Q8 survived every test of the slice): the window counts from the LAST HAND-OUT, not from the creation. A
+    /// connection created long ago and handed out a moment ago is recycled by the local check alone; one that was handed out long ago is
+    /// verified however young it is. With the creation age the saving ended five seconds after a connection was made (every older connection
+    /// was verified at every checkout) and no test noticed, because the test pools are new. Synthetic `Metrics`: no clock is waited for.
+    #[tokio::test]
+    async fn the_window_counts_from_the_last_hand_out_and_not_from_the_creation() {
+        use std::time::Instant;
+        let pool = split_pool(Duration::from_secs(60));
+        let manager = pool.manager();
+        let now = Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).expect("a clock");
+        let mut obj = 0usize;
+        // created half an hour ago, handed out a moment ago: local check only
+        let hot = Metrics {
+            created: ago(1800),
+            recycled: Some(ago(0)),
+            recycle_count: 9,
+        };
+        managed::Manager::recycle(manager, &mut obj, &hot)
+            .await
+            .unwrap();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 0);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
+        // created five minutes ago, handed out two minutes ago: verified, although both are younger than the pool's maximum lifetime
+        let cold = Metrics {
+            created: ago(300),
+            recycled: Some(ago(120)),
+            recycle_count: 1,
+        };
+        managed::Manager::recycle(manager, &mut obj, &cold)
+            .await
+            .unwrap();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 1);
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
+    }
+
     #[test]
     fn pool_errors_map_to_unavailable_with_a_reason() {
         use managed::{PoolError as P, TimeoutType};
