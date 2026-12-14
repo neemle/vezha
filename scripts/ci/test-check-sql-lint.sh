@@ -208,6 +208,16 @@ run FAKE_EXTRA_SITE="diesel::infix_operator $ADAPTER_SRC/catalog.rs" FAKE_ONLY=p
 check "PASS an operator macro of the second library file is counted as zero too" 0 'check-sql-lint: OK'
 
 build_tree
+# the reader of the library files is a lexer, not a regular expression: characters with escaped quotes, lifetimes, comments that hold quotes
+# and a nested block comment are not strings and not unbalanced groups (a lex failure would be a refusal of a good file)
+{
+  printf '%s\n' "pub const QUOTE: char = '\\'';" "pub const SLASH: char = '\\\\';" "pub const PLAIN: char = 'x';"
+  printf '%s\n' "pub struct Borrowed<'a>(pub &'a [u8]);" '// a "quote" in a line comment' '/* a "quote" /* nested " */ in a block comment */'
+} >>"$tmp/t/$LIBFILE"
+run
+check "PASS characters with escaped quotes, lifetimes and quotes in comments in a library file are no strings (the reader is a lexer)" 0 'library OK: 2 file\(s\) hold typed declarations only'
+
+build_tree
 run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/other.rs" FAKE_ONLY=prod
 check "PLANTED a define_sql_function! anywhere else is a site of the pin (the library is the ONE home)" 1 'other.rs'
 

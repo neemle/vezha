@@ -148,8 +148,10 @@ add 48 "the library list is widened to a binding module that holds real code (tx
 '
 add 49 "a nested function item in a method body of a library file is accepted" $P \
   '            if any(opener < index < closer for opener, closer in bodies):' '            if False:'
-add 50 "an inline mod in a library file is accepted" $P \
+add 50 "a mod in a library file is accepted" $P \
   '            elif word == "mod":' '            elif word == "mod_x":'
+add 51 "the reader of the library files takes the escaped quote of a character literal for its end (a good file is refused)" $P \
+  '                    j = i + 3  #' '                    j = i + 2  #'
 
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'

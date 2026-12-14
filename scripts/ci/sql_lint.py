@@ -666,7 +666,7 @@ def lex_rust(text):
                 continue
             if c == "'":
                 if text.startswith("'\\", i):
-                    j = i + 2
+                    j = i + 3  # the escaped character itself may be a quote (`'\''`) or a backslash (`'\\'`)
                     while j < n and text[j] != "'":
                         j += 1
                     toks.append(("char", text[i:j + 1], line))

@@ -1284,8 +1284,8 @@ stops otherwise: the plan's `functions.rs` / `catalog.rs` were listed before the
 bound in `tx.rs` for the per-transaction timeouts (typed, bound arguments): it can change any setting of the session, which is why it is
 reviewed in `rust-backend/TESTING.md` and not on the deny-list.
 
-`bash scripts/ci/test-check-sql-lint.sh` (91 cases, 73 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 1 min),
-`bash scripts/ci/test-check-sql-lint-mutants.sh` (50 mutants of the guard, each must turn the self-test red) and
+`bash scripts/ci/test-check-sql-lint.sh` (93 cases, 74 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 1 min),
+`bash scripts/ci/test-check-sql-lint-mutants.sh` (51 mutants of the guard, each must turn the self-test red) and
 `bash scripts/ci/test-evasion-acceptance.sh` (the 456 evasion shapes of `tools/arch-check/qa`, each judged by the compiler guard, the scan or a
 documented limit; by hand, it compiles two generated crates) run it down.
 
@@ -1359,7 +1359,7 @@ bash scripts/ci/test-arch-gate.sh                  # the self-test: planted viol
 bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 211 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed (the unit tests of the tool count)
 bash scripts/ci/check-sql-lint.sh                  # S-RAW-0c, the compiler-resolved guard (a full clippy run of rust-backend, three times); --refresh after a removal
 bash scripts/ci/test-check-sql-lint.sh             # its self-test (a fake cargo, no compile)
-bash scripts/ci/test-check-sql-lint-mutants.sh     # by hand: 50 mutants of the guard, each must turn that self-test red
+bash scripts/ci/test-check-sql-lint-mutants.sh     # by hand: 51 mutants of the guard, each must turn that self-test red
 bash scripts/ci/test-evasion-acceptance.sh         # by hand: the 456 evasion shapes, each flagged by the compiler guard, the scan or a named limit
 ```
 

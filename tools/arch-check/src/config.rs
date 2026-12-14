@@ -1087,6 +1087,15 @@ mod tests {
                 "{lib}"
             );
         }
+        // a glob is refused even when the binding list names the very same glob (the library is a list of files)
+        assert!(
+            library("\"crates/a/src/fun*.rs\"", "\"crates/a/src/fun*.rs\"").is_err(),
+            "a glob in the library list"
+        );
+        assert!(
+            library("\"crates/a/src/fun*.rs\"", "\"crates/a/src/functions.rs\"").is_err(),
+            "a file that only a glob of the binding list matches is not named by it"
+        );
 
         // [[db_crate_allow]]
         let allow = |manifest: &str, crates: &str, approval: &str| {
