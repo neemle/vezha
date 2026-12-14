@@ -75,7 +75,7 @@ async fn qa_indexes_built_by_hand_first_are_recorded_without_a_rebuild() {
     let db = EmptyDb::create().await;
     let mut conn = db.connect().await;
     // the schema the previous release left: the baseline, and nothing of 10 to 14
-    conn.batch_execute(&baseline_schema_sql())
+    conn.batch_execute(baseline_schema_sql())
         .await
         .expect("the baseline");
     let migrations = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("migrations/business");
@@ -124,7 +124,7 @@ async fn qa_an_invalid_leftover_of_each_of_the_four_is_dropped_and_rebuilt_by_th
     let _ = NEEDS_DATABASE;
     let db = EmptyDb::create().await;
     let mut conn = db.connect().await;
-    conn.batch_execute(&baseline_schema_sql())
+    conn.batch_execute(baseline_schema_sql())
         .await
         .expect("the baseline");
     for (name, table, _) in INDEXES {

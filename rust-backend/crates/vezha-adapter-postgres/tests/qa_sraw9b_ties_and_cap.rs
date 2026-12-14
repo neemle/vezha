@@ -246,7 +246,7 @@ async fn qa_the_wide_reads_hold_at_most_two_connections_and_the_probe_stays_prom
             .iter()
             .map(|(d, r)| (
                 d.as_millis(),
-                r.as_ref().map_err(|e| format!("{e}")).map(|n| *n)
+                r.as_ref().map_err(|e| format!("{e}")).copied()
             ))
             .collect::<Vec<_>>()
     );
