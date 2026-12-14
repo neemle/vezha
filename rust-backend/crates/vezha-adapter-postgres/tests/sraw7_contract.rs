@@ -390,3 +390,48 @@ async fn a_hello_write_that_fails_is_an_error_of_the_port() {
     };
     let _ = Uuid::nil();
 }
+
+/// The calendar day a licence is judged by is the DATABASE's (VEZHA-180), not the UTC day the driver's session would give: in a database
+/// whose zone is a day apart from UTC, the facts of a pool built with `with_database_time_zone` carry the database's date, and the facts
+/// of an ordinary pool of this adapter carry the driver's UTC date (the property the agent runtime's pool exists to avoid).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_licence_day_is_the_databases_in_a_zone_apart_from_utc() {
+    let _ = NEEDS_DATABASE;
+    let mut apart = 0;
+    for (zone, offset_hours) in [("Etc/GMT+12", -12i64), ("Pacific/Kiritimati", 14)] {
+        let db = FavoritesDb::create().await;
+        db.connection()
+            .await
+            .batch_execute(&format!(
+                "DO $$ BEGIN EXECUTE format('ALTER DATABASE %I SET timezone TO %L', current_database(), '{zone}'); END $$"
+            ))
+            .await
+            .expect("the database's zone");
+        let fixture = RealAgentFixture::connect(db.url()).await;
+        let owner = fixture.account(AccountMark::Active, "Allow").await;
+        let cluster = fixture.cluster(owner, None).await;
+        let server = fixture.server(cluster).await;
+        fixture.licence(server, "Total", -1, 30, -1, (true, false, false, false)).await;
+        let of_the_database = PgAgentRuntime::new(
+            vezha_adapter_postgres::PgPool::build(&db.config(2).with_database_time_zone()).expect("a pool"),
+        );
+        let ordinary = PgAgentRuntime::new(db.pool(2));
+        // the instant is read around the two reads: the day may turn between them, so the expectation is a set of two days
+        let before = time::OffsetDateTime::now_utc();
+        let facts = of_the_database.licence_facts(server).await.expect("the read").expect("facts");
+        let plain = ordinary.licence_facts(server).await.expect("the read").expect("facts");
+        let after = time::OffsetDateTime::now_utc();
+        let day_in = |at: time::OffsetDateTime, hours: i64| {
+            vezha_domain::datetime::Day::from_date((at + time::Duration::hours(hours)).date()).expect("a day")
+        };
+        let zone_days = [day_in(before, offset_hours), day_in(after, offset_hours)];
+        let utc_days = [day_in(before, 0), day_in(after, 0)];
+        assert!(zone_days.contains(&facts.judged_on), "{zone}: the database's day {zone_days:?}, judged on {:?}", facts.judged_on);
+        assert!(utc_days.contains(&plain.judged_on), "{zone}: an ordinary pool of the adapter sees the driver's UTC day {utc_days:?}, judged on {:?}", plain.judged_on);
+        if zone_days.iter().all(|day| !utc_days.contains(day)) {
+            apart += 1;
+        }
+    }
+    assert!(apart >= 1, "one of the two zones is a day apart from UTC at every hour of the day");
+}

@@ -517,10 +517,16 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
         .await;
     t.run(
         &world,
-        "the owner's IP policy cannot be read: Allow, the policy is complete",
+        // VEZHA-29 S-RAW-7 (the one deliberate change of behaviour of the move): the read of the owner's mismatch policy FAILS CLOSED with
+        // the fixed status; it used to be read as `Allow` and the policy was complete (a gate that read "Allow" from a failed read)
+        "the owner's IP policy cannot be read: the policy fails closed with the fixed status",
         policy("s_pinned_reject", Some("198.51.100.7"), false),
     )
     .await;
+    // (put back, so that the scenarios that follow fail for their own statement and not for this one)
+    world
+        .exec("ALTER TABLE app_users RENAME COLUMN ip_mismatch_policy_x TO ip_mismatch_policy")
+        .await;
     world.exec("DROP TABLE global_geo_blocks").await;
     t.run(
         &world,

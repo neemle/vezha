@@ -448,6 +448,8 @@ pub(crate) fn agent_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
+    // (the licence a hello is judged by is dated by the DATABASE's calendar, VEZHA-180: a session in the driver's UTC would judge it by
+    // another day in a database whose zone is not UTC, as the in-tree connection never did)
     pool_config_with(
         connection,
         business_pool_size.min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE),
@@ -455,6 +457,7 @@ pub(crate) fn agent_pool_config_with(
         None,
         "agent",
     )
+    .map(vezha_adapter_postgres::PgConfig::with_database_time_zone)
 }
 
 /// The most connections the INCIDENT READS pool may open (VEZHA-208 E-INC-8): the pool of the alert evaluator's reads that are not in its

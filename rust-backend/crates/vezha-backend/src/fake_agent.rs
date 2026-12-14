@@ -339,6 +339,14 @@ impl Ingress {
             limits,
             trusted_proxy_count,
         ));
+        // (VEZHA-29 S-RAW-7: a pool that is NOT the app's own, a fault endpoint of a test, takes the agent side's reads with it: the
+        // runtime is built over the same string, as the product's `MODE=ingress` builds its own over its pool's)
+        let agent_runtime = if pool.conn_str == state.business_db.conn_str {
+            state.ports.agent_runtime.clone()
+        } else {
+            pool.agent_runtime()
+                .expect("an agent runtime over the pool's string")
+        };
         let mut runtime = crate::grpc_modes::GrpcRuntimeState::new(
             pool,
             state.agent_hub.clone(),
@@ -350,7 +358,7 @@ impl Ingress {
         )
         // (the Hello admission records the capabilities through the MCP store of the app under test)
         .with_mcp_store(state.ports.mcp_store.clone())
-        .with_agent_runtime(state.ports.agent_runtime.clone())
+        .with_agent_runtime(agent_runtime)
         .with_ingress_guard(guard.clone());
         if let Some(trusted_proxies) = trusted_proxies {
             runtime = runtime.with_trusted_proxies(Arc::new(trusted_proxies));

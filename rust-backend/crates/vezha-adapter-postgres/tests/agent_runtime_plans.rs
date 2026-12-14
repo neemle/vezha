@@ -42,8 +42,14 @@ fn inline(statement: &str) -> String {
         .expect("a list of binds");
     let mut out = sql.to_string();
     for (at, bind) in binds.split(", ").enumerate().collect::<Vec<_>>().into_iter().rev() {
-        assert!(bind.len() == 36, "a uuid bind: {bind}");
-        out = out.replace(&format!("${}", at + 1), &format!("'{bind}'::uuid"));
+        // a text bind is shown quoted (`""`), a uuid as its text
+        let literal = if let Some(text) = bind.strip_prefix('"').and_then(|b| b.strip_suffix('"')) {
+            format!("'{text}'::text")
+        } else {
+            assert!(bind.len() == 36, "a uuid bind: {bind}");
+            format!("'{bind}'::uuid")
+        };
+        out = out.replace(&format!("${}", at + 1), &literal);
     }
     out
 }
@@ -75,8 +81,8 @@ fn walk(node: &Value, plan: &mut Plan) {
     }
 }
 
-const EXPLAIN_FUNCTION: &str = "CREATE FUNCTION explain_json(q text, analyse boolean) RETURNS text LANGUAGE plpgsql AS $f$ \
-    DECLARE r json; BEGIN EXECUTE CASE WHEN analyse THEN 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' ELSE 'EXPLAIN (COSTS OFF, FORMAT JSON) ' END || q INTO r; RETURN r::text; END $f$";
+const EXPLAIN_FUNCTION: &str = "CREATE FUNCTION explain_json(q text, run_it boolean) RETURNS text LANGUAGE plpgsql AS $f$ \
+    DECLARE r json; BEGIN EXECUTE CASE WHEN run_it THEN 'EXPLAIN (ANALYZE, BUFFERS, FORMAT JSON) ' ELSE 'EXPLAIN (COSTS OFF, FORMAT JSON) ' END || q INTO r; RETURN r::text; END $f$";
 
 async fn explain(conn: &mut AsyncPgConnection, sql: &str, analyse: bool) -> Plan {
     let escaped = sql.replace('\'', "''");

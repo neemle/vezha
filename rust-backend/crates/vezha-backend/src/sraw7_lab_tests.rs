@@ -133,6 +133,10 @@ async fn old_policy(pool: &PgPool, server: Uuid, owner: Uuid) -> bool {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "opt-in lab of the hot paths (VEZHA-29 S-RAW-7, D9); needs VEZHA_TEST_DATABASE_URL"]
 async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
+    // a lab, not a test: it runs only when asked (`SRAW7_LAB=1`), so the database tier that runs every ignored test passes it at once
+    if std::env::var("SRAW7_LAB").is_err() {
+        return;
+    }
     let agents = env_number("SRAW7_LAB_AGENTS", 1000);
     let secs = env_number("SRAW7_LAB_SECS", 20);
     let rounds = env_number("SRAW7_LAB_ROUNDS", 3);
