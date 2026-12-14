@@ -310,7 +310,9 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        for line in main_rs.lines().take(500) {
+        // (VEZHA-29 S-RAW-13b: 500 -> 560. The `mod` declarations of the production modules end at line 514 of the merged `main.rs`
+        // (batch 15 plus the S-RAW-13 registrations of tests); the old cap cut the last two (`vacuum_gate`, `verification_mail_guard`) off.)
+        for line in main_rs.lines().take(560) {
             if let Some(name) = line
                 .strip_prefix("mod ")
                 .and_then(|rest| rest.strip_suffix(';'))

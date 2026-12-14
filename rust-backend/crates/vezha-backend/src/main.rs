@@ -360,11 +360,11 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
-mod qa_sraw13_faults;
+mod qa_sraw13_faults_tests;
 #[cfg(test)]
-mod qa_sraw13_latency;
+mod qa_sraw13_latency_tests;
 #[cfg(test)]
-mod sraw13b_pool_lab;
+mod sraw13b_pool_lab_tests;
 #[cfg(test)]
 mod sraw13b_tests;
 #[cfg(test)]

@@ -523,15 +523,15 @@ pub(crate) fn favorites_pool_config_with(
     )
 }
 
-/// An adapter pool's configuration of `size` connections, built as every class is built ([`pool_config_with`]: the statement bound, the
-/// socket guard, the plan cache mode, the verify window; no lock bound, the in-tree acquire bound): the seam of the pool-class lab
-/// (`sraw13b_pool_lab`), which measures sizes the production classes do not have.
-#[cfg(test)]
-pub(crate) fn lab_pool_config(
-    connection: &str,
-    size: usize,
-) -> Result<vezha_adapter_postgres::PgConfig> {
-    pool_config_with(connection, size, REPOSITORY_STATEMENT_TIMEOUT, None, "lab")
+/// What every connection the adapter dials starts from (the ONE builder: a source guard pins that no other function of this file calls
+/// `PgConfig::new`, `sraw2c_tests`, which reads the file up to its first `#[cfg(test)]`, so this stays above it): the business string, the
+/// production socket guard and the plan cache mode ([`ADAPTER_PLAN_CACHE_MODE`]). A pool class adds its size, its bounds and its verify
+/// window on top ([`pool_config_with`]); the retention's run adds nothing (it sets its own bounds on its session).
+fn adapter_config(connection: &str, size: usize) -> Result<vezha_adapter_postgres::PgConfig> {
+    Ok(vezha_adapter_postgres::PgConfig::new(connection, size)
+        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
+        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
+        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE))
 }
 
 /// The one place that builds the adapter's configuration of a repositories' pool: `size` connections at most, the statement bound (and
@@ -759,17 +759,6 @@ pub(crate) fn audit_retention_config(connection: &str) -> Result<vezha_adapter_p
     adapter_config(connection, 1)
 }
 
-/// What every connection the adapter dials starts from (the ONE builder: a source guard pins that no other function of this file calls
-/// `PgConfig::new`, `sraw2c_tests`): the business string, the production socket guard and the plan cache mode ([`ADAPTER_PLAN_CACHE_MODE`]).
-/// A pool class adds its size, its bounds and its verify window on top ([`pool_config_with`]); the retention's run adds nothing (it sets
-/// its own bounds on its session).
-fn adapter_config(connection: &str, size: usize) -> Result<vezha_adapter_postgres::PgConfig> {
-    Ok(vezha_adapter_postgres::PgConfig::new(connection, size)
-        .map_err(|e| anyhow!("the business database connection string cannot be used: {e}"))?
-        .with_socket_guard(vezha_adapter_postgres::SocketGuard::production())
-        .with_plan_cache_mode(ADAPTER_PLAN_CACHE_MODE))
-}
-
 /// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
 #[cfg(test)]
 pub(crate) fn open_pg_adapters_with(
@@ -803,6 +792,18 @@ pub(crate) fn open_pg_adapters_for_each_pool(
         audit_pool_config(directory_connection, business_pool_size)?,
         audit_retention_config(directory_connection)?,
     )
+}
+
+/// An adapter pool's configuration of `size` connections, built as every class is built ([`pool_config_with`]: the statement bound, the
+/// socket guard, the plan cache mode, the verify window; no lock bound, the in-tree acquire bound): the seam of the pool-class lab
+/// (`sraw13b_pool_lab_tests`), which measures sizes the production classes do not have. (After the first `#[cfg(test)]` of the file on
+/// purpose: the source guard of `sraw2c_tests` reads the production text up to it.)
+#[cfg(test)]
+pub(crate) fn lab_pool_config(
+    connection: &str,
+    size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(connection, size, REPOSITORY_STATEMENT_TIMEOUT, None, "lab")
 }
 
 fn open_pg_adapters_on(
