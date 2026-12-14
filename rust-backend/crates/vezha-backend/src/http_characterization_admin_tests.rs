@@ -101,6 +101,7 @@ use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 
+mod qa_sraw9b;
 mod qa_vezha1;
 mod qa_vezha146;
 mod qa_vezha193;
