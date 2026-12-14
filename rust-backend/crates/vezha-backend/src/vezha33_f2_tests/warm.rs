@@ -161,13 +161,15 @@ async fn db_a_failing_warm_up_does_not_stop_the_start() {
     let db = crate::pg_test_harness::TestDb::create().await.unwrap();
     let endpoint = FaultyPostgres::forwarding(db.url()).await;
     // VEZHA-29 S-RAW-1: the migrator takes the first connection of the start (its own, before the pool opens), the pool's first connection is
-    // the second one, and the warm-up meets the closed ones from the third on
-    endpoint.serve_only(2);
+    // the second one, and the warm-up meets the closed ones from the third on.
+    // VEZHA-29 S-RAW-1c: the migrator opens a SECOND connection for a moment to prove the first one direct (the probe, QB-2), so the start
+    // takes TWO connections before the pool opens: the pool's first connection is the third, and the warm-up meets the closed ones from the fourth
+    endpoint.serve_only(3);
     let pool = open_business_pool(endpoint.url())
         .await
         .expect("the start goes on without the warm-up");
     assert!(
-        endpoint.accepted() >= 3,
+        endpoint.accepted() >= 4,
         "the warm-up did try a second connection: {}",
         endpoint.accepted()
     );
