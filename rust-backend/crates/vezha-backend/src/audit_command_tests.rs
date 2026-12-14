@@ -30,9 +30,14 @@ async fn the_writer_caps_a_line_that_reaches_it_uncapped() {
         ))
         .await
         .unwrap();
-    let pool = crate::PgPool::new(db.url(), "audit-command-writer")
-        .await
-        .unwrap();
+    // (VEZHA-29 S-RAW-13: the writer goes through the audit port, over a pool of the Postgres adapter on this database)
+    let pool: std::sync::Arc<dyn vezha_application::AuditLog> =
+        std::sync::Arc::new(vezha_adapter_postgres::PgAuditLog::new(
+            vezha_adapter_postgres::PgPool::build(
+                &vezha_adapter_postgres::PgConfig::new(db.url(), 2).unwrap(),
+            )
+            .unwrap(),
+        ));
     let mut audit = crate::TerminalAuditCtx {
         pool: Some(pool),
         cluster_id: cluster,

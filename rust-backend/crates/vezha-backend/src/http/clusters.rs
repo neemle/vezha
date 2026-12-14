@@ -745,8 +745,11 @@ pub(crate) async fn generate_join_otp(
     // VEZHA-226: a SUCCESSFUL mint of a code that enrols a server is a sensitive allowed
     // action like the exec / VNC / container / integrity rows (VEZHA-211, VEZHA-217): one
     // row with the ids and never the code. A refusal is only logged (`refuse_role`).
+    // (VEZHA-29 S-RAW-13: the row goes through the audit port, on a pool of its own; the connection of the in-tree pool that wrote the
+    // code is given back first, so the route never holds one pool's connection while it waits for the other's)
+    drop(_pool_guard);
     write_audit_log(
-        client,
+        state.ports.audit_log.as_ref(),
         cluster_id,
         auth.user_id,
         "JoinOtpGenerate",
@@ -843,8 +846,9 @@ pub(crate) async fn generate_reconnect_otp(
     }
 
     // VEZHA-226: see `generate_join_otp`; the row is under the cluster of the SERVER.
+    drop(_pool_guard);
     write_audit_log(
-        client,
+        state.ports.audit_log.as_ref(),
         server_cluster,
         auth.user_id,
         "ReconnectOtpGenerate",

@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod audit_log;
+pub mod audit_retention;
 pub mod backoff;
 pub mod bus;
 pub mod cache;
@@ -15,6 +17,8 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_audit_log;
+pub mod contract_audit_retention;
 pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
@@ -41,6 +45,8 @@ pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
 
+pub use audit_log::InMemoryAuditLog;
+pub use audit_retention::InMemoryAuditRetention;
 pub use backoff::{RecordingPause, ScriptedJitter};
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
@@ -52,6 +58,10 @@ pub use contract::{
     port_contract_agent_gateway_tunnel_count, port_contract_cache, port_contract_clock,
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
+};
+pub use contract_audit_log::{AuditFixture, StoredAudit, compact, port_contract_audit_log};
+pub use contract_audit_retention::{
+    RetentionFixture, contract_bounds, port_contract_audit_retention,
 };
 pub use contract_channel_repo::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
@@ -124,6 +134,10 @@ pub struct Doubles {
     pub clusters: Arc<InMemoryClusters>,
     /// The MCP store (Persistence): tokens, grants, settings and audit rows, its own small database.
     pub mcp_store: Arc<InMemoryMcpStore>,
+    /// The audit log (Persistence): its own small database.
+    pub audit_log: Arc<InMemoryAuditLog>,
+    /// The audit retention store (Persistence): its own list of rows.
+    pub audit_retention: Arc<InMemoryAuditRetention>,
 }
 
 impl Doubles {
@@ -140,6 +154,8 @@ impl Doubles {
             agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
+            audit_log: Arc::new(InMemoryAuditLog::new(clock.clone())),
+            audit_retention: Arc::new(InMemoryAuditRetention::new(clock.clone())),
             clusters,
             clock,
         }
@@ -161,6 +177,8 @@ impl Doubles {
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),
             mcp_store: self.mcp_store.clone(),
+            audit_log: self.audit_log.clone(),
+            audit_retention: self.audit_retention.clone(),
         }
     }
 }

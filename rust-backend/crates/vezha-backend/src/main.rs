@@ -79,6 +79,8 @@ mod app_state;
 #[cfg(test)]
 mod audit_command_tests;
 #[cfg(test)]
+mod audit_insert_measure_tests;
+#[cfg(test)]
 mod audit_integration_tests;
 mod audit_retention;
 #[cfg(test)]
@@ -88,7 +90,11 @@ mod audit_retention_qa_tests;
 #[cfg(test)]
 mod audit_retention_survivor_tests;
 #[cfg(test)]
+mod audit_retention_test_support;
+#[cfg(test)]
 mod audit_retention_tests;
+#[cfg(test)]
+mod audit_write_semantics_tests;
 #[cfg(test)]
 mod auth_admin_sync_tests;
 #[cfg(test)]
@@ -353,6 +359,24 @@ mod qa_pg2b_scan_tests;
 mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
+#[cfg(test)]
+mod qa_sraw13_faults_tests;
+#[cfg(test)]
+mod qa_sraw13_latency_tests;
+#[cfg(test)]
+mod qa_sraw13b_loss_tests;
+#[cfg(test)]
+mod qa_sraw13c_lab_tests;
+#[cfg(test)]
+mod qa_sraw13c_tests;
+#[cfg(test)]
+mod sraw13b_pool_lab_tests;
+#[cfg(test)]
+mod sraw13b_tests;
+#[cfg(test)]
+mod sraw13c_lab_tests;
+#[cfg(test)]
+mod sraw13c_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]

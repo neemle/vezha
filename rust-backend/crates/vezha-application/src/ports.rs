@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
+use crate::audit_log::AuditLog;
+use crate::audit_retention::AuditRetention;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -52,6 +54,11 @@ pub struct Ports {
     /// What the MCP module reads and writes: the access tokens of a cluster, their grants, the per-server MCP settings and the audit
     /// rows of the calls and of the administration (Postgres, VEZHA-29 S-RAW-3).
     pub mcp_store: Arc<dyn McpStore>,
+    /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
+    /// S-RAW-13).
+    pub audit_log: Arc<dyn AuditLog>,
+    /// The store side of the audit retention worker (Postgres, VEZHA-29 S-RAW-13): a session of its own per run.
+    pub audit_retention: Arc<dyn AuditRetention>,
 }
 
 impl Ports {
@@ -77,7 +84,9 @@ impl Ports {
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
-            mcp_store: unwired,
+            mcp_store: unwired.clone(),
+            audit_log: unwired.clone(),
+            audit_retention: unwired,
         }
     }
 }

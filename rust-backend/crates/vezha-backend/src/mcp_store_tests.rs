@@ -917,21 +917,29 @@ fn the_mcp_retention_in_the_statements_is_the_constant() {
     let days = crate::audit_retention::MCP_RETENTION_DAYS;
     assert_eq!(days, 180);
     // TL-V25-01: the Mcp statement and the Mcp half of the report carry the constant (the longer of it and
-    // the global setting); the ordinary statement carries none
+    // the global setting); the ordinary statement carries none.
+    // (VEZHA-29 S-RAW-13: the statements are the typed ones of the store; the constant is the port's and the class applies
+    // `max(days, 180)` as the interval it binds, so the text of an Mcp statement at a global 30 days binds 180 days, at 365 binds 365)
+    use vezha_adapter_postgres::audit_retention::{doomed_statement, listing_statement};
+    use vezha_application::audit_retention::RowClass;
     for sql in [
-        crate::audit_retention::DELETE_MCP_BATCH_SQL,
-        crate::audit_retention::DUE_SQL,
+        doomed_statement(RowClass::Mcp, 30, 10),
+        listing_statement(RowClass::Mcp, 30),
     ] {
-        assert!(sql.contains(&format!("GREATEST($1::INT, {days})")), "{sql}");
-        assert!(sql.contains("left(action, 3) = 'Mcp'"), "{sql}");
+        assert!(sql.contains(&format!("days: {days}")), "{sql}");
+        assert!(
+            sql.contains("left(\"audit_log\".\"action\", $") && sql.contains(") = $"),
+            "{sql}"
+        );
     }
     for sql in [
-        crate::audit_retention::DELETE_BATCH_SQL,
-        crate::audit_retention::DUE_SQL,
+        doomed_statement(RowClass::Ordinary, 30, 10),
+        listing_statement(RowClass::Ordinary, 30),
     ] {
-        assert!(sql.contains("left(action, 3) <> 'Mcp'"), "{sql}");
+        assert!(sql.contains(") != $"), "{sql}");
+        assert!(!sql.contains(&format!("days: {days}")), "{sql}");
     }
-    assert!(!crate::audit_retention::DELETE_BATCH_SQL.contains(&days.to_string()));
+    assert!(doomed_statement(RowClass::Mcp, 365, 10).contains("days: 365"));
 }
 
 /// Rows whose action starts with `Mcp` are kept for 180 days while the others go at 30; past 180 they
@@ -939,7 +947,8 @@ fn the_mcp_retention_in_the_statements_is_the_constant() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn mcp_audit_rows_are_kept_180_days_and_the_others_30() {
-    use crate::audit_retention::{RunLimits, run_once};
+    use crate::audit_retention::RunLimits;
+    use crate::audit_retention_test_support::run_once;
     let world = World::create().await;
     let seed = |action: &'static str, age_days: i32| {
         let (client, cluster, actor) = (&world.client, world.cluster, world.owner.id);
@@ -1021,7 +1030,8 @@ async fn mcp_audit_rows_are_kept_180_days_and_the_others_30() {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn tl_the_mcp_class_follows_the_longer_of_the_global_days_and_180_and_the_two_classes_share_the_cap()
  {
-    use crate::audit_retention::{RunLimits, count_due, run_once};
+    use crate::audit_retention::RunLimits;
+    use crate::audit_retention_test_support::{count_due, run_once};
     let world = World::create().await;
     let seed = |action: &'static str, age_days: i32, n: i32| {
         let sql = format!(

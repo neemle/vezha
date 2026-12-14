@@ -1,0 +1,773 @@
+## situation healthy
+  GET audit as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit as owner -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as Admin -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as platform admin -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=2&pageSize=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=2&pageSize=3 as owner -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as Admin -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as platform admin -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=1000 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=1000 as owner -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as Admin -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as platform admin -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=0&pageSize=0 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=0&pageSize=0 as owner -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as Admin -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as platform admin -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=99 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=99 as owner -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Admin -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as platform admin -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=garbage as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=garbage as owner -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as platform admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?to=<ts> as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=2&from=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=2&from=<ts> as owner -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as Admin -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as platform admin -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  POST join-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as outsider -> 403 {"code":"0x0003000C","error":"cluster access denied"}
+  POST reconnect-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST reconnect-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ReconnectOtpGenerate resource=Server:<server-web> meta=null ip="<ip>"
+  POST reconnect-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ReconnectOtpGenerate resource=Server:<server-web> meta=null ip="<ip>"
+  POST reconnect-otp as Manager -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as Viewer -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=ReconnectOtpGenerate resource=Server:<server-web> meta=null ip="<ip>"
+  POST reconnect-otp as outsider -> 403 {"code":"0x00030011","error":"server access denied"}
+  POST service-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as platform admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST container-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  POST container-restart as Manager -> 200 {"output":"agent output for command 14","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<manager> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as platform admin -> 200 {"output":"agent output for command 14","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  POST container-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  GET container-logs as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET container-logs as owner -> 200 {"output":"agent output for command 15","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerLogsRead resource=Server:<server-web> meta={"container_id":"c0ffee0123","tail":1000} ip="<ip>"
+  GET container-logs as Admin -> 200 {"output":"agent output for command 15","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerLogsRead resource=Server:<server-web> meta={"container_id":"c0ffee0123","tail":1000} ip="<ip>"
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as platform admin -> 200 {"output":"agent output for command 15","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=ContainerLogsRead resource=Server:<server-web> meta={"container_id":"c0ffee0123","tail":1000} ip="<ip>"
+  GET container-logs as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST images-prune as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST images-prune as owner -> 200 {"output":"agent output for command 18","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  POST images-prune as Admin -> 200 {"output":"agent output for command 18","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  POST images-prune as Manager -> 200 {"output":"agent output for command 18","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<manager> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as platform admin -> 200 {"output":"agent output for command 18","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  POST images-prune as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST integrity-watch-create as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST integrity-watch-create as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=IntegrityWatchCreate resource=Server:<server-web> meta={"outcome":"unknown","path":"/etc/nginx","reason":"unparsable_reply"} ip="<ip>"
+  POST integrity-watch-create as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=IntegrityWatchCreate resource=Server:<server-web> meta={"outcome":"unknown","path":"/etc/nginx","reason":"unparsable_reply"} ip="<ip>"
+  POST integrity-watch-create as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<manager> action=IntegrityWatchCreate resource=Server:<server-web> meta={"outcome":"unknown","path":"/etc/nginx","reason":"unparsable_reply"} ip="<ip>"
+  POST integrity-watch-create as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST integrity-watch-create as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=IntegrityWatchCreate resource=Server:<server-web> meta={"outcome":"unknown","path":"/etc/nginx","reason":"unparsable_reply"} ip="<ip>"
+  POST integrity-watch-create as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST forensic-start as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST forensic-start as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ForensicReportStart resource=Server:<server-web> meta={"days":14,"outcome":"unknown","reason":"unparsable_reply"} ip="<ip>"
+  POST forensic-start as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ForensicReportStart resource=Server:<server-web> meta={"days":14,"outcome":"unknown","reason":"unparsable_reply"} ip="<ip>"
+  POST forensic-start as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<manager> action=ForensicReportStart resource=Server:<server-web> meta={"days":14,"outcome":"unknown","reason":"unparsable_reply"} ip="<ip>"
+  POST forensic-start as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST forensic-start as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+    row: cluster=<cluster-a> actor_type=User actor=<platform-admin> action=ForensicReportStart resource=Server:<server-web> meta={"days":14,"outcome":"unknown","reason":"unparsable_reply"} ip="<ip>"
+  POST forensic-start as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  terminal as owner -> ended true
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalOpen resource=Server:<server-web> meta={"user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"whoami","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalClose resource=Server:<server-web> meta={"user_email":"owner@vezha.test"} ip="<ip>"
+## situation every-insert-fails
+  GET audit as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit as owner -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as Admin -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as platform admin -> 200 total=10 page=1 pageSize=50 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=2&pageSize=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=2&pageSize=3 as owner -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as Admin -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as platform admin -> 200 total=10 page=2 pageSize=3 items=["SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}"] (every field: [{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?page=2&pageSize=3 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=1000 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=1000 as owner -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as Admin -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as platform admin -> 200 total=10 page=1 pageSize=200 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}", "SrawDeletedActor/User/deleted@vezha.test/{}", "AcknowledgeIncident/User/cluster-admin@vezha.test/{}", "McpCall/McpToken/MCP token: ci bot/{\"status\":\"unknown\",\"tokenName\":\"ci bot\",\"tool\":\"read_file\"}", "CreateAlertRule/User/owner@vezha.test/{\"rule\":\"cpu\"}", "McpCall/McpToken/MCP token/{\"status\":\"ok\",\"tokenName\":\"\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"},{"action":"SrawDeletedActor","actorId":"deleted@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.2","metadata":{},"resourceId":"<server-web>","resourceType":"Server"},{"action":"AcknowledgeIncident","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<incident-web>","resourceType":"Incident"},{"action":"McpCall","actorId":"MCP token: ci bot","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":"10.2.2.2","metadata":{"status":"unknown","tokenName":"ci bot","tool":"read_file"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"CreateAlertRule","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"203.0.113.7","metadata":{"rule":"cpu"},"resourceId":null,"resourceType":"AlertRule"},{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"ok","tokenName":""},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?pageSize=1000 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=0&pageSize=0 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=0&pageSize=0 as owner -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as Admin -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as platform admin -> 200 total=10 page=1 pageSize=1 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"}])
+  GET audit?page=0&pageSize=0 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=99 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=99 as owner -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Admin -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as platform admin -> 200 total=10 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=4 page=1 pageSize=50 items=["SrawPlain/User/cluster-admin@vezha.test/{}", "SrawGhostActor/User/<uuid>/{\"a\":[1,2,{\"b\":null}]}", "SrawNumbers/User/owner@vezha.test/{\"big\":12345678901234567890,\"f\":1.5,\"n\":\"é \\\"quoted\\\"\",\"t\":true}", "SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"},{"action":"SrawGhostActor","actorId":"<uuid>","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"::1","metadata":{"a":[1,2,{"b":null}]},"resourceId":null,"resourceType":"Server"},{"action":"SrawNumbers","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"big":12345678901234567890,"f":1.5,"n":"é \"quoted\"","t":true},"resourceId":null,"resourceType":"Cluster"},{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=1 page=1 pageSize=50 items=["SrawEdge/User/owner@vezha.test/{\"k\":\"edge\"}"] (every field: [{"action":"SrawEdge","actorId":"owner@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":"10.1.1.1","metadata":{"k":"edge"},"resourceId":"<server-web>","resourceType":"Server"}])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=garbage as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=garbage as owner -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as platform admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?to=<ts> as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=2&from=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=2&from=<ts> as owner -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as Admin -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as platform admin -> 200 total=5 page=1 pageSize=2 items=["McpCall/McpToken/MCP token/{\"status\":\"started\"}", "SrawPlain/User/cluster-admin@vezha.test/{}"] (every field: [{"action":"McpCall","actorId":"MCP token","actorType":"McpToken","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{"status":"started"},"resourceId":"<uuid>","resourceType":"McpToken"},{"action":"SrawPlain","actorId":"cluster-admin@vezha.test","actorType":"User","createdAt":"<ts>","id":"<uuid>","ip":null,"metadata":{},"resourceId":"<cluster-a>","resourceType":"Cluster"}])
+  GET audit?pageSize=2&from=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  POST join-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as outsider -> 403 {"code":"0x0003000C","error":"cluster access denied"}
+  POST reconnect-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST reconnect-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Manager -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as Viewer -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as outsider -> 403 {"code":"0x00030011","error":"server access denied"}
+  POST service-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as platform admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST container-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Manager -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as platform admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  GET container-logs as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET container-logs as owner -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as platform admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST images-prune as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST images-prune as owner -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Manager -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as platform admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST integrity-watch-create as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST integrity-watch-create as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST integrity-watch-create as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST forensic-start as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST forensic-start as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST forensic-start as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  terminal as owner -> ended true
+## situation audit-table-missing
+  GET audit as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=2&pageSize=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=2&pageSize=3 as owner -> 200 total=0 page=2 pageSize=3 items=[] (every field: [])
+  GET audit?page=2&pageSize=3 as Admin -> 200 total=0 page=2 pageSize=3 items=[] (every field: [])
+  GET audit?page=2&pageSize=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as platform admin -> 200 total=0 page=2 pageSize=3 items=[] (every field: [])
+  GET audit?page=2&pageSize=3 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=1000 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=1000 as owner -> 200 total=0 page=1 pageSize=200 items=[] (every field: [])
+  GET audit?pageSize=1000 as Admin -> 200 total=0 page=1 pageSize=200 items=[] (every field: [])
+  GET audit?pageSize=1000 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as platform admin -> 200 total=0 page=1 pageSize=200 items=[] (every field: [])
+  GET audit?pageSize=1000 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=0&pageSize=0 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=0&pageSize=0 as owner -> 200 total=0 page=1 pageSize=1 items=[] (every field: [])
+  GET audit?page=0&pageSize=0 as Admin -> 200 total=0 page=1 pageSize=1 items=[] (every field: [])
+  GET audit?page=0&pageSize=0 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as platform admin -> 200 total=0 page=1 pageSize=1 items=[] (every field: [])
+  GET audit?page=0&pageSize=0 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=99 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=99 as owner -> 200 total=0 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Admin -> 200 total=0 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as platform admin -> 200 total=0 page=99 pageSize=50 items=[] (every field: [])
+  GET audit?page=99 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=garbage as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=garbage as owner -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as platform admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?to=<ts> as owner -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as platform admin -> 200 total=0 page=1 pageSize=50 items=[] (every field: [])
+  GET audit?to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=2&from=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=2&from=<ts> as owner -> 200 total=0 page=1 pageSize=2 items=[] (every field: [])
+  GET audit?pageSize=2&from=<ts> as Admin -> 200 total=0 page=1 pageSize=2 items=[] (every field: [])
+  GET audit?pageSize=2&from=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as platform admin -> 200 total=0 page=1 pageSize=2 items=[] (every field: [])
+  GET audit?pageSize=2&from=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  POST join-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as outsider -> 403 {"code":"0x0003000C","error":"cluster access denied"}
+  POST reconnect-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST reconnect-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Manager -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as Viewer -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as outsider -> 403 {"code":"0x00030011","error":"server access denied"}
+  POST service-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as platform admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST container-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Manager -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as platform admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  GET container-logs as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET container-logs as owner -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as platform admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST images-prune as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST images-prune as owner -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Manager -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as platform admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST integrity-watch-create as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST integrity-watch-create as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST integrity-watch-create as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST forensic-start as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST forensic-start as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST forensic-start as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  terminal as owner -> ended true
+## situation audit-ip-column-missing
+  GET audit as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=2&pageSize=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=2&pageSize=3 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=1000 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=1000 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=0&pageSize=0 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=0&pageSize=0 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=99 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=99 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=garbage as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=garbage as owner -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as platform admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=2&from=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=2&from=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  POST join-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as outsider -> 403 {"code":"0x0003000C","error":"cluster access denied"}
+  POST reconnect-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST reconnect-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Manager -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as Viewer -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as outsider -> 403 {"code":"0x00030011","error":"server access denied"}
+  POST service-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as platform admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST container-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Manager -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as platform admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  GET container-logs as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET container-logs as owner -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as platform admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST images-prune as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST images-prune as owner -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Manager -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as platform admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST integrity-watch-create as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST integrity-watch-create as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST integrity-watch-create as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST forensic-start as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST forensic-start as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST forensic-start as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  terminal as owner -> ended true
+## situation audit-metadata-column-missing
+  GET audit as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=2&pageSize=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=2&pageSize=3 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=2&pageSize=3 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=2&pageSize=3 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=1000 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=1000 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=1000 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=1000 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=0&pageSize=0 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=0&pageSize=0 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=0&pageSize=0 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=0&pageSize=0 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?page=99 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?page=99 as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?page=99 as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?page=99 as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=<ts>&to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=<ts>&to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?from=<ts>&to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?from=garbage as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?from=garbage as owner -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?from=garbage as platform admin -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from=garbage as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?to=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?to=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?to=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  GET audit?pageSize=2&from=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=2&from=<ts> as owner -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as Admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=2&from=<ts> as platform admin -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  GET audit?pageSize=2&from=<ts> as outsider -> 403 {"code":"0x00070002","error":"cluster access denied"}
+  POST join-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+  POST join-otp as outsider -> 403 {"code":"0x0003000C","error":"cluster access denied"}
+  POST reconnect-otp as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST reconnect-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as Manager -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as Viewer -> 403 {"code":"0x0003002C","error":"Admin role or higher required to generate a server reconnect OTP"}
+  POST reconnect-otp as platform admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","serverId":"<server-web>"}
+  POST reconnect-otp as outsider -> 403 {"code":"0x00030011","error":"server access denied"}
+  POST service-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as platform admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST container-restart as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Manager -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as platform admin -> 200 {"output":"agent output for command 14","success":true}
+  POST container-restart as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  GET container-logs as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET container-logs as owner -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as platform admin -> 200 {"output":"agent output for command 15","success":true}
+  GET container-logs as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST images-prune as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST images-prune as owner -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Manager -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as platform admin -> 200 {"output":"agent output for command 18","success":true}
+  POST images-prune as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST integrity-watch-create as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST integrity-watch-create as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST integrity-watch-create as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST integrity-watch-create as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  POST forensic-start as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  POST forensic-start as owner -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Manager -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as Viewer -> 403 {"code":"0x000B000B","error":"Manager, Admin or Owner role required to change integrity watches or run forensic scans on a server"}
+  POST forensic-start as platform admin -> 502 {"code":"0x000D0034","error":"invalid agent JSON: expected value at line 1 column 1"}
+  POST forensic-start as outsider -> 403 {"code":"0x00030022","error":"No access to this server"}
+  terminal as owner -> ended true
+## retention 30-days
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x12 oldest 179.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x8 oldest 29.90 days youngest 0.50 days
+  left: TerminalOpen x8 oldest 29.90 days youngest 0.50 days
+## retention 30-days-first-run
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x12 oldest 179.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x8 oldest 29.90 days youngest 0.50 days
+  left: TerminalOpen x8 oldest 29.90 days youngest 0.50 days
+## retention 30-days-dry-run
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention 1-day
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x12 oldest 179.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x2 oldest 0.99 days youngest 0.50 days
+  left: TerminalOpen x2 oldest 0.99 days youngest 0.50 days
+## retention 7-days-small-batches
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x12 oldest 179.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x5 oldest 6.90 days youngest 0.50 days
+  left: TerminalOpen x5 oldest 6.90 days youngest 0.50 days
+## retention 365-days
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x15 oldest 364.00 days youngest 0.50 days
+  left: McpTokenCreate x15 oldest 364.00 days youngest 0.50 days
+  left: ServiceRestart x15 oldest 364.00 days youngest 0.50 days
+  left: TerminalOpen x15 oldest 364.00 days youngest 0.50 days
+## retention 36500-days
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention 30-days-capped
+  cycle: wait 60s reported true
+  second cycle: wait 60s
+  left: McpCall x14 oldest 200.00 days youngest 0.50 days
+  left: McpTokenCreate x14 oldest 200.00 days youngest 0.50 days
+  left: ServiceRestart x8 oldest 29.90 days youngest 0.50 days
+  left: TerminalOpen x8 oldest 29.90 days youngest 0.50 days
+## retention 30-days-capped-inside-the-mcp-class
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x12 oldest 179.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x8 oldest 29.90 days youngest 0.50 days
+  left: TerminalOpen x8 oldest 29.90 days youngest 0.50 days
+## retention 30-days-a-row-locked-by-another-session
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s
+  left: McpCall x13 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x12 oldest 179.00 days youngest 0.50 days
+  left: ServiceRestart x8 oldest 29.90 days youngest 0.50 days
+  left: TerminalOpen x9 oldest 700.00 days youngest 0.50 days
+## retention 30-days-table-missing
+  cycle: wait 300s reported true
+  second cycle: wait 300s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention 30-days-first-run-table-missing
+  cycle: wait 300s reported false
+  second cycle: wait 300s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention 30-days-created-at-column-missing
+  cycle: wait 300s reported true
+  second cycle: wait 300s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention 30-days-every-delete-fails
+  cycle: wait 300s reported true
+  second cycle: wait 300s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
+## retention zero-days-refused
+  cycle: wait 300s reported true
+  second cycle: wait 300s
+  left: McpCall x17 oldest 700.00 days youngest 0.50 days
+  left: McpTokenCreate x17 oldest 700.00 days youngest 0.50 days
+  left: ServiceRestart x17 oldest 700.00 days youngest 0.50 days
+  left: TerminalOpen x17 oldest 700.00 days youngest 0.50 days
