@@ -367,12 +367,15 @@ async fn db_statements_per_authenticated_request_are_counted_on_the_wire() {
 /// recycle (`SELECT 1` on every checkout of a pooled connection, `vezha-adapter-postgres`) adds ONE
 /// round trip per request that makes ONE directory checkout (the account read): `me` = the user by
 /// e-mail + the recycle + the standing = 3 (the clusters list = 4: its own query besides). Every line
-/// is the base's plus one per request, and no other statement was added or removed.
+/// was the base's plus one per request. VEZHA-29 S-RAW-2c (the S-RAW-13 QA's finding on the per-checkout
+/// check): a connection handed out within the last 5 s is no longer verified by a round trip, so the
+/// lines are the BASE TREE's again, 20 / 30 / 20 / 20 / 4 / 20 (the first request of a new user pays its
+/// four, its connections being new): the typed path no longer sends a statement the old path did not.
 const EXPECTED_STATEMENTS: [&str; 6] = [
-    "me (known user): 30 statements in 10 request(s)",
-    "clusters (known user): 40 statements in 10 request(s)",
-    "admin route (admin): 30 statements in 10 request(s)",
-    "me (blocked user, refused): 30 statements in 10 request(s)",
-    "me (first request of a new user): 5 statements in 1 request(s)",
-    "me (the same new user, again): 30 statements in 10 request(s)",
+    "me (known user): 20 statements in 10 request(s)",
+    "clusters (known user): 30 statements in 10 request(s)",
+    "admin route (admin): 20 statements in 10 request(s)",
+    "me (blocked user, refused): 20 statements in 10 request(s)",
+    "me (first request of a new user): 4 statements in 1 request(s)",
+    "me (the same new user, again): 20 statements in 10 request(s)",
 ];

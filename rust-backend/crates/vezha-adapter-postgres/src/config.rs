@@ -21,6 +21,15 @@
 //! refuses every connection with `unrecognized configuration parameter`); and `tcp_user_timeout` on the server also ends a healthy but
 //! SLOW reader (a `pg_dump` or `COPY .. TO STDOUT` piped to a consumer that stops reading for 30 s: F-1 of the PG2c-7 QA), which is why it
 //! is a decision of the owner of the server and not a default of this crate.
+//!
+//! **`plan_cache_mode` (VEZHA-29 S-RAW-2c).** The repositories' pools also send `-c plan_cache_mode=force_custom_plan` in the same `options`
+//! ([`PlanCacheMode`]): diesel-async keeps a connection's prepared statements and PostgreSQL may plan them generically from the sixth
+//! execution, which made a read of a long id list ten times slower than the in-tree route that planned every call with its values. It is
+//! subject to the same rules as the settings above: an operator's own `options` replace the pool's (the start-up WARN names the lost
+//! setting), a pooler needs `ignore_startup_parameters = options`, the setting exists since PostgreSQL 12 (the minimum is 16), and the
+//! operator may instead set it for the role or the database (`ALTER ROLE app SET plan_cache_mode = force_custom_plan`), where a string with
+//! its own `options` still gets it. To turn it OFF (not advised: the typed statements then plan as PostgreSQL's `auto` decides) the
+//! operator puts `-c plan_cache_mode=auto` in their own `options`; the WARN names that too.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -28,6 +37,7 @@ use std::time::Duration;
 
 use crate::bounds::DisabledBound;
 use crate::conn_url;
+pub use crate::plan_cache::PlanCacheMode;
 
 /// A configuration that cannot be used. The text never holds a value of the connection string (a password may sit
 /// in any segment): it names a key or a position (VEZHA-253).
@@ -77,6 +87,11 @@ pub const DEFAULT_RECONNECT_BACKOFF: Duration = Duration::from_secs(3);
 /// found a dead idle connection through `is_closed()`, which a library pool cannot read; a stalled one is the case
 /// of VEZHA-218). One second is generous for a `SELECT 1` on an open socket.
 pub const DEFAULT_RECYCLE_TIMEOUT: Duration = Duration::from_secs(1);
+/// A connection that was handed out less than this long ago is NOT verified with a round trip when it is handed out again; one that has
+/// been quiet for longer is (VEZHA-29 S-RAW-2c, F2 of S-RAW-13 and its QA: the `SELECT 1` of every checkout was a second round trip on the
+/// hottest paths; the in-tree pool's own rule is `VERIFY_IDLE_AFTER`, 5 s, and this is the same number). The local check of a closed
+/// connection (`is_broken`: the driver's task has ended, a transaction left in a failed state) is made on EVERY checkout whatever this is.
+pub const DEFAULT_VERIFY_IDLE_AFTER: Duration = Duration::from_secs(5);
 
 /// How long a connection may stay without ANY answer from the database while something is waiting for one, before the kernel closes it
 /// (`TCP_USER_TIMEOUT`, the connection string's `tcp_user_timeout`): **30 s** (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA; it was 10 s in
@@ -270,11 +285,19 @@ pub struct PgConfig {
     pub unauthenticated_timeout: Duration,
     /// How long the check of an idle connection may take.
     pub recycle_timeout: Duration,
+    /// A connection handed out less than this long ago skips the verifying round trip (`SELECT 1`) when it is handed out again; the
+    /// local check of a closed connection is made on every checkout. **Zero (the bare default of `new`) verifies every checkout**, as the
+    /// pool always did; the repositories' pools set [`DEFAULT_VERIFY_IDLE_AFTER`] (VEZHA-29 S-RAW-2c).
+    pub verify_idle_after: Duration,
     /// How long no new attempt is made after a connect FAILED.
     pub reconnect_backoff: Duration,
     /// The kernel-level guard of every connection (`tcp_user_timeout`, keepalive), or `None` (the bare default of `new`: the operating
     /// system's own, which gives up on a black hole after minutes). The production pools set it ([`SocketGuard::production`]).
     pub socket_guard: Option<SocketGuard>,
+    /// The server's `plan_cache_mode` of EVERY connection of the pool, sent in the startup `options` ([`PlanCacheMode`]), or `None` (the
+    /// bare default of `new`: the server's own, `auto`). Every pool of the repositories sets [`PlanCacheMode::ForceCustomPlan`]
+    /// (VEZHA-29 S-RAW-2c).
+    pub plan_cache_mode: Option<PlanCacheMode>,
     /// The counters the pool's connections report to ([`PoolActivity`]), or `None`: the pool makes its own (`PgPool::activity`). A caller
     /// that builds the pool through another constructor (a repository set) and wants to read its counters hands them in
     /// ([`with_activity`](Self::with_activity)).
@@ -293,8 +316,10 @@ impl fmt::Debug for PgConfig {
             .field("connect_timeout", &self.connect_timeout)
             .field("unauthenticated_timeout", &self.unauthenticated_timeout)
             .field("recycle_timeout", &self.recycle_timeout)
+            .field("verify_idle_after", &self.verify_idle_after)
             .field("reconnect_backoff", &self.reconnect_backoff)
             .field("socket_guard", &self.socket_guard)
+            .field("plan_cache_mode", &self.plan_cache_mode)
             .finish()
     }
 }
@@ -313,10 +338,27 @@ impl PgConfig {
             connect_timeout: DEFAULT_CONNECT_TIMEOUT,
             unauthenticated_timeout: DEFAULT_UNAUTHENTICATED_TIMEOUT,
             recycle_timeout: DEFAULT_RECYCLE_TIMEOUT,
+            verify_idle_after: Duration::ZERO,
             reconnect_backoff: DEFAULT_RECONNECT_BACKOFF,
             socket_guard: None,
+            plan_cache_mode: None,
             activity: None,
         })
+    }
+
+    /// The same with a connection verified by a round trip only when it was last handed out more than `after` ago (see
+    /// [`PgConfig::verify_idle_after`]).
+    #[must_use]
+    pub fn with_verify_idle_after(mut self, after: Duration) -> Self {
+        self.verify_idle_after = after;
+        self
+    }
+
+    /// The same with the server's `plan_cache_mode` on every connection (see [`PlanCacheMode`]).
+    #[must_use]
+    pub fn with_plan_cache_mode(mut self, mode: PlanCacheMode) -> Self {
+        self.plan_cache_mode = Some(mode);
+        self
     }
 
     /// The same with the counters its connections report to (see [`PoolActivity`]).
@@ -368,7 +410,11 @@ impl PgConfig {
             .and_then(|guard| guard.server)
             .map(|server| server.settings())
             .unwrap_or_default();
-        if self.statement_timeout.is_none() && self.lock_timeout.is_none() && keepalive.is_empty() {
+        if self.statement_timeout.is_none()
+            && self.lock_timeout.is_none()
+            && keepalive.is_empty()
+            && self.plan_cache_mode.is_none()
+        {
             return Ok(self.connection.clone());
         }
         with_server_settings(
@@ -376,6 +422,7 @@ impl PgConfig {
             self.statement_timeout,
             self.lock_timeout,
             &keepalive,
+            self.plan_cache_mode,
         )
     }
 
@@ -383,11 +430,12 @@ impl PgConfig {
     /// value. Empty for a string that leaves the pool's bounds alone. Not part of [`dial_url`](Self::dial_url): a string that sets `options`
     /// still builds a pool (a start that worked before the bounds existed must keep working); this is what the composition root says about it.
     pub fn disabled_bounds(&self) -> Vec<DisabledBound> {
-        crate::bounds::disabled_bounds(
+        crate::bounds::disabled_bounds_for_pool(
             &self.connection,
             self.socket_guard.as_ref(),
             self.statement_timeout,
             self.lock_timeout,
+            self.plan_cache_mode,
         )
     }
 
@@ -554,6 +602,7 @@ fn with_server_settings(
     statement: Option<Duration>,
     lock: Option<Duration>,
     keepalive: &[(&'static str, u64)],
+    plan: Option<PlanCacheMode>,
 ) -> Result<String, ConfigError> {
     let url = if conn_url::is_url(connection) {
         match conn_url::parse(connection) {
@@ -573,15 +622,23 @@ fn with_server_settings(
             "the connection string already sets `options`; the per-connection statement_timeout and lock_timeout cannot be added to it",
         ));
     }
-    let settings: Vec<(&str, u128)> = [("statement_timeout", statement), ("lock_timeout", lock)]
-        .into_iter()
-        .filter_map(|(name, limit)| limit.map(|limit| (name, limit.as_millis().max(1))))
-        .chain(
-            keepalive
-                .iter()
-                .map(|(name, value)| (*name, u128::from(*value))),
-        )
-        .collect();
+    let mut settings: Vec<(&str, String)> =
+        [("statement_timeout", statement), ("lock_timeout", lock)]
+            .into_iter()
+            .filter_map(|(name, limit)| {
+                limit.map(|limit| (name, limit.as_millis().max(1).to_string()))
+            })
+            .chain(
+                keepalive
+                    .iter()
+                    .map(|(name, value)| (*name, value.to_string())),
+            )
+            .collect();
+    // the plan cache mode goes LAST: the strings of the bounds and of the dead-client detection are the ones PG2c-7 pinned, and a pool
+    // without the mode dials them byte for byte
+    if let Some(mode) = plan {
+        settings.push(("plan_cache_mode", mode.setting().to_string()));
+    }
     if let Some(url) = url {
         let options: Vec<String> = settings
             .iter()
