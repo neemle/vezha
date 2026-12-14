@@ -1,0 +1,2749 @@
+== situation fixture
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation geo-rules
+   setup state: geo_blocks=5 global=4 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+valid proof
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused, GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused, GeoBlocked] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+licence 360
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+globally blocked country
+  -> ADMITTED ingest=Ignore ignore=[GeoBlocked] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation geo-blocks-table-missing
+   setup state: geo_blocks=n/a global=4 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+valid proof
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+server stored as Ignore
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+server without a licence
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+licence 360
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+geo owner, a blocked country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+globally blocked country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation global-geo-blocks-table-missing
+   setup state: geo_blocks=5 global=n/a licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+valid proof
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+server stored as Ignore
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+server without a licence
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+licence 360
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+geo owner, a blocked country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=true
+globally blocked country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> STATUS Unavailable [0x000C0019] the client address could not be verified right now, try again later
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation licenses-table-missing
+   setup state: geo_blocks=0 global=0 licenses=n/a assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+valid proof
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server stored as Ignore
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server without a licence
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+licence 360
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, a blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+globally blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: Internal [0x000C000D] database operation failed
+   state after the join: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the second mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+second join: Internal [0x000C000D] database operation failed
+   state after ageing the tokens by 40 minutes: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the expired mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=29 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+== situation assignments-table-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=n/a bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+valid proof
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server stored as Ignore
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server without a licence
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+licence 360
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, a blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+globally blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: Internal [0x000C000D] database operation failed
+   state after the join: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the second mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+second join: Internal [0x000C000D] database operation failed
+   state after ageing the tokens by 40 minutes: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the expired mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=29 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=29 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+== situation ip-mismatch-policy-column-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+== situation collectors-column-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+valid proof
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server stored as Ignore
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+server without a licence
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+licence 360
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, a blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=true
+globally blocked country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> STATUS Internal [0x000C000D] database operation failed
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation hello-write-refused-by-a-trigger
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=NULL has_gui=None last_seen_at=NULL
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation pin-refused-by-a-trigger
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=0
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=0
+== situation bootstrap-tokens-table-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=n/a ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+join: Internal [0x000C000D] database operation failed
+   state after the join: servers=30 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+mint
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the mint: servers=30 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+second join: Internal [0x000C000D] database operation failed
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Internal [0x000C000D] database operation failed
+  db: no server to look at
+token of another server's id
+  -> Internal [0x000C000D] database operation failed
+  db: no server to look at
+reconnect: Internal [0x000C000D] database operation failed
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+mint after the reconnect
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=n/a ca=0 certs_revoked=0
+== situation ca-credentials-table-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=n/a
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=n/a certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=n/a certs_revoked=0
+mint
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the mint: servers=30 bootstrap_tokens(total/live)=1/1 ca=n/a certs_revoked=0
+mint again (the token was taken)
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=1/1 ca=n/a certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=2/0 ca=n/a certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=2/0 ca=n/a certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=3/1 ca=n/a certs_revoked=0
+mint after the reconnect
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=3/1 ca=n/a certs_revoked=0
+== situation ca-credentials-not-a-pem
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=1
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=0
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=1 certs_revoked=0
+mint
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the mint: servers=30 bootstrap_tokens(total/live)=1/1 ca=1 certs_revoked=0
+mint again (the token was taken)
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=1/1 ca=1 certs_revoked=0
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=2/0 ca=1 certs_revoked=0
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=2/0 ca=1 certs_revoked=0
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=3/1 ca=1 certs_revoked=0
+mint after the reconnect
+  -> Internal [0x000C0010] CA initialisation failed
+  db: identity_secret unchanged
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=3/1 ca=1 certs_revoked=0
+== situation revoked-agent-certs-table-missing
+   setup state: geo_blocks=0 global=0 licenses=29 assignments=29 bootstrap_tokens=0 ca=0
+-- hellos
+legacy hello
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with version, arch, gui and a public address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="9.9.9" arch="aarch64" last_ip=198.51.100.77 has_gui=Some(true) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+legacy hello with no version and no arch (arch keeps its value)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version=NULL arch="seed-arch" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+valid proof
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+wrong proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+expired proof
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+valid proof again (a second nonce)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+the same proof replayed
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+no proof for a server with a secret
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+unknown server
+  -> REJECTED reason=InvalidCert message="[0x000C0016] identity verification failed (check the server id, the identity secret and the clock, or re-enrol the agent)"
+      hub: not registered
+  pin: "" stick=true
+platform-paused server
+  -> ADMITTED ingest=Ignore ignore=[PlatformPaused] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server stored as Ignore
+  -> ADMITTED ingest=Ignore ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+server without a licence
+  -> ADMITTED ingest=Ignore ignore=[LicenseExpired, PlatformPaused] licence=Unspecified expires=none ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+licence 360
+  -> ADMITTED ingest=Active ignore=[] licence=LicenseLevel360 expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+expired licences, the newer one expired too
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=<peer> pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=<peer> has_gui=Some(false) last_seen_at=set
+  pin: "127.0.0.1" stick=true
+owner blocked
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner deleted
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+owner platform-paused
+  -> REJECTED reason=ClusterDisabled message="Cluster disabled"
+      hub: not registered
+  pin: "" stick=true
+pinned server, the pinned address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=true
+pinned server, another address (Allow)
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who rejects, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+pinned server of an owner who ignores, another address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+unpinned server, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=true
+stick off, pinned, the same address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.50 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.50 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Allow)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Reject)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Reject effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, pinned, another address (Ignore)
+  -> ADMITTED ingest=Ignore ignore=[IpMismatch] licence=Total expires=+30d 23:59:59Z ip_policy=Ignore effective_ip=198.51.100.9 pinned_ip=203.0.113.50
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.50" stick=false
+stick off, no pin yet, the first address
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.10 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.10 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.10" stick=false
+geo owner, an address the rules allow
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=203.0.113.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=203.0.113.9 has_gui=Some(false) last_seen_at=set
+  pin: "203.0.113.9" stick=true
+geo owner, a blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=198.51.100.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=198.51.100.9 has_gui=Some(false) last_seen_at=set
+  pin: "198.51.100.9" stick=true
+geo owner, no address the database knows
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=10.9.9.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=10.9.9.9 has_gui=Some(false) last_seen_at=set
+  pin: "10.9.9.9" stick=true
+second geo owner, a blocked continent
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=true
+globally blocked country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.64.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.64.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.64.0.9" stick=false
+globally blocked (business type, not enforced) country
+  -> ADMITTED ingest=Active ignore=[] licence=Total expires=+30d 23:59:59Z ip_policy=Allow effective_ip=100.65.0.9 pinned_ip=""
+      config: topn=50 process_limit=200 collectors=[]
+      hub: registered
+  db: agent_version="0.0.0-fake" arch="x86_64" last_ip=100.65.0.9 has_gui=Some(false) last_seen_at=set
+  pin: "100.65.0.9" stick=false
+-- enrolment
+   state after the setup: servers=29 bootstrap_tokens(total/live)=0/0 ca=0 certs_revoked=n/a
+join: OK a token of 69 bytes
+   state after the join: servers=30 bootstrap_tokens(total/live)=1/1 ca=0 certs_revoked=n/a
+mint
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret none -> set (32 bytes)
+   state after the mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=n/a
+mint again (the token was taken)
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the second mint: servers=30 bootstrap_tokens(total/live)=0/0 ca=1 certs_revoked=n/a
+second join: OK a token of 69 bytes
+   state after ageing the tokens by 40 minutes: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=n/a
+mint of an expired token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: identity_secret unchanged
+   state after the expired mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=n/a
+empty token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+garbage token
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+well-formed token nobody issued
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+token of another server's id
+  -> Unauthenticated [0x000C0004] Invalid bootstrap token
+  db: no server to look at
+reconnect: OK a token of 69 bytes
+   state after the reconnect: servers=31 bootstrap_tokens(total/live)=2/1 ca=1 certs_revoked=n/a
+mint after the reconnect
+  -> OK cert+key+ca (PEM), validity 2592000s, serial 32 hex chars, identity secret 64 hex chars
+  db: identity_secret rotated
+   state after the reconnect's mint: servers=31 bootstrap_tokens(total/live)=1/0 ca=1 certs_revoked=n/a
