@@ -76,7 +76,6 @@ async fn the_migrators_connection_is_closed_when_the_schema_step_ends_so_it_neve
 
 use vezha_adapter_postgres::MigrateError;
 
-
 #[test]
 fn a_pooler_refusal_says_the_pooler_and_never_blames_another_start_or_session() {
     let text = format!(
