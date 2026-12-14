@@ -50,7 +50,6 @@ struct Licence {
     id: Uuid,
     customer: Uuid,
     spec: AdminLicenceSpec,
-    seq: usize,
 }
 
 struct Assignment {
@@ -718,12 +717,10 @@ impl AdminReadFixture for InMemoryPlatformAdminRead {
     async fn licence(&self, customer: Uuid, spec: &AdminLicenceSpec) -> Uuid {
         let id = self.next_id();
         let mut state = self.lock();
-        let seq = state.licences.len();
         state.licences.push(Licence {
             id,
             customer,
             spec: spec.clone(),
-            seq,
         });
         id
     }
