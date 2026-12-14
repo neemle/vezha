@@ -26,7 +26,7 @@ async fn http_reason(world: &World, server_id: Uuid) -> Option<&'static str> {
         .ok()
         .flatten()
         .map(|standing| standing.state.may_run_agents());
-    crate::apply_licence_state(&mut resp, &world.db, &server, owner).await;
+    crate::apply_licence_state(&mut resp, &world.app.state, &server, owner).await;
     resp.ingest_blocked_reason
 }
 
@@ -76,7 +76,7 @@ async fn the_http_reason_is_the_one_the_real_policy_tells_for_every_seeded_serve
     for row in &rows {
         let id: Uuid = row.get("id");
         let name: String = row.get("name");
-        let line = crate::grpc_modes::resolve_server_policy_probe(&world.db, id, ip, None).await;
+        let line = crate::grpc_modes::resolve_server_policy_probe(world.runtime(), id, ip, None).await;
         let (mode, reasons, owner) = parse(&line);
         let http = http_reason(&world, id).await;
         // the policy ignores the stream (mode 2) <=> the HTTP side names a reason

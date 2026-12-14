@@ -1398,7 +1398,7 @@ fn the_gate_is_one_early_call_in_each_entry_point() {
     let hello = slice("async fn resolve_admission(", "async fn send_welcome(");
     assert_eq!(hello.matches("server_owner_may_run_agents(").count(), 1);
     assert!(
-        at(hello, "server_owner_may_run_agents(") < at(hello, "UPDATE servers SET agent_version"),
+        at(hello, "server_owner_may_run_agents(") < at(hello, ".record_hello("),
         "the hello gate is before the hello is written to the server row"
     );
     let refresh = slice(

@@ -452,7 +452,7 @@ async fn a_steady_live_stream_runs_no_pin_statement_at_its_refreshes() {
 /// The policy as a hello reads it (the first half of its admission).
 async fn read_policy(world: &World, server: &str, ip: &str) -> crate::grpc_modes::ServerPolicy {
     crate::grpc_modes::resolve_hello_policy(
-        &world.db,
+        world.runtime(),
         world.id(server),
         Some(ip.parse().expect("an address")),
         None,
@@ -469,7 +469,7 @@ async fn settle(
     policy: &mut crate::grpc_modes::ServerPolicy,
 ) {
     crate::grpc_modes::settle_hello_pin(
-        &world.db,
+        world.runtime(),
         world.id(server),
         Some(ip.parse().expect("an address")),
         policy,

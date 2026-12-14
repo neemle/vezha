@@ -46,6 +46,8 @@ async fn poll_until(what: &str, mut done: impl FnMut() -> bool) {
 async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_the_loop_goes_on() {
     let fake = FaultyPostgres::never_answering_a_query().await;
     let pool = PgPool::new(fake.url(), "vezha173").await.unwrap();
+    let runtime = crate::bootstrap::config::open_agent_runtime(fake.url(), 4)
+        .expect("the agent runtime");
     let hub = AgentHub::new();
     let (tx, _agent_side) = mpsc::channel::<Result<grpc::ServerToAgent, Status>>(8);
     let cancel = tokio_util::sync::CancellationToken::new();
@@ -54,11 +56,11 @@ async fn a_policy_tick_on_a_database_that_never_answers_ends_at_the_bound_and_th
     let accepted = fake.accepted();
 
     let policy_loop = tokio::spawn({
-        let (pool, hub, cancel, owner_out) =
-            (pool.clone(), hub.clone(), cancel.clone(), owner_out.clone());
+        let (runtime, hub, cancel, owner_out) =
+            (runtime.clone(), hub.clone(), cancel.clone(), owner_out.clone());
         async move {
             run_policy_loop(
-                &pool,
+                &*runtime,
                 &hub,
                 server,
                 1,
@@ -130,7 +132,7 @@ fn the_policy_loop_bounds_both_of_its_database_steps_with_the_runtimes_limit() {
         + start;
     let body = &grpc[start..end];
     assert_eq!(
-        body.matches("within_db_bound_on(pool, db_call_limit")
+        body.matches("within_bound(db_call_limit")
             .count(),
         2,
         "the policy statement and the licence days are bounded"

@@ -297,8 +297,10 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
-/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) =
-/// **22** connections.
+/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) +
+/// 4 (agent runtime, VEZHA-29 S-RAW-7: `PgAgentRepositories`, the hello, the policy refresh and the `last_seen_at` refresh of the agent
+/// side) = **26** connections. A standalone `MODE=ingress` or `MODE=enrollment` process holds its in-tree pool, the favourites pool of the
+/// MCP store (2) and the agent pool (4) at most; every pool is lazy.
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
 /// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
@@ -425,6 +427,33 @@ pub(crate) fn notification_pool_config_with(
         statement_timeout,
         None,
         "notification",
+    )
+}
+
+/// The configuration of the AGENT pool (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded `last_seen_at`
+/// refresh of the agent side, on a pool of their own (`PgAgentRepositories`) of at most [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`]
+/// connections and at most the in-tree pool's size. The same string and bounds as [`repository_pool_config`] (the statement bound of the
+/// repositories), no lock bound (the agent side writes `servers`, whose row an admin's delete may lock: a write waits for it, and the caller
+/// bounds the wait: the refresh at 1 s, the policy step at its own limit).
+pub(crate) fn agent_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    agent_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// [`agent_pool_config`] with the statement bound given (the seam of the tests).
+pub(crate) fn agent_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    pool_config_with(
+        connection,
+        business_pool_size.min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE),
+        statement_timeout,
+        None,
+        "agent",
     )
 }
 
@@ -628,6 +657,10 @@ pub(crate) struct PgPorts {
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
     /// The MCP module's store (VEZHA-29 S-RAW-3), on the FAVOURITES pool (it writes: see `PgRepositories::mcp`).
     pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
+    /// The servers of the clusters (VEZHA-29 S-RAW-7): the reads on the directory pool, the writes on the favourites pool.
+    pub(crate) server_registry: Arc<dyn vezha_application::ServerRegistry>,
+    /// The agent runtime (VEZHA-29 S-RAW-7), on the agent pool of its own (`PgAgentRepositories`).
+    pub(crate) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
@@ -685,6 +718,33 @@ fn lazy_repositories(
         .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))
 }
 
+/// The ONE place of the production source that builds the agent runtime's pool (VEZHA-29 S-RAW-7): [`open_pg_adapters_on`] for the business
+/// API and [`open_agent_runtime`] for the standalone ingress and enrolment processes both go through it. Lazy: nothing dials until the
+/// first hello.
+fn lazy_agent_repositories(
+    agent: &vezha_adapter_postgres::PgConfig,
+) -> Result<vezha_adapter_postgres::PgAgentRepositories> {
+    vezha_adapter_postgres::PgAgentRepositories::lazy(agent)
+        .map_err(|e| anyhow!("the agent runtime's pool cannot be built: {e}"))
+}
+
+/// The agent runtime of a process that has no repositories of its own (the standalone `MODE=ingress` and `MODE=enrollment`, whose hello,
+/// policy, bootstrap tokens and certificate authority are the port's): the runtime on its lazy pool (VEZHA-29 S-RAW-7), at most
+/// [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`] connections. The same start-up WARN for the bounds an operator's connection string
+/// disables as [`open_pg_adapters`] writes, through the process's own gate.
+pub(crate) fn open_agent_runtime(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<Arc<dyn vezha_application::AgentRuntime>> {
+    let config = agent_pool_config(connection, business_pool_size)?;
+    warn_repositories_disabled_bounds(
+        connection,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
+    Ok(Arc::new(lazy_agent_repositories(&config)?.runtime))
+}
+
 /// The Postgres repositories on TWO pools (PG2c-1, the bulkhead of the PG2b QA's F-1: `PgRepositories` builds both and gives every
 /// repository a clone of its own pool: the favourites a pool of [`FAVORITES_POOL_MAX_SIZE`], the cluster directory and the access port
 /// one of [`REPOSITORY_POOL_MAX_SIZE`]), held as the application's ports. The pools are LAZY (PG1 QA F-2, closed at the PG1
@@ -712,9 +772,10 @@ pub(crate) fn open_pg_adapters_warning_to(
         favorites_pool_config(connection, business_pool_size)?,
         account_pool_config(connection, business_pool_size)?,
         notification_pool_config(connection, business_pool_size)?,
+        agent_pool_config(connection, business_pool_size)?,
     );
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
-    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3)
+    open_pg_adapters_on(configs.0, configs.1, configs.2, configs.3, configs.4)
 }
 
 /// [`open_pg_adapters`] with the statement bound given (the seam of the tests that cannot sleep for 15 s).
@@ -729,6 +790,7 @@ pub(crate) fn open_pg_adapters_with(
         favorites_pool_config_with(connection, business_pool_size, statement_timeout)?,
         account_pool_config_with(connection, business_pool_size, statement_timeout)?,
         notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
+        agent_pool_config_with(connection, business_pool_size, statement_timeout)?,
     )
 }
 
@@ -745,6 +807,7 @@ pub(crate) fn open_pg_adapters_for_each_pool(
         favorites_pool_config(favorites_connection, business_pool_size)?,
         account_pool_config(directory_connection, business_pool_size)?,
         notification_pool_config(directory_connection, business_pool_size)?,
+        agent_pool_config(directory_connection, business_pool_size)?,
     )
 }
 
@@ -753,8 +816,10 @@ fn open_pg_adapters_on(
     favorites: vezha_adapter_postgres::PgConfig,
     account: vezha_adapter_postgres::PgConfig,
     notification: vezha_adapter_postgres::PgConfig,
+    agent: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
     let repositories = lazy_repositories(&directory, &favorites, &account)?;
+    let agent = lazy_agent_repositories(&agent)?;
     // VEZHA-208 S7b-2: the notification use cases, on a pool of their own, from the key and the allow-list the deployment configured.
     // A configuration that cannot be used (a key text the ring refuses, a key file that cannot be read, an entry of the allow-list that is
     // no CIDR) ends the start here, naming the problem and never a key.
@@ -787,6 +852,8 @@ fn open_pg_adapters_on(
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
+        server_registry: Arc::new(repositories.servers),
+        agent_runtime: Arc::new(agent.runtime),
         channels,
     })
 }
@@ -923,6 +990,8 @@ pub(crate) async fn assemble_app_state_with(
         clusters,
         cluster_access,
         mcp_store,
+        server_registry,
+        agent_runtime,
         channels,
     } = repositories;
     let ports = crate::app_state::business_ports(crate::app_state::BusinessAdapters {
@@ -930,6 +999,8 @@ pub(crate) async fn assemble_app_state_with(
         clusters,
         cluster_access,
         mcp_store,
+        server_registry,
+        agent_runtime,
         identity,
         cache,
         mailer,

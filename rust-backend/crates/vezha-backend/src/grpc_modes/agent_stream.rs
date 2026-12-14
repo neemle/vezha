@@ -80,6 +80,7 @@ pub(super) async fn resolve_admission(
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     replay: &crate::nonce_cache::ReplayGuard,
     mcp_store: &dyn vezha_application::McpStore,
+    runtime: &dyn vezha_application::AgentRuntime,
     client_cert: Option<(&GrpcRuntimeState, &axum::http::HeaderMap)>,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {
@@ -114,7 +115,7 @@ pub(super) async fn resolve_admission(
     // identity failure; before the nonce is remembered, so a refused hello burns no proof.
     if let Some((state, headers)) = client_cert
         && !state
-            .client_cert_admits(db, headers, server_id, "Hello")
+            .client_cert_admits(headers, server_id, "Hello")
             .await
             .admitted
     {
@@ -176,7 +177,7 @@ pub(super) async fn resolve_admission(
     // The policy (licence, pause, geo blocks) is decided BEFORE the hello is written to the
     // server row: a hello refused because its geo check cannot be made (VEZHA-161) leaves no
     // version, address or `last_seen_at` behind.
-    let mut policy = resolve_hello_policy(db, server_id, client_ip, geoip).await?;
+    let mut policy = resolve_hello_policy(runtime, server_id, client_ip, geoip).await?;
     // Record agent version, arch, last_ip, and last_seen_at from Hello.
     // Best-effort: ignore errors (column may not exist yet on very old schemas).
     //
@@ -195,12 +196,15 @@ pub(super) async fn resolve_admission(
     // before". Persist as Some(b) and let the column stay non-null
     // once a modern agent connects.
     let has_gui: bool = hello.has_gui;
-    let _ = db
-        .execute(
-            "UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch), \
-             last_ip = COALESCE($3, last_ip), has_gui = $4, last_seen_at = NOW() \
-             WHERE id = $5",
-            &[&agent_ver, &arch, &record_ip, &has_gui, &server_id],
+    let _ = runtime
+        .record_hello(
+            server_id,
+            vezha_application::HelloRecord {
+                agent_version: agent_ver,
+                arch,
+                last_ip: record_ip,
+                has_gui,
+            },
         )
         .await;
     // VEZHA-25 A3 (N2): the capabilities, BOUNDED (at most 32 entries of at most 64 bytes), in a
@@ -211,7 +215,7 @@ pub(super) async fn resolve_admission(
     // that can change anything (F5) and the policy did not ignore it for a geo block (F3), and the
     // mode is decided again against the pin that STANDS afterwards, so that of two hellos racing
     // for the first pin of a server only the winner is Active (F7).
-    settle_hello_pin(db, server_id, client_ip, &mut policy).await;
+    settle_hello_pin(runtime, server_id, client_ip, &mut policy).await;
     let welcome = grpc::Welcome {
         admission: 1,
         rejection_reason: 0,
@@ -301,14 +305,14 @@ pub(super) async fn run_agent_loop(
     to_agent: mpsc::Sender<Result<grpc::ServerToAgent, Status>>,
     cache: crate::SharedCache,
     nats: Option<crate::SharedBus>,
-    pool: crate::PgPool,
+    runtime: Arc<dyn vezha_application::AgentRuntime>,
 ) {
     // The validation state of THIS stream (VEZHA-172): a reconnect is a new stream and starts
     // with a full bucket and no sequence expectation.
     let mut ingest = StreamIngest::new(tokio::time::Instant::now());
     // The presence refresh of THIS stream (VEZHA-173): `servers.last_seen_at` moves at most once
     // per window while accepted telemetry or heartbeats arrive; never awaited here.
-    let mut last_seen = LastSeenRefresher::new(pool, server_id, hub.agent_frames.clone());
+    let mut last_seen = LastSeenRefresher::new(runtime, server_id, hub.agent_frames.clone());
     loop {
         let message = tokio::select! {
             biased;

@@ -34,6 +34,7 @@ async fn started(
         (!ingress).then(|| Arc::new(EnrolmentGuard::new(EnrolmentLimits::default(), 0))),
         ingress.then(|| Arc::new(IngressGuard::new(IngressLimits::default(), 0))),
         crate::app_state::unwired_ports().mcp_store.clone(),
+        crate::app_state::unwired_ports().agent_runtime.clone(),
         &lookup,
     )
 }
@@ -175,8 +176,8 @@ async fn a_renewal_logs_the_presented_and_the_issued_serial_issues_a_backdated_c
         assert!(!text.contains(secret), "the log names a secret");
     }
     // the predecessor is NOT revoked by the renewal (documented: it lives out its 30 days)
-    assert!(!is_revoked(&rig.db, &old.serial_hex).await.unwrap());
-    assert!(!is_revoked(&rig.db, &response.serial).await.unwrap());
+    assert!(!is_revoked(&*rig.runtime, &old.serial_hex).await.unwrap());
+    assert!(!is_revoked(&*rig.runtime, &response.serial).await.unwrap());
 
     // the certificate MintCert issues starts a minute before now and still lives 30 days
     let not_before = response.not_before.as_ref().expect("not_before").seconds;

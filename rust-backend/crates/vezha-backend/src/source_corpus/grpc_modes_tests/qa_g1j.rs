@@ -109,15 +109,13 @@ fn qa_no_file_of_the_agent_hub_cut_spells_a_subject_or_a_key_prefix() {
             // INSERT`, the test-only ageing `UPDATE`, the take `DELETE`, the put-back `INSERT`: 3 in production, the arch
             // gate's `raw-sql-literal` 3): exactly these four statements (one literal of each form) and no other. It was the
             // root's until d8.
+            // VEZHA-29 S-RAW-7: the three production statements (the issue `WITH .. INSERT`, the take `DELETE`, the put-back `INSERT`) are
+            // the `AgentRuntime` port's now (`vezha-adapter-postgres/src/agent_runtime.rs`); what the file holds is the ONE test-only
+            // `UPDATE` of `age_bootstrap_tokens` (a test seam, a statement of the test's own), and no other
             assert_eq!(
                 sql_form_counts(&text),
-                [
-                    ("\"INSERT ", 1),
-                    ("\"UPDATE ", 1),
-                    ("\"DELETE ", 1),
-                    ("\"WITH ", 1)
-                ],
-                "the SQL statements of grpc_modes/runtime_state.rs are not the audited four"
+                [("\"UPDATE ", 1)],
+                "the SQL statements of grpc_modes/runtime_state.rs are not the audited one (the test-only ageing of the tokens)"
             );
         } else {
             for form in sql_forms(&text) {

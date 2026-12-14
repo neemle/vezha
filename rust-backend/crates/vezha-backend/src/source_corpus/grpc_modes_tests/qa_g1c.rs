@@ -675,7 +675,7 @@ fn qa_no_name_the_root_takes_from_a_child_by_a_glob_is_defined_or_imported_elsew
             "grpc_modes/cleanup.rs" => 2,
             "grpc_modes/eviction.rs" => 5,
             "grpc_modes/agent_hub.rs" => 4,
-            "grpc_modes/runtime_state.rs" => 11,
+            "grpc_modes/runtime_state.rs" => 12,
             _ => 3,
         };
         assert_eq!(names.len(), count, "the names read from {child}: {names:?}");
@@ -1050,7 +1050,7 @@ fn qa_the_nats_dispatch_file_makes_no_event_but_the_fourteen_calls_of_the_releas
 /// once`, `retry_once_if_closed`), in no other form.
 #[test]
 fn qa_the_util_file_makes_no_event_but_the_two_calls_of_the_release_note() {
-    assert_no_event_but_the_listed_calls("grpc_modes/util.rs", 1, 1, 0, 0);
+    assert_no_event_but_the_listed_calls("grpc_modes/util.rs", 4, 1, 0, 0);
 }
 
 /// The events of the agent stream child (VEZHA-37 G1e, cut a): the five calls of the G1e release note, `warn!` three
@@ -1152,7 +1152,7 @@ fn qa_the_type_files_make_no_event_but_the_two_warnings_of_the_release_note() {
     // initialisation, the two forms of `business database unavailable`), `warn!` x1 (a bootstrap token that could not be
     // given back) and `debug!` x1 (the bounded step out of time on a connection already condemned), in no other form
     assert_no_event_but_the_listed_calls("grpc_modes/agent_hub.rs", 0, 0, 0, 0);
-    assert_no_event_but_the_listed_calls("grpc_modes/runtime_state.rs", 5, 1, 0, 1);
+    assert_no_event_but_the_listed_calls("grpc_modes/runtime_state.rs", 6, 1, 0, 1);
 }
 
 /// VEZHA-37 G1k (step d8): the seven events of `grpc_modes/runtime_state.rs`, whose target is now

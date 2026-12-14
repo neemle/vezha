@@ -32,10 +32,6 @@ pub(super) const LAST_SEEN_REFRESH_INTERVAL: StdDuration = StdDuration::from_sec
 /// (counted and logged); it never holds the stream's read loop, which does not wait for it at all.
 pub(super) const LAST_SEEN_UPDATE_BOUND: StdDuration = StdDuration::from_secs(1);
 
-/// How long a refresh waits for a place of the pool when every one is in use by another task
-/// (VEZHA-33 S1), inside [`LAST_SEEN_UPDATE_BOUND`].
-const LAST_SEEN_PLACE_WAIT: StdDuration = StdDuration::from_millis(250);
-
 /// The most refresh statements of the whole process that may be in flight at once, whatever the
 /// number of streams. Every refresh is a statement on the ONE connection the business pool holds
 /// (the same one the hello, the policy loops and the telemetry persistence use), and every stream
@@ -353,7 +349,7 @@ impl AgentHub {
 ///   Skips and failures are counted ([`AgentFrameCounters`]) and a failure is logged (at most one
 ///   line per second for the process).
 pub(super) struct LastSeenRefresher {
-    pool: crate::PgPool,
+    runtime: Arc<dyn vezha_application::AgentRuntime>,
     server_id: Uuid,
     counters: Arc<AgentFrameCounters>,
     /// On the runtime's clock, which a test moves (`tokio::time::pause` and `advance`).
@@ -362,13 +358,13 @@ pub(super) struct LastSeenRefresher {
 
 impl LastSeenRefresher {
     pub(super) fn new(
-        pool: crate::PgPool,
+        runtime: Arc<dyn vezha_application::AgentRuntime>,
         server_id: Uuid,
         counters: Arc<AgentFrameCounters>,
     ) -> Self {
         let due = tokio::time::Instant::now() + LAST_SEEN_REFRESH_INTERVAL;
         Self {
-            pool,
+            runtime,
             server_id,
             counters,
             due,
@@ -381,7 +377,7 @@ impl LastSeenRefresher {
         if now < self.due {
             return;
         }
-        if self.pool.cooling_down() {
+        if self.runtime.backing_off() {
             self.due = now + LAST_SEEN_REFRESH_INTERVAL;
             self.counters
                 .last_seen_skipped_cooling
@@ -396,33 +392,27 @@ impl LastSeenRefresher {
             return;
         };
         self.due = now + LAST_SEEN_REFRESH_INTERVAL;
-        let pool = self.pool.clone();
+        let runtime = self.runtime.clone();
         let counters = self.counters.clone();
         let server_id = self.server_id;
         tokio::spawn(async move {
             let _slot = slot;
-            let statement = async {
-                // a place taken by another task's statement is waited for briefly (VEZHA-33 S1);
-                // no idle connection at all (a database that is down) is still an answer at once
-                let conn = pool.usable_connection_within(LAST_SEEN_PLACE_WAIT).await?;
-                Some(
-                    conn.execute(
-                        "UPDATE servers SET last_seen_at = NOW() WHERE id = $1",
-                        &[&server_id],
-                    )
-                    .await,
-                )
-            };
-            match tokio::time::timeout(LAST_SEEN_UPDATE_BOUND, statement).await {
-                Ok(Some(Ok(_))) => {
+            // HOT (VEZHA-29 S-RAW-7, D9): ONE keyed statement through the port, under the client's bound. A call that is not answered by
+            // the bound is DROPPED, and a dropped call closes the connection it holds (`call::checkout` hands it out condemned), so a
+            // black-holed refresh never leaves a stuck socket in the pool. No connection to be had (the pool is full or held off: the
+            // port's `Unavailable`) is "skipped, nothing tried", as it was when the in-tree pool had no usable connection.
+            match tokio::time::timeout(LAST_SEEN_UPDATE_BOUND, runtime.touch_last_seen(server_id))
+                .await
+            {
+                Ok(Ok(())) => {
                     counters.last_seen_written.fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(None) => {
+                Ok(Err(err)) if err.is_unavailable() => {
                     counters
                         .last_seen_skipped_unavailable
                         .fetch_add(1, Ordering::Relaxed);
                 }
-                Ok(Some(Err(_))) | Err(_) => {
+                Ok(Err(_)) | Err(_) => {
                     let total = counters.last_seen_failed.fetch_add(1, Ordering::Relaxed) + 1;
                     if let Some(suppressed) =
                         counters.log_last_seen.permit(std::time::Instant::now())

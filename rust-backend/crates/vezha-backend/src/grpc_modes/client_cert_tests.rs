@@ -31,6 +31,8 @@ struct Rig {
     _test_db: TestDb,
     db: tokio_postgres::Client,
     pool: PgPool,
+    /// The agent runtime over the same database (VEZHA-29 S-RAW-7: the revocation store and the hello admission are the port's).
+    runtime: Arc<dyn vezha_application::AgentRuntime>,
     /// A server with no identity secret that has been seen (admitted on its id: the Hello needs no
     /// HMAC here, so the tests are about the certificate only).
     legacy: Uuid,
@@ -74,6 +76,8 @@ async fn rig() -> Rig {
         .await
         .expect("seed a server");
     }
+    let runtime = crate::bootstrap::config::open_agent_runtime(test_db.url(), 4)
+        .expect("the agent runtime over the test database");
     let pool = PgPool::new(test_db.url(), "client-cert-pool")
         .await
         .expect("a pool");
@@ -81,6 +85,7 @@ async fn rig() -> Rig {
         _test_db: test_db,
         db,
         pool,
+        runtime,
         legacy,
         enrolled,
     }
@@ -103,6 +108,7 @@ fn runtime_in(
         crate::redis_stub::disabled_cache(),
         None,
     )
+    .with_agent_runtime(rig.runtime.clone())
     .with_client_cert(cert.clone());
     (Arc::new(state), cert)
 }
@@ -123,6 +129,7 @@ async fn admit(
         None,
         &state.hello_replay,
         state.mcp_store(),
+        &*rig.runtime,
         cert_headers.as_ref().map(|h| (&**state, h)),
     )
     .await
@@ -150,7 +157,7 @@ async fn cases(rig: &Rig, state: &Arc<GrpcRuntimeState>) -> Vec<Case> {
     let (other_pem, _) = leaf(&ca, &Spec::for_server(Uuid::new_v4()));
     let revoked = mint_agent_cert(&ca, server).expect("mint");
     assert!(
-        revoke(&rig.db, &revoked.serial_hex, Some(server), "test")
+        revoke(&*rig.runtime, &revoked.serial_hex, Some(server), "test")
             .await
             .expect("revoke")
     );
@@ -376,19 +383,19 @@ async fn a_revocation_lookup_that_fails_refuses_in_enforce_and_counts_nothing_in
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_revocation_store_revokes_once_and_compares_serials_without_padding() {
     let rig = rig().await;
-    assert!(!is_revoked(&rig.db, "abcdef").await.unwrap());
+    assert!(!is_revoked(&*rig.runtime, "abcdef").await.unwrap());
     assert!(
-        revoke(&rig.db, "00ABCDEF", Some(rig.legacy), "lost host")
+        revoke(&*rig.runtime, "00ABCDEF", Some(rig.legacy), "lost host")
             .await
             .unwrap()
     );
     assert!(
-        is_revoked(&rig.db, "abcdef").await.unwrap(),
+        is_revoked(&*rig.runtime, "abcdef").await.unwrap(),
         "stored without padding or case"
     );
-    assert!(is_revoked(&rig.db, "0ABCDEF").await.unwrap());
+    assert!(is_revoked(&*rig.runtime, "0ABCDEF").await.unwrap());
     assert!(
-        !revoke(&rig.db, "abcdef", None, "second reason")
+        !revoke(&*rig.runtime, "abcdef", None, "second reason")
             .await
             .unwrap(),
         "revoking twice writes nothing"
@@ -404,7 +411,7 @@ async fn the_revocation_store_revokes_once_and_compares_serials_without_padding(
         .get(0);
     assert_eq!(reason, "lost host", "the first reason stays");
     assert!(
-        !is_revoked(&rig.db, "abcde").await.unwrap(),
+        !is_revoked(&*rig.runtime, "abcde").await.unwrap(),
         "a prefix is another serial"
     );
     // the revocation names a serial, not a server: it outlives the server row
@@ -412,7 +419,7 @@ async fn the_revocation_store_revokes_once_and_compares_serials_without_padding(
         .execute("DELETE FROM servers WHERE id = $1", &[&rig.legacy])
         .await
         .unwrap();
-    assert!(is_revoked(&rig.db, "abcdef").await.unwrap());
+    assert!(is_revoked(&*rig.runtime, "abcdef").await.unwrap());
 }
 
 // --- the renewal ----------------------------------------------------------------------------
@@ -529,7 +536,7 @@ fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
         .and_then(|rest| rest.split("async fn send_welcome(").next())
         .expect("resolve_admission");
     let cert_at = hello
-        .find("client_cert_admits(db, headers, server_id, \"Hello\")")
+        .find("client_cert_admits(headers, server_id, \"Hello\")")
         .expect("the Hello check");
     assert!(
         hello
@@ -553,7 +560,7 @@ fn the_check_is_wired_after_the_proof_and_before_the_nonce_on_both_paths() {
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("renew");
     let cert_at = renew
-        .find("client_cert_admits(&db, headers, server_id, CALL)")
+        .find("client_cert_admits(headers, server_id, CALL)")
         .expect("the renewal check");
     assert!(renew.find("check(key, server_id, &hello)").unwrap() < cert_at);
     assert!(cert_at < renew.find("remember_proof(").unwrap());

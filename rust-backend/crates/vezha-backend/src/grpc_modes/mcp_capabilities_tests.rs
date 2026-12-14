@@ -94,6 +94,8 @@ async fn admit(
         None,
         &state.hello_replay,
         &*store,
+        &*crate::bootstrap::config::open_agent_runtime(rig._test_db.url(), 4)
+            .expect("the agent runtime of the test database"),
         None,
     )
     .await

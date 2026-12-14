@@ -117,6 +117,7 @@ fn sorted(mut list: Vec<&str>) -> Vec<String> {
 fn qa_the_util_file_has_the_audited_visibility() {
     let expected = sorted(vec![
         "private use super",
+        "private const DATABASE_OPERATION_FAILED",
         "private impl",
         "private impl",
         "pub(super) fn parse_uuid",
@@ -124,6 +125,7 @@ fn qa_the_util_file_has_the_audited_visibility() {
         "pub(super) fn non_empty_or",
         "pub(super) fn parse_env_i32",
         "pub(super) fn db_status",
+        "pub(super) fn port_status",
         "pub(super) struct LostConnection",
         "pub(super) fn is_lost_connection",
         "pub(super) fn is_connection_loss_sqlstate",
@@ -1207,7 +1209,7 @@ fn qa_the_hub_tunnels_file_has_no_ambient_effect() {
         // no `unwrap`, no span
         (
             "grpc_modes/runtime_state.rs",
-            &[(".spawn(", 1), (".expect(", 2), ("format!(", 2)],
+            &[(".spawn(", 1), ("Instant::now", 1), (".expect(", 2), ("format!(", 2)],
         ),
         // VEZHA-37 G1k (step d8): the struct of the hub and its companions hold none of the words (they are declarations)
         ("grpc_modes/agent_hub.rs", &[]),
@@ -1480,6 +1482,7 @@ fn qa_the_runtime_state_file_has_the_audited_visibility() {
             "private const ENROLMENT_DB_CALL_TIMEOUT",
             "private const ENROLMENT_DB_CALL_TIMEOUT",
             "pub(super) fn within_db_bound_on",
+            "pub(super) fn within_bound",
             "pub(super) struct BootstrapSession",
             "private impl",
             "private const BOOTSTRAP_TOKEN_TTL_MINUTES",
@@ -1506,6 +1509,10 @@ fn qa_the_runtime_state_file_has_the_audited_visibility() {
             "pub(super) client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,",
             // VEZHA-29 S-RAW-3: the MCP store of the Hello admission (the field, its setter and its reader)
             "pub(super) mcp_store: Arc<dyn vezha_application::McpStore>,",
+            "pub(super) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,",
+            "pub(crate) fn with_agent_runtime(",
+            "pub(crate) fn agent_runtime(&self) -> &Arc<dyn vezha_application::AgentRuntime> {",
+            "pub(super) async fn within_bound<T>(",
             "pub(crate) fn with_mcp_store(mut self, store: Arc<dyn vezha_application::McpStore>) -> Self {",
             "pub(crate) fn mcp_store(&self) -> &dyn vezha_application::McpStore {",
             "pub(super) async fn within_db_bound_on<T>(",

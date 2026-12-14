@@ -95,27 +95,70 @@ type PolicyReadRow = (
     Option<bool>,
 );
 
+/// The statement of [`AgentRuntime::policy_row`] (a macro: the builder's type has no name; the text function below renders the SAME builder).
+macro_rules! policy_query {
+    ($server:expr) => {
+        servers::table
+            .inner_join(clusters::table.on(clusters::id.eq(servers::cluster_id)))
+            .left_join(app_users::table.on(app_users::id.eq(clusters::owner_id)))
+            .filter(servers::id.eq($server))
+            .select((
+                servers::platform_paused,
+                coalesce(servers::pinned_ip, ""),
+                servers::ip_stick_mode,
+                servers::ingest_mode,
+                clusters::owner_id,
+                clusters::enabled_collectors_json,
+                app_users::id.nullable(),
+                app_users::blocked_at.nullable(),
+                app_users::deleted_at.nullable(),
+                app_users::platform_paused.nullable(),
+                app_users::is_admin.nullable(),
+            ))
+    };
+}
+
+/// The statement of [`AgentRuntime::touch_last_seen`] (HOT).
+macro_rules! touch_query {
+    ($server:expr) => {
+        diesel::update(servers::table.find($server))
+            .set(servers::last_seen_at.eq(clock!().nullable()))
+    };
+}
+
+/// The statement of [`AgentRuntime::take_bootstrap_token`].
+macro_rules! take_query {
+    ($hash:expr, $server:expr) => {
+        diesel::delete(
+            bootstrap_tokens::table
+                .filter(bootstrap_tokens::token_hash.eq($hash))
+                .filter(bootstrap_tokens::server_id.eq($server))
+                .filter(bootstrap_tokens::expires_at.gt(clock!())),
+        )
+        .returning((bootstrap_tokens::server_id, bootstrap_tokens::expires_at))
+    };
+}
+
+/// The text of the statements the plans test compares with the old ones: as text with the bound values.
+#[doc(hidden)]
+pub fn policy_row_statement(server: Uuid) -> String {
+    diesel::debug_query::<diesel::pg::Pg, _>(&policy_query!(server)).to_string()
+}
+
+/// See [`policy_row_statement`].
+#[doc(hidden)]
+pub fn touch_statement(server: Uuid) -> String {
+    diesel::debug_query::<diesel::pg::Pg, _>(&touch_query!(server)).to_string()
+}
+
+/// See [`policy_row_statement`].
+#[doc(hidden)]
+pub fn take_statement(hash: &[u8], server: Uuid) -> String {
+    diesel::debug_query::<diesel::pg::Pg, _>(&take_query!(hash, server)).to_string()
+}
+
 async fn policy_of(conn: &mut Conn, server: Uuid) -> Result<Option<PolicyRow>, RepoError> {
-    let row: Option<PolicyReadRow> = servers::table
-        .inner_join(clusters::table.on(clusters::id.eq(servers::cluster_id)))
-        .left_join(app_users::table.on(app_users::id.eq(clusters::owner_id)))
-        .filter(servers::id.eq(server))
-        .select((
-            servers::platform_paused,
-            coalesce(servers::pinned_ip, ""),
-            servers::ip_stick_mode,
-            servers::ingest_mode,
-            clusters::owner_id,
-            clusters::enabled_collectors_json,
-            app_users::id.nullable(),
-            app_users::blocked_at.nullable(),
-            app_users::deleted_at.nullable(),
-            app_users::platform_paused.nullable(),
-            app_users::is_admin.nullable(),
-        ))
-        .first(conn)
-        .await
-        .optional()?;
+    let row: Option<PolicyReadRow> = policy_query!(server).first(conn).await.optional()?;
     let Some((
         platform_paused,
         pinned_ip,
@@ -234,10 +277,7 @@ async fn hello(conn: &mut Conn, server: Uuid, record: HelloRecord) -> Result<(),
 }
 
 async fn touch(conn: &mut Conn, server: Uuid) -> Result<(), RepoError> {
-    diesel::update(servers::table.find(server))
-        .set(servers::last_seen_at.eq(clock!().nullable()))
-        .execute(conn)
-        .await?;
+    touch_query!(server).execute(conn).await?;
     Ok(())
 }
 
@@ -275,16 +315,10 @@ async fn take(
     hash: Vec<u8>,
     server: Uuid,
 ) -> Result<Option<BootstrapGrant>, RepoError> {
-    let taken: Option<(Uuid, OffsetDateTime)> = diesel::delete(
-        bootstrap_tokens::table
-            .filter(bootstrap_tokens::token_hash.eq(hash))
-            .filter(bootstrap_tokens::server_id.eq(server))
-            .filter(bootstrap_tokens::expires_at.gt(clock!())),
-    )
-    .returning((bootstrap_tokens::server_id, bootstrap_tokens::expires_at))
-    .get_result(conn)
-    .await
-    .optional()?;
+    let taken: Option<(Uuid, OffsetDateTime)> = take_query!(hash, server)
+        .get_result(conn)
+        .await
+        .optional()?;
     taken
         .map(|(server_id, expires_at)| {
             Ok(BootstrapGrant {

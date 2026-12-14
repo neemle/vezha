@@ -147,7 +147,7 @@ fn qa_the_word_pub_occurs_in_the_hub_child_files_exactly_as_audited() {
         ("grpc_modes/agent_hub.rs", 39),
         // the runtime state and the bootstrap-token block (48 words: 32 the compiler's, 13 the items' own, and the 3 of the MCP store of
         // the Hello admission, VEZHA-29 S-RAW-3: the `pub(super)` field, `with_mcp_store`, `mcp_store`)
-        ("grpc_modes/runtime_state.rs", 48),
+        ("grpc_modes/runtime_state.rs", 52),
     ] {
         let text = grpc_modes_production_files()
             .into_iter()

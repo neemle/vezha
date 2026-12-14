@@ -208,7 +208,9 @@ fn qa_the_util_file_holds_the_two_events_of_the_release_note() {
         .expect("the corpus holds grpc_modes/util.rs")
         .1;
     let count = |needle: &str| production.matches(needle).count();
-    assert_eq!(count("error!("), 1, "the error! event");
+    // VEZHA-29 S-RAW-7: `db_status` writes one, `port_status` (the agent runtime port's counterpart) three: the two forms of the outage line (the
+    // first one of a window, the one that counts what it held back) and the statement that failed
+    assert_eq!(count("error!("), 4, "the error! events");
     assert_eq!(count("warn!("), 1, "the warn! event");
     for forbidden in [
         "info!(",

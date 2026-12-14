@@ -67,6 +67,8 @@ struct State {
     revoked: Vec<(String, Option<Uuid>, String)>,
     failing: Option<RepoError>,
     backing_off: bool,
+    touches: usize,
+    hang_touches: bool,
     issued: usize,
 }
 
@@ -92,6 +94,16 @@ impl InMemoryAgentRuntime {
     /// `Some(error)`: every call fails with it until called again with `None`; nothing is changed by a failing call.
     pub fn fail_with(&self, error: Option<RepoError>) {
         self.lock().failing = error;
+    }
+
+    /// The refresh calls made so far (a call that failed, hung or was refused counts).
+    pub fn touch_calls(&self) -> usize {
+        self.lock().touches
+    }
+
+    /// `true`: every [`AgentRuntime::touch_last_seen`] stays pending for ever (a statement the database never answers).
+    pub fn hang_touches(&self, hang: bool) {
+        self.lock().hang_touches = hang;
     }
 
     /// What [`AgentRuntime::backing_off`] answers.
@@ -233,6 +245,14 @@ impl AgentRuntime for InMemoryAgentRuntime {
     }
 
     async fn touch_last_seen(&self, server: Uuid) -> Result<(), RepoError> {
+        let hang = {
+            let mut state = self.lock();
+            state.touches += 1;
+            state.hang_touches
+        };
+        if hang {
+            std::future::pending::<()>().await;
+        }
         let mut state = self.up()?;
         if let Some(rec) = server_mut(&mut state, server) {
             rec.seen = true;

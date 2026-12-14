@@ -43,7 +43,7 @@ pub struct Cluster {
 }
 
 // last_seen_at reserved for heartbeat-based presence calc
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Server {
     pub id: Uuid,
     pub cluster_id: Uuid,

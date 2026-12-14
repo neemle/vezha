@@ -256,6 +256,14 @@ mod mcp_sraw3_xdiff_tests;
 #[cfg(test)]
 mod mcp_store_tests;
 #[cfg(test)]
+mod server_delete_fixtures_tests;
+#[cfg(test)]
+mod sraw7_lab_tests;
+#[cfg(test)]
+mod agent_pool_budget_tests;
+#[cfg(test)]
+pub(crate) use server_delete_fixtures_tests::{DELETE_SERVER_SQL, LEGACY_ENROLLMENT_OTPS_PROBE_SQL};
+#[cfg(test)]
 mod mcp_tl_tests;
 #[cfg(test)]
 mod mcp_unfinished_gauge_tests;

@@ -328,7 +328,7 @@ pub(super) async fn renew(
     let mut presented_serial = None;
     if let Some(headers) = cert_headers {
         let check = state
-            .client_cert_admits(&db, headers, server_id, CALL)
+            .client_cert_admits(headers, server_id, CALL)
             .await;
         if !check.admitted {
             return Err(refuse(

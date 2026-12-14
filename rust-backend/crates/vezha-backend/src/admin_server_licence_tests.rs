@@ -549,7 +549,10 @@ async fn the_list_and_the_agent_handshake_agree_on_the_same_database_rows() {
         let licence = w.licence("Total", k.start, k.end, k.extra).await;
         w.assign(server, licence, k.activates, k.deactivated).await;
         let listed = !is_none(&w.shown(server).await);
-        let checked = crate::grpc_modes::load_licence_of_server(&w.client, server)
+        // (VEZHA-29 S-RAW-7: the entitlement check is the agent runtime's read, on a pool of the test database)
+        let runtime = crate::bootstrap::config::open_agent_runtime(w._db.url(), 4)
+            .expect("the agent runtime over the test database");
+        let checked = crate::grpc_modes::load_licence_of_server(&*runtime, server)
             .await
             .expect("the entitlement check loads")
             .licence

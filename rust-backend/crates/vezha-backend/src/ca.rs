@@ -27,8 +27,8 @@ use rcgen::{
     BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair,
     KeyUsagePurpose, SanType, SerialNumber,
 };
-use tokio_postgres::Client;
 use uuid::Uuid;
+use vezha_application::AgentRuntime;
 
 const CA_COMMON_NAME: &str = "Vezha Internal Agent CA";
 const AGENT_CERT_TTL_DAYS: i64 = 30;
@@ -51,43 +51,31 @@ pub struct CaMaterial {
 /// first call. Idempotent across replicas — concurrent first-call
 /// races are resolved by the `ON CONFLICT DO NOTHING` and a
 /// re-SELECT.
-pub async fn ensure_ca_credentials(client: &Client) -> Result<CaMaterial> {
-    if let Some(material) = load_ca(client).await? {
+pub async fn ensure_ca_credentials(runtime: &dyn AgentRuntime) -> Result<CaMaterial> {
+    if let Some(material) = load_ca(runtime).await? {
         return Ok(material);
     }
     // Race-window: two replicas may both try to insert. ON CONFLICT
     // DO NOTHING + re-select means at most one row ever wins; the
     // loser reads the winner's row.
     let (cert_pem, key_pem) = generate_ca()?;
-    let inserted = client
-        .execute(
-            "INSERT INTO ca_credentials (id, cert_pem, key_pem) VALUES (1, $1, $2) \
-             ON CONFLICT (id) DO NOTHING",
-            &[&cert_pem, &key_pem],
-        )
+    let inserted = runtime
+        .insert_ca(&cert_pem, &key_pem)
         .await
         .context("insert CA")?;
-    if inserted == 0 {
+    if !inserted {
         // Another replica won the race; load theirs.
-        return load_ca(client)
+        return load_ca(runtime)
             .await?
             .ok_or_else(|| anyhow!("CA insert lost the race but row missing on re-select"));
     }
     parse_ca_pem(&cert_pem, &key_pem)
 }
 
-async fn load_ca(client: &Client) -> Result<Option<CaMaterial>> {
-    let row = client
-        .query_opt(
-            "SELECT cert_pem, key_pem FROM ca_credentials WHERE id = 1",
-            &[],
-        )
-        .await
-        .context("select CA")?;
+async fn load_ca(runtime: &dyn AgentRuntime) -> Result<Option<CaMaterial>> {
+    let row = runtime.load_ca().await.context("select CA")?;
     let Some(row) = row else { return Ok(None) };
-    let cert_pem: String = row.get("cert_pem");
-    let key_pem: String = row.get("key_pem");
-    Ok(Some(parse_ca_pem(&cert_pem, &key_pem)?))
+    Ok(Some(parse_ca_pem(&row.cert_pem, &row.key_pem)?))
 }
 
 // (mTLS phase 1b's `ensure_server_cert` / `ServerCertMaterial` helpers

@@ -6092,13 +6092,10 @@ async fn the_licence_resolver_still_treats_a_cancelled_licence_as_not_licensing(
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let fixture = built.fixture.as_ref().unwrap();
     let (web, db_server) = (fixture.id("server_id"), fixture.id("db_server_id"));
-    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "admin-suite-resolver")
-        .await
-        .unwrap();
     let licence_of = |server: Uuid| {
-        let probe = &probe;
+        let probe = &built.app.state.ports.agent_runtime;
         async move {
-            crate::grpc_modes::load_licence_of_server(probe, server)
+            crate::grpc_modes::load_licence_of_server(&**probe, server)
                 .await
                 .expect("load the licence of the server")
                 .licence
@@ -6797,13 +6794,10 @@ async fn the_licence_resolver_sees_the_issued_licence_and_not_the_replaced_one()
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let fixture = built.fixture.as_ref().unwrap();
     let (web, db_server) = (fixture.id("server_id"), fixture.id("db_server_id"));
-    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha85-resolver")
-        .await
-        .unwrap();
     let licence_of = |server: Uuid| {
-        let probe = &probe;
+        let probe = &built.app.state.ports.agent_runtime;
         async move {
-            crate::grpc_modes::load_licence_of_server(probe, server)
+            crate::grpc_modes::load_licence_of_server(&**probe, server)
                 .await
                 .expect("load the licence of the server")
                 .licence
@@ -7159,9 +7153,9 @@ async fn a_future_start_replaces_every_current_and_pending_assignment_today() {
         "one of them is pending"
     );
     let licence_of = |server: Uuid| {
-        let probe = &probe;
+        let probe = &built.app.state.ports.agent_runtime;
         async move {
-            crate::grpc_modes::load_licence_of_server(probe, server)
+            crate::grpc_modes::load_licence_of_server(&**probe, server)
                 .await
                 .expect("load the licence of the server")
                 .licence
@@ -8119,13 +8113,10 @@ async fn deleting_a_licence_does_not_change_the_effective_level_of_its_server() 
     assert_clean_environment();
     let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
     let web = built.fixture.as_ref().unwrap().id("server_id");
-    let probe = connect_postgres(built.app.db.as_ref().unwrap().url(), "vezha86-level")
-        .await
-        .unwrap();
     let level_of = || {
-        let probe = &probe;
+        let probe = &built.app.state.ports.agent_runtime;
         async move {
-            crate::grpc_modes::load_licence_of_server(probe, web)
+            crate::grpc_modes::load_licence_of_server(&**probe, web)
                 .await
                 .expect("load the licence of the server")
                 .licence

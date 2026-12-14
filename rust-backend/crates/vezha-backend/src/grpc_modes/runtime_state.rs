@@ -37,6 +37,11 @@ pub struct GrpcRuntimeState {
     /// logged, the capabilities stay as they were, which can only make the MCP gate refuse): the embedded ingress is given the one of the
     /// API process's ports, the standalone `MODE=ingress` builds its own over a lazy pool of its own.
     pub(super) mcp_store: Arc<dyn vezha_application::McpStore>,
+    /// The agent runtime (VEZHA-29 S-RAW-7): the policy of a hello and of a stream, the hello's facts, the `last_seen_at` refresh, the
+    /// bootstrap tokens, the certificate authority and the revoked certificates. NOT WIRED until [`GrpcRuntimeState::with_agent_runtime`]
+    /// (every call then fails with the fixed database failure and nothing is admitted: fail closed): the embedded ingress takes the one of
+    /// the API process's ports, the standalone `MODE=ingress` and `MODE=enrollment` build their own over a lazy pool (`open_agent_runtime`).
+    pub(super) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -95,6 +100,36 @@ pub(super) async fn within_db_bound_on<T>(
     }
 }
 
+/// The bound of a step of the AGENT RUNTIME port (VEZHA-29 S-RAW-7): the 30 s policy refresh of a live stream. The port's call is a future
+/// that owns its connection (`checkout` hands it out condemned and only a call that ENDS gives it back), so out of time the step's future is
+/// dropped and the connection it held is closed with it, never handed out again: what `mark_stalled` did for the in-tree pool. The answer is
+/// the fixed `Internal` text of every database failure; one `ERROR` per 10 s for the process, with the number held back.
+pub(super) async fn within_bound<T>(
+    limit: StdDuration,
+    step: impl Future<Output = Result<T, Status>>,
+) -> Result<T, Status> {
+    // (a test process asks for every line: the gate of a process is shared by all its tests; the interval itself is the product's)
+    static OUT_OF_TIME_LOG: crate::log_gate::IntervalGate =
+        crate::log_gate::IntervalGate::new(if cfg!(test) {
+            StdDuration::ZERO
+        } else {
+            StdDuration::from_secs(10)
+        });
+    match tokio::time::timeout(limit, step).await {
+        Ok(answer) => answer,
+        Err(_elapsed) => {
+            if let Some(held_back) = OUT_OF_TIME_LOG.due(std::time::Instant::now()) {
+                error!(
+                    bound = ?limit,
+                    held_back,
+                    "grpc: the agent runtime did not answer a bounded step (an enrolment call or a policy refresh) within its bound; its connection is closed. Logged at most once every 10 seconds"
+                );
+            }
+            Err(fixed(Code::Internal, "[0x000C0001] database unavailable"))
+        }
+    }
+}
+
 #[derive(Clone)]
 pub(super) struct BootstrapSession {
     pub(super) server_id: Uuid,
@@ -110,6 +145,7 @@ impl GrpcRuntimeState {
         nats_client: Option<crate::SharedBus>,
     ) -> Self {
         let hello_replay = Arc::new(crate::nonce_cache::ReplayGuard::new(cache.clone()));
+        let unwired = vezha_application::Ports::unwired(Arc::new(crate::app_state::BackendClock));
         Self {
             business_db,
             agent_hub,
@@ -123,9 +159,23 @@ impl GrpcRuntimeState {
             hello_replay,
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             client_cert: Arc::new(crate::client_cert_header::ClientCertRuntime::off()),
-            mcp_store: vezha_application::Ports::unwired(Arc::new(crate::app_state::BackendClock))
-                .mcp_store,
+            mcp_store: unwired.mcp_store,
+            agent_runtime: unwired.agent_runtime,
         }
+    }
+
+    /// This runtime reading and writing the agent side's rows through `runtime` (see the field).
+    pub(crate) fn with_agent_runtime(
+        mut self,
+        runtime: Arc<dyn vezha_application::AgentRuntime>,
+    ) -> Self {
+        self.agent_runtime = runtime;
+        self
+    }
+
+    /// The agent runtime of this process.
+    pub(crate) fn agent_runtime(&self) -> &Arc<dyn vezha_application::AgentRuntime> {
+        &self.agent_runtime
     }
 
     /// This runtime recording the Hello capabilities through `store` (see the field).
@@ -180,7 +230,6 @@ impl GrpcRuntimeState {
     /// that was presented when it verified as a certificate of the server (an `ok` or a `revoked`).
     pub(super) async fn client_cert_admits(
         &self,
-        db: &tokio_postgres::Client,
         headers: &axum::http::HeaderMap,
         server_id: Uuid,
         call: &str,
@@ -198,7 +247,7 @@ impl GrpcRuntimeState {
             datetime::unix_now(),
         );
         let revoked = match &verified {
-            Ok(found) => match cch::is_revoked(db, &found.serial_hex).await {
+            Ok(found) => match cch::is_revoked(&*self.agent_runtime, &found.serial_hex).await {
                 Ok(revoked) => revoked,
                 Err(err) => {
                     error!(%server_id, error = %crate::error_chain(&err), "client certificate: revocation lookup failed");
@@ -280,11 +329,18 @@ impl GrpcRuntimeState {
     pub(super) async fn ca(&self) -> Result<Arc<crate::ca::CaMaterial>, Status> {
         self.ca
             .get_or_try_init(|| async {
-                let db = self.db().await?;
-                crate::ca::ensure_ca_credentials(&db)
+                crate::ca::ensure_ca_credentials(&*self.agent_runtime)
                     .await
                     .map(Arc::new)
                     .map_err(|e| {
+                        // a store that cannot be reached is the fixed outage text every other call of the runtime answers (the
+                        // CA's own failure, a row that is not a PEM, keeps its text)
+                        if let Some(unavailable) = e
+                            .downcast_ref::<vezha_application::RepoError>()
+                            .filter(|err| err.is_unavailable())
+                        {
+                            return port_status(unavailable.clone());
+                        }
                         error!(error = %crate::error_chain(e.as_ref()), "ensure_ca_credentials failed");
                         fixed(Code::Internal, "[0x000C0010] CA initialisation failed")
                     })
@@ -325,18 +381,10 @@ impl GrpcRuntimeState {
     pub(super) async fn issue_bootstrap_token(&self, server_id: Uuid) -> Result<String, Status> {
         let token = format!("{}:{}", server_id, Uuid::new_v4().as_simple());
         let hash = bootstrap_token_hash(&token);
-        let db = self.db().await?;
-        db.execute(
-            "WITH cleanup AS ( \
-               DELETE FROM bootstrap_tokens WHERE server_id = $2 AND expires_at <= now() \
-               RETURNING 1 \
-             ) \
-             INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
-             VALUES ($1, $2, now() + make_interval(mins => $3))",
-            &[&hash, &server_id, &BOOTSTRAP_TOKEN_TTL_MINUTES],
-        )
-        .await
-        .map_err(db_status)?;
+        self.agent_runtime
+            .issue_bootstrap_token(hash, server_id, BOOTSTRAP_TOKEN_TTL_MINUTES)
+            .await
+            .map_err(port_status)?;
         Ok(token)
     }
 
@@ -372,20 +420,15 @@ impl GrpcRuntimeState {
             return Ok(None);
         };
         let hash = bootstrap_token_hash(token);
-        self.within_db_bound(async {
-            let db = self.db().await?;
-            let row = db
-                .query_opt(
-                    "DELETE FROM bootstrap_tokens \
-                     WHERE token_hash = $1 AND server_id = $2 AND expires_at > now() \
-                     RETURNING server_id, expires_at",
-                    &[&hash, &server_id],
-                )
+        within_bound(self.db_call_limit, async {
+            let taken = self
+                .agent_runtime
+                .take_bootstrap_token(hash, server_id)
                 .await
-                .map_err(db_status)?;
-            Ok(row.map(|row| BootstrapSession {
-                server_id: row.get("server_id"),
-                expires_at: row.get("expires_at"),
+                .map_err(port_status)?;
+            Ok(taken.map(|grant| BootstrapSession {
+                server_id: grant.server_id,
+                expires_at: grant.expires_at,
             }))
         })
         .await
@@ -402,19 +445,13 @@ impl GrpcRuntimeState {
     /// ([`TakenToken`]).
     pub(super) async fn restore_bootstrap_token(&self, token: &str, session: &BootstrapSession) {
         let hash = bootstrap_token_hash(token);
-        let restored = self
-            .within_db_bound(async {
-                let db = self.db().await?;
-                db.execute(
-                    "INSERT INTO bootstrap_tokens (token_hash, server_id, expires_at) \
-                     SELECT $1, $2, $3::timestamptz WHERE $3::timestamptz > now() \
-                     ON CONFLICT (token_hash) DO NOTHING",
-                    &[&hash, &session.server_id, &session.expires_at],
-                )
+        let restored = within_bound(self.db_call_limit, async {
+            self.agent_runtime
+                .restore_bootstrap_token(hash, session.server_id, session.expires_at)
                 .await
-                .map_err(db_status)
-            })
-            .await;
+                .map_err(port_status)
+        })
+        .await;
         if let Err(err) = restored {
             warn!(
                 server_id = %session.server_id,

@@ -876,7 +876,10 @@ async fn the_loser_of_the_ca_race_takes_the_authority_of_the_winner() {
     apply_business_schema_at_start(source.db.url())
         .await
         .unwrap();
-    crate::ca::ensure_ca_credentials(&source.admin)
+    // (VEZHA-29 S-RAW-7: the CA is the agent runtime's)
+    let source_runtime = crate::bootstrap::config::open_agent_runtime(source.db.url(), 2)
+        .expect("the agent runtime");
+    crate::ca::ensure_ca_credentials(&*source_runtime)
         .await
         .expect("a CA");
     let row = source
@@ -905,15 +908,15 @@ async fn the_loser_of_the_ca_race_takes_the_authority_of_the_winner() {
     )
     .await
     .unwrap();
-    let loser_client = connect_postgres(world.db.url(), "startup-qa-loser")
-        .await
-        .unwrap();
+    let loser_runtime = crate::bootstrap::config::open_agent_runtime(world.db.url(), 2)
+        .expect("the agent runtime");
     let loser = tokio::spawn(async move {
-        crate::ca::ensure_ca_credentials(&loser_client)
+        crate::ca::ensure_ca_credentials(&*loser_runtime)
             .await
             .map(|material| material.cert_pem)
     });
-    let waited = wait_for_a_queued_statement(&world.admin, "INSERT INTO ca_credentials").await;
+    // (the adapter's statement names the table quoted, as diesel writes it)
+    let waited = wait_for_a_queued_statement(&world.admin, "INSERT INTO \"ca_credentials\"").await;
     // commit first: a failed wait must not leave the loser hanging on the lock
     tx.commit().await.unwrap();
     waited.expect("the loser reached its INSERT and waits for the winner");

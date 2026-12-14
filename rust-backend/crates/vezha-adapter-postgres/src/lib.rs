@@ -44,7 +44,7 @@ pub mod server_registry;
 pub mod tx;
 
 pub use access::PgClusterAccess;
-pub use agent_runtime::PgAgentRuntime;
+pub use agent_runtime::{PgAgentRuntime, policy_row_statement, take_statement, touch_statement};
 pub use activity::{ActivityCounts, PoolActivity};
 pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds, disabled_bounds_for_pool};
 pub use channels::PgChannels;

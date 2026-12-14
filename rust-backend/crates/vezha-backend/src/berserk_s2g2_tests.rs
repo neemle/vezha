@@ -26,13 +26,8 @@ async fn sql(built: &Built, statements: &str) {
 
 /// The licence the resolver finds for `server` on the database's own day.
 async fn licence_of(built: &Built, server: uuid::Uuid) -> Option<(Level, String)> {
-    let probe = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "berserk-s2g2-resolver",
-    )
-    .await
-    .expect("connect the probe");
-    crate::grpc_modes::load_licence_of_server(&probe, server)
+    // (VEZHA-29 S-RAW-7: the loader is the agent runtime's: the port of the app under test, the same read a hello makes)
+    crate::grpc_modes::load_licence_of_server(&*built.app.state.ports.agent_runtime, server)
         .await
         .expect("load the licence of the server")
         .licence

@@ -987,18 +987,15 @@ pub(crate) async fn upgrade_agent(
     // the gate first (VEZHA-35 PG2c-2, PG2c-1b QA F-1): no connection of the in-tree pool is held while it waits for the directory pool
     require_server_cluster_admin_db(&state, Some(&cluster_id), server_id, &auth).await?;
     // Load server (need os + arch to pick the right binary).
-    let server = {
-        let pool = &state.business_db;
-        let client_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*client_guard;
-        let row_opt = client
-            .query_opt("SELECT * FROM servers WHERE id = $1", &[&server_id])
-            .await
-            .map_err(|e| db_error("failed to load server", e))?;
-        match row_opt {
-            Some(row) => server_from_row(&row),
-            None => return Err(ApiError::not_found(0x000D0001, "server not found")),
-        }
+    let server = match state
+        .ports
+        .server_registry
+        .get(server_id)
+        .await
+        .map_err(|e| repo_read_api_error("failed to load server", e))?
+    {
+        Some(server) => server,
+        None => return Err(ApiError::not_found(0x000D0001, "server not found")),
     };
 
     let filename = agent_binary_filename_for(

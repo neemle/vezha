@@ -60,10 +60,10 @@ fn an_unwired_port_names_itself_and_the_operation() {
     };
     block_on(async {
         assert_eq!(
-            registry.list_by_cluster(Uuid::nil()).await.unwrap_err(),
+            registry.list_by_cluster(Uuid::nil()).await.err().expect("an error"),
             nw("list_by_cluster")
         );
-        assert_eq!(registry.get(Uuid::nil()).await.unwrap_err(), nw("get"));
+        assert_eq!(registry.get(Uuid::nil()).await.err().expect("an error"), nw("get"));
         assert_eq!(
             registry
                 .update(
@@ -75,17 +75,17 @@ fn an_unwired_port_names_itself_and_the_operation() {
                     }
                 )
                 .await
-                .unwrap_err(),
+                .err().expect("an error"),
             nw("update")
         );
         assert_eq!(
             registry
                 .set_platform_paused(Uuid::nil(), true)
                 .await
-                .unwrap_err(),
+                .err().expect("an error"),
             nw("set_platform_paused")
         );
-        assert_eq!(registry.delete(Uuid::nil()).await.unwrap_err(), nw("delete"));
+        assert_eq!(registry.delete(Uuid::nil()).await.err().expect("an error"), nw("delete"));
     });
 }
 
@@ -97,22 +97,22 @@ fn a_scripted_failure_fails_every_method_and_changes_nothing() {
         let server = registry.server(cluster, "scripted").await;
         registry.fail_with(Some(RepoError::ConnectionLost));
         assert_eq!(
-            registry.list_by_cluster(cluster).await.unwrap_err(),
+            registry.list_by_cluster(cluster).await.err().expect("an error"),
             RepoError::ConnectionLost
         );
         assert_eq!(
-            registry.get(server).await.unwrap_err(),
+            registry.get(server).await.err().expect("an error"),
             RepoError::ConnectionLost
         );
         assert_eq!(
-            registry.delete(server).await.unwrap_err(),
+            registry.delete(server).await.err().expect("an error"),
             RepoError::ConnectionLost
         );
         assert_eq!(
             registry
                 .set_platform_paused(server, true)
                 .await
-                .unwrap_err(),
+                .err().expect("an error"),
             RepoError::ConnectionLost
         );
         registry.fail_with(None);

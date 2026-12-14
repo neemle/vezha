@@ -710,6 +710,9 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: Bus, adoptio
     let _presence = spawn_presence_watch(nats.clone());
     // The offline condition of the agents (VEZHA-208 E-INC): a pass of its own, on the database, not on a message.
     let _offline = spawn_offline_watch(business_pool.clone(), nats.clone());
+    // the licence of a server is read for every telemetry message, through the agent runtime port (VEZHA-29 S-RAW-7) on a lazy pool of the
+    // adapter's own, built from the business connection string (`None`: the read fails and the metric is -1, as for any failed read)
+    let licences = business_pool.agent_runtime();
     let mut window_sweeper = IdleSweeper::new();
 
     // Another process (the API) announces its rule/group writes on NATS: drop that cluster's
@@ -813,7 +816,7 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: Bus, adoptio
             let cluster_id = telemetry.cluster_id.unwrap();
 
             // Inject synthetic license metric (computed server-side)
-            inject_license_metric(&business_db, &mut telemetry).await;
+            inject_license_metric(licences.as_deref(), &mut telemetry).await;
             drop(business_db);
 
             // Write metrics to metrics DB (including synthetic ones)
@@ -884,13 +887,21 @@ pub async fn run(business_pool: PgPool, metrics_pool: PgPool, nats: Bus, adoptio
 /// two identical rows; and the NATS subject has no authentication yet (VEZHA-210), so a publisher
 /// there must not be able to leave its own licence state in the rows or the rule windows. The
 /// value computed here, from the database, is the only one that is stored and evaluated.
-async fn inject_license_metric(db: &PgClient, telemetry: &mut TelemetryAccepted) {
+async fn inject_license_metric(
+    licences: Option<&dyn vezha_application::AgentRuntime>,
+    telemetry: &mut TelemetryAccepted,
+) {
     telemetry
         .metrics
         .retain(|m| !crate::telemetry_ingest::is_reserved_metric_key(&m.metric_key));
-    let days = match crate::grpc_modes::load_licence_of_server(db, telemetry.server_id).await {
-        Ok(held) => held.days_for_metric(),
-        Err(_) => -1.0,
+    let days = match licences {
+        Some(runtime) => {
+            match crate::grpc_modes::load_licence_of_server(runtime, telemetry.server_id).await {
+                Ok(held) => held.days_for_metric(),
+                Err(_) => -1.0,
+            }
+        }
+        None => -1.0,
     };
 
     telemetry.metrics.push(MetricPoint {

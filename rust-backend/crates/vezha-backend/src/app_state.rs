@@ -119,6 +119,10 @@ pub(crate) struct BusinessAdapters {
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
     /// The MCP module's store over the Postgres adapter (VEZHA-29 S-RAW-3), on the favourites pool.
     pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
+    /// The servers of the clusters over the Postgres adapter (VEZHA-29 S-RAW-7): the reads on the directory pool, the writes on the favourites pool.
+    pub(crate) server_registry: Arc<dyn vezha_application::ServerRegistry>,
+    /// The agent runtime over the Postgres adapter (VEZHA-29 S-RAW-7), on the agent pool of its own.
+    pub(crate) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
     /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
@@ -151,6 +155,8 @@ impl BusinessAdapters {
             clusters: unwired.clusters.clone(),
             cluster_access: unwired.cluster_access.clone(),
             mcp_store: unwired.mcp_store.clone(),
+            server_registry: unwired.server_registry.clone(),
+            agent_runtime: unwired.agent_runtime.clone(),
             identity,
             cache: crate::redis_stub::disabled_cache(),
             mailer,
@@ -181,6 +187,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         clusters,
         cluster_access,
         mcp_store,
+        server_registry,
+        agent_runtime,
         identity,
         cache,
         mailer,
@@ -208,6 +216,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         clusters,
         cluster_access,
         mcp_store,
+        server_registry,
+        agent_runtime,
     })
 }
 

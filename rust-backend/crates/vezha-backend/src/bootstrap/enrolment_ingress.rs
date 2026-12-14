@@ -129,6 +129,7 @@ pub(crate) fn grpc_runtime_from_parts(
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
     mcp_store: Arc<dyn vezha_application::McpStore>,
+    agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<grpc_modes::GrpcRuntimeState, String> {
     // VEZHA-177: both gRPC modes read the forwarded-certificate settings (CLIENT_CERT_MODE,
@@ -138,6 +139,7 @@ pub(crate) fn grpc_runtime_from_parts(
     let mut state =
         grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, cache, nats_client)
             .with_mcp_store(mcp_store)
+            .with_agent_runtime(agent_runtime)
             .with_client_cert(Arc::new(client_cert_header::ClientCertRuntime::new(
                 client_cert,
                 Default::default(),
@@ -172,6 +174,9 @@ pub(crate) async fn build_grpc_runtime_state(
     // class, nothing dialled until the first hello)
     let mcp_store =
         crate::bootstrap::config::open_mcp_store(&business_conn, pool.stats().max_size)?;
+    // VEZHA-29 S-RAW-7: the hello, the policy, the bootstrap tokens and the CA are the agent runtime's (a lazy pool of the agent class)
+    let agent_runtime =
+        crate::bootstrap::config::open_agent_runtime(&business_conn, pool.stats().max_size)?;
     let state = grpc_runtime_from_parts(
         pool,
         agent_hub,
@@ -181,6 +186,7 @@ pub(crate) async fn build_grpc_runtime_state(
         enrolment_guard,
         ingress_guard,
         mcp_store,
+        agent_runtime,
         &env_lookup,
     )
     .map_err(|m| anyhow!(m))?;
@@ -216,6 +222,7 @@ pub(crate) async fn start_embedded_grpc(
             None,
             Some(ingress_guard),
             state.ports.mcp_store.clone(),
+            state.ports.agent_runtime.clone(),
             &env_lookup,
         )
         .map_err(|message| anyhow!(message))?
