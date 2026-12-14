@@ -26,6 +26,7 @@ use std::sync::Arc;
 use vezha_application::{ChannelRegistry, SecretCipher};
 
 use crate::access::PgClusterAccess;
+use crate::agent_runtime::PgAgentRuntime;
 use crate::channels::PgChannels;
 use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
@@ -33,6 +34,7 @@ use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
 use crate::mcp_store::PgMcpStore;
 use crate::policy::PgNotificationPolicy;
+use crate::server_registry::PgServerRegistry;
 use crate::pool::PgPool;
 
 /// The connections the notification pool needs: the channel writes and the delivery log (see [`PgNotificationRepositories`]). The sizes
@@ -101,6 +103,51 @@ impl PgNotificationRepositories {
     }
 }
 
+
+/// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded
+/// `last_seen_at` refresh. The sizes are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md`
+/// (`## VEZHA-29 S-RAW-7`) counts, measured at 1 000 and 5 000 connected agents.
+pub const AGENT_POOL_MAX_SIZE: usize = 4;
+
+/// The agent runtime (VEZHA-29 S-RAW-7) on a pool of ITS OWN. The agent side is the busiest reader and writer of the platform (every hello
+/// reads the policy, the licence, the geo blocks and the mismatch policy and writes the row; every live stream does the same every 30 s;
+/// every stream refreshes `servers.last_seen_at` at most every 30 s), and it must neither queue behind the access reads of a cluster route
+/// (the directory pool: a reconnect storm of 5 000 agents would turn the UI away) nor hold the favourites pool, whose writes may wait for
+/// a lock. A type of its own, like [`PgNotificationRepositories`], so that the constructors of [`PgRepositories`] keep their signatures and
+/// a process that serves no agent builds no pool for it.
+#[derive(Clone)]
+pub struct PgAgentRepositories {
+    /// The agent runtime.
+    pub runtime: PgAgentRuntime,
+    pool: PgPool,
+}
+
+impl PgAgentRepositories {
+    /// The agent repositories over `pool` (the agent pool: not the directory pool, not the favourites pool).
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            runtime: PgAgentRuntime::new(pool.clone()),
+            pool,
+        }
+    }
+
+    /// The agent repositories on a NEW pool built from `config` (size [`AGENT_POOL_MAX_SIZE`] by the composition root's policy), with its
+    /// first connection open.
+    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::connect(config).await?))
+    }
+
+    /// The agent repositories on a new pool built from `config` WITHOUT dialling.
+    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::build(config)?))
+    }
+
+    /// The agent pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 /// Every repository of the crate, on three pools (VEZHA-35 PG2c-4: the account standing has a small pool of its own, F-4 of the PG2c-3 QA).
 #[derive(Clone)]
 pub struct PgRepositories {
@@ -116,6 +163,9 @@ pub struct PgRepositories {
     /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
     /// writes may wait for a lock. No connection is added to a process.
     pub mcp: PgMcpStore,
+    /// The server registry (VEZHA-29 S-RAW-7): the servers of the clusters. Its READS are on the directory pool (the access reads every cluster route
+    /// makes), its WRITES (update, pause, delete: a row lock a reconnect mint waits on) on the favourites pool.
+    pub servers: PgServerRegistry,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -135,6 +185,7 @@ impl PgRepositories {
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
             mcp: PgMcpStore::new(favorites_pool.clone()),
+            servers: PgServerRegistry::new(directory_pool.clone(), favorites_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,

@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::agent_runtime::AgentRuntime;
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
 use crate::cache::CacheStore;
 use crate::clock::Clock;
@@ -15,6 +16,7 @@ use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
+use crate::server_registry::ServerRegistry;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -52,6 +54,11 @@ pub struct Ports {
     /// What the MCP module reads and writes: the access tokens of a cluster, their grants, the per-server MCP settings and the audit
     /// rows of the calls and of the administration (Postgres, VEZHA-29 S-RAW-3).
     pub mcp_store: Arc<dyn McpStore>,
+    /// The servers of the clusters, as the administration of a cluster reads and writes them (Postgres, VEZHA-29 S-RAW-7).
+    pub server_registry: Arc<dyn ServerRegistry>,
+    /// What the agent side reads and writes in the business database: the policy of a stream, the hello, the HOT `last_seen_at`, the
+    /// bootstrap tokens, the certificate authority, the revoked certificates (Postgres, VEZHA-29 S-RAW-7).
+    pub agent_runtime: Arc<dyn AgentRuntime>,
 }
 
 impl Ports {
@@ -77,7 +84,9 @@ impl Ports {
             favorites: unwired.clone(),
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
-            mcp_store: unwired,
+            mcp_store: unwired.clone(),
+            server_registry: unwired.clone(),
+            agent_runtime: unwired,
         }
     }
 }

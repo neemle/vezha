@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod agent_runtime;
 pub mod backoff;
 pub mod bus;
 pub mod cache;
@@ -15,6 +16,7 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_agent_runtime;
 pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
@@ -26,6 +28,7 @@ pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
 pub mod contract_notification;
 pub mod contract_policy_repo;
+pub mod contract_server_registry;
 mod contract_policy_scenarios;
 pub mod contract_qa;
 pub mod contract_scenarios;
@@ -40,7 +43,9 @@ pub mod notification;
 pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
+pub mod server_registry;
 
+pub use agent_runtime::InMemoryAgentRuntime;
 pub use backoff::{RecordingPause, ScriptedJitter};
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
@@ -53,6 +58,7 @@ pub use contract::{
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
 };
+pub use contract_agent_runtime::{AccountMark, AgentFixture, Marks, port_contract_agent_runtime};
 pub use contract_channel_repo::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
     KIND_VAULT, RawChannel, contract_registry, port_contract_channel_repo,
@@ -81,6 +87,7 @@ pub use contract_notification::{
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
 };
+pub use contract_server_registry::{DeleteStep, Held, RegistryFixture, port_contract_server_registry};
 pub use contract_policy_repo::{
     PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
     rich_state,
@@ -101,6 +108,7 @@ pub use mcp_store::InMemoryMcpStore;
 pub use notification::{RecordingChannel, unavailable_error};
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
+pub use server_registry::InMemoryServerRegistry;
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
 pub struct Doubles {
@@ -124,6 +132,10 @@ pub struct Doubles {
     pub clusters: Arc<InMemoryClusters>,
     /// The MCP store (Persistence): tokens, grants, settings and audit rows, its own small database.
     pub mcp_store: Arc<InMemoryMcpStore>,
+    /// The server registry (Persistence): the servers of the clusters, their incidents and codes, its own small database.
+    pub server_registry: Arc<InMemoryServerRegistry>,
+    /// The agent runtime (Persistence): policy rows, licences, geo blocks, bootstrap tokens, the CA, revoked serials.
+    pub agent_runtime: Arc<InMemoryAgentRuntime>,
 }
 
 impl Doubles {
@@ -140,6 +152,8 @@ impl Doubles {
             agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
+            server_registry: Arc::new(InMemoryServerRegistry::new(clock.clone())),
+            agent_runtime: Arc::new(InMemoryAgentRuntime::new(clock.clone())),
             clusters,
             clock,
         }
@@ -161,6 +175,8 @@ impl Doubles {
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),
             mcp_store: self.mcp_store.clone(),
+            server_registry: self.server_registry.clone(),
+            agent_runtime: self.agent_runtime.clone(),
         }
     }
 }

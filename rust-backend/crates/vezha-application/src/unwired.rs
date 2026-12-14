@@ -492,3 +492,136 @@ impl McpStore for Unwired {
         })
     }
 }
+
+#[async_trait]
+impl crate::server_registry::ServerRegistry for Unwired {
+    async fn list_by_cluster(
+        &self,
+        _cluster: Uuid,
+    ) -> Result<Vec<vezha_domain::entities::Server>, RepoError> {
+        Err(RepoError::NotWired(nw("server_registry", "list_by_cluster")))
+    }
+
+    async fn get(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<vezha_domain::entities::Server>, RepoError> {
+        Err(RepoError::NotWired(nw("server_registry", "get")))
+    }
+
+    async fn update(
+        &self,
+        _server: Uuid,
+        _update: crate::server_registry::ServerUpdate,
+    ) -> Result<Option<vezha_domain::entities::Server>, RepoError> {
+        Err(RepoError::NotWired(nw("server_registry", "update")))
+    }
+
+    async fn set_platform_paused(
+        &self,
+        _server: Uuid,
+        _paused: bool,
+    ) -> Result<Option<vezha_domain::entities::Server>, RepoError> {
+        Err(RepoError::NotWired(nw("server_registry", "set_platform_paused")))
+    }
+
+    async fn delete(&self, _server: Uuid) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("server_registry", "delete")))
+    }
+}
+
+#[async_trait]
+impl crate::agent_runtime::AgentRuntime for Unwired {
+    async fn policy_row(
+        &self,
+        _server: Uuid,
+    ) -> Result<Option<crate::agent_runtime::PolicyRow>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "policy_row")))
+    }
+
+    async fn licence_facts(&self, _server: Uuid) -> Result<Option<LicenceFacts>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "licence_facts")))
+    }
+
+    async fn geo_rules(
+        &self,
+        _owner: Uuid,
+    ) -> Result<Vec<vezha_domain::policy::GeoRule>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "geo_rules")))
+    }
+
+    async fn ip_mismatch_policy(&self, _owner: Uuid) -> Result<Option<String>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "ip_mismatch_policy")))
+    }
+
+    async fn pin_address(
+        &self,
+        _server: Uuid,
+        _address: &str,
+    ) -> Result<Option<vezha_domain::ip_stick::PinState>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "pin_address")))
+    }
+
+    async fn record_hello(
+        &self,
+        _server: Uuid,
+        _record: crate::agent_runtime::HelloRecord,
+    ) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "record_hello")))
+    }
+
+    async fn touch_last_seen(&self, _server: Uuid) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "touch_last_seen")))
+    }
+
+    fn backing_off(&self) -> bool {
+        false
+    }
+
+    async fn issue_bootstrap_token(
+        &self,
+        _hash: Vec<u8>,
+        _server: Uuid,
+        _ttl_minutes: i32,
+    ) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "issue_bootstrap_token")))
+    }
+
+    async fn take_bootstrap_token(
+        &self,
+        _hash: Vec<u8>,
+        _server: Uuid,
+    ) -> Result<Option<crate::agent_runtime::BootstrapGrant>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "take_bootstrap_token")))
+    }
+
+    async fn restore_bootstrap_token(
+        &self,
+        _hash: Vec<u8>,
+        _server: Uuid,
+        _expires_at: vezha_domain::datetime::Timestamp,
+    ) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "restore_bootstrap_token")))
+    }
+
+    async fn load_ca(&self) -> Result<Option<crate::agent_runtime::CaRow>, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "load_ca")))
+    }
+
+    async fn insert_ca(&self, _cert_pem: &str, _key_pem: &str) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "insert_ca")))
+    }
+
+    async fn cert_revoked(&self, _serial_hex: &str) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "cert_revoked")))
+    }
+
+    async fn revoke_cert(
+        &self,
+        _serial_hex: &str,
+        _server: Option<Uuid>,
+        _reason: &str,
+    ) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("agent_runtime", "revoke_cert")))
+    }
+}
