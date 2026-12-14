@@ -1505,13 +1505,13 @@ async fn worker_lines() -> (String, usize) {
         (
             "raw 32-char token of the previous release",
             Some("a".repeat(32)),
-            &"/link aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "/link aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
             "live",
         ),
         (
             "the stored hash itself is not redeemable",
             Some(hash("tok-valid")),
-            &"/link 0000",
+            "/link 0000",
             "live",
         ),
         ("expired", Some(hash("tok-old")), "/link tok-old", "expired"),
@@ -1645,16 +1645,18 @@ async fn worker_lines() -> (String, usize) {
         let world = World::create(&[], MailMode::Accept).await;
         let owner = world.owner.id;
         let incident = Uuid::new_v4();
-        let letters: Vec<(
-            &str,
-            &str,
-            &str,
+        /// (label, user, config, channel type, kind, incident, attempts, error class)
+        type Letter = (
+            &'static str,
+            &'static str,
+            &'static str,
             &'static str,
             &'static str,
             Option<Uuid>,
             u32,
             &'static str,
-        )> = vec![
+        );
+        let letters: Vec<Letter> = vec![
             (
                 "email of a known channel",
                 "owner",

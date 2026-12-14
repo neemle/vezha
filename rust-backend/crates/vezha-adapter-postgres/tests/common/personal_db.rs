@@ -220,7 +220,7 @@ impl PersonalFixture for RealPersonalFixture {
                 links::token.eq(token),
                 links::expires_at
                     .eq(clock!() + PgInterval::from_microseconds(expires_in_secs * 1_000_000)),
-                links::used_at.eq(used.then(|| OffsetDateTime::now_utc())),
+                links::used_at.eq(used.then(OffsetDateTime::now_utc)),
             ))
             .execute(&mut *conn)
             .await

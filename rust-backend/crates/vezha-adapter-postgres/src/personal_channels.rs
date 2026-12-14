@@ -463,7 +463,7 @@ impl PersonalChannels for PgPersonalChannels {
         config_json: &str,
     ) -> Result<Option<Uuid>, PortError> {
         let mut conn = checkout(&self.pool).await?;
-        let result = (&mut *conn)
+        let result = (*conn)
             .transaction::<Option<Uuid>, RepoError, _>(async |tx: &mut AsyncPgConnection| {
                 set_local_timeouts(tx, TxOptions::default()).await?;
                 // the row lock of the update is what serialises two redemptions of one token: the second waits, re-checks

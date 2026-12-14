@@ -179,7 +179,7 @@ pub async fn contract_sends(port: &dyn MailGuard, fixture: &dyn MailGuardFixture
         "RULE sends: the hourly cap refuses the fourth send and says what the log held"
     );
     assert_eq!(
-        fixture.sends(&key).await.map(|(s, l)| (s, l)),
+        fixture.sends(&key).await,
         Some((vec![t0, at(t0, 600), at(t0, 1200)], at(t0, 1200))),
         "RULE sends: a refusal records nothing"
     );

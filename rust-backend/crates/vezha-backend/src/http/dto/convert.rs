@@ -106,6 +106,9 @@ pub(crate) fn incident_from_row(row: &tokio_postgres::Row) -> Incident {
     }
 }
 
+/// The row of the legacy `notification_channels` table as the entity. VEZHA-29 S-RAW-12: nothing of production code reads that row any
+/// more (the `PersonalChannels` port does), so this is kept for `entity_paths_tests`, which pins that the row maps onto the domain's entity.
+#[cfg(test)]
 pub(crate) fn notification_channel_from_row(row: &tokio_postgres::Row) -> NotificationChannel {
     NotificationChannel {
         id: row.get("id"),

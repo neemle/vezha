@@ -531,7 +531,6 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_killed_sweepers_rows_reappear_and_a_live_one_is_not_waited_for() {
-    use diesel::prelude::*;
     use diesel_async::RunQueryDsl;
     let db = FavoritesDb::create().await;
     let (store, fixture) = world(&db, 4).await;

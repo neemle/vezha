@@ -20,7 +20,6 @@
 3 clippy::collapsible_if crates/vezha-backend/src/http/metrics_routes.rs
 4 clippy::explicit_auto_deref crates/vezha-backend/src/http/metrics_routes.rs
 1 clippy::collapsible_if crates/vezha-backend/src/http/middleware.rs
-6 clippy::explicit_auto_deref crates/vezha-backend/src/http/notifications.rs
 9 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_lists.rs
 11 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_ops.rs
 1 clippy::explicit_auto_deref crates/vezha-backend/src/http/server_ops.rs
