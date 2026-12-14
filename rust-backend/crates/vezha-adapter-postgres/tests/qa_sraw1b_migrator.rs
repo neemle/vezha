@@ -114,7 +114,8 @@ async fn wait_for(conn: &mut AsyncPgConnection, sql: &str, within: Duration) -> 
 // qb1
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// CHARACTERISATION of a finding (QA S-RAW-1b F-B1). The production database the first start with the facility meets has the indexes of
+/// FLIPPED by S-RAW-1c (QB-1 fixed; it was the characterisation of QA S-RAW-1b F-B1): the check cleans up only an INVALID index of the
+/// migration's OWN name, so the VALID index below keeps its object id. The finding was: the production database the first start with the facility meets has the indexes of
 /// migrations 04, 05, 07 already (the owner-run scripts built them, VALID). When ANY other INVALID index is in the database (the owner-run
 /// `CONCURRENTLY` runbook of the one-open index that failed on duplicates leaves exactly that), the check takes it for a leftover of the
 /// migration it is about to run and runs that migration's `down.sql` first: it drops the VALID production index and builds it again.
@@ -148,10 +149,11 @@ async fn qb1_an_unrelated_invalid_index_makes_the_check_drop_and_rebuild_a_valid
     assert_eq!(outcome.applied, ["00000000000002_index"]);
     let after = oid_of(&mut conn, "qa_t_a_idx").await;
     assert_eq!(index_state(&mut conn, "qa_t_a_idx").await, "true");
-    // the finding: the VALID index was dropped and built again (a new object id), because of an index that is not the migration's
-    assert_ne!(
+    // QB-1 fixed: the VALID index keeps its object id (before S-RAW-1c it was dropped and built again, because of an index that is not the
+    // migration's)
+    assert_eq!(
         before, after,
-        "F-B1: the valid index of the migration was dropped and rebuilt although only an unrelated index was INVALID"
+        "QB-1: the valid index of the migration is left alone when only an unrelated index is INVALID"
     );
     assert_eq!(index_state(&mut conn, "qa_other_idx").await, "false");
 }
@@ -556,8 +558,9 @@ async fn qb12_a_failed_clean_up_of_a_leftover_stops_the_start_and_nothing_is_rec
 // qb7
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// CHARACTERISATION: the check decides by the NAME. A migration that ends in `_index` but is a destructive block (a future dev's mistake) is
-/// "cleaned up" by running its down when an unrelated INVALID index is there. The code does not look at the SQL; the on-disk test is the guard.
+/// FLIPPED by S-RAW-1c (QB-1 and QB-8 fixed): the check decides by what the `up` script DOES (it builds an index with `CREATE INDEX
+/// CONCURRENTLY`), not by the name. A migration that ends in `_index` but is a destructive block (a future dev's mistake) is NEVER cleaned up
+/// with its down; before S-RAW-1c it was, when an unrelated INVALID index was there.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qb7_a_migration_named_index_that_is_a_destructive_block_is_reverted_by_the_check() {
@@ -604,8 +607,8 @@ async fn qb7_a_migration_named_index_that_is_a_destructive_block_is_reverted_by_
             "SELECT (to_regclass('qa_keep') IS NULL)::text AS line"
         )
         .await,
-        "true",
-        "the table is gone: the check ran the down of a migration whose only fault is its name"
+        "false",
+        "the table is kept: the check did not run the down of a migration whose only fault is its name (QB-8)"
     );
 }
 

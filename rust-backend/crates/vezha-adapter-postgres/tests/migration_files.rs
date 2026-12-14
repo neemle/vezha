@@ -376,6 +376,47 @@ fn the_names_that_end_in_index_are_exactly_the_concurrently_migrations() {
     }
 }
 
+/// S-RAW-1c (QB-1, QB-8): the migrator reads the index a migration builds from its `up` script (`concurrent_index_names`), and what it
+/// cleans up is an INVALID index of THAT name. For every migration of the three sets: the names it reads are exactly the index the `down`
+/// drops, and a migration builds an index concurrently exactly when its directory ends in `_index` (the convention is a lint now, not the
+/// trigger: the trigger is what the script does).
+#[test]
+fn the_index_the_migrator_reads_from_an_up_script_is_the_one_its_down_drops() {
+    let mut seen = Vec::new();
+    for dir in ["business", "metrics", "metrics_partitioned"] {
+        for (name, path) in set_dirs(dir) {
+            let up = fs::read_to_string(path.join("up.sql")).unwrap();
+            let built = vezha_adapter_postgres::concurrent_index_names(&up);
+            assert_eq!(
+                !built.is_empty(),
+                name.ends_with("_index"),
+                "{dir}/{name}: it builds an index concurrently exactly when its name ends in `_index`"
+            );
+            if built.is_empty() {
+                continue;
+            }
+            assert_eq!(built.len(), 1, "{name}: one index, one statement");
+            let down = statements(&fs::read_to_string(path.join("down.sql")).unwrap());
+            assert_eq!(down.len(), 1, "{name}");
+            assert_eq!(
+                down[0].trim_end_matches(';').trim(),
+                format!("DROP INDEX CONCURRENTLY IF EXISTS {}", built[0]),
+                "{name}: the down drops the index the up builds, by that name"
+            );
+            seen.push(built[0].clone());
+        }
+    }
+    assert_eq!(
+        seen,
+        [
+            "idx_notification_deliveries_cluster_id",
+            "idx_notification_deliveries_channel_cluster",
+            "idx_notification_policy_rows_cluster_wake"
+        ],
+        "the three production index migrations (04, 05, 07), by the names the owner-run scripts gave their indexes"
+    );
+}
+
 /// Every file of every migration directory with its length and FNV-1a hash, as the lines of `migrations/released-hashes.txt`.
 fn computed_hash_lines() -> Vec<String> {
     let mut lines = Vec::new();
