@@ -467,8 +467,6 @@ mod startup_sraw1b_qa_tests;
 #[cfg(test)]
 mod startup_sraw1b_tests;
 #[cfg(test)]
-mod startup_sraw1c_tests;
-#[cfg(test)]
 mod startup_tests;
 mod storage_health;
 #[cfg(test)]

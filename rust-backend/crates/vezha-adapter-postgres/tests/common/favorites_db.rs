@@ -39,22 +39,11 @@ pub fn baseline_schema_sql() -> &'static str {
     BASELINE_MIGRATION
 }
 
-/// The plain-Postgres (partitioned) form of the metrics schema of VEZHA-31, as the backend's source carries it (S-RAW-2: the
-/// reflection of the three metrics tables; the live TimescaleDB form needs the extension, which the disposable server lacks).
-const PARTITIONED_METRICS_SOURCE: &str =
-    include_str!("../../../vezha-backend/src/metrics_schema_partitioned.rs");
-
-/// The text of `PARTITIONED_METRICS_SCHEMA_SQL`: the raw string literal after the constant's name.
+/// The plain-Postgres (partitioned) form of the metrics schema of VEZHA-31 (S-RAW-2: the reflection of the three metrics tables; the live
+/// TimescaleDB form needs the extension, which the disposable server lacks): since VEZHA-29 S-RAW-1 the text of the old
+/// `PARTITIONED_METRICS_SCHEMA_SQL` constant is the baseline migration of the partitioned metrics set, byte for byte (`migration_files` pins it).
 pub fn partitioned_metrics_schema_sql() -> &'static str {
-    let at = PARTITIONED_METRICS_SOURCE
-        .find("PARTITIONED_METRICS_SCHEMA_SQL")
-        .expect("the partitioned metrics constant");
-    let rest = &PARTITIONED_METRICS_SOURCE[at..];
-    let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..]
-        .find("\"#;")
-        .expect("the end of the raw string");
-    &rest[start..start + end]
+    include_str!("../../migrations/metrics_partitioned/00000000000001_partitioned_baseline/up.sql")
 }
 
 /// `url` with the database name replaced by `database` (the path of a `postgres://` URL).

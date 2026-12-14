@@ -681,7 +681,7 @@ async fn qa_e_inc_8_the_bound_finds_the_genuine_row_at_rank_cap_and_not_at_rank_
 #[test]
 fn qa_e_inc_8_the_adapter_declares_no_sql_text_beyond_plain_names_and_operators() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let (mut names, mut operators) = (0usize, 0usize);
+    let (mut names, mut operators, mut postfix) = (0usize, 0usize, 0usize);
     for entry in std::fs::read_dir(&dir).expect("the adapter's src") {
         let path = entry.expect("an entry").path();
         if path.extension().is_none_or(|e| e != "rs") {
@@ -703,6 +703,15 @@ fn qa_e_inc_8_the_adapter_declares_no_sql_text_beyond_plain_names_and_operators(
                 "postfix_operator!",
                 "build_sql",
             ] {
+                // S-RAW-1c (the merge with S-RAW-2): the shared function library declares ONE postfix operator, the text-to-jsonb cast
+                // (`TextAsJsonb`, the literal `"::jsonb"`, pinned below): the only file and the only operator allowed
+                if banned == "postfix_operator!"
+                    && code.contains(banned)
+                    && path.file_name().is_some_and(|f| f == "functions.rs")
+                {
+                    postfix += 1;
+                    continue;
+                }
                 assert!(!code.contains(banned), "{banned} in the adapter: {at}");
             }
             // a bare `sql::<T>(..)` (the escape hatch) is not `into_sql::<T>()` (a typed bind of a Rust value)
@@ -738,5 +747,11 @@ fn qa_e_inc_8_the_adapter_declares_no_sql_text_beyond_plain_names_and_operators(
     assert!(
         names >= 5 && operators >= 2,
         "names {names}, operators {operators}"
+    );
+    assert_eq!(postfix, 1, "one postfix operator, in functions.rs");
+    let library = std::fs::read_to_string(dir.join("functions.rs")).expect("functions.rs");
+    assert!(
+        library.contains("diesel::postfix_operator!(\n    TextAsJsonb,\n    \"::jsonb\","),
+        "the one postfix operator is the cast to jsonb"
     );
 }

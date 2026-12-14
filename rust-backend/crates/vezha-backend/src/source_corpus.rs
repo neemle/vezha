@@ -310,7 +310,9 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        for line in main_rs.lines().take(500) {
+        // the module list of main.rs: it ended at line 494 on main and at 519 on the tree that holds the S-RAW-1/1b test modules too
+        // (S-RAW-1c: the merge pushed `verification_mail_guard` past the old limit of 500 lines); `mod tests {` is at 558
+        for line in main_rs.lines().take(540) {
             if let Some(name) = line
                 .strip_prefix("mod ")
                 .and_then(|rest| rest.strip_suffix(';'))

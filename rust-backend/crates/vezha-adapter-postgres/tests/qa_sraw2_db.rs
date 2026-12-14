@@ -550,19 +550,10 @@ async fn the_ninth_column_of_metric_samples_1m_is_generated_and_is_the_conflict_
     );
 }
 
-/// The text of `METRICS_SCHEMA_SQL` (the TimescaleDB form the production metrics database carries), read from the backend's
-/// source the way `favorites_db` reads the other two constants.
+/// The text of `METRICS_SCHEMA_SQL` (the TimescaleDB form the production metrics database carries): since VEZHA-29 S-RAW-1 it is the
+/// baseline migration of the metrics set, byte for byte (`migration_files` pins it).
 fn timescale_metrics_schema_sql() -> &'static str {
-    const SOURCE: &str = include_str!("../../vezha-backend/src/bootstrap/schema.rs");
-    let at = SOURCE
-        .find("const METRICS_SCHEMA_SQL")
-        .expect("the metrics constant");
-    let rest = &SOURCE[at..];
-    let start = rest.find("r#\"").expect("a raw string") + 3;
-    let end = rest[start..]
-        .find("\"#;")
-        .expect("the end of the raw string");
-    &rest[start..start + end]
+    include_str!("../migrations/metrics/00000000000001_timescale_baseline/up.sql")
 }
 
 /// The admin URL of a TimescaleDB server, when the test is run against one: `QASRAW2_TIMESCALE_URL` (a disposable server with
