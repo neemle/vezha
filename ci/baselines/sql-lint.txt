@@ -3,12 +3,10 @@
 # This is the PIN of the places that may still hold raw SQL: each line is DEBT removed by the S-RAW slice that owns the file.
 # It may only shrink (a new group or a higher count fails the gate and the PR guard). Refresh: scripts/ci/check-sql-lint.sh --refresh.
 1 rustc::unsafe_code rust-backend/crates/mock-agent/build.rs
-1 diesel::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/channels.rs
-1 diesel::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/tx.rs
 1 rustc::unsafe_code rust-backend/crates/vezha-backend/build.rs
 2 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/alert_eval.rs
 6 tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/alert_eval.rs
-2 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/alert_eval.rs
+1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/alert_eval.rs
 5 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/alert_eval.rs
 3 tokio_postgres::GenericClient::execute rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 tokio_postgres::GenericClient::query_one rust-backend/crates/vezha-backend/src/alert_eval.rs
@@ -21,7 +19,6 @@
 6 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 2 tokio_postgres::Transaction::query rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
 1 tokio_postgres::Transaction::query_one rust-backend/crates/vezha-backend/src/bootstrap/schema.rs
-1 tokio_postgres::Client::batch_execute rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 tokio_postgres::Client::query_one rust-backend/crates/vezha-backend/src/bootstrap/utility.rs
 1 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/ca.rs
 1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/ca.rs
@@ -112,7 +109,7 @@
 1 tokio_postgres::Transaction::batch_execute rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 tokio_postgres::Transaction::execute rust-backend/crates/vezha-backend/src/pg_pool.rs
 1 tokio_postgres::Transaction::savepoint rust-backend/crates/vezha-backend/src/pg_pool.rs
-4 tokio_postgres::Transaction::batch_execute rust-backend/crates/vezha-backend/src/startup.rs
+1 tokio_postgres::Transaction::batch_execute rust-backend/crates/vezha-backend/src/startup.rs
 1 tokio_postgres::Client::simple_query rust-backend/crates/vezha-backend/src/storage_health.rs
 2 tokio_postgres::Client::execute rust-backend/crates/vezha-backend/src/verification_mail_guard.rs
 1 tokio_postgres::Client::query_opt rust-backend/crates/vezha-backend/src/verification_mail_guard.rs

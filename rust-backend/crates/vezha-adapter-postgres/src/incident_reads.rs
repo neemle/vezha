@@ -27,7 +27,7 @@ use diesel::dsl::case_when;
 use diesel::pg::Pg;
 use diesel::prelude::*;
 use diesel::query_builder::{BoxedSelectStatement, FromClause};
-use diesel::sql_types::{Bool, Int4, Jsonb, Nullable, Text, Timestamptz, Uuid as SqlUuid};
+use diesel::sql_types::{Bool, Jsonb, Nullable, Text, Timestamptz, Uuid as SqlUuid};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use uuid::Uuid;
 use vezha_application::{IncidentReads, LegacyIncident, RepoError as PortError};
@@ -37,38 +37,16 @@ use crate::call::{checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{
-    RegexExpressionMethods, char_length, coalesce, jsonb_typeof, pg_input_is_valid,
+    RegexExpressionMethods, char_length, chr, coalesce, jsonb_typeof, lower_text, now as database_clock,
+    pg_input_is_valid, split_part, translate,
 };
 use crate::pool::{Conn, PgPool};
 use crate::schema::incidents;
 
-diesel::define_sql_function! {
-    /// `split_part(string, delimiter, position)`: the field of the key (`1` the kind, `2` the id, `3` the dimension; `''` past the end).
-    fn split_part(string: Text, delimiter: Text, position: Int4) -> Text;
-}
-diesel::define_sql_function! {
-    /// `translate(string, from, to)`: with an empty `to` it deletes the characters of `from`.
-    fn translate(string: Text, from: Text, to: Text) -> Text;
-}
-diesel::define_sql_function! {
-    /// `chr(code)`: the character of a code point (92 is the backslash).
-    fn chr(code: Int4) -> Text;
-}
-diesel::define_sql_function! {
-    /// `lower(text)` (the pg module's `lower` is the range function).
-    #[sql_name = "lower"]
-    fn lower_text(string: Nullable<Text>) -> Nullable<Text>;
-}
-diesel::define_sql_function! {
-    /// `now()`: the database's clock.
-    #[sql_name = "now"]
-    fn database_clock() -> Timestamptz;
-}
-
-// The functions and the regular-expression operators the judge and the exclusion share with the rest of the adapter (VEZHA-29 S-RAW-2's
-// library, `crate::functions`: `pg_input_is_valid`, `char_length`, `jsonb_typeof`, the generic `coalesce`, and `!~` / `!~*` as
-// `regex_not_match` / `regex_not_match_insensitive`) are NOT declared again here: the merge of S-RAW-2 with E-INC-8 (S-RAW-1c) removed
-// this module's own copies. What stays below has no counterpart in the library: `split_part`, `translate`, `chr`, `lower` (text) and `now()`.
+// The functions and the regular-expression operators the judge and the exclusion use are ALL the library's (`crate::functions`, VEZHA-29
+// S-RAW-2): the merge of S-RAW-2 with E-INC-8 (S-RAW-1c) removed this module's copies of `pg_input_is_valid`, `char_length`, `jsonb_typeof`,
+// `coalesce` and the `!~` / `!~*` operators, and S-RAW-0f moved the last five (`split_part`, `translate`, `chr`, `lower_text`, `now`) there too.
+// No function is declared in this file.
 
 /// The pattern of a uuid in text (either case), as the judge's `~*` match takes it.
 const UUID_TEXT: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";

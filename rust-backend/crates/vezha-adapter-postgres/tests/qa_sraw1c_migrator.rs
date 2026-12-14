@@ -2,9 +2,10 @@
 //!
 //! * QB-1, the names. The check of a `CREATE INDEX CONCURRENTLY` migration cleans up an INVALID index of the migration's OWN name, and
 //!   the names are READ from the `up` script ([`concurrent_index_names`]). Here the reading is compared with what a real server creates
-//!   (a differential test), and the three places where the two differ are pinned as MEASURED (each is named in the QA section of
-//!   TESTING.md as a finding and flips when it is fixed): a name longer than 63 bytes (the server cuts it, the script's text does not),
-//!   an index of the same name in ANOTHER schema (the check reads `relname` only), a dollar-quoted decoy.
+//!   (a differential test), and the three places where the two differed (QC-2, QC-3 of the S-RAW-1c QA) were pinned as MEASURED and are
+//!   FIXED and flipped by S-RAW-0f (`qc2_*`, `qc3_*`): a name longer than 63 bytes (the server cuts it, the script's text did not),
+//!   an index of the same name in ANOTHER schema (the check read `relname` only), the decoys (a dollar-quoted string, a nested comment)
+//!   and a non-ASCII capital.
 //! * QB-1, the dangerous case. A CONCURRENTLY build of another session that carries the migration's OWN name and is still running is an
 //!   INVALID index of that name (a build in progress is INVALID until it is done). The advisory lock serialises the replicas of this
 //!   release; an owner-run runbook (and a replica of a release before the facility) does not take it.
@@ -154,7 +155,32 @@ async fn qb1_the_names_read_from_a_script_are_the_names_the_server_creates() {
             "CREATE INDEX CONCURRENTLY ON qa_t (b)",
         ),
     ];
-    for (label, script) in scripts {
+    let mut scripts: Vec<(String, String)> = scripts
+        .into_iter()
+        .map(|(label, script)| (label.to_string(), script.to_string()))
+        .collect();
+    // S-RAW-0f (QC-2): the names the server CUTS (63 bytes, at a character boundary), quoted or not, with ASCII-only folding
+    let long = "x".repeat(70);
+    scripts.push((
+        "an unquoted name of 80 bytes".to_string(),
+        format!("CREATE INDEX CONCURRENTLY QA_LONG_{long} ON qa_t (a)"),
+    ));
+    scripts.push((
+        "a quoted name of 80 bytes".to_string(),
+        format!("CREATE INDEX CONCURRENTLY \"Qa_Quoted_{long}\" ON qa_t (b)"),
+    ));
+    scripts.push((
+        "a two-byte letter that straddles byte 63".to_string(),
+        format!(
+            "CREATE INDEX CONCURRENTLY \"{}\u{e9}z\" ON qa_t (a, b)",
+            "m".repeat(62)
+        ),
+    ));
+    scripts.push((
+        "four-byte characters at the cut".to_string(),
+        format!("CREATE INDEX CONCURRENTLY \"{}\" ON qa_t (b, a)", "\u{1f600}".repeat(18)),
+    ));
+    for (label, script) in &scripts {
         let before = names_of_indexes_on_qa_t(&mut conn).await;
         exec(&mut conn, script).await;
         let after = names_of_indexes_on_qa_t(&mut conn).await;
@@ -173,57 +199,63 @@ async fn qb1_the_names_read_from_a_script_are_the_names_the_server_creates() {
     drop(db);
 }
 
-/// FINDING: an identifier of more than 63 bytes is cut by the server, and the migrator compares the cut name with the script's full one.
-/// A failed build of such a migration leaves an INVALID index the check cannot see; the next start takes it for the index (`IF NOT EXISTS`
-/// skips a relation that exists, valid or not) and RECORDS the migration over an INVALID index: the QF-2 hazard, back for a long name.
+/// QC-2 (fixed by S-RAW-0f; it was the QA's FINDING). An identifier of more than 63 bytes is cut by the server, and the migrator used to
+/// compare the cut name with the script's full one: a failed build of such a migration left an INVALID index the check could not see, the
+/// next start took it for the index (`IF NOT EXISTS` skips a relation that exists, valid or not) and RECORDED the migration over an INVALID
+/// index (the QF-2 hazard, back for a long name). Now the name read is the cut one, the leftover is seen and dropped, the build runs again.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qb1_finding_a_name_longer_than_63_bytes_is_not_the_name_the_server_gave() {
+async fn qc2_a_name_longer_than_63_bytes_is_read_as_the_server_cut_it_and_the_leftover_is_not_recorded_over() {
     let _ = NEEDS_DATABASE;
     let long = format!("qa_{}", "x".repeat(70));
     let cut: String = long.chars().take(63).collect();
     let script = format!("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS {long} ON qa_t (b)");
-    // what the script says is not what the server creates
-    assert_eq!(concurrent_index_names(&script), vec![long.clone()]);
+    // what the script says, as the server reads it, is the name the server creates
+    assert_eq!(concurrent_index_names(&script), vec![cut.clone()]);
     let (db, mut conn) = fresh_table().await;
     let migration = || raw("00000000000002", "long_name", &script, &long);
-    // a unique build over duplicates fails and leaves an INVALID index under the CUT name
+    // a unique build over duplicates fails and leaves an INVALID index under the CUT name; the facility drops it before it answers
     let first = migrate_up_with(db.url(), source(vec![migration()]), LOCK_NAME, &limits())
         .await
         .expect_err("the unique build over duplicates fails");
     assert!(matches!(first, MigrateError::Migration { .. }), "{first}");
     assert_eq!(
         state(&mut conn, &cut).await,
-        "false",
-        "the leftover is INVALID under the name the server cut"
+        "absent",
+        "the INVALID index under the cut name was seen (the read name is the cut one) and dropped by the migration's own down"
     );
-    // MEASURED TODAY: the next start does not see the leftover (its name is the cut one, the script's is the long one) and the migration is
-    // recorded over the INVALID index. When this is fixed the second run must not succeed with the index INVALID: flip the assertion.
+    // the plant of the finding by hand: the leftover a KILLED run would have left (an INVALID index under the cut name)
+    assert!(
+        conn.batch_execute(&format!(
+            "CREATE UNIQUE INDEX CONCURRENTLY {long} ON qa_t (b)"
+        ))
+        .await
+        .is_err()
+    );
+    assert_eq!(state(&mut conn, &cut).await, "false", "the leftover is INVALID under the cut name");
+    // the next start sees it, drops it, builds again (and fails again on the duplicates): never recorded over the INVALID index
     let second = migrate_up_with(db.url(), source(vec![migration()]), LOCK_NAME, &limits()).await;
     let recorded = text(
         &mut conn,
         "SELECT count(*)::text AS line FROM __diesel_schema_migrations WHERE version = '00000000000002'",
     )
     .await;
-    let still_invalid = state(&mut conn, &cut).await;
-    eprintln!(
-        "qa long name: second run {second:?}, recorded {recorded}, index state {still_invalid}"
-    );
+    let after = state(&mut conn, &cut).await;
     assert!(
-        second.is_ok() && recorded == "1" && still_invalid == "false",
-        "the finding is no longer reproduced (fixed?): second {second:?}, recorded {recorded}, state {still_invalid}"
+        matches!(second, Err(MigrateError::Migration { .. })) && recorded == "0" && after == "absent",
+        "the leftover must not be taken for the index: second {second:?}, recorded {recorded}, state {after}"
     );
     drop(db);
 }
 
-/// FINDING: the check reads `relname` of every INVALID index of the database, whatever its schema: an INVALID index of the migration's name
-/// in ANOTHER schema is taken for the migration's own leftover. The migration's down (which names the index without a schema, so it means
-/// the one in the search path) drops the VALID index the migration has, the up builds it again, the read after the build finds the other
-/// schema's INVALID index and calls the build failed: the start fails, and so does every later start.
+/// QC-3 (fixed by S-RAW-0f; it was the QA's FINDING). The check used to read `relname` of every INVALID index of the database, whatever its
+/// schema: an INVALID index of the migration's name in ANOTHER schema was taken for the migration's own leftover, the migration's down (which
+/// names the index without a schema, so it means the one in the search path) dropped the VALID index the migration has, the up built it
+/// again, the read after the build found the other schema's INVALID index and called the build failed: the start failed, and so did every
+/// later start. Now an INVALID index is the migration's own only when it is an index OF the table the script builds on.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qb1_finding_an_invalid_index_of_the_same_name_in_another_schema_makes_the_down_drop_the_valid_one()
- {
+async fn qc3_an_invalid_index_of_the_same_name_in_another_schema_is_not_the_migrations_leftover() {
     let _ = NEEDS_DATABASE;
     let (db, mut conn) = fresh_table().await;
     exec(
@@ -255,47 +287,113 @@ async fn qb1_finding_an_invalid_index_of_the_same_name_in_another_schema_makes_t
         .await,
         "false"
     );
-    let migration = raw(
-        "00000000000002",
-        "add_a",
-        "CREATE INDEX CONCURRENTLY IF NOT EXISTS qa_t_a_idx ON qa_t (a)",
-        "qa_t_a_idx",
-    );
-    let outcome = migrate_up_with(db.url(), source(vec![migration]), LOCK_NAME, &limits()).await;
-    let after = text(
-        &mut conn,
-        "SELECT coalesce(to_regclass('public.qa_t_a_idx')::oid::text, 'absent') AS line",
-    )
-    .await;
-    eprintln!(
-        "qa other schema: start {outcome:?}; public.qa_t_a_idx oid before {own}, after {after}"
-    );
-    // MEASURED TODAY (worse than a drop and a rebuild): the post-build read finds the OTHER schema's INVALID index under the name, takes it
-    // for the migration's own leftover, drops the migration's index again and FAILS the start, and the next start does the same: the
-    // migration never gets recorded while that index exists. When the check reads the schema too the start succeeds and the ids are
-    // equal: flip the assertions.
-    assert!(
-        matches!(&outcome, Err(MigrateError::Migration { cause, .. }) if cause.contains("INVALID after the build")),
-        "the finding is no longer reproduced (fixed?): {outcome:?}"
-    );
-    assert_eq!(
-        after, "absent",
-        "the migration's own VALID index was dropped"
-    );
-    // and again: a second start fails the same way (a crash loop for a replica of this release)
-    let again = migrate_up_with(
-        db.url(),
-        source(vec![raw(
+    let migration = || {
+        raw(
             "00000000000002",
             "add_a",
             "CREATE INDEX CONCURRENTLY IF NOT EXISTS qa_t_a_idx ON qa_t (a)",
             "qa_t_a_idx",
-        )]),
+        )
+    };
+    let outcome = migrate_up_with(
+        db.url(),
+        source(vec![migration()]),
         LOCK_NAME,
         &limits(),
     )
     .await;
-    assert!(again.is_err(), "{again:?}");
+    assert!(
+        outcome.is_ok(),
+        "the foreign INVALID index is not this migration's: the start goes through: {outcome:?}"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT coalesce(to_regclass('public.qa_t_a_idx')::oid::text, 'absent') AS line"
+        )
+        .await,
+        own,
+        "the migration's own VALID index is the same object: nothing dropped it"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT i.indisvalid::text AS line FROM pg_index i WHERE i.indexrelid = to_regclass('other.qa_t_a_idx')"
+        )
+        .await,
+        "false",
+        "the foreign INVALID index is left alone"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT count(*)::text AS line FROM __diesel_schema_migrations WHERE version = '00000000000002'"
+        )
+        .await,
+        "1",
+        "recorded"
+    );
+    // and every later start is as good (no crash loop)
+    let again = migrate_up_with(db.url(), source(vec![migration()]), LOCK_NAME, &limits()).await;
+    assert!(again.is_ok(), "{again:?}");
+    drop(db);
+}
+
+/// QC-3 with the schema in the script: the migration builds on `other.qa_t` (the table is qualified), and the INVALID index of its name is on
+/// `public.qa_t`: not the migration's own (the table differs); the one on `other.qa_t` IS (a leftover of this very build) and is dropped, the
+/// build runs again.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qc3_the_schema_of_the_scripts_table_picks_the_invalid_index_that_is_the_migrations_own() {
+    let _ = NEEDS_DATABASE;
+    let (db, mut conn) = fresh_table().await;
+    exec(
+        &mut conn,
+        "CREATE SCHEMA other; CREATE TABLE other.qa_t (a int, b int); INSERT INTO other.qa_t SELECT g, g % 7 FROM generate_series(1, 2000) g;",
+    )
+    .await;
+    // an INVALID `qa_t_u_idx` on public.qa_t (foreign to the migration) and one on other.qa_t (its own leftover): each from a failed unique
+    // build over duplicates
+    assert!(
+        conn.batch_execute("CREATE UNIQUE INDEX CONCURRENTLY qa_t_u_idx ON public.qa_t (b)")
+            .await
+            .is_err()
+    );
+    assert!(
+        conn.batch_execute("CREATE UNIQUE INDEX CONCURRENTLY qa_t_u_idx ON other.qa_t (b)")
+            .await
+            .is_err()
+    );
+    let both = "SELECT count(*)::text AS line FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'qa_t_u_idx' AND NOT i.indisvalid";
+    assert_eq!(text(&mut conn, both).await, "2");
+    let migration = TestMigration::new(
+        "00000000000002_other_u",
+        "CREATE INDEX CONCURRENTLY IF NOT EXISTS qa_t_u_idx ON other.qa_t (a)",
+        "DROP INDEX CONCURRENTLY IF EXISTS other.qa_t_u_idx",
+        false,
+    );
+    let outcome =
+        migrate_up_with(db.url(), source(vec![migration]), LOCK_NAME, &limits()).await;
+    assert!(outcome.is_ok(), "{outcome:?}");
+    // the one on other.qa_t was the migration's leftover: dropped, then built VALID; the one on public.qa_t was left
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT i.indisvalid::text AS line FROM pg_index i WHERE i.indexrelid = to_regclass('other.qa_t_u_idx')"
+        )
+        .await,
+        "true",
+        "the migration's own index is valid now"
+    );
+    assert_eq!(
+        text(
+            &mut conn,
+            "SELECT i.indisvalid::text AS line FROM pg_index i WHERE i.indexrelid = to_regclass('public.qa_t_u_idx')"
+        )
+        .await,
+        "false",
+        "the INVALID index on the other table is left alone"
+    );
     drop(db);
 }
 
@@ -491,36 +589,53 @@ async fn qb1_a_build_in_progress_that_ends_during_the_start_races_the_starts_dow
     drop(db);
 }
 
-/// INFO: three scripts whose names are read differently from how the server reads them. The decoy in a dollar-quoted string and in a nested
-/// block comment is listed as a name (the reading knows `'..'`, `".."`, `--` and flat `/* */`, not `$$..$$` and not nested comments): the
-/// check would treat an INVALID index of the decoy's name as its own. An unquoted name with a non-ASCII upper-case letter is folded by Rust
-/// (`Ü` to `ü`) and not by the server (it folds ASCII only in a multibyte database): the name read is not the name made, as for a long name.
+/// QC-2, the info readings (fixed by S-RAW-0f; they were the QA's `info` finding): a decoy in a dollar-quoted string and in a nested block
+/// comment was listed as a name (the reading knew `'..'`, `".."`, `--` and flat `/* */`), so the check would have treated an INVALID index
+/// of the decoy's name as its own; an unquoted name with a non-ASCII upper-case letter was folded by Rust (`Ü` to `ü`) and not by the
+/// server (it folds ASCII only in a multibyte database). Each is now read as the server reads it: the name the server made is the one read.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qb1_info_three_scripts_whose_names_are_not_read_as_the_server_reads_them() {
+async fn qc2_the_decoys_and_the_non_ascii_capital_are_read_as_the_server_reads_them() {
     let _ = NEEDS_DATABASE;
     let (db, mut conn) = fresh_table().await;
-    let cases: Vec<(&str, &str, Vec<&str>, &str)> = vec![
+    let cases: Vec<(&str, &str, &str)> = vec![
         (
             "dollar-quoted decoy",
             "CREATE INDEX CONCURRENTLY qa_real1 ON qa_t (a) WHERE a::text <> $$ CREATE INDEX CONCURRENTLY qa_decoy1 ON t $$",
-            vec!["qa_real1", "qa_decoy1"],
             "qa_real1",
+        ),
+        (
+            "tagged dollar-quoted decoy",
+            "CREATE INDEX CONCURRENTLY qa_real1b ON qa_t (a) WHERE a::text <> $qa$ $$ CREATE INDEX CONCURRENTLY qa_decoy1b ON t $qa$",
+            "qa_real1b",
         ),
         (
             "nested block comment",
             "/* a /* b */ CREATE INDEX CONCURRENTLY qa_decoy2 ON t (a) */ CREATE INDEX CONCURRENTLY qa_real2 ON qa_t (a)",
-            vec!["qa_decoy2", "qa_real2"],
             "qa_real2",
+        ),
+        (
+            "an E'' string with an escaped quote",
+            "CREATE INDEX CONCURRENTLY qa_real2b ON qa_t (a) WHERE a::text <> E'it\\'s CREATE INDEX CONCURRENTLY qa_decoy2b ON t'",
+            "qa_real2b",
         ),
         (
             "non-ASCII upper case",
             "CREATE INDEX CONCURRENTLY qa_\u{dc}ni ON qa_t (a)",
-            vec!["qa_\u{fc}ni"],
             "qa_\u{dc}ni",
         ),
+        (
+            "a non-ASCII quoted name",
+            "CREATE INDEX CONCURRENTLY \"qa_\u{c9}t\u{e9}\" ON qa_t (a)",
+            "qa_\u{c9}t\u{e9}",
+        ),
+        (
+            "a Unicode-escaped name",
+            "CREATE INDEX CONCURRENTLY U&\"qa_esc\\0041\" ON qa_t (a)",
+            "qa_escA",
+        ),
     ];
-    for (label, script, read_today, made) in cases {
+    for (label, script, made) in cases {
         let before = names_of_indexes_on_qa_t(&mut conn).await;
         exec(&mut conn, script).await;
         let after = names_of_indexes_on_qa_t(&mut conn).await;
@@ -528,8 +643,8 @@ async fn qb1_info_three_scripts_whose_names_are_not_read_as_the_server_reads_the
         assert_eq!(created, [made], "{label}: the server made this name");
         assert_eq!(
             concurrent_index_names(script),
-            read_today,
-            "{label}: MEASURED TODAY (a difference from `{made}`); flip when fixed"
+            [made],
+            "{label}: the name read is the name the server made"
         );
     }
     drop(db);

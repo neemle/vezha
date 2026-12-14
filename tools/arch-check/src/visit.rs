@@ -7,6 +7,7 @@ use crate::tree::is_test_attrs;
 use crate::{Finding, rules};
 use proc_macro2::{Delimiter, TokenStream, TokenTree};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::str::FromStr;
 use syn::parse::Parser;
 use syn::punctuated::Punctuated;
 use syn::visit::{self, Visit};
@@ -79,6 +80,66 @@ pub struct FileCtx<'a> {
     pub ffi_ok: bool,
     /// `settings.sql_dangerous_functions`: SQL function names no typed binding may declare (exact, or a prefix ending in `*`).
     pub dangerous: &'a [String],
+    /// S-RAW-0f: `[[inert_connection_impl]]`, the one `impl SimpleConnection` that does nothing, pinned by file, type and tokens.
+    pub inert: &'a [crate::config::InertConnectionImpl],
+}
+
+/// Every token of an item, flattened to words one space apart: identifiers, punctuation characters, literals and the delimiters of
+/// the groups (comments and layout are not tokens). The text `[[inert_connection_impl]]` pins (S-RAW-0f).
+pub fn item_tokens(tokens: TokenStream) -> String {
+    fn walk(tokens: TokenStream, out: &mut Vec<String>) {
+        for token in tokens {
+            match token {
+                TokenTree::Ident(i) => out.push(i.to_string()),
+                TokenTree::Punct(p) => out.push(p.as_char().to_string()),
+                TokenTree::Literal(l) => out.push(l.to_string()),
+                TokenTree::Group(g) => {
+                    let (open, close) = match g.delimiter() {
+                        Delimiter::Parenthesis => ("(", ")"),
+                        Delimiter::Brace => ("{", "}"),
+                        Delimiter::Bracket => ("[", "]"),
+                        Delimiter::None => ("", ""),
+                    };
+                    if !open.is_empty() {
+                        out.push(open.to_string());
+                    }
+                    walk(g.stream(), out);
+                    if !close.is_empty() {
+                        out.push(close.to_string());
+                    }
+                }
+            }
+        }
+    }
+    let mut words = Vec::new();
+    walk(tokens, &mut words);
+    words.join(" ")
+}
+
+/// The source text between two positions of the file (`proc_macro2` locations: 1-based line, 0-based column in characters).
+fn source_between(
+    source: &str,
+    start: proc_macro2::LineColumn,
+    end: proc_macro2::LineColumn,
+) -> Option<String> {
+    let lines: Vec<&str> = source.split('\n').collect();
+    let line = |n: usize| lines.get(n.checked_sub(1)?).copied();
+    let cut = |text: &str, from: usize, to: Option<usize>| -> String {
+        let chars: Vec<char> = text.chars().collect();
+        let to = to.unwrap_or(chars.len()).min(chars.len());
+        chars[from.min(to)..to].iter().collect()
+    };
+    if start.line == end.line {
+        return Some(cut(line(start.line)?, start.column, Some(end.column)));
+    }
+    let mut out = cut(line(start.line)?, start.column, None);
+    for n in start.line + 1..end.line {
+        out.push('\n');
+        out.push_str(line(n)?);
+    }
+    out.push('\n');
+    out.push_str(&cut(line(end.line)?, 0, Some(end.column)));
+    Some(out)
 }
 
 pub fn norm(name: &str) -> String {
@@ -436,6 +497,10 @@ pub struct Visitor<'a> {
     callee: usize,
     /// S-RAW-0e: the line ranges under a `cfg(..)` that no configuration of the compiler guard satisfies.
     uncovered: Vec<(usize, usize)>,
+    /// S-RAW-0f: the indexes of the `[[inert_connection_impl]]` entries this file's impls matched (one per match).
+    pub inert_used: Vec<usize>,
+    /// The flattened tokens of the impls that stand where an entry says but are not the pinned ones (for the message of a stale entry).
+    pub inert_seen: Vec<String>,
 }
 
 impl<'a> Visitor<'a> {
@@ -453,7 +518,43 @@ impl<'a> Visitor<'a> {
             concat_sql: 0,
             include_depth: 0,
             callee: 0,
+            inert_used: Vec::new(),
+            inert_seen: Vec::new(),
         }
+    }
+
+    /// S-RAW-0f: the index of the `[[inert_connection_impl]]` entry that pins THIS `impl SimpleConnection` (file, `Self` type, tokens).
+    fn inert_entry(&mut self, node: &syn::ItemImpl) -> Option<usize> {
+        let syn::Type::Path(self_ty) = &*node.self_ty else {
+            return None;
+        };
+        let name = idstr(&self_ty.path.segments.last()?.ident);
+        let candidates: Vec<usize> = self
+            .cx
+            .inert
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| e.file == self.cx.rel && e.type_name == name)
+            .map(|(i, _)| i)
+            .collect();
+        if candidates.is_empty() {
+            return None;
+        }
+        let text = source_between(
+            self.cx.source,
+            node.impl_token.span.start(),
+            node.brace_token.span.close().end(),
+        )?;
+        let tokens = TokenStream::from_str(&text).ok()?;
+        let flat = item_tokens(tokens);
+        let found = candidates
+            .into_iter()
+            .find(|i| self.cx.inert[*i].tokens == flat);
+        if found.is_none() {
+            // the impl is where an entry says it is, but it is not the pinned one: say what it is (the owner updates the pin knowingly)
+            self.inert_seen.push(flat);
+        }
+        found
     }
 
     fn in_test(&self) -> bool {
@@ -1481,7 +1582,27 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 node.impl_token.span.start().line,
             );
         }
-        visit::visit_item_impl(self, node);
+        // S-RAW-0f: the ONE `impl SimpleConnection` that does nothing (`[[inert_connection_impl]]`: file, type and the tokens of the whole
+        // item pinned). Its trait path is not a finding; its generics, its `Self` type and every item of its body are still judged.
+        let simple_trait = node.trait_.as_ref().is_some_and(|(_, path, _)| {
+            path.segments
+                .last()
+                .is_some_and(|s| s.ident == "SimpleConnection" || s.ident == "SimpleAsyncConnection")
+        });
+        match simple_trait.then(|| self.inert_entry(node)).flatten() {
+            Some(entry) => {
+                self.inert_used.push(entry);
+                for attr in &node.attrs {
+                    self.visit_attribute(attr);
+                }
+                self.visit_generics(&node.generics);
+                self.visit_type(&node.self_ty);
+                for item in &node.items {
+                    self.visit_impl_item(item);
+                }
+            }
+            None => visit::visit_item_impl(self, node),
+        }
         if test {
             self.test_depth -= 1;
         }
@@ -2004,6 +2125,19 @@ mod s_raw0_tests {
         binding_ok: bool,
         library: bool,
     ) -> Vec<Finding> {
+        run_full_findings_inert(src, test_file, adapter, others, binding_ok, library, &[]).0
+    }
+
+    /// S-RAW-0f: the same with `[[inert_connection_impl]]` entries; also answers which entries the file's impls matched.
+    fn run_full_findings_inert(
+        src: &str,
+        test_file: bool,
+        adapter: bool,
+        others: &[&str],
+        binding_ok: bool,
+        library: bool,
+        inert: &[crate::config::InertConnectionImpl],
+    ) -> (Vec<Finding>, Vec<usize>) {
         let ast = syn::parse_file(src).expect("the case parses");
         let mut raw = crate::alias::collect(&ast);
         for other in others {
@@ -2055,6 +2189,7 @@ mod s_raw0_tests {
             process_ok: false,
             ffi_ok: false,
             dangerous: &dangerous,
+            inert,
         };
         let ci = CrateInfo {
             name_norm: "a".into(),
@@ -2070,7 +2205,8 @@ mod s_raw0_tests {
         };
         let mut visitor = Visitor::new(&cx, &ci, &world);
         syn::visit::Visit::visit_file(&mut visitor, &ast);
-        visitor
+        let used = visitor.inert_used;
+        let findings = visitor
             .out
             .into_iter()
             .filter(|f| {
@@ -2089,7 +2225,8 @@ mod s_raw0_tests {
                         | rules::CFG_UNCOMPILED
                 )
             })
-            .collect()
+            .collect();
+        (findings, used)
     }
 
     fn one(rule: &'static str) -> BTreeMap<&'static str, usize> {
@@ -2160,6 +2297,85 @@ mod s_raw0_tests {
                 .count(),
             0
         );
+    }
+
+    /// The migrator's recorder, as the source says it, and the tokens the config pins for it.
+    const RECORDER: &str = "struct Recorder { scripts: Vec<String> }\n\
+        impl diesel::connection::SimpleConnection for Recorder {\n    fn batch_execute(&mut self, query: &str) -> QueryResult<()> {\n        self.scripts.push(query.to_string());\n        Ok(())\n    }\n}\n";
+    const RECORDER_TOKENS: &str = "impl diesel : : connection : : SimpleConnection for Recorder { fn batch_execute ( & mut self , query : & str ) - > QueryResult < ( ) > { self . scripts . push ( query . to_string ( ) ) ; Ok ( ( ) ) } }";
+
+    fn inert_entry(type_name: &str, tokens: &str) -> crate::config::InertConnectionImpl {
+        crate::config::InertConnectionImpl {
+            file: "crates/a/src/lib.rs".into(),
+            type_name: type_name.into(),
+            tokens: tokens.into(),
+            reason: "a recorder that executes nothing, for the tests".into(),
+            approval: "VEZHA-29".into(),
+            owner: "o".into(),
+        }
+    }
+
+    fn escapes_with(src: &str, entries: &[crate::config::InertConnectionImpl]) -> (usize, Vec<usize>) {
+        let (findings, used) = run_full_findings_inert(src, false, false, &[], false, false, entries);
+        (
+            findings
+                .iter()
+                .filter(|f| f.rule == rules::DIESEL_RAW_ESCAPE)
+                .count(),
+            used,
+        )
+    }
+
+    #[test]
+    fn the_flattened_tokens_of_an_item_are_words_one_space_apart() {
+        let tokens = proc_macro2::TokenStream::from_str(
+            "impl diesel::connection::SimpleConnection for Recorder { /* c */ fn batch_execute(&mut self, query: &str) -> QueryResult<()> { self.scripts.push(query.to_string()); Ok(()) } }",
+        )
+        .unwrap();
+        assert_eq!(item_tokens(tokens), RECORDER_TOKENS);
+    }
+
+    /// S-RAW-0f: the ONE impl of `SimpleConnection` that does nothing is pinned by file, type and tokens; nothing else is exempt.
+    #[test]
+    fn an_impl_of_simple_connection_is_a_finding_unless_a_pinned_entry_matches_it_exactly() {
+        // no entry: the trait path of the impl is a finding (the trait that runs a SQL string)
+        assert!(escapes_with(RECORDER, &[]).0 >= 1);
+        // the pinned entry: no finding, and the entry is used once
+        let pinned = [inert_entry("Recorder", RECORDER_TOKENS)];
+        assert_eq!(escapes_with(RECORDER, &pinned), (0, vec![0]));
+        // layout and comments are not tokens
+        let reformatted = RECORDER.replace("    ", "\t").replace("Ok(())", "/* nothing runs */ Ok(())");
+        assert_eq!(escapes_with(&reformatted, &pinned), (0, vec![0]));
+        // another body (it keeps the text AND runs it, say): not the pinned tokens, a finding, the entry unused
+        let other_body = RECORDER.replace(
+            "self.scripts.push(query.to_string());",
+            "self.scripts.push(query.to_string()); self.run(query);",
+        );
+        let (n, used) = escapes_with(&other_body, &pinned);
+        assert!(n >= 1 && used.is_empty(), "{n} {used:?}");
+        // another type with the same body: the entry names `Recorder`
+        let renamed = RECORDER.replace("Recorder", "Other");
+        let (n, used) = escapes_with(&renamed, &pinned);
+        assert!(n >= 1 && used.is_empty(), "{n} {used:?}");
+        // a second impl of the trait next to the pinned one is a finding of its own
+        let twice = format!("{RECORDER}{}", RECORDER.replace("Recorder", "Second"));
+        let (n, used) = escapes_with(&twice, &pinned);
+        assert!(n >= 1 && used == vec![0], "{n} {used:?}");
+        // the async trait, the same shape, is not covered by an entry for the sync one
+        let asynchronous = RECORDER.replace("SimpleConnection", "SimpleAsyncConnection");
+        assert!(escapes_with(&asynchronous, &pinned).0 >= 1);
+        // the exemption is for the trait PATH of the impl: a `use` of the trait in the file is still a finding, and so is anything in the body
+        let with_use = format!("use diesel::connection::SimpleConnection;\n{RECORDER}");
+        assert_eq!(escapes_with(&with_use, &pinned), (1, vec![0]));
+        let evil = RECORDER.replace(
+            "Ok(())",
+            "diesel::sql_query(query); Ok(())",
+        );
+        let evil_flat = item_tokens(
+            proc_macro2::TokenStream::from_str(&evil[evil.find("impl ").unwrap()..]).unwrap(),
+        );
+        let (n, used) = escapes_with(&evil, &[inert_entry("Recorder", &evil_flat)]);
+        assert_eq!((n, used), (1, vec![0]), "the body of a pinned impl is still judged");
     }
 
     #[test]

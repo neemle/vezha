@@ -363,9 +363,11 @@ tedit ci/arch/architecture.toml 's#, "::jsonb"\]#]#'
 run
 check "PLANTED the cast token leaves the whitelist: the postfix_operator of the library has no allowed text any more" 1 'the operator text .::jsonb. is not one of settings.sql_operator_tokens'
 
-# the integration of S-RAW-1 adds migrator.rs and diesel_migrations: they are not in this tree, so they are not listed (the arch checker stops on
-# a place that names no file and on an allowance for a crate the manifest does not name: s0d8, s0d8b, s0d8c of test-arch-gate.sh). The pin
-# below makes the integration add them: once migrator.rs exists the config must list it AND the allowance, and until then it must not.
+# the integration of S-RAW-1 adds migrator.rs and diesel_migrations: they were not in the tree of S-RAW-0d, so they were not listed (the arch checker
+# stops on a place that names no file and on an allowance for a crate the manifest does not name: s0d8, s0d8b, s0d8c of test-arch-gate.sh). The pin
+# below makes the integration add what it must: once migrator.rs exists the config must carry the `diesel_migrations` allowance, and until then
+# it must not. S-RAW-0f: migrator.rs is NOT a binding module (it holds no `define_sql_function!`: every declaration is in the library, one per
+# SQL name), so it must NOT be listed in sql_binding_globs, and no binding macro may stand in it.
 MIGRATOR=$ADAPTER_SRC/migrator.rs
 listed_binding=$(grep -c "^ *\"$MIGRATOR\"," "$root/ci/arch/architecture.toml" || true)
 listed_crate=$(awk '/^\[\[/ { insec = ($0 == "[[db_crate_allow]]"); adapter = 0 }
@@ -374,18 +376,20 @@ listed_crate=$(awk '/^\[\[/ { insec = ($0 == "[[db_crate_allow]]"); adapter = 0 
   END { print n + 0 }' "$root/ci/arch/architecture.toml")
 cases=$((cases + 1))
 if [ -e "$root/$MIGRATOR" ]; then
-  if [ "$listed_binding" = 1 ] && [ "$listed_crate" -ge 1 ]; then
-    echo "ok: migrator.rs exists and the arch map lists it in sql_binding_globs and diesel_migrations in [[db_crate_allow]] (the S-RAW-1 integration did)"
+  holds_binding=$(grep -cE '^[[:space:]]*(diesel::)?(define_sql_function|sql_function|infix_operator|prefix_operator|postfix_operator)!' "$root/$MIGRATOR" || true)
+  if [ "$listed_binding" = 0 ] && [ "$listed_crate" -ge 1 ] && [ "$holds_binding" = 0 ]; then
+    echo "ok: migrator.rs exists, holds no binding macro and is not a binding module, and the arch map allows diesel_migrations in [[db_crate_allow]] (S-RAW-0f)"
   else
-    failures=$((failures + 1)); echo "FAIL: $MIGRATOR exists: the S-RAW-1 integration must add it to settings.sql_binding_globs and diesel_migrations to the [[db_crate_allow]] of the adapter in ci/arch/architecture.toml (TODO(S-RAW-1 integration))"
+    failures=$((failures + 1)); echo "FAIL: $MIGRATOR exists: ci/arch/architecture.toml must allow diesel_migrations in the [[db_crate_allow]] of the adapter (found $listed_crate), must not list it in settings.sql_binding_globs (found $listed_binding) and it must hold no binding macro (found $holds_binding): its declarations belong to the typed library"
   fi
 else
   if [ "$listed_binding" = 0 ] && [ "$listed_crate" = 0 ]; then
-    echo "ok: $MIGRATOR is not in the tree and is not listed (the S-RAW-1 integration adds the file, the binding entry and the diesel_migrations allowance together)"
+    echo "ok: $MIGRATOR is not in the tree and is not listed (the integration that adds the file adds the diesel_migrations allowance)"
   else
     failures=$((failures + 1)); echo "FAIL: ci/arch/architecture.toml lists migrator.rs / diesel_migrations although $MIGRATOR is not in the tree (a place that does not exist is not authorised in advance)"
   fi
 fi
+
 
 # ------------------------------------------------------------------------------------------- PLANTED: the configuration
 build_tree
@@ -689,9 +693,10 @@ check "PLANTED a hidden macro of clippy.toml is no longer defined in the pinned 
 # ------------------------------------------------------------------- finding 4: the typed library is pinned BY BINDING NAME
 build_tree
 run
-printf '%s\n' "$out" | grep -q 'library pin OK: 32 bindings equal ci/baselines/sql-library.txt' \
-  && { cases=$((cases + 1)); echo "ok: the 32 declared bindings of the four binding modules equal the pin (30 of the library, tx.rs and channels.rs one each)"; } \
-  || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the library pin line is missing from the output"; }
+pinned_n=$(grep -vc '^#' "$root/ci/baselines/sql-library.txt")
+printf '%s\n' "$out" | grep -q "library pin OK: $pinned_n bindings equal ci/baselines/sql-library.txt" \
+  && { cases=$((cases + 1)); echo "ok: the $pinned_n declared bindings of the library (S-RAW-0f: every binding of the adapter, one per SQL name) equal the pin"; } \
+  || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the library pin line ($pinned_n bindings) is missing from the output"; }
 
 build_tree
 printf '%s\n' 'diesel::define_sql_function! { fn pg_my_new_function(value: Text) -> Text; }' >>"$tmp/t/$LIBFILE"
@@ -715,11 +720,12 @@ check "PLANTED a binding added between two others" 1 'pg_advisory_lock_shared'
 build_tree
 printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/tx.rs"
 run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/tx.rs" FAKE_ONLY=prod
-check "PLANTED a binding in tx.rs, a binding module that is NOT a library file (the pin by name covers every binding module)" 1 'pg_other_function'
+check "PLANTED a binding in tx.rs, which is no binding module since S-RAW-0f (the compiler guard counts it as a site of the pin)" 1 'pg_other_function'
 build_tree
+tedit ci/arch/architecture.toml 's#^(sql_binding_globs = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/channels.rs",#'
 printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/channels.rs"
 run
-check "PLANTED a binding in channels.rs" 1 'not the pinned library'
+check "PLANTED a binding in channels.rs after the map lists it as a binding module that is NOT a library file (the pin by name covers every binding module)" 1 'not the pinned library'
 
 build_tree
 printf '%s\n' 'x/y.rs | define_sql_function | ghost | ghost |  | ( ) - > Bool' >>"$tmp/t/ci/baselines/sql-library.txt"

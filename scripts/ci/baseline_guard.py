@@ -40,7 +40,9 @@ What counts as weaker, per file kind (by file name):
                            entry, S-RAW-0d: `sql_library_files` (the typed function library whose binding macros both gates count as
                            zero) gains a file (the gates themselves stop when the listed file does not exist or holds more than
                            typed declarations, so the owner reviews only the decision to extend the library), `db_crate_names` / `db_crate_name_parts` lose one, a `[[db_crate_allow]]` entry or a crate in
-                           one is new, a `[[rust_out_of_scope]]` directory is new, a `[[module]]` glob or a `[[crate]]` is mapped to
+                           one is new, a `[[rust_out_of_scope]]` directory is new, S-RAW-0f: an `[[inert_connection_impl]]` (the one
+                           `impl SimpleConnection` that executes nothing, pinned by file, type and tokens) is new or its tokens changed,
+                           a `[[module]]` glob or a `[[crate]]` is mapped to
                            another layer. A new `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
                            compares with nothing. The label `baseline-accepted` accepts the findings like any other.
@@ -370,7 +372,7 @@ def check_arch_config(name, base_path, head_path):
                 findings.append(f"{name}: [[db_graph_allow]] {entry['manifest']} / {member} gains the database package '{package}' (it needs the owner)")
     for kind, fields in (("allow_sql", ("file",)), ("ignore", ("file", "rule")), ("test_glob", ("glob",)),
                          ("sql_file_allow", ("file",)), ("rust_out_of_scope", ("dir",)), ("db_crate_allow", ("manifest",)),
-                         ("db_dependents_allow", ("manifest",))):
+                         ("db_dependents_allow", ("manifest",)), ("inert_connection_impl", ("file", "type"))):
         was, now = arch_keyed(base_path, base, kind, fields), arch_keyed(head_path, head, kind, fields)
         for key in sorted(now):
             label = " ".join(key)
@@ -378,6 +380,10 @@ def check_arch_config(name, base_path, head_path):
                 findings.append(f"{name}: new [[{kind}]] {label} (a new or reshaped entry may allow more files: it needs the owner)")
             elif kind in ("allow_sql", "ignore") and date_later(now[key].get("expires"), was[key].get("expires")):
                 findings.append(f"{name}: [[{kind}]] {label}: expires {was[key].get('expires')} -> {now[key].get('expires')} (a longer waiver)")
+            elif kind == "inert_connection_impl" and now[key].get("tokens") != was[key].get("tokens"):
+                # S-RAW-0f: the pinned tokens ARE the exemption; another body under the same file and type is another impl of SimpleConnection
+                findings.append(f"{name}: [[inert_connection_impl]] {label}: the pinned tokens of the impl changed (an `impl SimpleConnection` "
+                                "with another body is not the one the owner accepted: it needs the owner)")
             elif kind == "db_crate_allow":
                 # a crate added to an existing manifest's allowance is as new as a new entry
                 shape(head_path, isinstance(now[key].get("crates"), list) and all(isinstance(c, str) for c in now[key]["crates"]),

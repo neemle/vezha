@@ -326,6 +326,102 @@ async fn set_config_and_current_setting_round_trip_and_the_local_form_ends_with_
     );
 }
 
+/// S-RAW-0f: `set_config` is ONE declaration with a nullable value. A NULL value RESETs the session setting and the server still answers a
+/// text, never NULL (so the plain `Text` result of the declaration is the truth), for a built-in and for a custom name.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn set_config_with_a_null_value_resets_the_session_setting_and_answers_a_text() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    let default: String = diesel::select(current_setting("lock_timeout"))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    let set: String = diesel::select(set_config("lock_timeout", Some("1234".to_string()), false))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(set, "1234ms");
+    let reset: String = diesel::select(set_config("lock_timeout", None::<String>, false))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(reset, default, "NULL puts the setting back to its default");
+    for name in ["client_connection_check_interval", "vezha.sraw0f_custom"] {
+        let answer: String = diesel::select(set_config(name, None::<String>, false))
+            .get_result(&mut conn)
+            .await
+            .unwrap_or_else(|e| panic!("a NULL set_config of {name}: {e}"));
+        eprintln!("set_config({name}, NULL) answered {answer:?}");
+    }
+    let custom: String = diesel::select(set_config("vezha.sraw0f_custom", "x", false))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(custom, "x");
+    let back: String = diesel::select(set_config("vezha.sraw0f_custom", None::<String>, false))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(
+        back, "",
+        "a custom name that was reset answers the empty string (never NULL)"
+    );
+}
+
+/// S-RAW-0f: the functions moved into the library from the incident reads and the migrator answer what their callers read.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_functions_moved_into_the_library_by_s_raw_0f_run_against_a_server() {
+    let _ = NEEDS_DATABASE;
+    use vezha_adapter_postgres::functions::{chr, lower_text, now, pg_backend_pid, split_part, translate};
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    let pid_a: i32 = diesel::select(pg_backend_pid())
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    let pid_b: i32 = diesel::select(pg_backend_pid())
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert!(pid_a > 0 && pid_a == pid_b, "one connection, one backend");
+    let at: OffsetDateTime = diesel::select(now()).get_result(&mut conn).await.unwrap();
+    let wall = OffsetDateTime::now_utc();
+    assert!((wall - at).whole_seconds().abs() < 600, "{at} vs {wall}");
+    let field: String = diesel::select(split_part("group:abc:dim", ":", 3))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(field, "dim");
+    let past: String = diesel::select(split_part("group:abc", ":", 3))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(past, "");
+    let cleaned: String = diesel::select(translate("a\\b\"c", "\\\"", ""))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(cleaned, "abc");
+    let backslash: String = diesel::select(chr(92))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(backslash, "\\");
+    let lowered: Option<String> = diesel::select(lower_text(Some("AbC".to_string())))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(lowered.as_deref(), Some("abc"));
+    let none: Option<String> = diesel::select(lower_text(None::<String>))
+        .get_result(&mut conn)
+        .await
+        .unwrap();
+    assert_eq!(none, None);
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // catalogue and sizes
 // ---------------------------------------------------------------------------------------------------------------

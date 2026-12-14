@@ -4,10 +4,8 @@
 # one more invocation or a new macro is a diff that the PR guard refuses without the owner's label. Refresh: scripts/ci/check-sql-lint.sh --refresh.
 4 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/access.rs
 6 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/catalog.rs
-1 diesel_derives::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/channels.rs
 4 diesel::infix_operator rust-backend/crates/vezha-adapter-postgres/src/functions.rs
 1 diesel::postfix_operator rust-backend/crates/vezha-adapter-postgres/src/functions.rs
-25 diesel_derives::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/functions.rs
+32 diesel_derives::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/functions.rs
 40 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema.rs
 1 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs
-1 diesel_derives::define_sql_function rust-backend/crates/vezha-adapter-postgres/src/tx.rs

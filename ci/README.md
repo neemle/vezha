@@ -1266,9 +1266,13 @@ cast is refused by the config check). The methods of an `impl` / trait (the glue
 marker type) may have a body: they hold no string, macro or `unsafe`, and every database sink in them is a site of the pin anyway. The
 list is a PR-guard kind (`baseline_guard.py`: a new entry needs the owner's `baseline-accepted` label; removing one is free), the checker
 stops when a listed file does not exist (a file that is not there yet is not authorised in advance, the same rule as the place lists), and
-`migrator.rs` / `diesel_migrations` of S-RAW-1 are NOT listed because that slice is not in this tree: the integration that merges S-RAW-1
-adds the file, the binding entry and the `[[db_crate_allow]]` allowance together (`test-check-sql-lint.sh` fails when `migrator.rs` exists and
-the map does not list it, and when the map lists it while it does not; `test-arch-gate.sh` section 21 plants both refusals).
+`migrator.rs` of S-RAW-1 is in the tree since S-RAW-0f and is NOT a binding module: it holds no `define_sql_function!` (every declaration of the
+adapter is in `functions.rs`, one per SQL name, since S-RAW-0f), so it is not listed in `sql_binding_globs`; `diesel_migrations` is in the
+`[[db_crate_allow]]` of the adapter, the `[[db_graph_allow]]` of its members and the `[[db_dependents_allow]]` (`test-check-sql-lint.sh` fails when
+`migrator.rs` exists without the allowance, when the map lists it as a binding module, and when it holds a binding macro; `test-arch-gate.sh`
+section 21 plants the refusals of a listed file that is not there). The one `impl SimpleConnection` of the migrator's `Recorder` (it keeps the text
+of a migration script to read which index it builds, and executes nothing) is pinned by `[[inert_connection_impl]]` (file, type, the tokens of the
+whole impl; `test-arch-gate.sh` section 22).
 
 **What the third QA round closed (S-RAW-0e, `rust-backend/TESTING.md` `## VEZHA-29 S-RAW-0e`).** The round found five shapes past BOTH gates with the
 pin and the baseline unchanged; four are closed by a gate, one is a stated limit:
@@ -1333,7 +1337,10 @@ production code that these gates read; it is not a proof that no SQL reaches the
    package comes from. A crates.io crate that speaks the wire protocol itself (no edge to a known driver), vendors a driver, or whose behaviour changes in a version, is not read.
    There is no cargo-deny run for `rust-backend` (decision point: add `[sources]` / `[bans]` for it in the workflow; the lock rule above covers sources without a registry).
 6. *Configurations the guard does not compile* (see the first item above: `windows`, a macOS target, a feature) are read by the scan only.
-7. *SQL in migrations and `sql/*.sql`* (by design, decision D1), *the agent* (no database crate in its graph; judged by the graph rules), `stack/` (owner-only, not read), and the
+7. *SQL in migrations* (by design, decision D1; the files of `migrations/**` are embedded by `embed_migrations!` and run by `diesel_migrations`' harness, which is a
+   third-party dependency: the adapter has no call of `batch_execute` of its own, the arch scan and the compiler guard would report one, and
+   `tests/sraw0f_provenance.rs` states in words that the text comes only from the three embedded directories and that `migrate_up_with`, the one generic entry that takes
+   any `MigrationSource`, is called in production by `migrate_up` alone), *the agent* (no database crate in its graph; judged by the graph rules), `stack/` (owner-only, not read), and the
    behaviour of the database itself (a trigger or a function created by a migration).
 8. *The guards are text and clippy.* A bug in clippy's `disallowed_*` resolution, in `rustc`'s expansion info or in the lexer of `sql_lint.py` is a bug in the proof; the
    canary proves that every listed path is still reported, the mutants prove that each rule can fail, neither proves the absence of a shape nobody tried.
@@ -1350,8 +1357,9 @@ not apply to it: there is nothing to waive, a line of the pin is the only exempt
 reviewed against the closed deny-list `settings.sql_dangerous_functions` (`query_to_xml*`, `dblink*`, `lo_*`, `pg_read_*`, `pg_ls_*`,
 `pg_terminate_*`, `pg_sleep*`, `copy`, ...) in EVERY module, the pinned ones too; `sql_binding_globs` names only files that exist (the checker
 stops otherwise: the plan's `functions.rs` / `catalog.rs` were listed before they existed; they exist since S-RAW-2 and are listed since S-RAW-0d). The one reviewed exception is `set_config`,
-bound in `tx.rs` for the per-transaction timeouts (typed, bound arguments): it can change any setting of the session, which is why it is
-reviewed in `rust-backend/TESTING.md` and not on the deny-list.
+bound in `functions.rs` (one declaration, S-RAW-0f; it was `tx.rs` and the migrator) for the per-transaction timeouts and the migrator's session limits
+(typed, bound arguments): it can change any setting of the session, which is why it is reviewed in `rust-backend/TESTING.md`, pinned by name in
+`ci/baselines/sql-library.txt` and not on the deny-list.
 
 `bash scripts/ci/test-check-sql-lint.sh` (158 cases, 124 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 1 to 2 min),
 `bash scripts/ci/test-check-sql-lint-mutants.sh` (111 mutants of the guard: the 51 of S-RAW-0c / 0d, the 30 of the third QA round and 30 of S-RAW-0e, each must turn

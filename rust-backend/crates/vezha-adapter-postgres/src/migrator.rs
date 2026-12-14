@@ -98,16 +98,17 @@ use std::fmt;
 use std::time::{Duration, Instant};
 
 use diesel::QueryResult;
-use diesel::connection::{BoxableConnection, SimpleConnection};
+use diesel::connection::BoxableConnection;
 use diesel::migration::{Migration, MigrationMetadata, MigrationName, MigrationSource};
 use diesel::pg::Pg;
-use diesel::sql_types::{Bool, Integer, Nullable, Text};
 use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
 use crate::config::normalize_connection_string;
-use crate::functions::{hashtextextended, pg_advisory_unlock, pg_try_advisory_lock};
+use crate::functions::{
+    hashtextextended, pg_advisory_unlock, pg_backend_pid, pg_try_advisory_lock, set_config,
+};
 
 /// How often a start that finds the start-up lock taken asks for it again (QF-1: one short autocommit statement per poll, nothing open
 /// in between). A start that waits is rare (every service of the stack starts together, so on a deploy there are a few), and 200 ms is
@@ -130,19 +131,10 @@ pub const BUSINESS_LOCK_NAME: &str = "vezha:startup:business-database";
 /// The advisory lock name of the metrics database (new: the metrics script was never run under a lock).
 pub const METRICS_LOCK_NAME: &str = "vezha:startup:metrics-database";
 
-// The lock functions (`hashtextextended`, `pg_try_advisory_lock`, `pg_advisory_unlock`) are the shared library's (`crate::functions`, S-RAW-2):
-// the merge of S-RAW-2 with this facility (S-RAW-1c) removed the copies this module declared, and the two catalogue tables of the
-// INVALID-index read are `crate::catalog`'s. What stays here has no counterpart there:
-diesel::define_sql_function! {
-    /// The process id of the server backend this statement runs in (the direct-connection probe, QF-5 / QB-2).
-    fn pg_backend_pid() -> Integer;
-}
-diesel::define_sql_function! {
-    /// `set_config(name, value, is_local)` with a value that may be NULL: with `is_local = false` the setting lasts for the session,
-    /// and a NULL puts it back to its default (the RESET of [`reset_session_limits`]). (`crate::functions::set_config` takes a text.)
-    #[sql_name = "set_config"]
-    fn set_config_or_reset(name: Text, value: Nullable<Text>, is_local: Bool) -> Nullable<Text>;
-}
+// NO SQL function is declared in this file (VEZHA-29 S-RAW-0f): the lock functions (`hashtextextended`, `pg_try_advisory_lock`,
+// `pg_advisory_unlock`), the probe's `pg_backend_pid` and `set_config` (a NULL value is the RESET of [`reset_session_limits`], with
+// `is_local = false` the setting lasts for the session) are the shared library's (`crate::functions`), and the two catalogue tables of
+// the INVALID-index read are `crate::catalog`'s. This module holds no `define_sql_function!`, so it is no binding module.
 
 /// The session settings of the run's connection, by name: the three of [`MigrationLimits::settings`] and the connection check.
 const SESSION_SETTINGS: [&str; 4] = [
@@ -386,16 +378,16 @@ async fn set_session_limits(
 ) -> Result<(), MigrateError> {
     let [(n1, v1), (n2, v2), (n3, v3)] = limits.settings();
     diesel::select((
-        set_config_or_reset(n1, Some(v1), false),
-        set_config_or_reset(n2, Some(v2), false),
-        set_config_or_reset(n3, Some(v3), false),
+        set_config(n1, Some(v1), false),
+        set_config(n2, Some(v2), false),
+        set_config(n3, Some(v3), false),
     ))
     .execute(conn)
     .await
     .map_err(|e| MigrateError::Limits(pooler_hint(e.to_string())))?;
     // QF-2: the server looks at the socket of a RUNNING statement too, so a killed migrator does not keep the lock until its statement ends.
     // Best effort: a server that refuses it (an older one, a platform without POLLRDHUP) leaves the old bound.
-    if let Err(e) = diesel::select(set_config_or_reset(
+    if let Err(e) = diesel::select(set_config(
         SESSION_SETTINGS[3],
         Some(CLIENT_CHECK_INTERVAL.as_millis().to_string()),
         false,
@@ -412,9 +404,9 @@ async fn set_session_limits(
 /// the connection is closed next, which ends a session on a direct connection.
 async fn reset_session_limits(conn: &mut AsyncPgConnection) {
     if let Err(e) = diesel::select((
-        set_config_or_reset(SESSION_SETTINGS[0], None::<String>, false),
-        set_config_or_reset(SESSION_SETTINGS[1], None::<String>, false),
-        set_config_or_reset(SESSION_SETTINGS[2], None::<String>, false),
+        set_config(SESSION_SETTINGS[0], None::<String>, false),
+        set_config(SESSION_SETTINGS[1], None::<String>, false),
+        set_config(SESSION_SETTINGS[2], None::<String>, false),
     ))
     .execute(conn)
     .await
@@ -422,7 +414,7 @@ async fn reset_session_limits(conn: &mut AsyncPgConnection) {
         tracing::debug!(error = %e, "could not put the migration session limits back; closing the connection ends the session");
     }
     // the connection check is a separate statement: a server that never took it (QF-2) refuses its reset too
-    let _ = diesel::select(set_config_or_reset(
+    let _ = diesel::select(set_config(
         SESSION_SETTINGS[3],
         None::<String>,
         false,
@@ -472,7 +464,7 @@ fn apply_pending<S: MigrationSource<Pg>>(
         let indexes = if migration.metadata().run_in_transaction() {
             Vec::new()
         } else {
-            index_names_of(&*migration)
+            indexes_of(&*migration)
         };
         let outcome = if indexes.is_empty() {
             wrapper.run_migration(&*migration)
@@ -694,11 +686,96 @@ fn pooler_hint(text: String) -> String {
     }
 }
 
-/// The names of the indexes a script builds with `CREATE [UNIQUE] INDEX CONCURRENTLY [IF NOT EXISTS] <name>` (S-RAW-1c, QB-1): comments and
-/// string literals are skipped, a quoted name keeps its case, an unquoted one is folded to lower case like the server does, a
-/// schema qualification is dropped (the catalogue is read by `relname`). An index without a name of its own (`.. CONCURRENTLY ON t (..)`)
-/// is not listed: the server picks its name, the script does not say it.
+/// The longest identifier the server keeps, in BYTES (`NAMEDATALEN - 1`): a longer name is cut at a character boundary
+/// (`truncate_identifier`, `pg_mbcliplen`), quoted or not, and the relation is created under the cut name.
+const MAX_IDENTIFIER_BYTES: usize = 63;
+
+/// The server's cut of an identifier: at most [`MAX_IDENTIFIER_BYTES`] bytes, never inside a character.
+fn clip_identifier(mut name: String) -> String {
+    if name.len() > MAX_IDENTIFIER_BYTES {
+        let mut end = MAX_IDENTIFIER_BYTES;
+        while !name.is_char_boundary(end) {
+            end -= 1;
+        }
+        name.truncate(end);
+    }
+    name
+}
+
+/// An UNQUOTED identifier as the server reads it (`downcase_identifier`): ASCII letters fold to lower case and every other character, a
+/// non-ASCII capital included, stays as written (the server's encoding is UTF-8: a single-byte encoding folds by locale), then the cut.
+fn fold_identifier(word: &str) -> String {
+    clip_identifier(word.to_ascii_lowercase())
+}
+
+/// The characters of an identifier as the server's scanner reads them: ASCII letters and digits, `_`, `$`, and EVERY non-ASCII character
+/// (`ident_cont` is `[A-Za-z\200-\377_0-9\$]`).
+fn identifier_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii()
+}
+
+/// The text of a `U&"..."` identifier with its default escapes decoded (`\\`, `\XXXX`, `\+XXXXXX`); `None` for an escape that is not one
+/// (the server refuses it too, and the migration fails at its own statement).
+fn decode_unicode_escapes(text: &str) -> Option<String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i = 0;
+    while i < chars.len() {
+        if chars[i] != '\\' {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        }
+        let (digits, skip) = if chars.get(i + 1) == Some(&'\\') {
+            out.push('\\');
+            i += 2;
+            continue;
+        } else if chars.get(i + 1) == Some(&'+') {
+            (chars.get(i + 2..i + 8)?, 8)
+        } else {
+            (chars.get(i + 1..i + 5)?, 5)
+        };
+        let code = u32::from_str_radix(&digits.iter().collect::<String>(), 16).ok()?;
+        out.push(char::from_u32(code)?);
+        i += skip;
+    }
+    Some(out)
+}
+
+/// An index that a script builds with `CREATE [UNIQUE] INDEX CONCURRENTLY`, as the SERVER names it (see [`concurrent_indexes`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BuiltIndex {
+    /// The name the index gets: unquoted names ASCII-folded to lower case, quoted ones as written, both cut to 63 bytes.
+    pub name: String,
+    /// The schema of the table in `ON [ONLY] [schema.]table`, when the script qualifies it (by the same rules).
+    pub table_schema: Option<String>,
+    /// The table in `ON [ONLY] [schema.]table` (by the same rules); `None` when the clause cannot be read.
+    pub table: Option<String>,
+}
+
+/// The names of the indexes a script builds with `CREATE [UNIQUE] INDEX CONCURRENTLY [IF NOT EXISTS] <name>`: [`concurrent_indexes`]
+/// without the table. (S-RAW-1c, QB-1.)
 pub fn concurrent_index_names(sql: &str) -> Vec<String> {
+    concurrent_indexes(sql)
+        .into_iter()
+        .map(|index| index.name)
+        .collect()
+}
+
+/// The indexes a script builds with `CREATE [UNIQUE] INDEX CONCURRENTLY [IF NOT EXISTS] <name> ON [ONLY] [schema.]table` (S-RAW-1c,
+/// QB-1; S-RAW-0f, QC-2), read the way the SERVER reads the text:
+///
+/// * comments (`--`, and `/* .. */` NESTED), string literals (`'..'` with `''`, `E'..'` with backslash escapes) and dollar-quoted strings
+///   (`$$..$$`, `$tag$..$tag$`) are skipped;
+/// * an UNQUOTED identifier folds ASCII letters only (a non-ASCII capital stays: `Ünï` is not `ünï` in a UTF-8 database), a QUOTED one
+///   (`".."`, `""` for a quote, `U&".."` with its escapes decoded) keeps its case;
+/// * every identifier, quoted or not, is cut to 63 BYTES at a character boundary, which is the name the relation is created under;
+/// * a schema qualification of the NAME is dropped (the catalogue is read by name and table), the schema of the TABLE is kept.
+///
+/// An index without a name of its own (`.. CONCURRENTLY ON t (..)`) is not listed: the server picks its name, the script does not say it.
+/// The reading assumes `standard_conforming_strings = on` (the default since 9.1) and a UTF-8 database; a script that rests on anything
+/// else is outside it.
+pub fn concurrent_indexes(sql: &str) -> Vec<BuiltIndex> {
     #[derive(Debug, PartialEq)]
     enum Token {
         Word(String),
@@ -717,18 +794,54 @@ pub fn concurrent_index_names(sql: &str) -> Vec<String> {
                 i += 1;
             }
         } else if c == '/' && next == Some('*') {
+            // block comments NEST
+            let mut depth = 1;
             i += 2;
-            while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
+            while i < chars.len() && depth > 0 {
+                if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                    depth += 1;
+                    i += 2;
+                } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+        } else if c == '\'' {
+            // `E'..'` is the one string form with backslash escapes
+            let escapes = i >= 1
+                && matches!(chars[i - 1], 'e' | 'E')
+                && (i < 2 || !identifier_char(chars[i - 2]));
+            i += 1;
+            while i < chars.len() {
+                if escapes && chars[i] == '\\' {
+                    i += 2;
+                    continue;
+                }
+                if chars[i] == '\'' {
+                    if chars.get(i + 1) == Some(&'\'') {
+                        i += 2;
+                        continue;
+                    }
+                    break;
+                }
                 i += 1;
             }
-            i += 2;
-        } else if c == '\'' || c == '"' {
+            i += 1;
+            tokens.push(Token::Other);
+        } else if c == '"' {
+            // `U&"..."`: the `U` and the `&` were read as a word and an operator just before
+            let unicode = i >= 2
+                && chars[i - 1] == '&'
+                && matches!(chars[i - 2], 'u' | 'U')
+                && (i < 3 || !identifier_char(chars[i - 3]));
             let mut text = String::new();
             i += 1;
             while i < chars.len() {
-                if chars[i] == c {
-                    if chars.get(i + 1) == Some(&c) {
-                        text.push(c);
+                if chars[i] == '"' {
+                    if chars.get(i + 1) == Some(&'"') {
+                        text.push('"');
                         i += 2;
                         continue;
                     }
@@ -738,22 +851,47 @@ pub fn concurrent_index_names(sql: &str) -> Vec<String> {
                 i += 1;
             }
             i += 1;
-            tokens.push(if c == '"' {
-                Token::Quoted(text)
+            let text = if unicode {
+                tokens.pop();
+                tokens.pop();
+                decode_unicode_escapes(&text)
             } else {
-                Token::Other
+                Some(text)
+            };
+            tokens.push(match text {
+                Some(text) => Token::Quoted(clip_identifier(text)),
+                None => Token::Other,
             });
-        } else if c.is_alphanumeric() || c == '_' || c == '$' {
-            let start = i;
-            while i < chars.len()
-                && (chars[i].is_alphanumeric() || chars[i] == '_' || chars[i] == '$')
+        } else if c == '$' && !(i > 0 && identifier_char(chars[i - 1])) {
+            // a dollar-quoted string `$tag$ .. $tag$` (the tag may be empty); `$1` is a parameter
+            let mut j = i + 1;
+            while j < chars.len()
+                && (chars[j].is_ascii_alphanumeric() || chars[j] == '_' || !chars[j].is_ascii())
+                && !(j == i + 1 && chars[j].is_ascii_digit())
             {
+                j += 1;
+            }
+            if chars.get(j) == Some(&'$') {
+                let tag: Vec<char> = chars[i..=j].to_vec();
+                let mut k = j + 1;
+                while k < chars.len() && chars[k..].get(..tag.len()) != Some(&tag[..]) {
+                    k += 1;
+                }
+                i = (k + tag.len()).min(chars.len());
+                tokens.push(Token::Other);
+            } else {
+                tokens.push(Token::Other);
                 i += 1;
             }
-            tokens.push(Token::Word(
-                chars[start..i].iter().collect::<String>().to_lowercase(),
-            ));
-        } else if c.is_whitespace() {
+        } else if identifier_char(c) {
+            let start = i;
+            while i < chars.len() && identifier_char(chars[i]) {
+                i += 1;
+            }
+            tokens.push(Token::Word(fold_identifier(
+                &chars[start..i].iter().collect::<String>(),
+            )));
+        } else if c.is_ascii_whitespace() || c == '\x0B' {
             i += 1;
         } else {
             tokens.push(if c == '.' { Token::Dot } else { Token::Other });
@@ -761,7 +899,28 @@ pub fn concurrent_index_names(sql: &str) -> Vec<String> {
         }
     }
     let word = |at: usize, text: &str| matches!(tokens.get(at), Some(Token::Word(w)) if w == text);
-    let mut names = Vec::new();
+    // `a`, `a.b`, `"a"."b"` from `at`: the identifiers of the dotted chain and the index after it. A bare `on` that opens the chain is the
+    // keyword of an unnamed build, not a name (`first`).
+    let chain = |mut at: usize, first: bool| -> (Vec<String>, usize) {
+        let mut parts: Vec<String> = Vec::new();
+        loop {
+            match tokens.get(at) {
+                Some(Token::Word(w)) if !(first && parts.is_empty() && w == "on") => {
+                    parts.push(w.clone())
+                }
+                Some(Token::Quoted(q)) => parts.push(q.clone()),
+                _ => break,
+            }
+            at += 1;
+            if matches!(tokens.get(at), Some(Token::Dot)) {
+                at += 1;
+            } else {
+                break;
+            }
+        }
+        (parts, at)
+    };
+    let mut built = Vec::new();
     let mut at = 0;
     while at < tokens.len() {
         if !word(at, "create") {
@@ -781,30 +940,42 @@ pub fn concurrent_index_names(sql: &str) -> Vec<String> {
             k += 3;
         }
         // `name`, `schema.name`, `"name"`, `schema."name"`: the last identifier of the dotted chain
-        let mut last = None;
-        loop {
-            match tokens.get(k) {
-                Some(Token::Word(w)) if !(last.is_none() && w == "on") => last = Some(w.clone()),
-                Some(Token::Quoted(q)) => last = Some(q.clone()),
-                _ => break,
-            }
+        let (name, after_name) = chain(k, true);
+        k = after_name;
+        let Some(name) = name.last().cloned() else {
+            at = k.max(at + 1);
+            continue;
+        };
+        // `ON [ONLY] [schema.]table`: the schema is the identifier before the table's (a catalogue qualification is not read)
+        let (mut table_schema, mut table) = (None, None);
+        if word(k, "on") {
             k += 1;
-            if matches!(tokens.get(k), Some(Token::Dot)) {
+            if word(k, "only") {
                 k += 1;
-            } else {
-                break;
+            }
+            let (parts, after_table) = chain(k, false);
+            k = after_table;
+            if let Some(last) = parts.last() {
+                table = Some(last.clone());
+                if parts.len() >= 2 {
+                    table_schema = Some(parts[parts.len() - 2].clone());
+                }
             }
         }
-        names.extend(last);
+        built.push(BuiltIndex {
+            name,
+            table_schema,
+            table,
+        });
         at = k.max(at + 1);
     }
-    names
+    built
 }
 
 /// What the `up` script of `migration` builds with `CREATE INDEX CONCURRENTLY`, read from the script itself: the migration is RUN against
-/// a connection that only records the text it is given (a migration of diesel hands its script to `batch_execute`), and the names are those
-/// of [`concurrent_index_names`]. Empty when it builds none, or when it will not run against the recorder.
-fn index_names_of(migration: &dyn Migration<Pg>) -> Vec<String> {
+/// a connection that only records the text it is given (a migration of diesel hands its script to `batch_execute`), and the indexes are
+/// those of [`concurrent_indexes`]. Empty when it builds none, or when it will not run against the recorder.
+fn indexes_of(migration: &dyn Migration<Pg>) -> Vec<BuiltIndex> {
     let mut recorder = Recorder::default();
     if migration.run(&mut recorder).is_err() {
         return Vec::new();
@@ -812,17 +983,25 @@ fn index_names_of(migration: &dyn Migration<Pg>) -> Vec<String> {
     recorder
         .scripts
         .iter()
-        .flat_map(|script| concurrent_index_names(script))
+        .flat_map(|script| concurrent_indexes(script))
         .collect()
 }
 
-/// A connection that executes nothing and keeps the text of every script it is given.
+/// A connection that executes NOTHING and keeps the text of every script it is given: the one implementation of diesel's
+/// `SimpleConnection` (the trait whose `batch_execute` runs a SQL string) that the adapter's production code holds. `BoxableConnection`, the
+/// type `Migration::run` takes, has `SimpleConnection` as a supertrait, so a migration cannot be read without a type that implements it.
+///
+/// WHY THIS IS NOT RAW SQL (VEZHA-29 S-RAW-0f, TESTING.md): the body below stores the text in a `Vec` and returns; no connection, no
+/// socket, no store is behind it, and no function of this crate calls `batch_execute` on a real connection. The impl is the ONE place the
+/// arch gate lets the name `SimpleConnection` stand in production code: `ci/arch/architecture.toml` `[[inert_connection_impl]]` pins it by
+/// file, type and a hash of its tokens, so a body that does anything else (or a second impl) is a finding again. The path is written in
+/// full on purpose: there is no `use` of the trait, so `.batch_execute(..)` cannot be called anywhere in this file.
 #[derive(Default)]
 struct Recorder {
     scripts: Vec<String>,
 }
 
-impl SimpleConnection for Recorder {
+impl diesel::connection::SimpleConnection for Recorder {
     fn batch_execute(&mut self, query: &str) -> QueryResult<()> {
         self.scripts.push(query.to_string());
         Ok(())
@@ -840,26 +1019,54 @@ impl BoxableConnection<Pg> for Recorder {
 }
 
 /// A migration that runs outside a transaction and builds an index with `CREATE INDEX CONCURRENTLY`, checked (QF-2). See the module
-/// documentation. `own` are the names its `up` script creates ([`index_names_of`]): the check looks at those and at no other index.
+/// documentation. `own` are the indexes its `up` script creates ([`indexes_of`]): the check looks at those and at no other index.
 struct Checked<'a> {
     migration: &'a dyn Migration<Pg>,
-    own: Vec<String>,
+    own: Vec<BuiltIndex>,
 }
 
 impl Checked<'_> {
-    fn indexes(
+    /// The INVALID indexes of the database that are this migration's OWN (object id -> name): one that carries a name the migration creates
+    /// AND is an index OF the table its script builds it on (S-RAW-0f, QC-3). The table is what `ON [ONLY] [schema.]table` resolves to on
+    /// the run's connection (the schema of the script, else the search path: the schema the index is created in and the one its unqualified
+    /// `DROP INDEX` finds). An INVALID index of the same name on a table of ANOTHER schema is not a leftover of this migration: the
+    /// down would drop its VALID index (or, with a schema, fail), and the start would fail for as long as the foreign index exists. A
+    /// script whose `ON` clause cannot be read falls back to the name alone (the check then errs on the side of looking).
+    fn own_invalid(
+        &self,
         wrapper: &mut AsyncConnectionWrapper<AsyncPgConnection>,
     ) -> diesel::migration::Result<BTreeMap<u32, String>> {
-        invalid::invalid_indexes(wrapper)
-            .map_err(|e| format!("could not read the INVALID indexes of the database: {e}").into())
-    }
-
-    /// The INVALID indexes of `all` that carry a name this migration creates.
-    fn own_of(&self, all: &BTreeMap<u32, String>) -> BTreeMap<u32, String> {
-        all.iter()
-            .filter(|(_, name)| self.own.contains(name))
-            .map(|(oid, name)| (*oid, name.clone()))
-            .collect()
+        let read = |e: diesel::result::Error| {
+            format!("could not read the INVALID indexes of the database: {e}")
+        };
+        let all = invalid::invalid_indexes(wrapper).map_err(read)?;
+        let mut own = BTreeMap::new();
+        for built in &self.own {
+            let named: Vec<_> = all
+                .iter()
+                .filter(|(_, index)| index.name == built.name)
+                .collect();
+            if named.is_empty() {
+                continue;
+            }
+            let table = match &built.table {
+                Some(table) => Some(
+                    invalid::table_oid(wrapper, built.table_schema.as_deref(), table)
+                        .map_err(read)?,
+                ),
+                None => None,
+            };
+            for (oid, index) in named {
+                let of_the_table = match table {
+                    None => true,
+                    Some(resolved) => resolved == Some(index.table),
+                };
+                if of_the_table {
+                    own.insert(*oid, index.name.clone());
+                }
+            }
+        }
+        Ok(own)
     }
 
     fn names(indexes: &BTreeMap<u32, String>) -> String {
@@ -877,7 +1084,7 @@ impl Migration<Pg> for Checked<'_> {
         // An INVALID index of ANY OTHER name (the owner-run one-open runbook that found duplicates, a CONCURRENTLY build of another
         // session that is still running) is not this migration's business and is left alone; an index of this migration's name that is
         // VALID is never touched (the first start of this facility on a production database finds 04, 05 and 07 built and valid).
-        let leftover = self.own_of(&Self::indexes(wrapper)?);
+        let leftover = self.own_invalid(wrapper)?;
         if !leftover.is_empty() {
             tracing::warn!(
                 migration = %self.migration.name(),
@@ -887,9 +1094,9 @@ impl Migration<Pg> for Checked<'_> {
             self.migration.revert(&mut *wrapper)?;
         }
         let ran = self.migration.run(&mut *wrapper);
-        let after = Self::indexes(wrapper);
+        let after = self.own_invalid(wrapper);
         let fresh = match &after {
-            Ok(all) => self.own_of(all),
+            Ok(own) => own.clone(),
             Err(_) => BTreeMap::new(),
         };
         if !fresh.is_empty() {
@@ -944,17 +1151,47 @@ mod invalid {
     use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 
     use crate::catalog::{pg_class, pg_index};
+    use crate::functions::to_regclass;
 
-    /// The INVALID indexes of the database (object id -> name): what a cancelled or failed `CREATE INDEX CONCURRENTLY` leaves.
+    /// An INVALID index: its name and the table it is an index OF (`pg_index.indrelid`).
+    pub(super) struct InvalidIndex {
+        pub(super) name: String,
+        pub(super) table: u32,
+    }
+
+    /// The INVALID indexes of the database (object id -> name and table): what a cancelled or failed `CREATE INDEX CONCURRENTLY` leaves.
     pub(super) fn invalid_indexes(
         conn: &mut AsyncConnectionWrapper<AsyncPgConnection>,
-    ) -> QueryResult<BTreeMap<u32, String>> {
-        let rows: Vec<(u32, String)> = pg_index::table
+    ) -> QueryResult<BTreeMap<u32, InvalidIndex>> {
+        let rows: Vec<(u32, String, u32)> = pg_index::table
             .inner_join(pg_class::table.on(pg_class::oid.eq(pg_index::indexrelid)))
             .filter(pg_index::indisvalid.eq(false))
-            .select((pg_index::indexrelid, pg_class::relname))
+            .select((pg_index::indexrelid, pg_class::relname, pg_index::indrelid))
             .load(conn)?;
-        Ok(rows.into_iter().collect())
+        Ok(rows
+            .into_iter()
+            .map(|(oid, name, table)| (oid, InvalidIndex { name, table }))
+            .collect())
+    }
+
+    /// The identifier as `to_regclass` reads it: always double-quoted, so that the case and the characters the script gave are the ones
+    /// looked up (the argument is a bound parameter; this is identifier SYNTAX inside a value, never SQL text).
+    fn quoted(identifier: &str) -> String {
+        format!("\"{}\"", identifier.replace('"', "\"\""))
+    }
+
+    /// The oid of the table `[schema.]table` names on this connection, or `None` when there is no such relation: `to_regclass`, the
+    /// server's own resolution (the schema when the script gives one, the search path of the session when it does not).
+    pub(super) fn table_oid(
+        conn: &mut AsyncConnectionWrapper<AsyncPgConnection>,
+        schema: Option<&str>,
+        table: &str,
+    ) -> QueryResult<Option<u32>> {
+        let name = match schema {
+            Some(schema) => format!("{}.{}", quoted(schema), quoted(table)),
+            None => quoted(table),
+        };
+        diesel::select(to_regclass(name)).get_result::<Option<u32>>(conn)
     }
 }
 
@@ -1260,6 +1497,153 @@ mod tests {
         ] {
             assert_eq!(concurrent_index_names(sql), want, "{sql}");
         }
+    }
+
+    /// S-RAW-0f, QC-2: the name the migrator looks for is the name the SERVER gives (63 bytes, ASCII folding only, quoting respected).
+    #[test]
+    fn the_index_names_of_a_script_follow_the_servers_identifier_rules() {
+        let sixty_three = format!("idx_{}", "a".repeat(59));
+        assert_eq!(sixty_three.len(), 63);
+        // exactly 63 bytes stays, 64 is cut to 63, a long name is cut whatever it is quoted or not
+        let long = format!("{sixty_three}XYZ");
+        let script = |name: &str| format!("CREATE INDEX CONCURRENTLY IF NOT EXISTS {name} ON t (c)");
+        assert_eq!(concurrent_index_names(&script(&sixty_three)), [sixty_three.clone()]);
+        // an unquoted name is folded (ASCII) first and cut after: the cut name is lower case
+        assert_eq!(concurrent_index_names(&script(&long)), [sixty_three.clone()]);
+        assert_eq!(
+            concurrent_index_names(&script(&long.replace("idx_", "IDX_"))),
+            [sixty_three.clone()]
+        );
+        // a quoted one keeps its case and is cut too
+        let quoted = format!("\"Q{}\"", "b".repeat(70));
+        assert_eq!(
+            concurrent_index_names(&script(&quoted)),
+            [format!("Q{}", "b".repeat(62))]
+        );
+        // the cut is by BYTES at a character boundary: 61 ASCII bytes and a two-byte letter end at byte 63; a 62-byte head and the same
+        // letter would end at 64, so the letter goes and the name is 62 bytes
+        let two_byte_fits = format!("{}\u{e9}x", "c".repeat(61));
+        assert_eq!(two_byte_fits.len(), 64);
+        assert_eq!(
+            concurrent_index_names(&script(&two_byte_fits)),
+            [format!("{}\u{e9}", "c".repeat(61))]
+        );
+        let two_byte_straddles = format!("{}\u{e9}x", "c".repeat(62));
+        assert_eq!(
+            concurrent_index_names(&script(&two_byte_straddles)),
+            ["c".repeat(62)],
+            "the letter that would end at byte 64 is dropped whole, never cut in half"
+        );
+        // 4-byte characters: 21 of them are 84 bytes, 15 fit in 60, the 16th would end at 64
+        let emoji = format!("\"{}\"", "\u{1f600}".repeat(21));
+        assert_eq!(
+            concurrent_index_names(&script(&emoji)),
+            ["\u{1f600}".repeat(15)]
+        );
+        // an unquoted NON-ASCII capital is NOT folded (the server folds ASCII only in a multibyte database); the ASCII letters are
+        assert_eq!(
+            concurrent_index_names(&script("QA_\u{dc}NI")),
+            ["qa_\u{dc}ni".to_string()]
+        );
+        assert_eq!(
+            concurrent_index_names(&script("\u{c9}COLE")),
+            ["\u{c9}cole".to_string()]
+        );
+        // and a non-ASCII character is part of an identifier whatever it is (the server's `ident_cont` is every byte above 127)
+        assert_eq!(
+            concurrent_index_names(&script("idx_\u{20ac}\u{4e2d}")),
+            ["idx_\u{20ac}\u{4e2d}".to_string()]
+        );
+        // a quoted name with a doubled quote, an escaped Unicode name, a keyword quoted
+        assert_eq!(
+            concurrent_index_names(&script("\"a\"\"B\"")),
+            ["a\"B".to_string()]
+        );
+        assert_eq!(
+            concurrent_index_names(&script("U&\"d\\0061t\\+000061a\"")),
+            ["dataa".to_string()]
+        );
+        assert_eq!(
+            concurrent_index_names(&script("\"on\"")),
+            ["on".to_string()]
+        );
+    }
+
+    /// S-RAW-0f, QC-2 (the two `info` readings of the S-RAW-1c QA): what the server skips, the reading skips.
+    #[test]
+    fn the_index_names_skip_nested_comments_dollar_quotes_and_escape_strings() {
+        // a nested block comment is ONE comment to the server
+        assert_eq!(
+            concurrent_index_names(
+                "/* a /* b */ CREATE INDEX CONCURRENTLY decoy ON t (a) */ CREATE INDEX CONCURRENTLY real ON t (a)"
+            ),
+            ["real"]
+        );
+        // a dollar-quoted string, with and without a tag, is a string
+        assert_eq!(
+            concurrent_index_names(
+                "CREATE INDEX CONCURRENTLY real1 ON t (a) WHERE a::text <> $$ CREATE INDEX CONCURRENTLY decoy ON t $$"
+            ),
+            ["real1"]
+        );
+        assert_eq!(
+            concurrent_index_names(
+                "CREATE INDEX CONCURRENTLY real2 ON t (a) WHERE a::text <> $q$ $$ CREATE INDEX CONCURRENTLY decoy ON t $q$; CREATE INDEX CONCURRENTLY real3 ON t (b)"
+            ),
+            ["real2", "real3"]
+        );
+        // `$1` is a parameter and an identifier may hold a `$`
+        assert_eq!(
+            concurrent_index_names("CREATE INDEX CONCURRENTLY qa$d ON t (a) WHERE a > $1"),
+            ["qa$d"]
+        );
+        // an E'..' string ends at an UNescaped quote: the decoy is inside it
+        assert_eq!(
+            concurrent_index_names(
+                "CREATE INDEX CONCURRENTLY real4 ON t (a) WHERE a::text <> E'it\\'s CREATE INDEX CONCURRENTLY decoy ON t' AND true"
+            ),
+            ["real4"]
+        );
+        // a plain string ends at its first quote (a backslash is an ordinary character in it)
+        assert_eq!(
+            concurrent_index_names(
+                "SELECT 'a\\'; CREATE INDEX CONCURRENTLY real5 ON t (a); SELECT 'x'"
+            ),
+            ["real5"]
+        );
+    }
+
+    /// S-RAW-0f, QC-3: the table of the script is read with its schema.
+    #[test]
+    fn the_table_of_an_index_script_is_read_with_its_schema() {
+        let read = |sql: &str| concurrent_indexes(sql);
+        let one = |schema: Option<&str>, table: Option<&str>| BuiltIndex {
+            name: "idx".to_string(),
+            table_schema: schema.map(str::to_string),
+            table: table.map(str::to_string),
+        };
+        assert_eq!(
+            read("CREATE INDEX CONCURRENTLY idx ON t (a)"),
+            [one(None, Some("t"))]
+        );
+        assert_eq!(
+            read("CREATE INDEX CONCURRENTLY idx ON ONLY Other.T (a)"),
+            [one(Some("other"), Some("t"))]
+        );
+        assert_eq!(
+            read("CREATE UNIQUE INDEX CONCURRENTLY IF NOT EXISTS idx ON \"Other\".\"T\" USING btree (a)"),
+            [one(Some("Other"), Some("T"))]
+        );
+        // a catalogue qualification: the schema is the identifier just before the table
+        assert_eq!(
+            read("CREATE INDEX CONCURRENTLY idx ON db.s.t (a)"),
+            [one(Some("s"), Some("t"))]
+        );
+        // no readable ON clause: the table is unknown (the check falls back to the name alone)
+        assert_eq!(
+            read("CREATE INDEX CONCURRENTLY idx (a)"),
+            [one(None, None)]
+        );
     }
 
     /// The PG2c-8 rule (every place that connects from a string is behind the gate of that string: no TLS requirement, no

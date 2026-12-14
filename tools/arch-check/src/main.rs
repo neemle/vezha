@@ -1154,6 +1154,8 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
 
     // Phase 3: the scan of every file of every crate
     let mut allow_hits = vec![0usize; allow_sql.len()];
+    let mut inert_hits = vec![0usize; config.inert_connection_impl.len()];
+    let mut inert_seen: Vec<String> = Vec::new();
     for (idx, def) in config.krate.iter().enumerate() {
         let run = &runs[idx];
         let crate_dir = run.crate_dir.clone();
@@ -1325,9 +1327,14 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 process_ok: any_glob(&config.settings.process_spawn_globs),
                 ffi_ok: any_glob(&config.settings.ffi_extern_globs),
                 dangerous: &config.settings.sql_dangerous_functions,
+                inert: &config.inert_connection_impl,
             };
             let mut visitor = Visitor::new(&cx, &ci, &world);
             syn::visit::Visit::visit_file(&mut visitor, &ast);
+            for entry in visitor.inert_used {
+                inert_hits[entry] += 1;
+            }
+            inert_seen.extend(visitor.inert_seen);
             findings.extend(visitor.out);
             drop(ast);
         }
@@ -1351,6 +1358,26 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
             line: 0,
             message: "Rust file that no module tree reaches (no `mod`, `#[path]` or `include!` of a crate names it): dead, or hidden from the scan".into(),
         });
+    }
+
+    // S-RAW-0f: every [[inert_connection_impl]] entry pins exactly one impl that exists in the scanned tree. A stale entry (the file is gone, the
+    // type was renamed, the body changed: the impl is a finding again) stops the run, so the pin never outlives what it was written for.
+    for (entry, hits) in config.inert_connection_impl.iter().zip(&inert_hits) {
+        if *hits != 1 {
+            die(&format!(
+                "config {config_rel}: [[inert_connection_impl]] {} {} matches {hits} impl(s) of SimpleConnection (exactly one: the file, the type and the tokens of the whole impl must equal the entry's; the entry is stale when the impl changed or went){}",
+                entry.file,
+                entry.type_name,
+                if inert_seen.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        "; the impl(s) found where the entry points: {}",
+                        inert_seen.join(" ||| ")
+                    )
+                }
+            ));
+        }
     }
 
     // an [[allow_sql]] glob is a waiver of a handful of files, never of a tree: it may match at most

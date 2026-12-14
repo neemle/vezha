@@ -59,9 +59,9 @@ pub use mcp_store::{
     PgMcpStore, call_facts_statement, token_by_hash_statement, unfinished_statement,
 };
 pub use migrator::{
-    BUSINESS_LOCK_NAME, CLIENT_CHECK_INTERVAL, LOCK_POLL_INTERVAL, METRICS_LOCK_NAME, MigrateError,
-    MigrationLimits, MigrationOutcome, MigrationSet, concurrent_index_names, migrate_up,
-    migrate_up_with,
+    BUSINESS_LOCK_NAME, BuiltIndex, CLIENT_CHECK_INTERVAL, LOCK_POLL_INTERVAL, METRICS_LOCK_NAME,
+    MigrateError, MigrationLimits, MigrationOutcome, MigrationSet, concurrent_index_names,
+    concurrent_indexes, migrate_up, migrate_up_with,
 };
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};

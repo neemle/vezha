@@ -1047,6 +1047,25 @@ commit
 guard
 check "PLANTED a new [[rust_out_of_scope]] directory (S-RAW-0b: Rust sources the unreachable-rust-file rule stops reporting)" 1 'new \[\[rust_out_of_scope\]\] rust-backend/crates/vezha-backend/src/hidden'
 
+# S-RAW-0f: the one `impl SimpleConnection` that executes nothing is pinned by file, type and tokens: another one, or another body, is the owner's
+fresh
+cappend '[[inert_connection_impl]]
+file = "rust-backend/crates/vezha-adapter-postgres/src/other.rs"
+type = "Recorder"
+tokens = "impl diesel : : connection : : SimpleConnection for Recorder { }"
+reason = "someone wants a second impl of the trait that runs a SQL string"
+approval = "VEZHA-29"
+owner = "team-core"'
+commit
+guard
+check "PLANTED a new [[inert_connection_impl]] (S-RAW-0f: a second impl of SimpleConnection stops being a finding)" 1 'new \[\[inert_connection_impl\]\] rust-backend/crates/vezha-adapter-postgres/src/other.rs Recorder'
+
+fresh
+cedit 's#SimpleConnection for Recorder \{ fn batch_execute \( & mut self , query : & str \) - > QueryResult < \( \) > \{ self \. scripts \. push#SimpleConnection for Recorder { fn batch_execute ( \& mut self , query : \& str ) - > QueryResult < ( ) > { self . run ( query ) ; self . scripts . push#'
+commit
+guard
+check "PLANTED the pinned tokens of the [[inert_connection_impl]] change (S-RAW-0f: another body under the same file and type)" 1 'the pinned tokens of the impl changed'
+
 # -- tightening and neutral edits: green
 fresh
 cedit 's#^db_crate_names = \[$#db_crate_names = [\n  "a_new_database_crate",#'

@@ -847,6 +847,38 @@ add 242 "S-RAW-0e: a source added to settings.cargo_allowed_sources is not a fin
   '"ffi_extern_globs", "cargo_allowed_sources"):' \
   '"ffi_extern_globs"):'
 
+# ---- VEZHA-29 S-RAW-0f: the one inert `impl SimpleConnection` ([[inert_connection_impl]]: file, type and the tokens of the whole impl)
+add 243 "S-RAW-0f: an inert impl matches by file and type only (the tokens are not compared)" tool/src/visit.rs \
+  '.find(|i| self.cx.inert[*i].tokens == flat);' \
+  '.find(|i| self.cx.inert[*i].tokens == flat || true);'
+add 244 "S-RAW-0f: the type of the entry is not compared (any impl in the file is the pinned one)" tool/src/visit.rs \
+  'e.file == self.cx.rel && e.type_name == name' \
+  'e.file == self.cx.rel'
+add 245 "S-RAW-0f: the file of the entry is not compared (an impl of that type anywhere is the pinned one)" tool/src/visit.rs \
+  'e.file == self.cx.rel && e.type_name == name' \
+  'e.type_name == name'
+add 246 "S-RAW-0f: the body of a pinned impl is not visited (only its trait path is exempt)" tool/src/visit.rs \
+  'self.visit_impl_item(item);' \
+  'let _ = item;'
+add 247 "S-RAW-0f: a stale [[inert_connection_impl]] entry (matching no impl) does not stop the run" tool/src/main.rs \
+  'if *hits != 1 {' \
+  'if *hits > 1 {'
+add 248 "S-RAW-0f: an entry may match more than one impl" tool/src/main.rs \
+  'if *hits != 1 {' \
+  'if *hits == 0 {'
+add 249 "S-RAW-0f: the same (file, type) may be listed twice" tool/src/config.rs \
+  'if !seen_inert.insert((e.file.as_str(), e.type_name.as_str())) {' \
+  'if false && !seen_inert.insert((e.file.as_str(), e.type_name.as_str())) {'
+add 250 "S-RAW-0f: the flattened tokens leave out the punctuation (the pin would compare identifiers only)" tool/src/visit.rs \
+  'TokenTree::Punct(p) => out.push(p.as_char().to_string()),' \
+  'TokenTree::Punct(_) => {}'
+add 251 "S-RAW-0f: a new [[inert_connection_impl]] is not a finding (PR guard)" bg \
+  '("db_dependents_allow", ("manifest",)), ("inert_connection_impl", ("file", "type"))):' \
+  '("db_dependents_allow", ("manifest",))):'
+add 252 "S-RAW-0f: a changed token pin of an [[inert_connection_impl]] is not a finding (PR guard)" bg \
+  'elif kind == "inert_connection_impl" and now[key].get("tokens") != was[key].get("tokens"):' \
+  'elif False:'
+
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0
   for i in "${!ids[@]}"; do

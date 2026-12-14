@@ -58,18 +58,24 @@ fn declared_functions() -> Vec<(String, String, String)> {
     found
 }
 
-/// The pairs of files that declare the same SQL function today, each with its reason. A third declaration, or a new pair, is a red test;
-/// removing a pair (the right thing) is a red test too, until the entry is deleted here.
-const KNOWN_DUPLICATES: [(&str, [&str; 2]); 2] = [
-    // the migrator's `set_config_or_reset` takes a NULL value (the RESET of the run's session settings); `tx::set_config` takes a text
-    ("set_config", ["migrator.rs", "tx.rs"]),
-    // `now()` is declared by the channels repository (`db_now`) and by the incident reads (`database_clock`), neither in the library:
-    // the merge left it twice (QA finding: move it to `functions.rs`)
-    ("now", ["channels.rs", "incident_reads.rs"]),
-];
+/// The pairs of files that declare the same SQL function today, each with its reason: NONE since VEZHA-29 S-RAW-0f moved the last
+/// declarations of `now` (channels, incident reads), `set_config` (tx, migrator), `pg_backend_pid` and four incident-read functions into
+/// the typed library (`functions.rs`), one declaration per SQL name (the three `coalesce` forms are one file, the library's).
+const KNOWN_DUPLICATES: [(&str, [&str; 2]); 0] = [];
 
 #[test]
-fn a_sql_function_is_declared_in_one_file_except_the_two_pairs_the_merge_left() {
+fn a_sql_function_is_declared_in_one_file_and_that_file_is_the_library() {
+    // S-RAW-0f: every declaration of the adapter's production source is in `functions.rs` (the typed library, which both gates count as
+    // zero); `migrator.rs`, `incident_reads.rs`, `channels.rs` and `tx.rs` hold none
+    let outside: Vec<(String, String)> = declared_functions()
+        .into_iter()
+        .filter(|(_, _, file)| file != "functions.rs")
+        .map(|(sql, _, file)| (sql, file))
+        .collect();
+    assert!(
+        outside.is_empty(),
+        "a SQL function is declared outside the typed library (functions.rs): {outside:?}"
+    );
     let mut files_of: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (sql, _rust, file) in declared_functions() {
         let files = files_of.entry(sql).or_default();

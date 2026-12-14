@@ -45,6 +45,33 @@ pub struct Config {
     /// it cannot see a package with a neutral name that wraps a driver the member already names. A new dependent is a finding.
     #[serde(default)]
     pub db_dependents_allow: Vec<DbDependentsAllow>,
+    /// S-RAW-0f (rule `diesel-raw-escape`): the INERT implementations of diesel's `SimpleConnection` / `SimpleAsyncConnection` that production
+    /// code may hold, each pinned by file, type and the tokens of the whole `impl` item.
+    #[serde(default)]
+    pub inert_connection_impl: Vec<InertConnectionImpl>,
+}
+
+/// One `impl SimpleConnection for T` whose `batch_execute` runs NOTHING (S-RAW-0f): `migrator.rs`'s `Recorder` keeps the text of a migration
+/// script in a `Vec` so that the migrator can read which index the script builds (`Migration::run` takes a `BoxableConnection`, whose
+/// supertrait is `SimpleConnection`, so reading a migration needs a type that implements the trait). It is not a way to the store: there is no
+/// connection behind it. The exemption is as narrow as it can be made: the file, the `Self` type, and the TOKENS of the whole `impl` item
+/// (comments and layout aside) are pinned, so a body that does anything else, a second impl, a generic or a renamed one is a finding again, and
+/// the trait is not imported by the file (a `use` of `SimpleConnection` stays a finding, so `.batch_execute(..)` cannot be called there).
+/// An entry that matches no impl stops the run (a stale pin).
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct InertConnectionImpl {
+    /// The one source file, an exact repository-relative path of a `.rs` file.
+    pub file: String,
+    /// The `Self` type of the impl.
+    #[serde(rename = "type")]
+    pub type_name: String,
+    /// The tokens of the whole `impl` item, from `impl` to its closing brace, as `arch-check` flattens them: every identifier, punctuation
+    /// character, literal and group delimiter, one space apart (see `visit::item_tokens`).
+    pub tokens: String,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -828,6 +855,51 @@ impl Config {
                 return bad("`owner` is required");
             }
         }
+        let mut seen_inert = BTreeSet::new();
+        for e in &self.inert_connection_impl {
+            let bad = |why: &str| {
+                Err(format!(
+                    "[[inert_connection_impl]] {} {}: {why}",
+                    e.file, e.type_name
+                ))
+            };
+            if e.file.trim().is_empty()
+                || e.file != e.file.trim()
+                || e.file.contains(['*', '?', '\\'])
+                || e.file.starts_with('/')
+                || e.file.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+                || !e.file.ends_with(".rs")
+            {
+                return bad(
+                    "`file` is one concrete relative `.rs` path with `/` separators, no wildcard, no `..`",
+                );
+            }
+            if e.type_name.trim().is_empty()
+                || !e
+                    .type_name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_')
+            {
+                return bad("`type` is the plain name of the `Self` type");
+            }
+            if !seen_inert.insert((e.file.as_str(), e.type_name.as_str())) {
+                return bad("listed twice");
+            }
+            if !e.tokens.trim_start().starts_with("impl ") || e.tokens != e.tokens.trim() {
+                return bad("`tokens` is the flattened `impl` item, starting with `impl `");
+            }
+            if !approval_is_reference(&e.approval) {
+                return bad(
+                    "`approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision",
+                );
+            }
+            if e.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return bad("`reason` needs at least 20 characters");
+            }
+            if e.owner.trim().is_empty() {
+                return bad("`owner` is required");
+            }
+        }
         let mut seen_dirs = BTreeSet::new();
         for r in &self.rust_out_of_scope {
             let bad = |why: &str| Err(format!("[[rust_out_of_scope]] {}: {why}", r.dir));
@@ -1191,6 +1263,38 @@ mod tests {
         for bad in ["agent/*", "/agent", "agent/", "../agent", ""] {
             assert!(parse("", &scope(bad)).is_err(), "{bad}");
         }
+
+        // [[inert_connection_impl]] (S-RAW-0f)
+        let inert = |file: &str, type_name: &str, tokens: &str, approval: &str| {
+            format!(
+                "[[inert_connection_impl]]\nfile = \"{file}\"\ntype = \"{type_name}\"\ntokens = \"{tokens}\"\nreason = \"keeps the text of a script, runs nothing\"\napproval = \"{approval}\"\nowner = \"o\"\n"
+            )
+        };
+        let tokens = "impl diesel : : connection : : SimpleConnection for Recorder { }";
+        assert!(parse("", &inert("crates/a/src/migrator.rs", "Recorder", tokens, "VEZHA-29")).is_ok());
+        for (file, type_name, tokens, approval) in [
+            ("crates/a/src/*.rs", "Recorder", tokens, "VEZHA-29"),
+            ("/crates/a/src/m.rs", "Recorder", tokens, "VEZHA-29"),
+            ("crates/a/../m.rs", "Recorder", tokens, "VEZHA-29"),
+            ("crates/a/src/m.sql", "Recorder", tokens, "VEZHA-29"),
+            ("crates/a/src/m.rs", "", tokens, "VEZHA-29"),
+            ("crates/a/src/m.rs", "a::Recorder", tokens, "VEZHA-29"),
+            ("crates/a/src/m.rs", "Recorder", "", "VEZHA-29"),
+            ("crates/a/src/m.rs", "Recorder", "fn x ( )", "VEZHA-29"),
+            ("crates/a/src/m.rs", "Recorder", " impl x", "VEZHA-29"),
+            ("crates/a/src/m.rs", "Recorder", tokens, "the owner said so"),
+        ] {
+            assert!(
+                parse("", &inert(file, type_name, tokens, approval)).is_err(),
+                "{file} {type_name} {tokens} {approval}"
+            );
+        }
+        let twice = format!(
+            "{}{}",
+            inert("crates/a/src/m.rs", "Recorder", tokens, "VEZHA-29"),
+            inert("crates/a/src/m.rs", "Recorder", tokens, "VEZHA-29")
+        );
+        assert!(parse("", &twice).is_err());
     }
 
     #[test]

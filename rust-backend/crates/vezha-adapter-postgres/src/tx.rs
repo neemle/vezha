@@ -1,7 +1,8 @@
 //! The per-transaction timeouts (the in-tree `TxOptions` / `SET LOCAL`, VEZHA-33): the SERVER enforces them, so they
 //! hold even when the client future is dropped (a request that went away, a bound that ran out).
 //!
-//! diesel has no typed `SET LOCAL`; the DSL form is the declared SQL function `set_config(name, value, is_local)` with
+//! diesel has no typed `SET LOCAL`; the DSL form is the library's declared SQL function `set_config(name, value, is_local)`
+//! ([`crate::functions::set_config`], re-exported here) with
 //! `is_local = true`, which is the same statement the server runs for `SET LOCAL` and ends with the transaction (the
 //! spike's `statement_timeout_per_transaction_through_set_config`). No string reaches the store: the name is a bound
 //! parameter, the value too.
@@ -16,15 +17,12 @@
 
 use std::time::Duration;
 
-use diesel::sql_types::{Bool, Text};
 use diesel_async::{AsyncPgConnection, RunQueryDsl};
 
 use crate::error::RepoError;
-
-diesel::define_sql_function! {
-    /// `set_config(name, value, is_local)`: with `is_local = true` the setting ends with the transaction.
-    fn set_config(name: Text, value: Text, is_local: Bool) -> Text;
-}
+// the ONE declaration of `set_config` is the library's (VEZHA-29 S-RAW-0f); `crate::set_config` and `crate::tx::set_config` stay the paths
+// the callers and the tests use
+pub use crate::functions::set_config;
 
 /// The server-side limits of a transaction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
