@@ -433,6 +433,8 @@ mod qa_pg2c9_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
+mod qa_sraw2c_tests;
+#[cfg(test)]
 mod raw_h2;
 #[cfg(test)]
 mod redis_stub;
@@ -464,6 +466,8 @@ mod socket_harness;
 mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
+#[cfg(test)]
+mod sraw2c_tests;
 mod startup;
 #[cfg(test)]
 mod startup_qa_tests;

@@ -32,6 +32,7 @@ pub mod favorites;
 pub mod functions;
 pub mod gate;
 pub mod mcp_store;
+pub mod plan_cache;
 pub mod policy;
 mod policy_json;
 pub mod pool;
@@ -44,11 +45,11 @@ pub use access::PgClusterAccess;
 pub use activity::{ActivityCounts, PoolActivity};
 pub use audit_log::PgAuditLog;
 pub use audit_retention::PgAuditRetention;
-pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds};
+pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds, disabled_bounds_for_pool};
 pub use channels::PgChannels;
 pub use clusters::PgClusterDirectory;
 pub use config::{
-    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, ServerKeepalive, SocketGuard,
+    ConfigError, DB_POOL_MAX_SIZE_ENV, PgConfig, PlanCacheMode, ServerKeepalive, SocketGuard,
     names_connection_parameter, normalize_connection_string, refuse_ssl_negotiation_in_url,
     refuse_tls_requirement_in, resolve_max_size,
 };

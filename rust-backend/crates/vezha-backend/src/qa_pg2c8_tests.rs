@@ -154,6 +154,10 @@ fn truth_of(operator: &str, config: &PgConfig) -> (Names, Names) {
         "tcp_keepalives_count",
         "tcp_user_timeout",
     ]);
+    // VEZHA-29 S-RAW-2c: the pool's last server-side setting, lost when the operator's `options` carry another value or none
+    if config.plan_cache_mode.is_some() {
+        wanted.push("plan_cache_mode");
+    }
     let operator_has_options = Config::from_str(operator)
         .ok()
         .is_some_and(|c| c.get_options().is_some());
@@ -169,6 +173,9 @@ fn truth_of(operator: &str, config: &PgConfig) -> (Names, Names) {
         for name in wanted {
             let gone = match settings.iter().rev().find(|(n, _)| n == name) {
                 None => true,
+                Some((_, v)) if name == "plan_cache_mode" => !config
+                    .plan_cache_mode
+                    .is_some_and(|mode| v.trim().eq_ignore_ascii_case(mode.setting())),
                 Some((_, v)) => server_value_is_zero(name, v).unwrap_or(false),
             };
             if gone {
@@ -643,9 +650,16 @@ fn qa_pg2c8_no_line_of_the_warn_holds_any_part_of_the_string() {
                 "{label}: the log holds {canary}: {text}"
             );
         }
+        // (VEZHA-29 S-RAW-2c: the check reads the MESSAGE of each line, not its timestamp: `…53.543262Z` holds the digits `5432`, and the
+        // loop writes hundreds of lines, so the test failed by chance in a full run of the plain tier)
+        let messages: String = text
+            .lines()
+            .map(|line| line.split_once(" WARN ").map_or(line, |(_, rest)| rest))
+            .collect::<Vec<_>>()
+            .join("\n");
         for forbidden in ["postgres://", "postgresql://", "options=", "5432"] {
             assert!(
-                !text.contains(forbidden),
+                !messages.contains(forbidden),
                 "{label}: the log holds {forbidden}: {text}"
             );
         }

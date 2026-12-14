@@ -278,6 +278,12 @@ fn the_repositories_set_names_each_bound_with_its_side_and_cause() {
                 BoundSide::Server,
                 BoundCause::NotInOperatorOptions
             ),
+            // (VEZHA-29 S-RAW-2c: the plan cache mode, the pool's last server-side setting)
+            (
+                "plan_cache_mode",
+                BoundSide::Server,
+                BoundCause::NotInOperatorOptions
+            ),
             (
                 "keepalives_retries",
                 BoundSide::Client,

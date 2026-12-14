@@ -63,6 +63,9 @@ pub struct GatedManager<M> {
     inner: M,
     gate: std::sync::Arc<ConnectGate>,
     max_lifetime: Duration,
+    /// The cheap recycle (VEZHA-29 S-RAW-2c): a manager that only checks locally (no round trip) and the time since the last checkout
+    /// below which it is used instead of `inner`'s verifying recycle. `None`: every checkout is verified, as before.
+    fast_recycle: Option<(M, Duration)>,
 }
 
 impl<M> GatedManager<M> {
@@ -71,7 +74,20 @@ impl<M> GatedManager<M> {
             inner,
             gate,
             max_lifetime,
+            fast_recycle: None,
         }
+    }
+
+    /// A connection handed out less than `within` ago is recycled by `fast` (a manager whose recycle does no round trip) instead of by
+    /// the verifying manager of the pool. The time is the pool library's own `Metrics::last_used`, the time since the connection was
+    /// last HANDED OUT: never shorter than the time it has been idle, so a connection quiet for longer than `within` is always verified.
+    /// A zero `within` changes nothing (no connection is younger than it).
+    #[must_use]
+    pub fn with_fast_recycle(mut self, fast: M, within: Duration) -> Self {
+        if !within.is_zero() {
+            self.fast_recycle = Some((fast, within));
+        }
+        self
     }
 }
 
@@ -98,7 +114,17 @@ where
         if metrics.age() >= self.max_lifetime {
             return Err(RecycleError::message("past its maximum lifetime"));
         }
-        self.inner.recycle(obj, metrics).await.map_err(|e| match e {
+        // A session tick (the re-check that ends a revoked session) always verifies: it is the one caller that must not be handed a
+        // connection that stalled behind a black hole a moment ago (the checks of PG2c-3: a cancelled tick, a tick nobody answers), and
+        // it is rare. Everyone else skips the round trip for a connection handed out within the window.
+        let tick = CALL
+            .try_with(|call| call.class == CallerClass::SessionTick)
+            .unwrap_or(false);
+        let recycler = match &self.fast_recycle {
+            Some((fast, within)) if !tick && metrics.last_used() < *within => fast,
+            _ => &self.inner,
+        };
+        recycler.recycle(obj, metrics).await.map_err(|e| match e {
             RecycleError::Message(text) => RecycleError::Message(text),
             RecycleError::Backend(e) => RecycleError::Backend(GateError::Connect(e)),
         })
@@ -167,27 +193,34 @@ impl PgPool {
             .dial_url()
             .map_err(|e| RepoError::Internal(e.to_string()))?;
         let activity = config.activity.clone().unwrap_or_default();
-        let mut manager_config = ManagerConfig::<Conn>::default();
-        manager_config.recycling_method = RecyclingMethod::Verified;
         // every connection of the pool counts what it is asked to do on the pool's own counters (VEZHA-35 PG2c-8): the default setup, plus
         // the instrumentation
-        let counters = activity.clone();
-        manager_config.custom_setup = Box::new(move |url| {
-            let counters = counters.clone();
-            Box::pin(async move {
-                let mut connection = Conn::establish(url).await?;
-                connection.set_instrumentation(counters.instrumentation());
-                Ok(connection)
-            })
-        });
-        let inner = InnerManager::new_with_config(url, manager_config);
+        let manager_of = |method: RecyclingMethod<Conn>| {
+            let mut manager_config = ManagerConfig::<Conn>::default();
+            manager_config.recycling_method = method;
+            let counters = activity.clone();
+            manager_config.custom_setup = Box::new(move |url| {
+                let counters = counters.clone();
+                Box::pin(async move {
+                    let mut connection = Conn::establish(url).await?;
+                    connection.set_instrumentation(counters.instrumentation());
+                    Ok(connection)
+                })
+            });
+            InnerManager::new_with_config(url.clone(), manager_config)
+        };
+        let inner = manager_of(RecyclingMethod::Verified);
         let limits = GateLimits {
             connect: config.connect_timeout,
             standard: config.acquire_timeout,
             unauthenticated: config.unauthenticated_timeout,
         };
         let gate = std::sync::Arc::new(ConnectGate::new(limits, config.reconnect_backoff));
-        let manager = GatedManager::new(inner, gate.clone(), config.max_lifetime);
+        // VEZHA-29 S-RAW-2c: a connection handed out within `verify_idle_after` is recycled by the LOCAL check alone (the driver's task has
+        // ended, a failed transaction), which `Fast` is (deadpool-diesel-async always makes it first); one that has been quiet longer is
+        // verified by a round trip, as every checkout was
+        let manager = GatedManager::new(inner, gate.clone(), config.max_lifetime)
+            .with_fast_recycle(manager_of(RecyclingMethod::Fast), config.verify_idle_after);
         let pool = managed::Pool::builder(manager)
             .max_size(config.max_size.max(1))
             .runtime(Runtime::Tokio1)
@@ -251,6 +284,17 @@ impl PgPool {
             latency: started.elapsed(),
             pool: self.stats(),
         })
+    }
+
+    /// The value of the server setting `name` as a connection of THIS pool sees it (`current_setting(name)`, typed, read-only): what the
+    /// pool's startup `options` really produced. The tests use it to hold every pool class to `plan_cache_mode = force_custom_plan`
+    /// (VEZHA-29 S-RAW-2c); an unknown name is the server's error, mapped like any other.
+    pub async fn setting(&self, name: &str) -> Result<String, RepoError> {
+        let mut conn = self.get().await?;
+        diesel::select(crate::functions::current_setting(name))
+            .get_result::<String>(&mut *conn)
+            .await
+            .map_err(RepoError::from)
     }
 
     /// What the pool holds and who waits for it.
@@ -438,6 +482,8 @@ mod tests {
         delay: Duration,
         /// The liveness check of an idle connection never answers (a network black hole: the socket looks open).
         hang_recycle: AtomicBool,
+        /// How many times this manager was asked to recycle a connection (VEZHA-29 S-RAW-2c: which of the two recyclers a checkout used).
+        recycles: AtomicUsize,
     }
 
     #[derive(Debug)]
@@ -459,6 +505,7 @@ mod tests {
             Ok(self.created.fetch_add(1, Ordering::SeqCst))
         }
         async fn recycle(&self, _obj: &mut usize, _m: &Metrics) -> RecycleResult<Refused> {
+            self.recycles.fetch_add(1, Ordering::SeqCst);
             if self.hang_recycle.load(Ordering::SeqCst) {
                 std::future::pending::<()>().await;
             }
@@ -483,6 +530,7 @@ mod tests {
             fail: AtomicBool::new(fail),
             delay: Duration::from_millis(50),
             hang_recycle: AtomicBool::new(false),
+            recycles: AtomicUsize::new(0),
         };
         let pool = managed::Pool::builder(GatedManager::new(manager, gate.clone(), max_lifetime))
             .max_size(max)
@@ -642,6 +690,139 @@ mod tests {
         .expect("an idle connection that answers");
         assert_eq!(*again, first, "LIFO reuse is unchanged");
         assert_eq!(started.elapsed(), Duration::ZERO, "no time passed");
+    }
+
+    /// A pool whose RECYCLE is split in two (VEZHA-29 S-RAW-2c): the verifying manager (`inner`, which counts its calls and can be made to
+    /// hang) and the local-check manager (`fast`) used for a connection handed out less than `within` ago.
+    fn split_pool(within: Duration) -> managed::Pool<GatedManager<FakeManager>> {
+        let limits = GateLimits {
+            connect: Duration::from_secs(5),
+            standard: Duration::from_secs(2),
+            unauthenticated: Duration::from_secs(1),
+        };
+        let gate = Arc::new(ConnectGate::new(limits, Duration::from_secs(1)));
+        let make = || FakeManager {
+            created: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+            delay: Duration::ZERO,
+            hang_recycle: AtomicBool::new(false),
+            recycles: AtomicUsize::new(0),
+        };
+        let manager = GatedManager::new(make(), gate, Duration::from_secs(3600))
+            .with_fast_recycle(make(), within);
+        managed::Pool::builder(manager)
+            .max_size(2)
+            .runtime(Runtime::Tokio1)
+            .timeouts(Timeouts {
+                wait: Some(Duration::from_secs(2)),
+                create: Some(Duration::from_secs(5)),
+                recycle: Some(Duration::from_secs(1)),
+            })
+            .build()
+            .unwrap()
+    }
+
+    /// A connection handed out again inside the window is recycled by the local check ALONE: the verifying recycler (the round trip) is not
+    /// asked. Killed by the plant that sends every checkout to the verifying one.
+    #[tokio::test]
+    async fn a_connection_handed_out_again_inside_the_window_is_not_verified() {
+        let pool = split_pool(Duration::from_secs(3600));
+        drop(pool.get().await.unwrap()); // created: no recycle
+        for _ in 0..5 {
+            drop(pool.get().await.unwrap());
+        }
+        let manager = pool.manager();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 0);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 5);
+    }
+
+    /// One that has not been handed out for longer than the window is verified (the round trip), and the local check does not stand in for it.
+    /// The window is a millisecond and the wait twenty: the order is certain, no threshold is measured.
+    #[tokio::test]
+    async fn a_connection_quiet_for_longer_than_the_window_is_verified() {
+        let pool = split_pool(Duration::from_millis(1));
+        drop(pool.get().await.unwrap());
+        std::thread::sleep(Duration::from_millis(20));
+        drop(pool.get().await.unwrap());
+        let manager = pool.manager();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 1);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 0);
+    }
+
+    /// A session tick is never handed a connection unverified, whatever the window: the re-check that ends a revoked session must not meet a
+    /// connection that stalled behind a black hole a moment ago (PG2c-3). Killed by the plant that drops the class from the choice (three
+    /// database tests of the session ticks go red with it).
+    #[tokio::test]
+    async fn a_session_tick_always_verifies_and_others_inside_the_window_do_not() {
+        let pool = split_pool(Duration::from_secs(3600));
+        drop(pool.get().await.unwrap()); // created
+        let tick = Call {
+            class: CallerClass::SessionTick,
+            deadline: TokioInstant::now() + Duration::from_secs(30),
+        };
+        for _ in 0..3 {
+            CALL.scope(tick, async { drop(pool.get().await.unwrap()) })
+                .await;
+        }
+        let manager = pool.manager();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 0);
+        // the same connection for a standard caller, at once: the local check alone
+        drop(pool.get().await.unwrap());
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
+    }
+
+    /// A zero window is the pool as it always was: every checkout is verified.
+    #[tokio::test]
+    async fn a_zero_window_verifies_every_checkout() {
+        let pool = split_pool(Duration::ZERO);
+        for _ in 0..4 {
+            drop(pool.get().await.unwrap());
+        }
+        let manager = pool.manager();
+        assert!(manager.fast_recycle.is_none());
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 3);
+    }
+
+    /// QA of S-RAW-2c (plant Q8 survived every test of the slice): the window counts from the LAST HAND-OUT, not from the creation. A
+    /// connection created long ago and handed out a moment ago is recycled by the local check alone; one that was handed out long ago is
+    /// verified however young it is. With the creation age the saving ended five seconds after a connection was made (every older connection
+    /// was verified at every checkout) and no test noticed, because the test pools are new. Synthetic `Metrics`: no clock is waited for.
+    #[tokio::test]
+    async fn the_window_counts_from_the_last_hand_out_and_not_from_the_creation() {
+        use std::time::Instant;
+        let pool = split_pool(Duration::from_secs(60));
+        let manager = pool.manager();
+        let now = Instant::now();
+        let ago = |secs: u64| now.checked_sub(Duration::from_secs(secs)).expect("a clock");
+        let mut obj = 0usize;
+        // created half an hour ago, handed out a moment ago: local check only
+        let hot = Metrics {
+            created: ago(1800),
+            recycled: Some(ago(0)),
+            recycle_count: 9,
+        };
+        managed::Manager::recycle(manager, &mut obj, &hot)
+            .await
+            .unwrap();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 0);
+        let (fast, _) = manager.fast_recycle.as_ref().expect("a fast recycler");
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
+        // created five minutes ago, handed out two minutes ago: verified, although both are younger than the pool's maximum lifetime
+        let cold = Metrics {
+            created: ago(300),
+            recycled: Some(ago(120)),
+            recycle_count: 1,
+        };
+        managed::Manager::recycle(manager, &mut obj, &cold)
+            .await
+            .unwrap();
+        assert_eq!(manager.inner.recycles.load(Ordering::SeqCst), 1);
+        assert_eq!(fast.recycles.load(Ordering::SeqCst), 1);
     }
 
     #[test]
