@@ -46,7 +46,10 @@ judge() { # judge <label> <ideal> <actual> <known-gap 0|1>
     echo "FAIL: $label  ideal [${ideal:-none}]  actual [${actual:-none}]"; failures=$((failures + 1))
   fi
 }
-actual_of() { awk -v r="$1" '$3 == r { print $2 "=" $1 }' "$work/qa.txt" | norm; }
+# S-RAW-0e: the twin finding of a raw-SQL finding under a cfg that the compiler guard never compiles (raw-sql-under-uncompiled-cfg) is not
+# part of what these cases judge (the cfg predicate cases d2_cfg_names / d_cfg_any_test are about test / production, not about the guard's
+# configurations); section 19 of test-arch-gate.sh holds the cases of the twin
+actual_of() { awk -v r="$1" '$3 == r && $2 != "raw-sql-under-uncompiled-cfg" { print $2 "=" $1 }' "$work/qa.txt" | norm; }
 
 for f in "$fx"/crates/qa/src/*.rs; do
   name=$(basename "$f")

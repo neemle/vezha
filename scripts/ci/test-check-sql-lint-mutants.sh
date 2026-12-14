@@ -47,7 +47,7 @@ add 8 "the cargo configuration check is skipped (a rustflags cap or a CLIPPY_CON
 add 9 "the config is not required to be the required lists (a path may be removed from clippy.toml)" $G \
   'lint check-config "$conf/clippy.toml"' ': lint check-config "$conf/clippy.toml"'
 add 10 "the production run covers --lib only (the binary crates are not linted)" $G \
-  'run_clippy "$work/prod.json" --workspace --lib --bins' 'run_clippy "$work/prod.json" --workspace --lib'
+  'run_clippy "$work/prod-$rname.json" $rargs --workspace --lib --bins' 'run_clippy "$work/prod-$rname.json" $rargs --workspace --lib'
 add 11 "clippy reads the configuration of the ordinary gate instead of ci/sql-lint" $G \
   'export CARGO_TERM_COLOR=never CLIPPY_CONF_DIR="$conf"' 'export CARGO_TERM_COLOR=never CLIPPY_CONF_DIR="$root/rust-backend"'
 add 12 "a failing cargo fetch is ignored (the inventory then reads whatever is there)" $G \
@@ -63,13 +63,13 @@ add 16 "a line that is not JSON is skipped" $P \
 add 17 "a disallowed-* report that is not a use of an item (a config problem) is skipped" $P \
   'if not m or not primaries:' 'if False:'
 add 18 "every expansion is read as diesel's own (a raw call inside a macro of the repository is ignored)" $P \
-  'if inner and DIESEL_MACRO_HOME.search(inner[0]):' 'if inner:'
+  'if inner and DIESEL_MACRO_HOME.search(inner[0]) and okey in DIESEL_OUTER_ALLOW:' 'if inner:'
 add 19 "the same site reported by two builds is counted twice" $P \
   '            if key in seen:
                 continue
             seen.add(key)
-            if inner and' '            seen.add(key)
-            if inner and'
+            okey = outer_key(outer)' '            seen.add(key)
+            okey = outer_key(outer)'
 add 20 "a path the canary did not report is not a failure" $P \
   '    if missing:
         fail([f"the canary run did not report' '    if False:
@@ -106,9 +106,9 @@ A=ci/arch/architecture.toml
 add 32 "the declarations-only check of the library files is skipped (a function, a literal, a QueryFragment in a library file passes)" $P \
   '        for p in library_problems(source, operators, dangerous):' '        for p in []:'
 add 33 "the typed-binding exemption applies to every file, not only the library files" $P \
-  'and name in REQUIRED_MACROS and where in library:' 'and name in REQUIRED_MACROS and True:'
+  'and name in LIBRARY_EXEMPT_MACROS and where in library:' 'and name in LIBRARY_EXEMPT_MACROS and True:'
 add 34 "the exemption applies to every report of a library file, not only to the typed-binding macros" $P \
-  'if kind == "macro" and name in REQUIRED_MACROS and where in library:' 'if where in library:'
+  'if kind == "macro" and name in LIBRARY_EXEMPT_MACROS and where in library:' 'if where in library:'
 add 35 "the exemption list is not read from the arch map (the sites are counted as before)" $P \
   'library = set(library_files(root, argv[2]))' 'library = set()'
 add 36 "a library file that does not exist is accepted" $P \
@@ -122,13 +122,13 @@ add 39 "a free function with a body in a library file is accepted" $P \
 add 40 "a string literal outside the typed declarations of a library file is accepted" $P \
   'problem(line, "a string literal outside the typed declarations (the file holds declarations only)")' 'pass'
 add 41 "an impl QueryFragment in a library file is accepted" $P \
-  '            elif word == "impl" and "QueryFragment" in' '            elif word == "impl" and False and "QueryFragment" in'
+  'if "for" in names and names & qf_names:' 'if False:'
 add 42 "a macro other than the typed declarations (format!, include_str!) in a library file is accepted" $P \
   '                problem(line, f"macro `{value}!` (the typed library invokes the typed-declaration macros and no other)")' '                pass'
 add 43 "the operator whitelist is not applied to the operator texts of a library file" $P \
   '            if inner not in operator_tokens:' '            if False:'
 add 44 "the shape of a sql_name of a library file is not checked" $P \
-  '            if not SQL_NAME.match(value):' '            if False:'
+  '            if not SQL_NAME.fullmatch(value):' '            if False:'
 add 45 "the dangerous-function deny-list is not applied to a sql_name of a library file" $P \
   '            elif dangerous_name(value, dangerous):' '            elif False:'
 add 46 "a failing library check does not stop the run (the exemption stays, the pin is not consulted for the bindings)" $P \
@@ -153,6 +153,153 @@ add 50 "a mod in a library file is accepted" $P \
 add 51 "the reader of the library files takes the escaped quote of a character literal for its end (a good file is refused)" $P \
   '                    j = i + 3  #' '                    j = i + 2  #'
 
+# ---------------------------------------------------------------------------------------------------------------------------------
+# S-RAW-0d QA, round 3 (scripts/ci/qasraw0d-mutants.sh, folded in): 30 mutants aimed at the pin subtraction, the exemption, the library lexer,
+# the compiled-set check and the preconditions. 17 of them SURVIVED the self-test of S-RAW-0d; each is now killed by a case of it (S-RAW-0e).
+add 101 "the same site is counted once per (path, file) instead of once per (path, file, line): a second call on a line already pinned is not a site" $P \
+  '            key = (name, file, line, outer[2:] if outer else None)
+            if key in seen:' '            key = (name, file, outer[2:] if outer else None)
+            if key in seen:'
+add 102 "a macro expanded from ANY registry crate is read as diesel's own and ignored" $P \
+  'DIESEL_MACRO_HOME = re.compile(r"[/\\]registry[/\\]src[/\\][^/\\]+[/\\]diesel(_derives)?-\d[^/\\]*[/\\]")' \
+  'DIESEL_MACRO_HOME = re.compile(r"[/\\]registry[/\\]src[/\\][^/\\]+[/\\][^/\\]+[/\\]")'
+add 103 "a hit in a source outside the repository is skipped instead of stopping the run" $P \
+  '            if absolute is not None and absolute.startswith("<external>"):' '            if False:'
+add 104 "a library file path with .. segments is accepted" $P \
+  'and all(p not in ("", ".", "..") for p in f.split("/"))' 'and True'
+add 105 "the deny-list is applied to the whole name, not to the part after the schema qualifier" $P \
+  '    last = name.rsplit(".", 1)[-1].lower()' '    last = name.lower()'
+add 106 "an upper-case sql_name is accepted" $P \
+  'SQL_NAME = re.compile(r"[a-z_][a-z0-9_]*' 'SQL_NAME = re.compile(r"[A-Za-z_][a-z0-9_]*'
+add 107 "a second string literal of an operator macro is not judged" $P \
+  '                    if strings == 1:' '                    if True:'
+add 108 "a raw string ends at the first quote, whatever the hashes" $P \
+  "                    end = text.find('\"' + hashes, j)" "                    end = text.find('\"', j)"
+add 109 "a one-character literal is read as a lifetime start" $P \
+  "                elif i + 2 < n and text[i + 2] == \"'\":" "                elif False:"
+add 110 "CARGO_ENCODED_RUSTFLAGS is not refused in the environment" $P \
+  '"CARGO_ENCODED_RUSTFLAGS", ' ''
+add 111 "a report whose kind does not match its lint is accepted" $P \
+  '            if m.group(1) != LINT_KIND[code]:' '            if False:'
+add 112 "a report on clippy.toml itself is accepted" $P \
+  '            if span["file_name"].replace("\\", "/").endswith("clippy.toml"):' '            if False:'
+add 113 "a Rust file outside the workspace that a target compiles in is not a finding" $P \
+  '        if f.endswith(".rs") and not f.startswith(workspace_rel.rstrip("/") + "/"):' '        if False:'
+add 114 "a stale entry of uncompiled-allow.txt that IS compiled is tolerated" $P \
+  '    for f in sorted(allowed_rs & compiled_rel):' '    for f in []:'
+add 115 "a stale entry of compiled-data-allow.txt is tolerated" $P \
+  '    for f in sorted(allowed_data - prod_rel):' '    for f in []:'
+add 116 "an unneeded NOT_CANARIED entry is tolerated" $P \
+  '    stale = sorted(set(NOT_CANARIED) - wanted)' '    stale = []'
+add 117 "the unsafe_code path is not required from the canary" $P \
+  '    wanted.add(UNSAFE_PATH)  #' '    pass  #'
+add 118 "a path pinned as listed that no path of the config ends in is tolerated" $P \
+  '            if status == "listed" and fn not in last_segments.get(crate, set()):' '            if False:'
+add 119 "a lock with two versions of an inventoried crate is tolerated (only the first is read)" $P \
+  '        if len(found_versions) != 1:' '        if False:'
+add 120 "a path listed twice in the config is tolerated" $P \
+  '        for path in {p for p in paths if paths.count(p) > 1}:' '        for path in []:'
+add 121 "a compile error inside the run is not fatal" $P \
+  '        if self.errors:' '        if False:'
+add 122 "the exemption counts the exempt macro reports as sites too" $P \
+  '                exempt[(name, where)] += 1
+                continue' '                exempt[(name, where)] += 1'
+add 123 "a library file listed twice is tolerated" $P \
+  '        if f in seen:' '        if False:'
+add 124 "an escaped space of a dep-info path is read as two paths" $P \
+  '        for token in re.split(r"(?<!\\) ", rest):' '        for token in rest.split(" "):'
+add 125 "a string in ANY attribute of a library file is accepted" $P \
+  '                            if first not in ATTRIBUTE_WITH_TEXT:' '                            if False:'
+add 126 "a macro invocation inside a typed declaration is accepted" $P \
+  '                problem(line, f"macro `{value}!` inside {name}!")' '                pass'
+add 127 "the dangerous-name check of the RUST fn name (no sql_name) is skipped" $P \
+  '                if dangerous_name(fname, dangerous):' '                if False:'
+add 128 "the build-finished flag is read from any message (a cut stream with a stale flag passes)" $P \
+  '                elif reason == "build-finished":
+                    self.finished = obj.get("success")' '                elif reason == "build-finished":
+                    self.finished = True'
+add 129 "a missing source in the registry is skipped instead of stopping" $P \
+  '        if directory is None:
+            die(' '        if directory is None:
+            continue
+            die('
+add 130 "a canary report in a non-canary file counts as reported" $P \
+  '            if os.path.basename(file) == CANARY_FILE:' '            if True:'
+
+
+# ---------------------------------------------------------------------------------------------------------------------------------
+# VEZHA-29 S-RAW-0e: the mutants of the new parts of the guard (the production configurations, the allow-list of the ignored diesel macros and
+# its pin, the library pin by binding name, the reader of the library files, the C toolchains of the musl runs)
+add 131 "the release run of the production configurations is dropped (cfg(not(debug_assertions)) code is never compiled)" $G \
+  '  "release-gnu|--release"
+' ''
+add 132 "the dev musl x86_64 run is dropped" $G \
+  '  "dev-musl-x86_64|--target x86_64-unknown-linux-musl"
+' ''
+add 133 "the release musl aarch64 run is dropped (the production target of the arm64 image)" $G \
+  '  "release-musl-aarch64|--release --target aarch64-unknown-linux-musl"
+' ''
+add 134 "the release musl x86_64 run loses its --release (it is the dev run again)" $G \
+  '"release-musl-x86_64|--release --target x86_64-unknown-linux-musl"' '"release-musl-x86_64|--target x86_64-unknown-linux-musl"'
+add 135 "the typed bindings are not compared with the library pin (a new binding passes)" $G \
+  '  lint library "$root" "$arch_map" "$library_pin"
+fi' '  lint library "$root" "$arch_map"
+fi'
+add 136 "the invocations of the ignored diesel macros are not compared with their pin" $G \
+  '  python3 -I "$root/scripts/ci/baseline.py" compare-counted "$macros_pin" "$work/macros.txt" "check-sql-lint (ignored diesel macros)" "$hint"
+' '  true
+'
+add 137 "the no-slack check of the pin of the ignored macros is skipped" $G \
+  '    python3 -I "$root/scripts/ci/baseline_guard.py" no-slack "$macros_pin" "$work/macros.txt" "check-sql-lint (ignored diesel macros)" "$hint"' '    true'
+add 138 "the C compiler of the musl x86_64 build scripts is not set" $G \
+  'export CC_x86_64_unknown_linux_musl=${CC_x86_64_unknown_linux_musl:-musl-gcc}' ':'
+add 139 "the C compiler of the aarch64 build scripts is the host compiler" $G \
+  'export CC_aarch64_unknown_linux_musl=${CC_aarch64_unknown_linux_musl:-aarch64-linux-gnu-gcc}' 'export CC_aarch64_unknown_linux_musl=${CC_aarch64_unknown_linux_musl:-gcc}'
+add 140 "a missing std of a musl target is tolerated" $G \
+  '|| fail "the std of $target is not installed' '|| : "the std of $target is not installed'
+add 141 "only the first production run is read for the sites (the others are run and ignored)" $G \
+  'lint sites "$root" "$ws" "$arch_map" "$work/macros.txt" "${prod_jsons[@]}"' 'lint sites "$root" "$ws" "$arch_map" "$work/macros.txt" "${prod_jsons[0]}"'
+add 142 "only the first production run is read for the compiled-in data files" $G \
+  '"$(IFS=:; echo "${prod_jsons[*]}")" "$work/all.json" ci/sql-lint/clippy.toml' '"${prod_jsons[0]}" "$work/all.json" ci/sql-lint/clippy.toml'
+add 143 "--refresh does not rewrite the library pin" $G \
+  '  lint library "$root" "$arch_map" "$library_pin" --write' '  true'
+add 144 "a failing cross run is read as a pass (cargo exits non-zero and the run is skipped)" $G \
+  '    fail "cargo clippy $* did not finish' '    : "cargo clippy $* did not finish'
+add 146 "ANY diesel-defined outermost macro is ignored (the hidden __diesel_infix_operator! included)" $P \
+  'DIESEL_MACRO_HOME.search(inner[0]) and okey in DIESEL_OUTER_ALLOW:' 'DIESEL_MACRO_HOME.search(inner[0]) and okey is not None:'
+add 147 "the code that produced the hit need not be defined in diesel when the outermost macro is on the list" $P \
+  'if inner and DIESEL_MACRO_HOME.search(inner[0]) and okey in DIESEL_OUTER_ALLOW:' 'if inner and okey in DIESEL_OUTER_ALLOW:'
+add 148 "the dedup of a site ignores the invocation (five calls of a macro with one raw call are one site)" $P \
+  'key = (name, file, line, outer[2:] if outer else None)' 'key = (name, file, line)'
+add 149 "the invocations of an allowed macro are counted as one per file" $P \
+  '.add(outer[3])' '.add(0)'
+add 150 "the exemption of the library files covers every REQUIRED macro (the hidden ones too)" $P \
+  'if kind == "macro" and name in LIBRARY_EXEMPT_MACROS and where in library:' 'if kind == "macro" and name in REQUIRED_MACROS and where in library:'
+add 151 "the pin by name reads the library files only (tx.rs and channels.rs are left out)" $P \
+  'globs = settings.get("sql_binding_globs", [])' 'globs = settings.get("sql_library_files", [])'
+add 152 "a binding that is declared but not pinned is tolerated" $P \
+  'extra = collections.Counter(actual) - collections.Counter(pinned)' 'extra = collections.Counter()'
+add 153 "a binding that is pinned but not declared is tolerated" $P \
+  'lost = collections.Counter(pinned) - collections.Counter(actual)' 'lost = collections.Counter()'
+add 154 "the SQL name is matched as a prefix (a trailing line feed or a tail is accepted)" $P \
+  'if not SQL_NAME.fullmatch(value):' 'if not SQL_NAME.match(value):'
+add 155 "an alias of QueryFragment is not a name of it" $P \
+  '            qf_names.add(toks[number + 2][1])' '            pass'
+add 156 "a function in a const block or a type-position block is accepted" $P \
+  '            if not ok:
+                problem(line, f"a function item' '            if False:
+                problem(line, f"a function item'
+add 157 "a macro_rules! below the top level is accepted" $P \
+  'if value == "macro_rules" and index + 1 < len(toks) and toks[index + 1][1] == "!":' 'if False:'
+add 158 "an impl of an ALIASED QueryFragment (use .. as QF) is not recognised by the pass over every impl" $P \
+  'if "for" in names and names & qf_names:' 'if "for" in names and "QueryFragment" in names:'
+add 159 "a hidden macro of clippy.toml that diesel no longer defines is tolerated" $P \
+  '                if macro not in defined:' '                if False:'
+add 160 "table! is no longer on the list of the macros whose expansion is ignored" $P \
+  '    "diesel_derives::table_proc",  #' '    "diesel_derives::nothing",  #'
+add 161 "the outermost expansion is read from the first level instead of the last" $P \
+  '        if not nxt or guard > 200:' '        if True:'
+
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'
 import sys
@@ -169,7 +316,7 @@ mutant_root() { # mutant_root DIR: a copy of the files the self-test builds its 
   mkdir -p "$d/scripts/ci" "$d/ci/baselines" "$d/rust-backend/.cargo"
   for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py; do cp "$root/scripts/ci/$f" "$d/scripts/ci/"; done
   cp -R "$root/ci/sql-lint" "$d/ci/sql-lint"
-  cp "$root/ci/baselines/sql-lint.txt" "$d/ci/baselines/"
+  cp "$root/ci/baselines/sql-lint.txt" "$root/ci/baselines/sql-macros.txt" "$root/ci/baselines/sql-library.txt" "$d/ci/baselines/"
   cp "$root/rust-backend/Cargo.lock" "$d/rust-backend/Cargo.lock"
   cp "$root/rust-backend/.cargo/config.toml" "$d/rust-backend/.cargo/config.toml"
   # S-RAW-0d: the arch map (settings.sql_library_files) and the files the self-test copies into its tree from the root

@@ -43,8 +43,9 @@ nfiles=$((nfiles + 1))
 # ... and so is the architecture config ci/arch/architecture.toml (VEZHA-39 A2 TL fix; handed over as arch-config.toml)
 [ -f "$root/ci/arch/architecture.toml" ] || { echo "test-baseline-guard: ci/arch/architecture.toml is missing (the cases for the architecture config need it)" >&2; exit 2; }
 nfiles=$((nfiles + 1))
-# ... and the four files of ci/sql-lint (S-RAW-0c; ci/baselines/sql-lint.txt is already one of the files counted above)
-nfiles=$((nfiles + 4))
+# ... and the four files of ci/sql-lint (S-RAW-0c; ci/baselines/sql-lint.txt is already one of the files counted above) and the three names
+# that baseline-guard.sh hands over (S-RAW-0e: the guard code that changed, the Cargo manifests, the Cargo.lock files)
+nfiles=$((nfiles + 4 + 3))
 # the group the arch cases plant on: the first raw-sql-call group of the real baseline (count A, file AF)
 AF=$(awk '$2 == "raw-sql-call" { print $3; exit }' "$root/ci/arch/baseline.txt")
 A=$(awk '$2 == "raw-sql-call" { print $1; exit }' "$root/ci/arch/baseline.txt")
@@ -93,6 +94,59 @@ for f in clippy.toml uncompiled-allow.txt compiled-data-allow.txt inventory.txt;
   [ -f "$root/ci/sql-lint/$f" ] || { echo "test-baseline-guard: ci/sql-lint/$f is missing (the S-RAW-0c cases need it)" >&2; exit 2; }
   cp "$root/ci/sql-lint/$f" "$tmp/pristine/ci/sql-lint/$f"
 done
+# S-RAW-0e (QA finding 7 of round 3): the guard CODE and the dependency set. A synthetic backend workspace, two guard scripts, an arch checker file
+mkdir -p "$tmp/pristine/rust-backend/crates/a" "$tmp/pristine/tools/arch-check/src" "$tmp/pristine/agent"
+cat >"$tmp/pristine/rust-backend/Cargo.toml" <<'TOML'
+[workspace]
+members = ["crates/a"]
+resolver = "2"
+
+[workspace.dependencies]
+serde = "1"
+tokio = { version = "1", features = ["rt"] }
+TOML
+cat >"$tmp/pristine/rust-backend/crates/a/Cargo.toml" <<'TOML'
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+serde = { workspace = true }
+tokio = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+TOML
+cat >"$tmp/pristine/rust-backend/Cargo.lock" <<'TOML'
+version = 4
+
+[[package]]
+name = "a"
+version = "0.1.0"
+dependencies = ["serde"]
+
+[[package]]
+name = "serde"
+version = "1.0.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+TOML
+cat >"$tmp/pristine/agent/Cargo.toml" <<'TOML'
+[package]
+name = "agent"
+version = "0.1.0"
+
+[dependencies]
+serde = "1"
+TOML
+printf '%s\n' '#!/usr/bin/env bash' 'echo guard' >"$tmp/pristine/scripts/ci/check-sql-lint.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'echo guard' >"$tmp/pristine/scripts/ci/check-domain-deps.sh"
+printf '%s\n' 'print("lint")' >"$tmp/pristine/scripts/ci/sql_lint.py"
+printf '%s\n' '#!/usr/bin/env bash' 'echo gate' >"$tmp/pristine/scripts/ci/clippy-gate.sh"
+printf '%s\n' 'fn main() {}' >"$tmp/pristine/tools/arch-check/src/dbgraph.rs"
+printf '%s\n' '// canary' >"$tmp/pristine/ci/sql-lint/canary-backend.rs.in"
 (
   cd "$tmp/pristine"
   git init -q -b main
@@ -1053,17 +1107,24 @@ glob = "rust-backend/crates/vezha-backend/src/brand_new.rs"
 layer = "backend"
 note = "a new file must be mapped"
 
-[[crate]]
-name = "new-crate"
-path = "rust-backend/crates/new-crate"
-layer = "backend"
-
 [[layer]]
 name = "extra"
 description = "a new layer, free by itself (its edges are not)"'
 commit
 guard
-check "PASS a new [[module]], [[crate]] and [[layer]] (new files must be mapped)" 0 'OK:'
+check "PASS a new [[module]] and [[layer]] (new files must be mapped)" 0 'OK:'
+
+# S-RAW-0e (QA finding 7 of round 3): a new [[crate]] is no longer free: the crate map decides which crates are scanned and in which layer
+fresh
+cappend '[[crate]]
+name = "new-crate"
+path = "rust-backend/crates/new-crate"
+layer = "backend"'
+commit
+guard
+check "PLANTED a new [[crate]] of the map (S-RAW-0e: a new crate needs the owner)" 1 "arch-config.toml: new \\[\\[crate\\]\\] new-crate"
+guard BASELINE_ACCEPTED=true
+check "PASS the same with the label baseline-accepted" 0 'ACCEPTED'
 
 fresh
 cedit 's#^(\[\[layer\]\])$#\# a comment-only edit\n\1#'
@@ -1239,7 +1300,11 @@ check "PASS conformance: a base without frames (this change introduces them) is 
 
 # a base whose checkout has no conformance guard at all (the change that introduces it): the call is skipped
 fresh_conf
-rm "$tmp/r/scripts/ci/check-conformance-changes.sh"
+# (S-RAW-0e: the guard script is a guard path, so its absence has to be the BASE's too: the change that introduces it is the one that has none)
+git -C "$tmp/r" rm -q scripts/ci/check-conformance-changes.sh
+git -C "$tmp/r" commit -qm "no conformance guard yet"
+git -C "$tmp/r" update-ref refs/remotes/origin/main HEAD
+git -C "$tmp/r" checkout -q -b boot
 printf '000000000208010b\n' >"$(cf a.frame.hex)"
 guard
 check "PASS conformance: no check-conformance-changes.sh in the guard's own tree (the bootstrap): nothing is run" 0 'baseline-guard: OK'
@@ -1307,7 +1372,15 @@ fresh
 sledit clippy.toml 's#^(disallowed-macros = \[)$#\1\n    { path = "diesel::an_extra_macro", allow-invalid = true, reason = "x" },#'
 commit
 guard
-check "PASS ci/sql-lint/clippy.toml gains a disallowed path (tightening)" 0 'OK:'
+# S-RAW-0e: no baseline kind finds anything weaker (the path is a tightening); the ONE finding is that the guard code ci/sql-lint/** changed
+check "PASS ci/sql-lint/clippy.toml gains a disallowed path (tightening): nothing weaker but the edit of the guard code itself" 1 'guard-paths.txt: the guard code ci/sql-lint/clippy.toml changed'
+if printf '%s\n' "$out" | grep -q 'FAIL: 1 change(s) make a baseline weaker'; then
+  cases=$((cases + 1)); echo "ok: that is the ONLY finding (the tightening itself is no weaker)"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: more than the guard-code finding for a tightening of clippy.toml"
+fi
+guard BASELINE_ACCEPTED=true
+check "PASS the same with the label baseline-accepted" 0 'ACCEPTED'
 
 fresh
 printf 'rust-backend/crates/vezha-backend/src/dead.rs\n' >>"$(sl uncompiled-allow.txt)"
@@ -1331,7 +1404,18 @@ fresh
 printf 'tokio-postgres a_new_verb listed\n' >>"$(sl inventory.txt)"
 commit
 guard
-check "PASS inventory.txt gains a line (a new entry point is reviewed in the PR)" 0 'OK:'
+check "PASS inventory.txt gains a `listed` line (a new entry point that is disallowed): only the edit of the guard code is found" 1 'guard-paths.txt: the guard code ci/sql-lint/inventory.txt changed'
+if printf '%s\n' "$out" | grep -q 'new `safe` entry'; then
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: a new listed line was read as a new safe one"
+else
+  cases=$((cases + 1)); echo "ok: a new listed line is not a safe entry"
+fi
+
+fresh
+printf 'tokio-postgres a_new_verb safe:no_sql_in_it\n' >>"$(sl inventory.txt)"
+commit
+guard
+check "PLANTED inventory.txt gains a SAFE line (S-RAW-0e: an entry point of a SQL crate that takes text is declared harmless, no gate reads the claim)" 1 'new .safe. entry tokio-postgres a_new_verb'
 
 fresh
 cedit_sql() { # a sed edit of the architecture config that must change it
@@ -1363,6 +1447,262 @@ cedit_sql 's#^members = \["vezha-adapter-postgres", "vezha-backend"\]#members = 
 commit
 guard
 check "PLANTED [[db_graph_allow]] widens the adapter entry to another member (the domain crate may now hold diesel)" 1 "vezha-domain gains the database package 'diesel'"
+
+# =================================================================================================================== S-RAW-0e
+# QA finding 7 of round 3: the guard code and the dependency set were not judged by the PR guard; finding 4: the library is pinned by binding name;
+# finding 3: a neutral-name dependency; finding 5: the content of a pinned statement
+first_data_line() { awk '!/^#/ && NF { print; exit }' "$1"; }
+lines_but_first() { awk '!/^#/ && NF && !seen { seen = 1; next } { print }' "$1"; }
+
+# --- ci/baselines/sql-library.txt: the typed function library pinned by name
+fresh
+printf 'rust-backend/crates/vezha-adapter-postgres/src/functions.rs | define_sql_function | pg_new | pg_new |  | ( a : Text ) - > Text\n' >>"$(b sql-library.txt)"
+commit
+guard
+check "PLANTED sql-library.txt: a NEW typed binding (the library is the owner's decision, not a Rust signature)" 1 'sql-library.txt: new or changed typed binding: .*pg_new'
+guard BASELINE_ACCEPTED=true
+check "PASS the same with the label baseline-accepted" 0 'ACCEPTED'
+
+fresh
+{ grep '^#' "$(b sql-library.txt)"; first_data_line "$(b sql-library.txt)" | sed 's/Text/BigInt/;s/$/ x/'; lines_but_first "$(b sql-library.txt)"; } >"$tmp/lib.new"
+cp "$tmp/lib.new" "$(b sql-library.txt)"
+commit
+guard
+check "PLANTED sql-library.txt: a binding whose signature CHANGED (a removed line and a new one)" 1 'sql-library.txt: new or changed typed binding'
+
+fresh
+{ grep '^#' "$(b sql-library.txt)"; lines_but_first "$(b sql-library.txt)"; } >"$tmp/lib.new"
+cp "$tmp/lib.new" "$(b sql-library.txt)"
+commit
+guard
+check "PASS sql-library.txt: a binding removed from the library (the library shrinks)" 0 'OK:'
+
+fresh
+rm "$(b sql-library.txt)"
+commit
+guard
+check "PLANTED sql-library.txt is deleted" 1 'sql-library.txt: the baseline file is deleted'
+
+# --- ci/baselines/sql-macros.txt and sql-text.txt: the same rule as the architecture baseline (no new group, no higher count)
+for pin in sql-macros.txt sql-text.txt; do
+  fresh
+  line=$(first_data_line "$(b $pin)")
+  count=${line%% *}
+  rest=${line#* }
+  { grep '^#' "$(b $pin)"; echo "$((count + 1)) $rest"; lines_but_first "$(b $pin)"; } >"$tmp/pin.new"
+  cp "$tmp/pin.new" "$(b $pin)"
+  commit
+  guard
+  check "PLANTED $pin: a higher count of a pinned group" 1 "$pin: ${rest%% *} .* rose $count -> $((count + 1))"
+
+  fresh
+  printf '1 0123456789abcdef rust-backend/crates/vezha-backend/src/new_module.rs\n' >>"$(b $pin)"
+  commit
+  guard
+  check "PLANTED $pin: a NEW group (a new macro invocation site, or a changed / new statement text)" 1 "$pin: new group '0123456789abcdef rust-backend/crates/vezha-backend/src/new_module.rs'"
+
+  fresh
+  line=$(first_data_line "$(b $pin)")
+  rest=${line#* }
+  { grep '^#' "$(b $pin)"; echo "1 ffffffffffffffff ${rest#* }"; lines_but_first "$(b $pin)"; } >"$tmp/pin.new"
+  cp "$tmp/pin.new" "$(b $pin)"
+  commit
+  guard
+  check "PLANTED $pin: a pinned entry swapped for another of the same file (the statement SELECT -> DELETE case: every count is as it was)" 1 "$pin: new group 'ffffffffffffffff"
+
+  fresh
+  { grep '^#' "$(b $pin)"; lines_but_first "$(b $pin)"; } >"$tmp/pin.new"
+  cp "$tmp/pin.new" "$(b $pin)"
+  commit
+  guard
+  check "PASS $pin: an entry removed (the debt shrinks)" 0 'OK:'
+done
+
+# --- the guard code itself
+gcommit_edit() { # gcommit_edit RELATIVE-PATH: append a line to a file of the copy and commit
+  printf '# an edit\n' >>"$tmp/r/$1"
+  commit
+}
+for path in scripts/ci/check-sql-lint.sh scripts/ci/sql_lint.py scripts/ci/check-domain-deps.sh ci/sql-lint/canary-backend.rs.in tools/arch-check/src/dbgraph.rs \
+            scripts/ci/baseline_guard.py; do
+  fresh
+  gcommit_edit "$path"
+  guard
+  check "PLANTED an edit of the guard code $path needs the owner's label (S-RAW-0e)" 1 "guard-paths.txt: the guard code $path changed"
+done
+fresh
+gcommit_edit scripts/ci/check-sql-lint.sh
+guard BASELINE_ACCEPTED=true
+check "PASS an edit of the guard code with the label baseline-accepted" 0 'ACCEPTED'
+
+fresh
+printf '# an uncommitted edit\n' >>"$tmp/r/scripts/ci/check-sql-lint.sh"
+guard
+check "PLANTED an UNCOMMITTED edit of a guard script (the working tree is judged)" 1 'the guard code scripts/ci/check-sql-lint.sh changed'
+
+fresh
+rm "$tmp/r/scripts/ci/check-sql-lint.sh"
+commit
+guard
+check "PLANTED a guard script is DELETED" 1 'the guard code scripts/ci/check-sql-lint.sh changed'
+
+fresh
+printf '#!/usr/bin/env bash\ntrue\n' >"$tmp/r/scripts/ci/check-brand-new-guard.sh"
+commit
+guard
+check "PLANTED a NEW check-* script (a guard that is a no-op, or one that replaces another)" 1 'the guard code scripts/ci/check-brand-new-guard.sh changed'
+
+fresh
+printf '# an edit\n' >>"$tmp/r/scripts/ci/clippy-gate.sh"
+commit
+guard
+check "PASS an edit of a script that is not guard code (clippy-gate.sh has its own no-slack baseline)" 0 'OK:'
+
+# --- the Cargo manifests: every new dependency, a git / path / other-registry / renamed one in particular
+cargo_a() { # cargo_a EXTRA-DEPENDENCIES-LINE: rewrite crates/a/Cargo.toml with one more line under [dependencies]
+  cat >"$tmp/r/rust-backend/crates/a/Cargo.toml" <<TOML
+[package]
+name = "a"
+version = "0.1.0"
+
+[dependencies]
+serde = { workspace = true }
+tokio = { workspace = true }
+$1
+
+[dev-dependencies]
+tempfile = "3"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+TOML
+}
+fresh
+cargo_a 'quickfetch = { git = "https://example.invalid/quickfetch" }'
+commit
+guard
+check "PLANTED a GIT dependency in a crate of the backend (finding 3 of round 3: a neutral-name crate that wraps a driver)" 1 'cargo-manifests.txt: rust-backend/crates/a/Cargo.toml \[dependencies\] gains quickfetch \(a GIT dependency'
+guard BASELINE_ACCEPTED=true
+check "PASS the same with the label baseline-accepted" 0 'ACCEPTED'
+
+fresh
+cargo_a 'anyhow = "1"'
+commit
+guard
+check "PLANTED a new registry dependency (every new edge needs the owner)" 1 'gains anyhow \(a new dependency'
+
+fresh
+cargo_a 'helper = { path = "../helper" }'
+commit
+guard
+check "PLANTED a path dependency" 1 'gains helper \(a path dependency'
+
+fresh
+cargo_a 'helper = { version = "1", registry = "private" }'
+commit
+guard
+check "PLANTED a dependency from another registry" 1 'gains helper \(a dependency from another registry'
+
+fresh
+cargo_a 'neutral = { version = "0.7", package = "tokio-postgres" }'
+commit
+guard
+check "PLANTED a renamed dependency (package = tokio-postgres under a neutral name)" 1 'gains neutral \(a new dependency, package tokio-postgres\)'
+
+fresh
+sed 's#^tempfile = "3"#tempfile = "3"\nmockall = "0.13"#' "$tmp/r/rust-backend/crates/a/Cargo.toml" >"$tmp/m.new"
+cp "$tmp/m.new" "$tmp/r/rust-backend/crates/a/Cargo.toml"
+commit
+guard
+check "PLANTED a new dev-dependency" 1 '\[dev-dependencies\] gains mockall'
+
+fresh
+printf '[target.%s.dependencies]\nwinreg = "0.55"\n' "'cfg(windows)'" >>"$tmp/r/rust-backend/crates/a/Cargo.toml"
+commit
+guard
+check "PLANTED a new target-specific dependency" 1 'gains winreg'
+
+fresh
+printf 'chrono = "0.4"\n' >>"$tmp/r/rust-backend/Cargo.toml"
+commit
+guard
+check "PLANTED a new [workspace.dependencies] entry" 1 '\[workspace.dependencies\] gains chrono'
+
+fresh
+sed 's#^serde = { workspace = true }#serde = { git = "https://example.invalid/serde" }#' "$tmp/r/rust-backend/crates/a/Cargo.toml" >"$tmp/m.new"
+cp "$tmp/m.new" "$tmp/r/rust-backend/crates/a/Cargo.toml"
+commit
+guard
+check "PLANTED an existing dependency now comes from git" 1 'serde changed its source workspace/serde -> git/serde'
+
+fresh
+printf 'regex = "1"\n' >>"$tmp/r/agent/Cargo.toml"
+commit
+guard
+check "PLANTED a new dependency of the agent" 1 'agent/Cargo.toml \[dependencies\] gains regex'
+
+fresh
+sed 's#^tempfile = "3"#tempfile = "3.19"#; s#^libc = "0.2"#libc = "0.2.170"#' "$tmp/r/rust-backend/crates/a/Cargo.toml" >"$tmp/m.new"
+cp "$tmp/m.new" "$tmp/r/rust-backend/crates/a/Cargo.toml"
+sed 's#^tokio = { version = "1", features = \["rt"\] }#tokio = { version = "1.40", features = ["rt", "macros"] }#' "$tmp/r/rust-backend/Cargo.toml" >"$tmp/m.new"
+cp "$tmp/m.new" "$tmp/r/rust-backend/Cargo.toml"
+commit
+guard
+check "PASS version bumps and a feature added to an existing dependency (no new edge)" 0 'OK:'
+
+fresh
+sed '/^libc = /d' "$tmp/r/rust-backend/crates/a/Cargo.toml" >"$tmp/m.new"
+cp "$tmp/m.new" "$tmp/r/rust-backend/crates/a/Cargo.toml"
+commit
+guard
+check "PASS a dependency removed" 0 'OK:'
+
+# --- Cargo.lock: a package that is not from crates.io
+lock_add() { # lock_add NAME VERSION [SOURCE-LINE]
+  printf '\n[[package]]\nname = "%s"\nversion = "%s"\n%s\n' "$1" "$2" "${3:-}" >>"$tmp/r/rust-backend/Cargo.lock"
+}
+fresh
+lock_add quickfetch 0.1.0 'source = "git+https://example.invalid/quickfetch#abc123"'
+commit
+guard
+check "PLANTED a Cargo.lock package from a GIT source" 1 'cargo-locks.txt: rust-backend/Cargo.lock has a new package quickfetch 0.1.0 from .git\+https://example.invalid/quickfetch#abc123.'
+
+fresh
+lock_add other 1.0.0 'source = "registry+https://private.example.invalid/index"'
+commit
+guard
+check "PLANTED a Cargo.lock package from another registry" 1 'has a new package other 1.0.0 from .registry\+https://private'
+
+fresh
+lock_add vendored 0.1.0
+commit
+guard
+check "PLANTED a Cargo.lock package without a source (a new path package outside the workspace)" 1 'has a new package vendored 0.1.0 from .path.'
+
+fresh
+lock_add anyhow 1.0.99 'source = "registry+https://github.com/rust-lang/crates.io-index"'
+commit
+guard
+check "PASS a new crates.io package in the lock (the normal result of a version bump)" 0 'OK:'
+
+# --- the arch config: the closed list of the packages that may depend on a database package, the sources, the crate map
+fresh
+cedit_sql 's#^  "vezha-domain"\]#  "vezha-domain", "quickfetch"]#'
+commit
+guard
+check "PLANTED [[db_dependents_allow]] gains a package (a neutral-name crate that wraps a driver)" 1 "\\[\\[db_dependents_allow\\]\\] rust-backend/Cargo.toml gains 'quickfetch'"
+
+fresh
+cedit_sql 's#^cargo_allowed_sources = \["registry\+https://github.com/rust-lang/crates.io-index"\]#cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index", "git+https://example.invalid/x"]#'
+commit
+guard
+check "PLANTED settings.cargo_allowed_sources gains a source (a git dependency would pass the arch gate)" 1 "settings.cargo_allowed_sources gains 'git\\+https://example.invalid/x'"
+
+fresh
+cedit_sql 's#"ts_stat\*", ##'
+commit
+guard
+check "PLANTED sql_dangerous_functions loses ts_stat* (a binding of the function that runs its text as SQL passes the library check)" 1 "settings.sql_dangerous_functions loses 'ts_stat\\*'"
 
 echo
 echo "test-baseline-guard: $cases cases, $planted planted failures went red as expected, $failures unexpected"

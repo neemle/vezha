@@ -783,6 +783,70 @@ add 223 "S-RAW-0d: a library file may be a glob (a whole directory of declaratio
   'if f.contains(['"'"'*'"'"', '"'"'?'"'"', '"'"'\\'"'"'])' \
   'if f.contains(['"'"'?'"'"', '"'"'\\'"'"'])'
 
+
+# ---- VEZHA-29 S-RAW-0e: the cfg ranges, the verbs and types, the hidden macros, the dependents and sources of the graph, the statement text pin,
+# and the new kinds of the PR guard (the guard code, the manifests, the locks, the library pin, the crate map)
+add 224 "S-RAW-0e: cfg(debug_assertions) is read as a predicate no configuration of the guard satisfies" tool/src/cfgrange.rs \
+  '"debug_assertions" => debug,' \
+  '"debug_assertions" => false,'
+add 225 "S-RAW-0e: any target_env is read as satisfied (cfg(all(aarch64, gnu)) is compiled)" tool/src/cfgrange.rs \
+  '"target_env" => v == env,' \
+  '"target_env" => true,'
+add 226 "S-RAW-0e: the twin finding of a raw call under an uncompiled cfg is given in test code only" tool/src/visit.rs \
+  ') && !self.in_test()' \
+  ') && self.in_test()'
+add 227 "S-RAW-0e: Transaction::bind(text, params) needs three arguments to be a database call" tool/src/visit.rs \
+  '| "bind" | "bind_raw" => 2,' \
+  '| "bind" | "bind_raw" => 3,'
+add 228 "S-RAW-0e: the __diesel_* hidden macros are matched by a prefix that no macro has" tool/src/visit.rs \
+  'name.starts_with("__diesel_")' \
+  'name.starts_with("__diesel_zz")'
+add 229 "S-RAW-0e: CollectedQuery is not an escape type" tool/src/visit.rs \
+  '    "BoxedCloneSqlQuery",
+    "CollectedQuery",' \
+  '    "BoxedCloneSqlQuery",'
+add 230 "S-RAW-0e: a [[db_dependents_allow]] entry for a package that depends on no database package is tolerated" tool/src/dbgraph.rs \
+  '        if !seen.contains(pkg) {' \
+  '        if false && !seen.contains(pkg) {'
+add 231 "S-RAW-0e: a package from a git or private-registry source is accepted" tool/src/dbgraph.rs \
+  'Some(s) if allowed.iter().any(|a| s == a) => continue,' \
+  'Some(_) => continue,'
+add 232 "S-RAW-0e: the text of a counted SQL literal is not recorded for the pin" tool/src/visit.rs \
+  'if matches!(rule, rules::RAW_SQL_LITERAL | rules::RAW_SQL_IN_ADAPTER) {' \
+  'if false {'
+add 233 "S-RAW-0e: the gate does not compare the statement texts with their pin" gate \
+  'if [ "$mode" != report ] && { [ -z "${ARCH_GATE_ROOT:-}" ] || [ -f "$text_pin" ]; }; then' \
+  'if false; then'
+add 234 "S-RAW-0e: --refresh takes a changed statement text into the pin without --allow-increase" gate \
+  'if [ -f "$text_pin" ] && [ "$allow_increase" -eq 0 ]; then' \
+  'if false; then'
+add 235 "S-RAW-0e: a new [[crate]] of the map is free again (PR guard)" bg \
+  'elif kind == "crate" and key not in was:' \
+  'elif False and kind == "crate" and key not in was:'
+add 236 "S-RAW-0e: the guard code is not judged (the list of guard paths is empty) (PR guard)" bgsh \
+  "  'scripts/ci/check-*' scripts/ci/sql_lint.py" \
+  "  scripts/ci/sql_lint.py"
+add 237 "S-RAW-0e: a Cargo.lock package from a git or another registry is not a finding (PR guard)" bg \
+  'for lock, pkg, version, source in sorted(head - base) if source != CRATES_IO]' \
+  'for lock, pkg, version, source in sorted(head - base) if False]'
+add 238 "S-RAW-0e: a new dependency of a Cargo manifest is not a finding (PR guard)" bg \
+  '        if was is None:
+            what = ' \
+  '        if False:
+            what = '
+add 239 "S-RAW-0e: a package added to [[db_dependents_allow]] is not a finding (PR guard)" bg \
+  'elif kind == "db_dependents_allow":' \
+  'elif False:'
+add 240 "S-RAW-0e: a new safe line of the inventory is not a finding (PR guard)" bg \
+  'if (pkg, fn) not in base and not status.startswith("listed")]' \
+  'if False]'
+add 241 "S-RAW-0e: a binding that is new in the library pin is not a finding (PR guard)" bg \
+  '    new = entries(head_lines) - entries(base_lines)' \
+  '    new = entries(head_lines) - entries(head_lines)'
+add 242 "S-RAW-0e: a source added to settings.cargo_allowed_sources is not a finding (PR guard)" bg \
+  '"ffi_extern_globs", "cargo_allowed_sources"):' \
+  '"ffi_extern_globs"):'
+
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0
   for i in "${!ids[@]}"; do

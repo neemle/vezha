@@ -34,6 +34,8 @@ struct Pkg {
     version: String,
     links: Option<String>,
     description: String,
+    /// the `source` of Cargo.lock / cargo metadata (`registry+https://..`, `git+..`); None for a path package
+    source: Option<String>,
     /// indices of the packages this one depends on (any kind)
     deps: Vec<usize>,
 }
@@ -81,6 +83,7 @@ fn from_metadata(dir: &Path) -> Result<Graph, String> {
             version: p["version"].as_str().unwrap_or_default().to_string(),
             links: p["links"].as_str().map(str::to_string),
             description: p["description"].as_str().unwrap_or_default().to_string(),
+            source: p["source"].as_str().map(str::to_string),
             deps: Vec::new(),
         });
     }
@@ -141,6 +144,7 @@ fn from_lock(dir: &Path) -> Result<Graph, String> {
             version: version.to_string(),
             links: None,
             description: String::new(),
+            source: p.get("source").and_then(|v| v.as_str()).map(str::to_string),
             deps: Vec::new(),
         });
     }
@@ -272,6 +276,9 @@ pub fn check(root: &Path, config: &Config, findings: &mut Vec<Finding>) {
             graph.members.len(),
             graph.source
         );
+        // S-RAW-0e (QA finding 3 of round 3): where every package comes from, and who may depend on a database package AT ALL
+        judge_sources(config, &graph, manifest, findings);
+        judge_dependents(config, &graph, manifest, root, findings);
         let entries: Vec<(usize, &crate::config::DbGraphAllow)> = config
             .db_graph_allow
             .iter()
@@ -371,4 +378,87 @@ fn manifest_of_member(root: &Path, workspace_manifest: &str, member: &str) -> St
         }
     }
     workspace_manifest.to_string()
+}
+
+/// `settings.cargo_allowed_sources`: a package of the resolved graph that comes from a git repository or a registry that the list does not
+/// name is a finding (the registry-less twin of cargo-deny's `[sources]`: `unknown-git`, `unknown-registry`), and so is a package without
+/// a source that is not a workspace member (a path dependency outside the workspace). In the `Cargo.lock` reading every package without
+/// a source counts as a member (the lock cannot tell them apart; `unmapped-crate` judges the members themselves).
+fn judge_sources(config: &Config, graph: &Graph, manifest: &str, findings: &mut Vec<Finding>) {
+    let allowed = &config.settings.cargo_allowed_sources;
+    if allowed.is_empty() {
+        return;
+    }
+    for (i, p) in graph.pkgs.iter().enumerate() {
+        let bad = match &p.source {
+            Some(s) if allowed.iter().any(|a| s == a) => continue,
+            Some(s) => format!("comes from `{s}`, which is not in settings.cargo_allowed_sources"),
+            None if graph.members.contains(&i) => continue,
+            None => "is a path package that is not a workspace member".to_string(),
+        };
+        findings.push(Finding {
+            rule: rules::DEPENDENCY_SOURCE,
+            file: format!("{}Cargo.lock", manifest.strip_suffix("Cargo.toml").unwrap_or("")),
+            line: 0,
+            message: format!(
+                "{} {} {bad}: only crates.io (and the workspace itself) may supply a package of the graph of {manifest} (a git or private-registry source is code that no scan of this repository reads; the owner decides, with the label on the PR guard)",
+                p.name, p.version
+            ),
+        });
+    }
+}
+
+/// `[[db_dependents_allow]]`: every package (member or external) that depends DIRECTLY on a database-capable package is on the list of
+/// its manifest. `db_graph_allow` judges the database packages in a member's closure and so cannot see a neutral-name crate that wraps a
+/// driver the member already names; this list is the closed set of the packages that may touch a driver at all. An entry for a package
+/// that no longer depends on one stops the run, like the other lists.
+fn judge_dependents(
+    config: &Config,
+    graph: &Graph,
+    manifest: &str,
+    root: &Path,
+    findings: &mut Vec<Finding>,
+) {
+    let allowed: BTreeSet<String> = config
+        .db_dependents_allow
+        .iter()
+        .filter(|a| a.manifest == manifest)
+        .flat_map(|a| a.packages.iter().map(|p| normalise(p)))
+        .collect();
+    let mut seen = BTreeSet::new();
+    for (i, p) in graph.pkgs.iter().enumerate() {
+        let Some(&driver) = p
+            .deps
+            .iter()
+            .find(|&&d| db_reason(config, &graph.pkgs[d]).is_some())
+        else {
+            continue;
+        };
+        let name = normalise(&p.name);
+        if allowed.contains(&name) {
+            seen.insert(name);
+            continue;
+        }
+        let member = graph.members.contains(&i);
+        findings.push(Finding {
+            rule: rules::DB_DEPENDENCY,
+            file: if member {
+                manifest_of_member(root, manifest, &p.name)
+            } else {
+                manifest.to_string()
+            },
+            line: 0,
+            message: format!(
+                "{} {} depends directly on the database package {} {} and no [[db_dependents_allow]] entry of {manifest} names it (a neutral-name package that wraps a driver is a database access that no name heuristic sees; the list is closed)",
+                p.name, p.version, graph.pkgs[driver].name, graph.pkgs[driver].version
+            ),
+        });
+    }
+    for pkg in &allowed {
+        if !seen.contains(pkg) {
+            crate::die(&format!(
+                "[[db_dependents_allow]] {manifest}: names '{pkg}', which depends on no database package in the resolved graph: remove it from the entry (an allowance for a package that does not need it would admit it again unseen)"
+            ));
+        }
+    }
 }

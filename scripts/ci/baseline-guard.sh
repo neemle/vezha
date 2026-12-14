@@ -122,6 +122,38 @@ if [ -f ci/arch/architecture.toml ]; then
   cp ci/arch/architecture.toml "$work/head/$config_name"
 fi
 
+# S-RAW-0e (QA finding 7 of round 3): the GUARD CODE and the DEPENDENCY SET are judged too. A pull request that edits a guard script, the scan
+# of the architecture checker, a canary or ci/sql-lint/**, that adds a dependency to a Cargo manifest of the backend / the agent / the checker, or
+# that adds a Cargo.lock package from a git repository, another registry or a path, changes what the gates MEAN without any baseline moving.
+# Three reserved names are handed to baseline_guard.py (kinds guard-paths, cargo-manifests, cargo-locks); every finding is accepted by the
+# label `baseline-accepted` like the others.
+for reserved in guard-paths.txt cargo-manifests.txt cargo-locks.txt; do
+  if [ -e "$work/base/$reserved" ] || [ -e "$work/head/$reserved" ]; then cannot "ci/baselines/$reserved exists: the name is reserved for the PR guard"; fi
+done
+guard_specs=(
+  'scripts/ci/check-*' scripts/ci/sql_lint.py scripts/ci/test_sql_lint_fake.py 'scripts/ci/test-check-sql-lint*' scripts/ci/baseline.py
+  scripts/ci/baseline_guard.py scripts/ci/baseline-guard.sh scripts/ci/test-baseline-guard.sh scripts/ci/arch-gate.sh 'scripts/ci/test-arch-gate*'
+  ci/sql-lint tools/arch-check/src tools/arch-check/Cargo.toml tools/arch-check/Cargo.lock
+)
+: >"$work/base/guard-paths.txt"
+{ git diff --name-only "$base" -- "${guard_specs[@]}"; git ls-files --others --exclude-standard -- "${guard_specs[@]}"; } | sort -u >"$work/head/guard-paths.txt"
+cargo_pattern='^(rust-backend|agent|tools/arch-check)/(.*/)?Cargo\.(toml|lock)$'
+cargo_skip='^tools/arch-check/(fixtures|qa)/'
+: >"$work/base/cargo-manifests.txt"
+: >"$work/base/cargo-locks.txt"
+: >"$work/head/cargo-manifests.txt"
+: >"$work/head/cargo-locks.txt"
+while IFS= read -r path; do
+  [ -n "$path" ] || continue
+  case "$path" in *Cargo.toml) out=cargo-manifests.txt ;; *) out=cargo-locks.txt ;; esac
+  { printf '### %s\n' "$path"; git show "${base}:${path}"; printf '\n'; } >>"$work/base/$out"
+done < <(git ls-tree -r --name-only "$base" | grep -E "$cargo_pattern" | grep -Ev "$cargo_skip" | sort)
+while IFS= read -r path; do
+  [ -n "$path" ] && [ -f "$path" ] || continue
+  case "$path" in *Cargo.toml) out=cargo-manifests.txt ;; *) out=cargo-locks.txt ;; esac
+  { printf '### %s\n' "$path"; cat "$path"; printf '\n'; } >>"$work/head/$out"
+done < <({ git ls-files; git ls-files --others --exclude-standard; } | sort -u | grep -E "$cargo_pattern" | grep -Ev "$cargo_skip")
+
 echo "baseline-guard: ci/baselines at HEAD against ${base_ref} (merge base ${base:0:12})"
 rc=0
 python3 -I "$tool" guard ${args[@]+"${args[@]}"} "$work/base" "$work/head" || rc=$?

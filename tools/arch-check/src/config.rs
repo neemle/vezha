@@ -40,6 +40,11 @@ pub struct Config {
     /// member (`dbgraph.rs`), per member: an allow-list of the whole closure, not only the direct edges.
     #[serde(default)]
     pub db_graph_allow: Vec<DbGraphAllow>,
+    /// S-RAW-0e (rule `db-dependency-not-allowed`): EVERY package (a workspace member or an external one) of a judged graph that
+    /// depends DIRECTLY on a database-capable package, per manifest. `db_graph_allow` lists the database packages in a member's closure;
+    /// it cannot see a package with a neutral name that wraps a driver the member already names. A new dependent is a finding.
+    #[serde(default)]
+    pub db_dependents_allow: Vec<DbDependentsAllow>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -126,6 +131,12 @@ pub struct Settings {
     /// S-RAW-0c: words whose presence in the `description` of a package of the graph (case-insensitive) make it database-capable.
     #[serde(default)]
     pub db_description_parts: Vec<String>,
+    /// S-RAW-0e (QA finding 3 of round 3): the `source` values of `Cargo.lock` a package of a judged graph may come from
+    /// (`registry+https://github.com/rust-lang/crates.io-index`). A package from a git repository or another registry is a finding
+    /// (rule `dependency-source-not-allowed`); a package without a source must be a workspace member of the resolved graph. Empty:
+    /// sources are not judged (the fixtures). This is the registry-less twin of cargo-deny's `[sources]`.
+    #[serde(default)]
+    pub cargo_allowed_sources: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -245,6 +256,18 @@ pub struct DbGraphAllow {
     pub manifest: String,
     /// The package names of the workspace members (the roots) the entry applies to. A member is in at most one entry.
     pub members: Vec<String>,
+    pub packages: Vec<String>,
+    pub reason: String,
+    pub approval: String,
+    pub owner: String,
+}
+
+/// The packages of a judged graph that may depend directly on a database-capable package (S-RAW-0e), one entry per manifest.
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DbDependentsAllow {
+    /// An entry of `settings.db_graph_manifests`.
+    pub manifest: String,
     pub packages: Vec<String>,
     pub reason: String,
     pub approval: String,
@@ -757,6 +780,34 @@ impl Config {
                 if !seen_members.insert((a.manifest.as_str(), m.as_str())) {
                     return bad("a member is listed in two entries (one entry per member)");
                 }
+            }
+            if a.packages.is_empty()
+                || a.packages
+                    .iter()
+                    .any(|c| c.trim().is_empty() || c != c.trim())
+            {
+                return bad("`packages` is a non-empty list of package names");
+            }
+            if !approval_is_reference(&a.approval) {
+                return bad(
+                    "`approval` must be a work item key (VEZHA-<number>) or an http(s) URL that carries the decision",
+                );
+            }
+            if a.reason.trim().chars().count() < MIN_REASON_CHARS {
+                return bad("`reason` needs at least 20 characters");
+            }
+            if a.owner.trim().is_empty() {
+                return bad("`owner` is required");
+            }
+        }
+        let mut seen_dependents = BTreeSet::new();
+        for a in &self.db_dependents_allow {
+            let bad = |why: &str| Err(format!("[[db_dependents_allow]] {}: {why}", a.manifest));
+            if !self.settings.db_graph_manifests.contains(&a.manifest) {
+                return bad("`manifest` is not in settings.db_graph_manifests");
+            }
+            if !seen_dependents.insert(a.manifest.as_str()) {
+                return bad("listed twice (one entry per manifest)");
             }
             if a.packages.is_empty()
                 || a.packages

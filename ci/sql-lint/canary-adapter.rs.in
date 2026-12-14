@@ -62,3 +62,5 @@ extern "SQL" {
 diesel::infix_operator!(CanaryInfix, " ~ ");
 diesel::postfix_operator!(CanaryPostfix, " IS TRUE");
 diesel::prefix_operator!(CanaryPrefix, "NOT ");
+// S-RAW-0e: the HIDDEN operator macro of diesel (a public, #[doc(hidden)] macro_export that splices any operator text)
+diesel::__diesel_infix_operator!(CanaryHidden, " ~ ", ConstantNullability diesel::sql_types::Bool);

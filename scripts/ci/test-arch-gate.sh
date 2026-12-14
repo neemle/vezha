@@ -1623,7 +1623,8 @@ fresh s0c5b ok
 graph_lock s0c5b
 setcfg s0c5b "$GRAPH"
 printf '\n[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite"]\nreason = "planted: the fixture domain reaches its driver through a neutral crate"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5b/architecture.toml"
-quiet s0c5b "S-RAW-0c control: the same package named in a [[db_graph_allow]] entry of that member is accepted"
+printf '\n[[db_dependents_allow]]\nmanifest = "Cargo.toml"\npackages = ["neutral-store"]\nreason = "planted: the neutral crate that wraps the driver is the one dependent"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0c5b/architecture.toml"
+quiet s0c5b "S-RAW-0c control: the same package named in a [[db_graph_allow]] entry of that member is accepted (S-RAW-0e: and its one dependent in a [[db_dependents_allow]])"
 fresh s0c5c ok
 graph_lock s0c5c
 setcfg s0c5c "$GRAPH"
@@ -1807,6 +1808,139 @@ sed -i 's#^crates = \["tokio-postgres"\]#crates = ["tokio-postgres", "diesel_mig
 tool "$work/s0d8c" --mode report
 expect_rc 2 "S-RAW-0d: a [[db_crate_allow]] entry for diesel_migrations stops the run while the manifest does not name the crate (added with the dependency by the S-RAW-1 integration)"
 expect_out 'which the manifest does not name' "S-RAW-0d: the refusal says why"
+
+# ---- 19. S-RAW-0e (VEZHA-29): the holes of the third QA round that the scan can close (rust-backend/TESTING.md "VEZHA-29 S-RAW-0d QA", findings 1, 2, 3, 5)
+# (a) the database calls the scan had no entry for (`Transaction::bind` / `bind_raw`), and the two types of clippy.toml it did not list
+plant_rs s0e1 crates/core-domain/src/pure.rs 'async fn f(tx: &Tx, text: &str) { tx.bind(text, &[]).await.unwrap(); }'
+hit s0e1 crates/core-domain/src/pure.rs raw-sql-call "S-RAW-0e planted (QA finding 1): Transaction::bind(&text, &[]) is a database call (text built from bytes, no SQL-shaped literal)"
+plant_rs s0e1b crates/core-domain/src/pure.rs 'async fn f(tx: &Tx, text: &str, it: I) { tx.bind_raw(text, it).await.unwrap(); }'
+hit s0e1b crates/core-domain/src/pure.rs raw-sql-call "S-RAW-0e planted: Transaction::bind_raw"
+plant_rs s0e1c crates/core-domain/src/pure.rs 'fn f(q: Q) { let _ = q.bind::<Integer, _>(1); }'
+quiet s0e1c "S-RAW-0e control: diesel's one-argument .bind::<T, _>(value) is not a database call"
+plant_rs s0e1d crates/core-domain/src/pure.rs 'fn f() { let _x: Option<diesel::query_builder::CollectedQuery<()>> = None; }'
+hit s0e1d crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted (QA finding 1): CollectedQuery, a query made of a SQL string, is an escape type"
+plant_rs s0e1e crates/core-domain/src/pure.rs 'fn f() { let _x: Option<BoxedCloneSqlQuery<(), ()>> = None; }'
+hit s0e1e crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted: BoxedCloneSqlQuery"
+
+# (b) a raw-SQL finding under a cfg that no configuration of the compiler guard compiles gets a twin finding
+plant_rs s0e2 crates/core-domain/src/pure.rs '#[cfg(windows)] fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); }'
+hit s0e2 crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted (QA finding 1): a raw call under cfg(windows), which the guard's six configurations never compile"
+plant_rs s0e2b crates/core-domain/src/pure.rs '#[cfg(target_os = "macos")] fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); }'
+hit s0e2b crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted: the same under a macOS target"
+plant_rs s0e2c crates/core-domain/src/pure.rs 'fn f(c: &C) { #[cfg(feature = "extra")] { c.query("SELECT 1 FROM t", &[]); } }'
+hit s0e2c crates/core-domain/src/pure.rs raw-sql-under-uncompiled-cfg "S-RAW-0e planted: a block under a feature"
+for pred in 'unix' 'target_env = "musl"' 'not(debug_assertions)' 'all(target_arch = "aarch64", target_env = "musl")' 'not(test)'; do
+  plant_rs s0e2n crates/core-domain/src/pure.rs "#[cfg($pred)] fn f(c: &C) { c.query(\"SELECT 1 FROM t\", &[]); }"
+  tool "$work/s0e2n" --mode report --verbose
+  expect_no_out 'finding under a cfg\(\.\.\) predicate that no configuration' "S-RAW-0e control: cfg($pred) is compiled by a configuration of the guard: no twin finding"
+done
+plant_rs s0e2t crates/core-domain/src/pure.rs '#[cfg(windows)] #[cfg(test)] mod t { fn f(c: &C) { c.query("SELECT 1 FROM t", &[]); } }'
+tool "$work/s0e2t" --mode report --verbose
+expect_no_out 'finding under a cfg\(\.\.\) predicate that no configuration' "S-RAW-0e control: test code under an uncompiled cfg is informational, no twin"
+fresh s0e2w ok
+printf '\n[[ignore]]\nrule = "raw-sql-under-uncompiled-cfg"\nfile = "crates/core-domain/src/pure.rs"\nreason = "planted"\napproval = "VEZHA-29"\nowner = "x"\nexpires = "2999-01-01"\n' >>"$work/s0e2w/architecture.toml"
+tool "$work/s0e2w" --mode report
+expect_rc 2 "S-RAW-0e planted: an [[ignore]] of raw-sql-under-uncompiled-cfg is refused (no_sql_waivers, the rule is of the program)"
+
+# (c) diesel's hidden macros are an escape hatch wherever they are written, a binding module included
+plant_rs s0e3 crates/core-domain/src/pure.rs 'diesel::__diesel_infix_operator!(Evil, " ; select 1 ; ", ConstantNullability diesel::sql_types::Bool);'
+hit s0e3 crates/core-domain/src/pure.rs diesel-raw-escape "S-RAW-0e planted (QA finding 2): diesel's hidden __diesel_infix_operator! splices any operator text"
+fresh s0e3b ok
+setcfg s0e3b 'sql_binding_globs = ["crates/core-adapter/src/lib.rs"]'
+printf '\ndiesel::__diesel_infix_operator!(Evil, " ; select 1 ; ", ConstantNullability diesel::sql_types::Bool);\n' >>"$work/s0e3b/crates/core-adapter/src/lib.rs"
+hit s0e3b crates/core-adapter/src/lib.rs diesel-raw-escape "S-RAW-0e planted: the hidden macro in a BINDING MODULE (the public infix_operator! is what a binding module may declare)"
+
+# (d) the closed list of the packages that may depend on a database package, and where a package may come from
+DEPS='[[db_dependents_allow]]\nmanifest = "Cargo.toml"\npackages = ["neutral-store"]\nreason = "planted: the neutral crate that wraps the driver is the one dependent"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+GALLOW='[[db_graph_allow]]\nmanifest = "Cargo.toml"\nmembers = ["core-domain"]\npackages = ["rusqlite"]\nreason = "planted: the fixture domain reaches its driver through a neutral crate"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n'
+fresh s0e4 ok
+graph_lock s0e4
+setcfg s0e4 "$GRAPH"
+printf "\n$GALLOW" >>"$work/s0e4/architecture.toml"
+tool "$work/s0e4" --mode report --verbose
+expect_out 'neutral-store 1.0.0 depends directly on the database package rusqlite 0.31.0 and no \[\[db_dependents_allow\]\]' "S-RAW-0e planted (QA finding 3, D1): a neutral-name package that wraps a driver the member already names passes db_graph_allow, and is a finding of the dependents list"
+fresh s0e4b ok
+graph_lock s0e4b
+setcfg s0e4b "$GRAPH"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e4b/architecture.toml"
+quiet s0e4b "S-RAW-0e control: the same package named in [[db_dependents_allow]] is accepted"
+fresh s0e4c ok
+graph_lock s0e4c
+setcfg s0e4c "$GRAPH"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e4c/architecture.toml"
+sed -i 's#^packages = \["neutral-store"\]#packages = ["neutral-store", "ghost-wrapper"]#' "$work/s0e4c/architecture.toml"
+tool "$work/s0e4c" --mode report
+expect_rc 2 "S-RAW-0e planted: an entry for a package that depends on no database package stops the run (the list shrinks with the graph)"
+fresh s0e4d ok
+setcfg s0e4d "$GRAPH"
+printf '\n[[db_dependents_allow]]\nmanifest = "Other/Cargo.toml"\npackages = ["x"]\nreason = "planted: not a judged manifest"\napproval = "VEZHA-29"\nowner = "fixture-owner"\n' >>"$work/s0e4d/architecture.toml"
+tool "$work/s0e4d" --mode report
+expect_rc 2 "S-RAW-0e planted: a [[db_dependents_allow]] for a manifest that is not in settings.db_graph_manifests is refused"
+
+SOURCES='cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]'
+fresh s0e5 ok
+graph_lock s0e5
+setcfg s0e5 "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5/architecture.toml"
+quiet s0e5 "S-RAW-0e control: every package of the graph comes from crates.io (or is the workspace itself)"
+fresh s0e5b ok
+graph_lock s0e5b
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "git+https://example.invalid/neutral-store\#0123abc"#' "$work/s0e5b/Cargo.lock"
+setcfg s0e5b "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5b/architecture.toml"
+hit s0e5b Cargo.lock dependency-source-not-allowed "S-RAW-0e planted (QA finding 3): the neutral-name wrapper is a GIT dependency, a source no scan of this repository reads"
+tool "$work/s0e5b" --mode report --verbose
+expect_out 'neutral-store 1.0.0 comes from .git\+https://example.invalid/neutral-store' "S-RAW-0e: the finding names the package and its source"
+fresh s0e5c ok
+graph_lock s0e5c
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "registry+https://private.example.invalid/index"#' "$work/s0e5c/Cargo.lock"
+setcfg s0e5c "$GRAPH\n$SOURCES"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5c/architecture.toml"
+hit s0e5c Cargo.lock dependency-source-not-allowed "S-RAW-0e planted: another registry"
+fresh s0e5d ok
+graph_lock s0e5d
+setcfg s0e5d "$GRAPH"
+sed -i '/^name = "neutral-store"/,/^source/ s#^source = .*#source = "git+https://example.invalid/neutral-store\#0123abc"#' "$work/s0e5d/Cargo.lock"
+printf "\n$GALLOW\n$DEPS" >>"$work/s0e5d/architecture.toml"
+tool "$work/s0e5d" --mode report --verbose
+expect_no_out 'comes from .git\+https' "S-RAW-0e control: without settings.cargo_allowed_sources sources are not judged (the fixtures)"
+# (e) the CONTENT of a counted statement is pinned (QA finding 5): a statement swapped for another of the same shape leaves every count as it was
+fresh s0e6 ok
+printf '%s\n' 'fn q() { let _ = "SELECT id FROM t WHERE a = 1"; }' >>"$work/s0e6/crates/core-domain/src/pure.rs"
+mkdir -p "$work/s0e6/ci/baselines"
+: >"$work/s0e6/ci/baselines/sql-text.txt"
+s0e6() { run_gate ARCH_GATE_ROOT="$work/s0e6" ARCH_GATE_CONFIG="$work/s0e6/architecture.toml" ARCH_GATE_BASELINE="$work/s0e6-baseline.txt" -- "$@"; }
+: >"$work/s0e6-baseline.txt"
+s0e6 --refresh --allow-increase
+expect_rc 0 "S-RAW-0e: --refresh writes the baseline and the pin of the statement texts"
+grep -q ' crates/core-domain/src/pure.rs$' "$work/s0e6/ci/baselines/sql-text.txt" \
+  && pass "S-RAW-0e: the pin names the file and holds a hash, never the text" || fail "S-RAW-0e: the text pin has no line for pure.rs"
+if grep -v '^#' "$work/s0e6/ci/baselines/sql-text.txt" | grep -q 'SELECT'; then fail "S-RAW-0e: the text pin holds the TEXT of a statement"; else pass "S-RAW-0e: the text pin holds no statement text"; fi
+s0e6
+expect_rc 0 "S-RAW-0e: the same statement against its pin is green in the ratchet"
+expect_out 'arch-gate \(statement text\): .* no slack|arch-gate \(statement text\): no slack' "S-RAW-0e: the text pin is compared and has no slack"
+sed -i 's#SELECT id FROM t WHERE a = 1#DELETE FROM t WHERE a = 1#' "$work/s0e6/crates/core-domain/src/pure.rs"
+s0e6
+expect_rc 1 "S-RAW-0e planted (QA finding 5): the pinned statement SELECT .. is swapped for DELETE .. (same shape: the count of raw-sql-literal is unchanged)"
+expect_out 'arch-gate \(statement text\)' "S-RAW-0e: the text pin is what names it"
+expect_out 'ratchet: .* groups now; baseline' "S-RAW-0e: the ordinary baseline of the same run saw nothing new (the counts alone could not)"
+s0e6 --refresh
+expect_rc 1 "S-RAW-0e: --refresh refuses to take a changed statement into the pin without --allow-increase"
+s0e6 --refresh --allow-increase
+expect_rc 0 "S-RAW-0e: --refresh --allow-increase takes it (the diff of the pin file is what the owner reviews)"
+printf '%s\n' 'fn q2() { let _ = "SELECT 1 FROM x"; }' >>"$work/s0e6/crates/core-domain/src/pure.rs"
+s0e6
+expect_rc 1 "S-RAW-0e planted: one more SQL literal in a pinned file is a new statement text (and a higher count)"
+sed -i '/fn q2()/d' "$work/s0e6/crates/core-domain/src/pure.rs"
+rm "$work/s0e6/ci/baselines/sql-text.txt"
+s0e6
+expect_rc 0 "S-RAW-0e: a fixture root without a text pin is not judged by it (the real repository is: scripts/ci/test-arch-gate-mutants.sh and test-check-sql-lint.sh read it)"
+
+fresh s0e5e ok
+setcfg s0e5e 'cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]'
+rm -f "$work/s0e5e/Cargo.lock"
+tool "$work/s0e5e" --mode report
+expect_rc 0 "S-RAW-0e control: sources are judged only for the manifests of db_graph_manifests (none here)"
 
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2

@@ -92,6 +92,14 @@ sql_dangerous_functions = [
   "query_to_xml*", "cursor_to_xml", "table_to_xml*", "schema_to_xml*", "database_to_xml*", "dblink*", "lo_*", "pg_read_*", "pg_ls_*",
   "pg_stat_file", "pg_file_*", "pg_terminate_*", "pg_cancel_*", "pg_sleep*", "pg_reload_conf", "pg_rotate_*", "pg_switch_*", "pg_promote",
   "pg_logical_*", "pg_create_*", "pg_drop_*", "pg_replication_*", "pg_execute_*", "pg_import_*", "copy",
+  # S-RAW-0e (QA finding 4 of round 3): the names the list did not have. `ts_stat` runs its text argument as SQL like `query_to_xml`;
+  # `crosstab*` and pg_cron's `schedule` family (the schema qualifier `cron.` is dropped before the comparison) run SQL given as a value; `setval` / `nextval` change a sequence; `pg_notify` and
+  # `pg_advisory_unlock_all` act on the session; the `pg_stat_reset*`, `pg_backup_*`, `pg_wal_*`, `pg_log_*` and `pg_export_snapshot`
+  # families change or leak server state; `pg_prewarm` and `txid_*` are not needed by any statement of the program. THE LIST IS STILL A
+  # BLOCKLIST: what keeps the library closed is `ci/baselines/sql-library.txt` (every binding pinned by name, the owner's label on a new one).
+  "ts_stat*", "crosstab*", "schedule", "schedule_in_database", "unschedule", "alter_job", "setval", "nextval", "pg_notify", "pg_advisory_unlock_all", "pg_stat_reset*", "pg_backup_*",
+  "pg_start_backup", "pg_stop_backup", "pg_wal_*", "pg_log_*", "pg_export_snapshot", "pg_prewarm", "pg_reload_*", "pg_read_binary_file",
+  "query_to_*", "table_to_*",
 ]
 # S-RAW-0d: `::jsonb` is the one cast token: the postfix operator of the library's text-to-jsonb conversion (`TextAsJsonb`, a typed
 # `Expression` whose SQL type is `Jsonb`, no text is taken from a caller). It is a closed token like the others: another cast
@@ -124,6 +132,11 @@ db_crate_name_parts = ["postgres", "sql", "pq", "odbc", "mysql", "mariadb", "ora
 # closure needs a `[[db_graph_allow]]` entry (below). A package is database-capable by the names above, by the `links` value of the native
 # library it builds (`db_links`), or by a word of its description (`db_description_parts`).
 db_graph_manifests = ["rust-backend/Cargo.toml", "agent/Cargo.toml", "tools/arch-check/Cargo.toml"]
+# S-RAW-0e (QA finding 3 of round 3): the only `source` a package of those graphs may come from. A git dependency or a private registry is code
+# that neither the scan nor the compiler guard reads (clippy lints workspace members only; a neutral-name crate that wraps a driver passed
+# every name heuristic). The arch-gate job has no registry, so this reads Cargo.lock; the PR guard refuses a new dependency or a lock source
+# change without the owner's label as well. The registry-less twin of cargo-deny `[sources]` (ci/public-export/deny.toml has them for agent/).
+cargo_allowed_sources = ["registry+https://github.com/rust-lang/crates.io-index"]
 db_links = ["pq", "sqlite3", "sqlite", "mysqlclient", "mariadb", "odbc", "libsql", "duckdb", "oracle", "clntsh"]
 db_description_parts = ["postgres", "postgresql", "mysql", "mariadb", "sqlite", "sql server", "database driver", "database connection",
   "database client", "odbc", "orm", "query builder"]
@@ -1061,6 +1074,20 @@ members = ["vezha-domain", "vezha-application", "vezha-adapter-crypto", "vezha-a
 packages = ["postgres-protocol", "postgres-types"]
 reason = "exception E1 of VEZHA-34 D1: the optional `postgres` feature of vezha-domain (ToSql / FromSql of its two timestamp types) is unified on by the backend; goes with E1"
 approval = "VEZHA-34"
+owner = "platform owner"
+
+# [[db_dependents_allow]] (S-RAW-0e, QA finding 3 of round 3, rule `db-dependency-not-allowed`): EVERY package of the graph, a workspace member or
+# an external one, that depends DIRECTLY on a database-capable package (the heuristic of `db_crate_names`, `db_links`, `db_description_parts`).
+# The lists above judge the database packages themselves, and a neutral-name crate (a git or registry dependency named `quickfetch`) that wraps
+# a driver the backend already names passes both of them; with this closed list it is a package that depends on a driver and is not on the
+# list. Derived from `cargo metadata` and from Cargo.lock of rust-backend today (both readings give this set); a new line is a decision of the
+# owner (the PR guard refuses it). An entry for a package that no longer depends on a database package stops the run.
+[[db_dependents_allow]]
+manifest = "rust-backend/Cargo.toml"
+packages = ["deadpool", "diesel", "diesel-async", "diesel_derives", "postgres-types", "tokio-postgres", "vezha-adapter-postgres", "vezha-backend",
+  "vezha-domain"]
+reason = "today's dependents of the database packages: the driver stack itself (diesel, diesel-async and their derive crate, the pool, tokio-postgres, postgres-types) and the three workspace members that name it"
+approval = "VEZHA-29"
 owner = "platform owner"
 
 # VEZHA-36 O1a: the typed registry of the NATS subjects. `infra-literal-nats` (a "vezha." literal) is allowed in the adapters layer only and the

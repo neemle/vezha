@@ -18,6 +18,7 @@
 1 raw-sql-literal crates/core-domain/src/billing_test.rs
 1 raw-sql-call crates/core-domain/src/cfg_any.rs
 1 raw-sql-literal crates/core-domain/src/cfg_any.rs
+2 raw-sql-under-uncompiled-cfg crates/core-domain/src/cfg_any.rs
 1 raw-sql-call crates/core-domain/src/deep/inner.rs
 1 raw-sql-literal crates/core-domain/src/deep/inner.rs
 3 diesel-raw-escape crates/core-domain/src/escapes.rs

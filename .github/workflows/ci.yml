@@ -352,6 +352,16 @@ jobs:
       # still reported; every tracked .rs file must be compiled). The arch gate stays as the text backstop. Its own step so that a red
       # run names it; item 17 of check-ci-guards.sh pins the step (unconditional, fatal). It adds a full clippy run of the workspace
       # (measured in rust-backend/TESTING.md, `## VEZHA-29 S-RAW-0c`).
+      # VEZHA-29 S-RAW-0e (QA finding 1 of round 3): the guard also type-checks the production profile and both musl targets (production is
+      # `cargo build --release` for x86_64 / aarch64 musl). clippy does not link, so what the runs need is the std of both targets and the
+      # C compilers of the build scripts of the C dependencies (ring): musl-gcc and aarch64-linux-gnu-gcc (check-sql-lint.sh sets CC_*).
+      - name: Cross toolchains of the raw-SQL guard (musl std, musl-gcc, aarch64 gcc)
+        timeout-minutes: 10
+        run: |
+          rustup target add x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq musl-tools gcc-aarch64-linux-gnu
+
       - name: raw-SQL guard (clippy, compiler-resolved, baseline)
         timeout-minutes: 40
         run: bash scripts/ci/check-sql-lint.sh

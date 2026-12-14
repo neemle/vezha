@@ -15,6 +15,7 @@
 //! Exit codes: 0 ok, 1 findings fail the mode, 2 usage / configuration / I/O error.
 
 mod alias;
+mod cfgrange;
 mod config;
 mod dbdeps;
 mod dbgraph;
@@ -77,6 +78,12 @@ pub mod rules {
     pub const EXPORTED_MACRO: &str = "exported-macro";
     /// S-RAW-0b: a dependency on a database driver / ORM crate that no `[[db_crate_allow]]` entry of the manifest allows.
     pub const DB_DEPENDENCY: &str = "db-dependency-not-allowed";
+    /// S-RAW-0e: a raw-SQL finding of production code that sits under a `cfg(..)` predicate no configuration of the compiler guard
+    /// satisfies (`windows`, a macOS target, a feature): clippy never compiled it, so the scan is its only reader.
+    pub const CFG_UNCOMPILED: &str = "raw-sql-under-uncompiled-cfg";
+    /// S-RAW-0e: a package of the resolved graph whose `Cargo.lock` source is not on `settings.cargo_allowed_sources` (a git repository,
+    /// another registry), or a path package that is not a workspace member.
+    pub const DEPENDENCY_SOURCE: &str = "dependency-source-not-allowed";
 }
 
 /// The test-code twins of the S-RAW-0 rules are informational BY CONSTRUCTION, not by `settings.informational_rules`:
@@ -100,6 +107,8 @@ pub const NO_WAIVER_RULES: &[&str] = &[
     rules::UNREACHABLE_RUST,
     rules::DB_DEPENDENCY,
     rules::EXPORTED_MACRO,
+    rules::CFG_UNCOMPILED,
+    rules::DEPENDENCY_SOURCE,
 ];
 
 /// Every rule id with its one-line meaning (the report prints this order).
@@ -201,6 +210,14 @@ pub const RULES: &[(&str, &str)] = &[
         "a macro that leaves its crate (#[macro_export], a proc-macro crate or function): clippy does not lint its expansion in the crate that uses it, so the compiler-resolved raw-SQL guard cannot see inside",
     ),
     (
+        rules::DEPENDENCY_SOURCE,
+        "a package of the resolved dependency graph that comes from a git repository or a registry other than crates.io, or a path package outside the workspace (Cargo.lock `source`)",
+    ),
+    (
+        rules::CFG_UNCOMPILED,
+        "a raw-SQL finding of production code under a cfg(..) that no configuration of the compiler guard compiles (windows, a macOS target, a feature): clippy never read it",
+    ),
+    (
         rules::INFRA_NATS,
         "NATS subject literal (\"vezha.\") outside an integration adapter",
     ),
@@ -261,6 +278,8 @@ struct Args {
     config: PathBuf,
     baseline: Option<PathBuf>,
     emit: Option<PathBuf>,
+    /// S-RAW-0e: `--emit-text FILE`: one `<file><TAB><normalised literal>` line per counted SQL literal (hashed by scripts/ci/baseline.py).
+    emit_text: Option<PathBuf>,
     mode: Mode,
     verbose: bool,
 }
@@ -275,6 +294,7 @@ fn parse_args() -> Args {
     let (mut root, mut config, mut baseline, mut emit) = (None, None, None, None);
     let mut mode = Mode::Report;
     let mut verbose = false;
+    let mut emit_text = None;
     while let Some(arg) = args.next() {
         let mut value = |name: &str| {
             args.next()
@@ -285,6 +305,7 @@ fn parse_args() -> Args {
             "--config" => config = Some(PathBuf::from(value("--config"))),
             "--baseline" => baseline = Some(PathBuf::from(value("--baseline"))),
             "--emit" => emit = Some(PathBuf::from(value("--emit"))),
+            "--emit-text" => emit_text = Some(PathBuf::from(value("--emit-text"))),
             "--mode" => {
                 mode = match value("--mode").as_str() {
                     "report" => Mode::Report,
@@ -312,8 +333,18 @@ fn parse_args() -> Args {
         config,
         baseline,
         emit,
+        emit_text,
         mode,
         verbose,
+    }
+}
+
+/// S-RAW-0e: the normalised text of every SQL literal that was counted as a finding (`raw-sql-literal`, `raw-sql-in-adapter`), with its file.
+static SQL_TEXTS: std::sync::Mutex<Vec<(String, String)>> = std::sync::Mutex::new(Vec::new());
+
+pub fn record_sql_text(file: &str, text: String) {
+    if let Ok(mut texts) = SQL_TEXTS.lock() {
+        texts.push((file.to_string(), text));
     }
 }
 
@@ -1283,6 +1314,7 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 migration_globs: &config.settings.sql_migration_globs,
                 aliases: &aliases,
                 diesel_file: text.contains("diesel"),
+                source: text,
                 binding_ok: any_glob(&config.settings.sql_binding_globs),
                 library: config
                     .settings
@@ -1598,6 +1630,18 @@ fn run() -> i32 {
         });
         let mut body = lines.join("\n");
         if !body.is_empty() {
+            body.push('\n');
+        }
+        std::fs::write(path, body).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));
+    }
+    if let Some(path) = &args.emit_text {
+        let mut texts = SQL_TEXTS.lock().map(|t| t.clone()).unwrap_or_default();
+        texts.sort();
+        let mut body = String::new();
+        for (file, text) in texts {
+            body.push_str(&file);
+            body.push('\t');
+            body.push_str(&text.replace(['\t', '\n', '\r'], " "));
             body.push('\n');
         }
         std::fs::write(path, body).unwrap_or_else(|e| die(&format!("{}: {e}", path.display())));

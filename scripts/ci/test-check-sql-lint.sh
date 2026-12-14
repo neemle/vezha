@@ -55,7 +55,7 @@ cat >"$tmp/bin/cargo" <<'FAKE'
 printf '%s | CLIPPY_CONF_DIR=%s\n' "$*" "${CLIPPY_CONF_DIR:-}" >>"$FAKE_CARGO_LOG"
 case "${1:-}" in
   fetch) exit "${FAKE_FETCH_RC:-0}" ;;
-  clippy) ;;
+  clippy) printf '%s %s\n' "${CC_x86_64_unknown_linux_musl:-}" "${CC_aarch64_unknown_linux_musl:-}" >>"$FAKE_CARGO_LOG.cc" ;;
   *) exit 0 ;;
 esac
 mode=
@@ -70,10 +70,38 @@ if [ -n "${FAKE_RC_MODE:-}" ] && { [ "$FAKE_RC_MODE" = "$mode" ] || { [ "$FAKE_R
   echo "error: could not compile (fake cargo)" >&2
   exit "${FAKE_RC:-101}"
 fi
-exec python3 -I "$FAKE_HELPER" "$mode" "$FAKE_REPO" "$FAKE_TARGET"
+if [ -n "${FAKE_RC_RUN:-}" ] && [ "$mode" = prod ]; then
+  # S-RAW-0e: one configuration of the production runs fails (the name is the one of PROD_RUNS in check-sql-lint.sh)
+  run=dev
+  case " $* " in *" --release "*) run=release ;; esac
+  case " $* " in
+    *" --target x86_64-unknown-linux-musl "*) run="$run-musl-x86_64" ;;
+    *" --target aarch64-unknown-linux-musl "*) run="$run-musl-aarch64" ;;
+    *) run="$run-gnu" ;;
+  esac
+  if [ "$run" = "$FAKE_RC_RUN" ]; then
+    echo "error: could not compile (fake cargo, run $run)" >&2
+    exit "${FAKE_RC:-101}"
+  fi
+fi
+FAKE_CARGO_ARGS="$*" exec python3 -I "$FAKE_HELPER" "$mode" "$FAKE_REPO" "$FAKE_TARGET"
 FAKE
 chmod +x "$tmp/bin/cargo"
+# S-RAW-0e: the guard asks rustc where the std of the musl targets is (`rustc --print sysroot`); the fake sysroot holds both, or not
+cat >"$tmp/bin/rustc" <<'FAKE'
+#!/usr/bin/env bash
+if [ "${1:-}" = "--print" ] && [ "${2:-}" = "sysroot" ]; then
+  echo "$FAKE_SYSROOT"
+  exit 0
+fi
+echo "fake rustc: an invocation the guard is not expected to make: $*" >&2
+exit 97
+FAKE
+chmod +x "$tmp/bin/rustc"
 
+HIDDEN_MACROS="__diesel_operator_body __diesel_operator_to_sql __diesel_impl_allow_in_same_group_by_clause __diesel_with_dollar_sign
+  __diesel_generate_ops_impls_if_numeric __diesel_generate_ops_impls_if_date_time __diesel_generate_ops_impls_if_network diesel_infix_operator
+  diesel_postfix_operator diesel_prefix_operator no_arg_sql_function_body no_arg_sql_function_body_except_to_sql"
 ADAPTER_SRC=rust-backend/crates/vezha-adapter-postgres/src
 LIBFILE=$ADAPTER_SRC/functions.rs
 # the tree of the guard: its scripts, its configuration, a fake workspace of three crates, a git repository around them
@@ -82,7 +110,8 @@ build_tree() {
   mkdir -p "$tmp/t/scripts/ci" "$tmp/t/ci/baselines" "$tmp/t/rust-backend/.cargo"
   for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py; do cp "$root/scripts/ci/$f" "$tmp/t/scripts/ci/"; done
   cp -R "$root/ci/sql-lint" "$tmp/t/ci/sql-lint"
-  cp "$root/ci/baselines/sql-lint.txt" "$tmp/t/ci/baselines/"
+  cp "$root/ci/baselines/sql-lint.txt" "$root/ci/baselines/sql-macros.txt" "$root/ci/baselines/sql-library.txt" "$tmp/t/ci/baselines/"
+  mkdir -p "$tmp/sysroot/lib/rustlib/x86_64-unknown-linux-gnu" "$tmp/sysroot/lib/rustlib/x86_64-unknown-linux-musl" "$tmp/sysroot/lib/rustlib/aarch64-unknown-linux-musl"
   cp "$root/rust-backend/Cargo.lock" "$tmp/t/rust-backend/Cargo.lock"
   cp "$root/rust-backend/.cargo/config.toml" "$tmp/t/rust-backend/.cargo/config.toml"
   # S-RAW-0d: the arch map (settings.sql_library_files is read from it) and the two files of the typed function library
@@ -102,6 +131,10 @@ build_tree() {
     dir="$tmp/cargo-home/registry/src/index-fake/$pkg-$ver/src"
     mkdir -p "$dir"
     awk -v p="$pkg" '$1 == p { printf "pub fn %s(sql: &str) {}\n", $2 }' "$tmp/inventory.pairs" >"$dir/lib.rs"
+    if [ "$pkg" = diesel ]; then
+      # S-RAW-0e: the hidden macros of clippy.toml that `inventory` checks for in the source of diesel (HIDDEN_DIESEL_MACROS of sql_lint.py)
+      for m in $HIDDEN_MACROS; do printf 'macro_rules! %s { () => {} }\n' "$m" >>"$dir/lib.rs"; done
+    fi
   done
   (
     cd "$tmp/t"
@@ -118,8 +151,9 @@ build_tree() {
 run() { # run [ENV=VALUE...]: the guard of the copy, the fake cargo first on the PATH
   rc=0
   : >"$tmp/cargo.log"
+  : >"$tmp/cargo.log.cc"
   out=$(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" CARGO_HOME="$tmp/cargo-home" FAKE_CARGO_LOG="$tmp/cargo.log" FAKE_HELPER="$here/test_sql_lint_fake.py" \
-    FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" BASELINE_NO_SLACK= "$@" bash scripts/ci/check-sql-lint.sh 2>&1) || rc=$?
+    FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" FAKE_SYSROOT="$tmp/sysroot" BASELINE_NO_SLACK= "$@" bash scripts/ci/check-sql-lint.sh 2>&1) || rc=$?
 }
 tedit() { # tedit FILE-IN-THE-COPY SED-EXPRESSION: must change the file
   local f="$tmp/t/$1" before after
@@ -146,13 +180,24 @@ GROUP_N=$(awk '$1 ~ /^[0-9]+$/ && $1 > 1 { print $1; exit }' "$root/ci/baselines
 build_tree
 run
 check "PASS the real config, the real pin, a fake cargo that reports what the pin says" 0 'check-sql-lint: OK'
-if [ "$(grep -c '^clippy ' "$tmp/cargo.log")" = 4 ] && [ "$(grep -c '^fetch ' "$tmp/cargo.log")" = 1 ]; then
-  cases=$((cases + 1)); echo "ok: one cargo fetch and four clippy runs (two canaries, production, all targets)"
+if [ "$(grep -c '^clippy ' "$tmp/cargo.log")" = 9 ] && [ "$(grep -c '^fetch ' "$tmp/cargo.log")" = 1 ]; then
+  cases=$((cases + 1)); echo "ok: one cargo fetch and nine clippy runs (two canaries, six production configurations, all targets)"
 else
-  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the cargo calls are not one fetch and four clippy runs:"; sed 's/^/    | /' "$tmp/cargo.log"
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the cargo calls are not one fetch and nine clippy runs:"; sed 's/^/    | /' "$tmp/cargo.log"
+fi
+# S-RAW-0e (QA finding 1 of round 3): the production run is made for {dev, release} x {glibc x86_64, musl x86_64, musl aarch64}
+prod_missing=""
+for flags in "" "--release " "--target x86_64-unknown-linux-musl " "--release --target x86_64-unknown-linux-musl " \
+             "--target aarch64-unknown-linux-musl " "--release --target aarch64-unknown-linux-musl "; do
+  grep -q -F -e "clippy --locked ${flags}--workspace --lib --bins --message-format=json" "$tmp/cargo.log" || prod_missing="$prod_missing [${flags:-dev glibc}]"
+done
+if [ -z "$prod_missing" ]; then
+  cases=$((cases + 1)); echo "ok: the production run is made in all six configurations (dev and release, glibc x86_64, musl x86_64, musl aarch64)"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: production configuration(s) not run:$prod_missing"; sed 's/^/    | /' "$tmp/cargo.log"
 fi
 FORCE='-- -A clippy::all --force-warn clippy::disallowed_methods --force-warn clippy::disallowed_types --force-warn clippy::disallowed_macros --force-warn unsafe_code'
-if [ "$(grep -c -F -e "$FORCE" "$tmp/cargo.log")" = 4 ] && [ "$(grep -c -e '^clippy --locked ' "$tmp/cargo.log")" = 4 ]; then
+if [ "$(grep -c -F -e "$FORCE" "$tmp/cargo.log")" = 9 ] && [ "$(grep -c -e '^clippy --locked ' "$tmp/cargo.log")" = 9 ]; then
   cases=$((cases + 1)); echo "ok: every clippy run is --locked and carries the three --force-warn flags (no allow in the source can lower them)"
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: a clippy run lacks --locked or a --force-warn flag:"; sed 's/^/    | /' "$tmp/cargo.log"
@@ -162,7 +207,7 @@ if grep -q -e '--workspace --lib --bins --message-format=json' "$tmp/cargo.log" 
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the production or the all-targets run is not as pinned:"; sed 's/^/    | /' "$tmp/cargo.log"
 fi
-if [ "$(grep -c "CLIPPY_CONF_DIR=$tmp/t/ci/sql-lint\$" "$tmp/cargo.log")" = 5 ]; then
+if [ "$(grep -c "CLIPPY_CONF_DIR=$tmp/t/ci/sql-lint\$" "$tmp/cargo.log")" = 10 ]; then
   cases=$((cases + 1)); echo "ok: every cargo call sees CLIPPY_CONF_DIR=ci/sql-lint (the ordinary gate's rust-backend/clippy.toml is not what is read)"
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: a cargo call did not get CLIPPY_CONF_DIR=ci/sql-lint:"; sed 's/^/    | /' "$tmp/cargo.log"
@@ -181,7 +226,7 @@ check "PASS a hit inside diesel's own table! expansion is not a call of the code
 build_tree
 # (--refresh is an argument of the script, not an env assignment: `run` cannot pass it)
 rc=0
-out=$(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" CARGO_HOME="$tmp/cargo-home" FAKE_CARGO_LOG="$tmp/cargo.log" FAKE_HELPER="$here/test_sql_lint_fake.py" FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" bash scripts/ci/check-sql-lint.sh --refresh 2>&1) || rc=$?
+out=$(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" CARGO_HOME="$tmp/cargo-home" FAKE_CARGO_LOG="$tmp/cargo.log" FAKE_HELPER="$here/test_sql_lint_fake.py" FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" FAKE_SYSROOT="$tmp/sysroot" bash scripts/ci/check-sql-lint.sh --refresh 2>&1) || rc=$?
 check "PASS --refresh rewrites the pin from the production run" 0 'wrote .*sql-lint.txt'
 if diff <(grep -v '^#' "$tmp/t/ci/baselines/sql-lint.txt" | sort) <(grep -v '^#' "$root/ci/baselines/sql-lint.txt" | sort) >/dev/null; then
   cases=$((cases + 1)); echo "ok: the refreshed pin equals the committed one (the fake reported the pin)"
@@ -524,6 +569,263 @@ check "PLANTED the source of a pinned version is not in the registry (the invent
 build_tree
 run FAKE_FETCH_RC=1
 check "PLANTED cargo fetch fails (the pinned sources cannot be read)" 1 'cargo fetch --locked failed'
+
+# =================================================================================================================== S-RAW-0e
+# The third QA round (rust-backend/TESTING.md `## VEZHA-29 S-RAW-0d QA`) found raw SQL past both gates; the guard now closes what a gate can close.
+# Each case below is the plant of a finding (or of a mutant that the first 93 cases left alive) turned into a case that must be red.
+
+# ----------------------------------------------------------------------------------- finding 1: the production configurations
+EXTRA_NEW="tokio_postgres::Client::query rust-backend/crates/vezha-backend/src/new_module.rs"
+for cfg in dev-gnu release-gnu dev-musl-x86_64 release-musl-x86_64 dev-musl-aarch64 release-musl-aarch64; do
+  build_tree
+  run FAKE_EXTRA_SITE="$EXTRA_NEW" FAKE_EXTRA_SITE_RUN="$cfg" FAKE_ONLY=prod
+  check "PLANTED a raw call that only the $cfg run reports (cfg(not(debug_assertions)) / cfg(target_env = \"musl\") / cfg(target_arch = \"aarch64\") code)" 1 'new_module.rs'
+done
+
+build_tree
+run FAKE_SITE_ONLY_IN=release-musl-aarch64 FAKE_ONLY=prod
+check "PASS the sites of the pin reported by ONE configuration only (the union of the six runs is compared, a site is counted once)" 0 'check-sql-lint: OK'
+
+build_tree
+run FAKE_RC_RUN=release-musl-aarch64
+check "PLANTED the last production configuration does not compile (a cross toolchain that is not there): fails closed" 1 'did not finish'
+no_canary_left && { cases=$((cases + 1)); echo "ok: a failure of a cross run leaves no canary behind"; } || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: a canary file was left after a failed cross run"; }
+
+build_tree
+rmdir "$tmp/sysroot/lib/rustlib/aarch64-unknown-linux-musl"
+run
+check "PLANTED the std of aarch64-unknown-linux-musl is not installed (the configuration would not be checked at all)" 1 'std of aarch64-unknown-linux-musl is not installed'
+build_tree
+rmdir "$tmp/sysroot/lib/rustlib/x86_64-unknown-linux-musl"
+run
+check "PLANTED the std of x86_64-unknown-linux-musl is not installed" 1 'std of x86_64-unknown-linux-musl is not installed'
+
+build_tree
+run
+if [ "$(sort -u "$tmp/cargo.log.cc")" = "musl-gcc aarch64-linux-gnu-gcc" ]; then
+  cases=$((cases + 1)); echo "ok: the C compilers of the musl build scripts default to musl-gcc and aarch64-linux-gnu-gcc"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the cargo calls did not see CC_x86_64_unknown_linux_musl=musl-gcc CC_aarch64_unknown_linux_musl=aarch64-linux-gnu-gcc:"; sed 's/^/    | /' "$tmp/cargo.log.cc"
+fi
+build_tree
+run CC_aarch64_unknown_linux_musl=zig-cc-aarch64 CC_x86_64_unknown_linux_musl=zig-cc-x86
+if [ "$(sort -u "$tmp/cargo.log.cc")" = "zig-cc-x86 zig-cc-aarch64" ]; then
+  cases=$((cases + 1)); echo "ok: a C compiler chosen by the caller is kept"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the caller's CC_* was not kept:"; sed 's/^/    | /' "$tmp/cargo.log.cc"
+fi
+
+build_tree
+run FAKE_EXPANSION=crates/vezha-backend/src/macro_user.rs FAKE_EXPANSION_SITES=3 FAKE_ONLY=prod
+check "PLANTED a macro_rules! with one raw call, INVOKED three times: three sites, not one (the span of every hit is the definition)" 1 '295 sites in 115'
+
+# --------------------------------------------------------------------------------- finding 2: diesel's hidden macros, the allow-list
+build_tree
+run FAKE_DATA=crates/vezha-backend/src/queries.sql FAKE_DATA_RUN=release-musl-aarch64 FAKE_ONLY=prod
+check "PLANTED a .sql file that ONLY the release musl aarch64 run compiles in (include_str! under cfg(not(debug_assertions))): judged like any other" 1 'queries.sql: a file that is not a .rs and that a PRODUCTION target compiles in'
+
+for mode in hidden user foreign inner-foreign renamed; do
+  build_tree
+  run FAKE_MACRO_OUTER="$mode" FAKE_ONLY=prod
+  check "PLANTED a hit inside a diesel-defined expansion whose OUTERMOST macro is not on the closed list ($mode): a site of the pin, not ignored" 1 'AstPass::push_sql'
+done
+
+build_tree
+run FAKE_DIESEL_EXPANSION=1 FAKE_ONLY=prod
+check "PASS another hit inside an invocation of an allowed macro that the pin holds (ignored, no new invocation)" 0 'check-sql-lint: OK'
+
+build_tree
+run FAKE_MACRO_NESTED=1 FAKE_ONLY=prod
+check "PASS a hit in the real nested chain of an operator macro (__diesel_operator_body! inside infix_operator!): the OUTERMOST macro is judged" 0 'check-sql-lint: OK'
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::__diesel_infix_operator $LIBFILE" FAKE_ONLY=prod
+check "PLANTED the hidden operator macro in the library file (the exemption of the library covers the typed-binding macros, not this one)" 1 '__diesel_infix_operator'
+
+build_tree
+run FAKE_MACRO_EXTRA="diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema.rs" FAKE_ONLY=prod
+check "PLANTED one more invocation of an allowed macro (table!) than ci/baselines/sql-macros.txt pins" 1 'ignored diesel macros'
+
+build_tree
+run FAKE_MACRO_EXTRA="diesel::infix_operator rust-backend/crates/vezha-backend/src/http/alerts.rs" FAKE_ONLY=prod
+check "PLANTED an allowed macro invoked in a file the pin does not list" 1 'ignored diesel macros'
+
+build_tree
+run FAKE_MACRO_DROP="diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema.rs" FAKE_ONLY=prod
+check "PLANTED an invocation of an allowed macro is gone while the pin records it (no slack: refresh in the same change)" 1 'ignored diesel macros'
+
+build_tree
+rm "$tmp/t/ci/baselines/sql-macros.txt"
+run
+check "PLANTED the pin of the ignored macros is missing (fails closed)" 2 'cannot be read|No such file|no such'
+
+build_tree
+run FAKE_EXTERNAL_HIT=1 FAKE_ONLY=prod
+check "PLANTED a report in a source outside the repository (a registry crate) stops the run" 2 'a hit in a source outside the repository'
+
+build_tree
+run FAKE_KIND_MISMATCH=1 FAKE_ONLY=prod
+check "PLANTED a disallowed_types report that says it is a method" 2 'says .method.'
+
+build_tree
+run FAKE_CONFIG_FILE_REPORT=1 FAKE_ONLY=prod
+check "PLANTED a report on ci/sql-lint/clippy.toml itself" 2 'reports on clippy.toml itself'
+
+build_tree
+tedit ci/sql-lint/clippy.toml '/path = "diesel::__diesel_infix_operator"/d'
+run
+check "PLANTED the hidden operator macro leaves the config (the compiler stops reporting a direct use)" 1 'disallowed-macros does not list diesel::__diesel_infix_operator'
+
+build_tree
+run FAKE_OMIT_PATH=diesel::__diesel_infix_operator FAKE_ONLY=canary
+check "PLANTED the canary does not report the hidden operator macro" 1 'did not report diesel::__diesel_infix_operator'
+
+build_tree
+grep -v '__diesel_operator_body' "$(ls -d "$tmp"/cargo-home/registry/src/index-fake/diesel-[0-9]*/src)/lib.rs" >"$tmp/lib.rs.new"
+cp "$tmp/lib.rs.new" "$(ls -d "$tmp"/cargo-home/registry/src/index-fake/diesel-[0-9]*/src)/lib.rs"
+run
+check "PLANTED a hidden macro of clippy.toml is no longer defined in the pinned diesel (an upgrade renamed it: the entry would guard nothing)" 1 'the hidden macro .__diesel_operator_body. listed in clippy.toml is no longer defined'
+
+# ------------------------------------------------------------------- finding 4: the typed library is pinned BY BINDING NAME
+build_tree
+run
+printf '%s\n' "$out" | grep -q 'library pin OK: 32 bindings equal ci/baselines/sql-library.txt' \
+  && { cases=$((cases + 1)); echo "ok: the 32 declared bindings of the four binding modules equal the pin (30 of the library, tx.rs and channels.rs one each)"; } \
+  || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the library pin line is missing from the output"; }
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { fn pg_my_new_function(value: Text) -> Text; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED a NEW binding in the library file (a plain, harmless name): counted as zero by both gates, but not in the pin by name" 1 'not the pinned library'
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { fn pg_my_new_function(value: Text) -> Text; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED the new binding is named in the output (+ line)" 1 '\+ .*functions.rs \| define_sql_function \| pg_my_new_function \| pg_my_new_function'
+
+build_tree
+tedit "$LIBFILE" 's/fn hashtext\(value: Text\) -> Integer;/fn hashtext(value: Text) -> BigInt;/'
+run
+check "PLANTED a binding whose RESULT type changed" 1 'not the pinned library'
+
+build_tree
+tedit "$LIBFILE" 's#(fn pg_advisory_lock\(key: BigInt\) -> Void;)#\1\n}\ndiesel::define_sql_function! {\n    fn pg_advisory_lock_shared(key: BigInt) -> Void;#'
+run
+check "PLANTED a binding added between two others" 1 'pg_advisory_lock_shared'
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/tx.rs"
+run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/tx.rs" FAKE_ONLY=prod
+check "PLANTED a binding in tx.rs, a binding module that is NOT a library file (the pin by name covers every binding module)" 1 'pg_other_function'
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { fn pg_other_function() -> Bool; }' >>"$tmp/t/$ADAPTER_SRC/channels.rs"
+run
+check "PLANTED a binding in channels.rs" 1 'not the pinned library'
+
+build_tree
+printf '%s\n' 'x/y.rs | define_sql_function | ghost | ghost |  | ( ) - > Bool' >>"$tmp/t/ci/baselines/sql-library.txt"
+run
+check "PLANTED the pin names a binding that no file declares any more" 1 '\- x/y.rs \| define_sql_function \| ghost'
+
+build_tree
+rm "$tmp/t/ci/baselines/sql-library.txt"
+run
+check "PLANTED the library pin is missing (fails closed)" 1 'sql-library.txt cannot be read'
+
+for fn in ts_stat setval pg_notify pg_advisory_unlock_all; do
+  build_tree
+  printf '%s\n' "diesel::define_sql_function! { fn $fn(value: Text) -> Text; }" >>"$tmp/t/$LIBFILE"
+  run
+  check "PLANTED a binding of $fn (QA finding 4 of round 3: it passed and was counted as zero)" 1 "$fn.*settings.sql_dangerous_functions"
+done
+
+# --refresh rewrites the three pins from the files
+build_tree
+rc=0
+out=$(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" CARGO_HOME="$tmp/cargo-home" FAKE_CARGO_LOG="$tmp/cargo.log" FAKE_HELPER="$here/test_sql_lint_fake.py" FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" FAKE_SYSROOT="$tmp/sysroot" bash scripts/ci/check-sql-lint.sh --refresh 2>&1) || rc=$?
+check "PASS --refresh also rewrites the pin of the ignored macros and the library pin" 0 'wrote .*sql-library.txt'
+for pin in sql-macros.txt sql-library.txt; do
+  if diff <(grep -v '^#' "$tmp/t/ci/baselines/$pin" | sort) <(grep -v '^#' "$root/ci/baselines/$pin" | sort) >/dev/null; then
+    cases=$((cases + 1)); echo "ok: the refreshed $pin equals the committed one"
+  else
+    failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: --refresh changed $pin although the tree is the committed one"
+  fi
+done
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { fn pg_my_new_function(value: Text) -> Text; }' >>"$tmp/t/$LIBFILE"
+rc=0
+out=$(cd "$tmp/t" && env PATH="$tmp/bin:$PATH" CARGO_HOME="$tmp/cargo-home" FAKE_CARGO_LOG="$tmp/cargo.log" FAKE_HELPER="$here/test_sql_lint_fake.py" FAKE_REPO="$tmp/t" FAKE_TARGET="$tmp/target" FAKE_SYSROOT="$tmp/sysroot" bash scripts/ci/check-sql-lint.sh --refresh 2>&1) || rc=$?
+check "PASS --refresh takes a new binding into the pin (the diff of the file is what the owner reviews)" 0 'wrote .*sql-library.txt'
+grep -q 'pg_my_new_function' "$tmp/t/ci/baselines/sql-library.txt" \
+  && { cases=$((cases + 1)); echo "ok: the refreshed library pin holds the new binding"; } \
+  || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the refreshed library pin lacks the new binding"; }
+
+# ---------------------------------------------------------------- the reader of the library files (findings 6 and 9: shapes and mutants)
+rc=0
+out=$(python3 -I "$here/test_sql_lint_lexer.py" "$root/scripts/ci/sql_lint.py" "$root/ci/arch/architecture.toml" 2>&1) || rc=$?
+check "the reader of the library files flags every shape of the third QA round (trailing line feed, const blocks, alias impl, macro_rules!, deny-list names) and passes the controls" 0 'cases, 0 unexpected'
+
+# ------------------------------------------------------------- finding 9: what the 30 mutants of the QA left alive (one case each)
+build_tree
+run CARGO_ENCODED_RUSTFLAGS=--cap-lints=allow
+check "PLANTED CARGO_ENCODED_RUSTFLAGS in the environment (the encoded form of RUSTFLAGS)" 1 'CARGO_ENCODED_RUSTFLAGS is set'
+
+build_tree
+tedit ci/arch/architecture.toml 's#"rust-backend/crates/vezha-adapter-postgres/src/functions.rs",#"rust-backend/crates/vezha-adapter-postgres/src/../src/functions.rs",#'
+run
+check "PLANTED a library path with a .. segment" 1 'a library file is a concrete relative path'
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { #[sql_name = "pg_catalog.pg_sleep"] fn nap(a: Double) -> Void; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED the deny-list is applied to the part after the schema qualifier (pg_catalog.pg_sleep)" 1 'pg_catalog.pg_sleep.*sql_dangerous_functions'
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { #[sql_name = "Now"] fn now_upper() -> Timestamptz; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED an upper-case sql_name" 1 'sql_name .Now. is not a plain'
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { #[sql_name = r"pg_reload_conf' '"] fn rc() -> Bool; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED a raw-string sql_name with a trailing line feed (the QA finding 6a: the old reader took it for a plain name)" 1 'is not a plain'
+
+build_tree
+printf '%s\n' '#[doc = r#"one " quote"#]' 'pub struct Documented;' >>"$tmp/t/$LIBFILE"
+run
+check "PASS a raw string with quotes in a doc attribute (a raw string ends at its own hashes)" 0 'library OK'
+
+build_tree
+run FAKE_CANARY_FILE=other_file.rs FAKE_ONLY=canary
+check "PLANTED the canary reports come from another file than the generated canary (a hit in real code is no proof the config reads)" 1 'did not report'
+
+build_tree
+printf '\n[[package]]\nname = "diesel"\nversion = "1.4.8"\n' >>"$tmp/t/rust-backend/Cargo.lock"
+run
+check "PLANTED two versions of an inventoried crate in the lock (the inventory reads one)" 1 'diesel: 2 versions in the lock'
+
+build_tree
+pair=$(awk '$1 !~ /^#/ && $3 ~ /^safe:/ { print $1 " " $2; exit }' "$tmp/t/ci/sql-lint/inventory.txt")
+tedit ci/sql-lint/inventory.txt "s/^(${pair% *} ${pair#* } )safe:.*/\\1listed/"
+run
+check "PLANTED an inventory entry pinned listed that no path of the config ends in" 1 "pinned .listed. but no path of clippy.toml"
+
+build_tree
+tedit ci/sql-lint/clippy.toml "s#^( *\\{ path = \"$P1\".*)\$#\\1\\n\\1#"
+run
+check "PLANTED a path listed twice in the config" 1 "lists $P1 twice"
+
+build_tree
+run FAKE_DATA="crates/vezha-backend/src/with space.sql" FAKE_ONLY=prod
+check "PLANTED a data file with a space in its path (rustc writes it as 'with\\ space' in the dep-info: one path, not two)" 1 'with space\.sql: a file that is not a .rs'
+
+build_tree
+python3 -I "$here/test_sql_lint_fake.py" canary-backend "$tmp/t" "$tmp/target" >"$tmp/cb.json"
+python3 -I "$here/test_sql_lint_fake.py" canary-adapter "$tmp/t" "$tmp/target" >"$tmp/ca.json"
+tedit ci/sql-lint/clippy.toml '/path = "nix::unistd::execv"/d'
+rc=0
+out=$(cd "$tmp/t" && python3 -I scripts/ci/sql_lint.py canary ci/sql-lint/clippy.toml "$tmp/cb.json" "$tmp/ca.json" 2>&1) || rc=$?
+check "PLANTED NOT_CANARIED names a path the config no longer lists (a stale exemption of the canary)" 1 'NOT_CANARIED names nix::unistd::execv'
 
 echo
 echo "test-check-sql-lint: $cases cases, $planted planted failures went red as expected, $failures unexpected"

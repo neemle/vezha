@@ -65,6 +65,8 @@ pub struct FileCtx<'a> {
     pub aliases: &'a Aliases,
     /// The file mentions diesel / diesel-async: its free-form macro bodies are read lexically, fail closed.
     pub diesel_file: bool,
+    /// S-RAW-0e: the text of the file (the `cfg(..)` ranges that no configuration of the compiler guard compiles are read from it).
+    pub source: &'a str,
     /// The file is one of `settings.sql_binding_globs`: `define_sql_function!` and the operator macros may be declared here.
     pub binding_ok: bool,
     /// S-RAW-0d: the file is one of `settings.sql_library_files`: it may hold typed declarations ONLY (see [`LIBRARY_MACROS`]).
@@ -99,7 +101,10 @@ fn call_min_args(name: &str) -> Option<usize> {
         // S-RAW-0c: the verbs of tokio-postgres 0.7.18 that the list did not name (read from the pinned source by the inventory of
         // check-sql-lint.sh): the scalar and typed variants
         | "execute_typed" | "query_scalar" | "query_one_scalar" | "query_opt_scalar" | "query_typed_one"
-        | "query_typed_opt" => 2,
+        | "query_typed_opt"
+        // S-RAW-0e (QA finding 1): `Transaction::bind(&text, &[])` / `bind_raw` prepare AND bind a statement from text (the compiler
+        // guard lists them; the scan had no entry). Two arguments: diesel's `.bind::<T, _>(value)` has one.
+        | "bind" | "bind_raw" => 2,
         "execute"
         | "query_one"
         | "query_all"
@@ -193,6 +198,9 @@ const ESCAPE_TYPES: &[&str] = &[
     "SqlLiteral",
     "SqlQuery",
     "BoxedSqlQuery",
+    // S-RAW-0e (QA finding 1): in ci/sql-lint/clippy.toml, absent from this list
+    "BoxedCloneSqlQuery",
+    "CollectedQuery",
     "UncheckedBind",
     "SimpleConnection",
     "SimpleAsyncConnection",
@@ -225,6 +233,14 @@ const BINDING_MACROS: &[&str] = &[
     "prefix_operator",
 ];
 const OPERATOR_MACROS: &[&str] = &["infix_operator", "postfix_operator", "prefix_operator"];
+/// S-RAW-0e: the HIDDEN macros of diesel 2.4 that carry operator or function text (the `__diesel_*` family is matched by prefix as well).
+const HIDDEN_DIESEL_MACROS: &[&str] = &[
+    "diesel_infix_operator",
+    "diesel_postfix_operator",
+    "diesel_prefix_operator",
+    "no_arg_sql_function_body",
+    "no_arg_sql_function_body_except_to_sql",
+];
 
 /// S-RAW-0d: the macros a file of `settings.sql_library_files` may invoke: the typed-binding macros (their text is validated by
 /// [`Visitor::binding_macro`]) and diesel's declarations of tables. Any other macro (`format!`, `concat!`, `include_str!`, a
@@ -418,6 +434,8 @@ pub struct Visitor<'a> {
     include_depth: usize,
     /// The address of the `ExprPath` that is the callee of the call being visited (a callee is judged as a call, not as a value).
     callee: usize,
+    /// S-RAW-0e: the line ranges under a `cfg(..)` that no configuration of the compiler guard satisfies.
+    uncovered: Vec<(usize, usize)>,
 }
 
 impl<'a> Visitor<'a> {
@@ -427,6 +445,7 @@ impl<'a> Visitor<'a> {
             ci,
             world,
             out: Vec::new(),
+            uncovered: crate::cfgrange::uncovered_ranges(cx.source),
             test_depth: 0,
             inline: Vec::new(),
             macros: Vec::new(),
@@ -449,12 +468,33 @@ impl<'a> Visitor<'a> {
     }
 
     fn push(&mut self, rule: &'static str, line: usize, message: String) {
+        // S-RAW-0e: a raw-SQL finding of production code under a cfg that the compiler guard never compiles gets a twin
+        let twin = matches!(
+            rule,
+            rules::RAW_SQL_CALL
+                | rules::RAW_SQL_LITERAL
+                | rules::RAW_SQL_IN_ADAPTER
+                | rules::SQL_INTERPOLATED
+                | rules::DIESEL_RAW_ESCAPE
+                | rules::UNKNOWN_DB_SINK
+        ) && !self.in_test()
+            && self.uncovered.iter().any(|&(a, b)| a <= line && line <= b);
         self.out.push(Finding {
             rule,
             file: self.cx.rel.to_string(),
             line,
             message,
         });
+        if twin {
+            self.out.push(Finding {
+                rule: rules::CFG_UNCOMPILED,
+                file: self.cx.rel.to_string(),
+                line,
+                message: format!(
+                    "a `{rule}` finding under a cfg(..) predicate that no configuration of scripts/ci/check-sql-lint.sh (dev and release, glibc x86_64 and the two musl targets, default features) compiles: clippy never read this code"
+                ),
+            });
+        }
     }
 
     fn sql_rule(&self, call: bool) -> Option<&'static str> {
@@ -477,9 +517,15 @@ impl<'a> Visitor<'a> {
     }
 
     /// One SQL statement found (a literal, a joined `concat!`): the literal finding, and the interpolation one.
-    fn sql_text(&mut self, shown: &str, line: usize, interpolated: bool) {
+    fn sql_text(&mut self, shown: &str, full: &str, line: usize, interpolated: bool) {
         if let Some(rule) = self.sql_rule(false) {
             self.push(rule, line, format!("SQL literal: {shown}"));
+            // S-RAW-0e (QA finding 5): the CONTENT of a counted statement is fingerprinted (the pin counts findings, and a pinned
+            // statement swapped for another of the same shape, SELECT -> DELETE, left every count as it was)
+            if matches!(rule, rules::RAW_SQL_LITERAL | rules::RAW_SQL_IN_ADAPTER) {
+                let normalised = full.split_whitespace().collect::<Vec<_>>().join(" ");
+                crate::record_sql_text(self.cx.rel, normalised);
+            }
         }
         if interpolated && !self.in_test() && !self.cx.sql_allowed {
             self.push(
@@ -512,7 +558,7 @@ impl<'a> Visitor<'a> {
                 .last()
                 .is_some_and(|m| FORMAT_MACROS.contains(&m.as_str()))
                 || self.add_depth > 0;
-            self.sql_text(&shown, line, formatted);
+            self.sql_text(&shown, value, line, formatted);
         }
         // S-RAW-0b: the name of a shared library of a database client handed to the loader (`libpq.so.5`)
         let lower = value.to_ascii_lowercase();
@@ -676,6 +722,16 @@ impl<'a> Visitor<'a> {
     /// S-RAW-0b (QA finding 3): a typed binding is not raw SQL only while the string of its declaration is a plain name or
     /// one of a closed list of operators, and only in the modules that list names. Called once per macro invocation.
     fn binding_macro(&mut self, name: &str, tokens: &TokenStream, line: usize) {
+        // S-RAW-0e (QA finding 2 of round 3): diesel's HIDDEN macros (`__diesel_infix_operator!` and the other `__diesel_*`, the deprecated
+        // `diesel_*_operator!`) splice any operator text and are not on the list of the typed-binding macros: no module may invoke them,
+        // the binding modules included (the public `infix_operator!` family is the typed form).
+        if HIDDEN_DIESEL_MACROS.contains(&name) || name.starts_with("__diesel_") {
+            self.escape(
+                &format!("`{name}!` is a hidden macro of diesel that splices operator or function text into the statement (use the public typed macros of the binding modules)"),
+                line,
+            );
+            return;
+        }
         if !BINDING_MACROS.contains(&name) {
             return;
         }
@@ -1809,7 +1865,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                             .chars()
                             .take(60)
                             .collect();
-                        self.sql_text(&shown, line, true);
+                        self.sql_text(&shown, &joined, line, true);
                         joined_sql = true;
                     }
                 }
@@ -1992,6 +2048,7 @@ mod s_raw0_tests {
             migration_globs: &migrations,
             aliases: &aliases,
             diesel_file: src.contains("diesel"),
+            source: src,
             binding_ok,
             library,
             operator_tokens: &operators,
@@ -2029,6 +2086,7 @@ mod s_raw0_tests {
                         | rules::EXPORTED_MACRO
                         | rules::RAW_SQL_CALL
                         | rules::RAW_SQL_CALL_TEST
+                        | rules::CFG_UNCOMPILED
                 )
             })
             .collect()
@@ -2036,6 +2094,79 @@ mod s_raw0_tests {
 
     fn one(rule: &'static str) -> BTreeMap<&'static str, usize> {
         BTreeMap::from([(rule, 1)])
+    }
+
+    fn rule_count(src: &str, rule: &'static str) -> usize {
+        run_full_findings(src, false, false, &[], false, false)
+            .iter()
+            .filter(|f| f.rule == rule)
+            .count()
+    }
+
+    /// S-RAW-0e (QA finding 1 of round 3): `Transaction::bind(&text, &[])` is a database call the scan did not know, and a raw-SQL finding
+    /// under a `cfg(..)` that the compiler guard never compiles gets a twin finding.
+    #[test]
+    fn bind_and_bind_raw_are_database_calls_and_diesels_own_bind_is_not() {
+        let calls = |src: &str| rule_count(src, rules::RAW_SQL_CALL);
+        assert_eq!(calls("async fn f(tx: &Tx) { tx.bind(&text, &[]).await; }"), 1);
+        assert_eq!(calls("async fn f(tx: &Tx) { tx.bind_raw(&text, it).await; }"), 1);
+        assert_eq!(calls("async fn f(tx: &Tx) { Transaction::bind(tx, &text, &[]).await; }"), 1);
+        // one argument: diesel's `.bind::<Integer, _>(1)`, a socket's `.bind(addr)`
+        assert_eq!(calls("fn f(q: Q) { let _ = q.bind::<Integer, _>(1); let _ = s.bind(a); }"), 0);
+    }
+
+    #[test]
+    fn a_raw_call_under_a_cfg_that_no_guard_configuration_compiles_has_a_twin_finding() {
+        let twin = |src: &str| rule_count(src, rules::CFG_UNCOMPILED);
+        let call = "c.query(\"x\", &[]);";
+        // windows, a macOS target, a feature: not compiled by the guard
+        assert_eq!(twin(&format!("#[cfg(windows)]\nfn f(c: &C) {{ {call} }}")), 1);
+        assert_eq!(twin(&format!("#[cfg(feature = \"x\")]\nfn f(c: &C) {{ {call} }}")), 1);
+        assert_eq!(twin(&format!("#[cfg(target_os = \"macos\")]\nfn f(c: &C) {{ {call} }}")), 1);
+        assert_eq!(twin(&format!("fn f(c: &C) {{\n    #[cfg(windows)]\n    {call}\n}}")), 1);
+        // compiled by the guard: no twin (the compiler guard reads it)
+        assert_eq!(twin(&format!("#[cfg(unix)]\nfn f(c: &C) {{ {call} }}")), 0);
+        assert_eq!(twin(&format!("#[cfg(target_env = \"musl\")]\nfn f(c: &C) {{ {call} }}")), 0);
+        assert_eq!(twin(&format!("#[cfg(not(debug_assertions))]\nfn f(c: &C) {{ {call} }}")), 0);
+        assert_eq!(twin(&format!("#[cfg(all(target_arch = \"aarch64\", target_env = \"musl\"))]\nfn f(c: &C) {{ {call} }}")), 0);
+        // test code is informational and has its own twin rules
+        assert_eq!(twin(&format!("#[cfg(test)]\nfn f(c: &C) {{ {call} }}")), 0);
+        // a call outside the gated range
+        assert_eq!(twin(&format!("#[cfg(windows)]\nfn g() {{}}\nfn f(c: &C) {{ {call} }}")), 0);
+        // the original finding is still there
+        assert_eq!(rule_count(&format!("#[cfg(windows)]\nfn f(c: &C) {{ {call} }}"), rules::RAW_SQL_CALL), 1);
+    }
+
+    #[test]
+    fn the_hidden_macros_of_diesel_are_escape_hatches_in_every_module_the_binding_modules_included() {
+        let escapes = |src: &str, binding: bool, library: bool| {
+            run_full_findings(src, false, false, &[], binding, library)
+                .iter()
+                .filter(|f| f.rule == rules::DIESEL_RAW_ESCAPE && f.message.contains("hidden macro of diesel"))
+                .count()
+        };
+        let hidden = "diesel::__diesel_infix_operator!(Evil, \" ; select 1 ; \", ConstantNullability diesel::sql_types::Bool);";
+        assert_eq!(escapes(hidden, false, false), 1);
+        assert_eq!(escapes(hidden, true, false), 1, "a binding module may declare the public macros, not the hidden one");
+        assert_eq!(escapes(hidden, true, true), 1);
+        assert_eq!(escapes("diesel::__diesel_operator_body! { notation = infix }", true, false), 1);
+        assert_eq!(escapes("diesel::diesel_infix_operator!(Evil, \" ~ \");", true, false), 1);
+        // the public macro in a binding module with an operator on the list stays fine (no escape of any kind)
+        let public = "diesel::infix_operator!(RegexMatch, \" ~ \", backend: Pg);";
+        assert_eq!(
+            run_full_findings(public, false, false, &[], true, false)
+                .iter()
+                .filter(|f| f.rule == rules::DIESEL_RAW_ESCAPE)
+                .count(),
+            0
+        );
+    }
+
+    #[test]
+    fn the_collected_query_and_the_boxed_clone_query_are_escape_types() {
+        let escapes = |src: &str| rule_count(src, rules::DIESEL_RAW_ESCAPE);
+        assert_eq!(escapes("fn f() { let _a: Option<diesel::query_builder::CollectedQuery<()>> = None; }"), 1);
+        assert_eq!(escapes("fn f() { let _a: Option<BoxedCloneSqlQuery<'static, Pg, ()>> = None; }"), 1);
     }
 
     #[test]

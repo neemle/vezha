@@ -104,7 +104,7 @@ mutant_root() {
   mkdir -p "$d/scripts/ci" "$d/ci/baselines" "$d/rust-backend/.cargo"
   for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py; do cp "$root/scripts/ci/$f" "$d/scripts/ci/"; done
   cp -R "$root/ci/sql-lint" "$d/ci/sql-lint"
-  cp "$root/ci/baselines/sql-lint.txt" "$d/ci/baselines/"
+  cp "$root/ci/baselines/sql-lint.txt" "$root/ci/baselines/sql-macros.txt" "$root/ci/baselines/sql-library.txt" "$d/ci/baselines/"
   cp "$root/rust-backend/Cargo.lock" "$d/rust-backend/Cargo.lock"
   cp "$root/rust-backend/.cargo/config.toml" "$d/rust-backend/.cargo/config.toml"
   mkdir -p "$d/ci/arch" "$d/rust-backend/crates/vezha-adapter-postgres/src"
