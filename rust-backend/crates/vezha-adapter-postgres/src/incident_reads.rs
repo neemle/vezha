@@ -1,8 +1,8 @@
 //! The Postgres implementation of the incident reads of the alert evaluator (VEZHA-208 E-INC-8): the lookup of the open incident that the
 //! release before the keys stored WITHOUT a key, and the database's clock. The owner's decision of 2026-12-13 is that no raw SQL literal
 //! is added to application code, so the statement E-INC-4 .. E-INC-7 had as a string in `alert_eval.rs` (`LEGACY_INCIDENT_SQL`) is
-//! expressed here in the typed query builder, with declared functions (`define_sql_function!`) and the two regular-expression
-//! operators declared with `infix_operator!`; nothing here is a statement text.
+//! expressed here in the typed query builder, with declared functions (`define_sql_function!`, the shared ones of `crate::functions`
+//! and five of its own) and the regular-expression operators of `crate::functions`; nothing here is a statement text.
 //!
 //! The literal was ONE statement: `WITH cand AS MATERIALIZED (<the bounded, text-filtered candidates> ORDER BY t, id LIMIT $4)
 //! SELECT .. FROM cand CROSS JOIN LATERAL (<the guarded parse>) WHERE <the judge> ORDER BY t, id LIMIT 1`. diesel 2.4 has no `WITH`
@@ -36,6 +36,9 @@ use vezha_domain::datetime::Timestamp;
 use crate::call::{checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
+use crate::functions::{
+    RegexExpressionMethods, char_length, coalesce, jsonb_typeof, pg_input_is_valid,
+};
 use crate::pool::{Conn, PgPool};
 use crate::schema::incidents;
 
@@ -57,38 +60,15 @@ diesel::define_sql_function! {
     fn lower_text(string: Nullable<Text>) -> Nullable<Text>;
 }
 diesel::define_sql_function! {
-    /// `char_length(text)`.
-    fn char_length(string: Text) -> Int4;
-}
-diesel::define_sql_function! {
-    /// `pg_input_is_valid(value, type)` (server 16): whether the text is a valid value of the type, without raising.
-    fn pg_input_is_valid(value: Nullable<Text>, type_name: Text) -> Nullable<Bool>;
-}
-diesel::define_sql_function! {
-    /// `jsonb_typeof(jsonb)`.
-    fn jsonb_typeof(value: Nullable<Jsonb>) -> Nullable<Text>;
-}
-diesel::define_sql_function! {
-    /// `COALESCE(a, b)` of an optional instant and a required one.
-    #[sql_name = "coalesce"]
-    fn coalesce_time(first: Nullable<Timestamptz>, second: Timestamptz) -> Timestamptz;
-}
-diesel::define_sql_function! {
-    /// `COALESCE(a, b)` of an optional text and a required one.
-    #[sql_name = "coalesce"]
-    fn coalesce_text(first: Nullable<Text>, second: Text) -> Text;
-}
-diesel::define_sql_function! {
     /// `now()`: the database's clock.
     #[sql_name = "now"]
     fn database_clock() -> Timestamptz;
 }
 
-// The two regular-expression operators the judge and the exclusion need (the query builder has `~`-less text operators only): `text !~ text`
-// (does not match, case SENSITIVE) and `text !~* text` (does not match, case-insensitive). Declared, typed (the arguments are
-// text, the answer is a boolean), and the pattern is always a bound parameter: no text of SQL is written by hand.
-diesel::infix_operator!(NotMatches, " !~ ", Bool, backend: Pg);
-diesel::infix_operator!(NotMatchesAnyCase, " !~* ", Bool, backend: Pg);
+// The functions and the regular-expression operators the judge and the exclusion share with the rest of the adapter (VEZHA-29 S-RAW-2's
+// library, `crate::functions`: `pg_input_is_valid`, `char_length`, `jsonb_typeof`, the generic `coalesce`, and `!~` / `!~*` as
+// `regex_not_match` / `regex_not_match_insensitive`) are NOT declared again here: the merge of S-RAW-2 with E-INC-8 (S-RAW-1c) removed
+// this module's own copies. What stays below has no counterpart in the library: `split_part`, `translate`, `chr`, `lower` (text) and `now()`.
 
 /// The pattern of a uuid in text (either case), as the judge's `~*` match takes it.
 const UUID_TEXT: &str = "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$";
@@ -118,7 +98,7 @@ fn part(key: &str, n: i32) -> TextExpr {
 
 /// `COALESCE(started_at, created_at)`: when the incident began (the order of the lookup).
 fn began() -> Box<dyn BoxableExpression<incidents::table, Pg, SqlType = Timestamptz>> {
-    Box::new(coalesce_time(incidents::started_at, incidents::created_at))
+    Box::new(coalesce(incidents::started_at, incidents::created_at))
 }
 
 fn contains_ci(pattern_middle: TextExpr) -> Pred {
@@ -139,7 +119,7 @@ fn dimension_filter(key: &str) -> Pred {
     let quoted = "%\"".into_sql::<Text>().concat(dim()).concat("\"%");
     let exempt: [Pred; 3] = [
         Box::new(dim().eq_any(["", "default"]).nullable()),
-        Box::new(NotMatches::new(dim(), "^[ -~]+$".into_sql::<Text>()).nullable()),
+        Box::new(dim().regex_not_match("^[ -~]+$").nullable()),
         Box::new(
             translate(dim(), "\"".into_sql::<Text>().concat(chr(92)), "")
                 .ne(dim())
@@ -160,11 +140,10 @@ fn dimension_filter(key: &str) -> Pred {
 fn not_a_group_row(key: &str) -> Pred {
     let other_kind: Pred = Box::new(part(key, 1).ne("rule").nullable());
     let no_group_id: Pred = Box::new(
-        NotMatches::new(
-            incidents::metadata_json.assume_not_null(),
-            GROUP_ID_PAIR.into_sql::<Text>(),
-        )
-        .nullable(),
+        incidents::metadata_json
+            .assume_not_null()
+            .regex_not_match(GROUP_ID_PAIR)
+            .nullable(),
     );
     Box::new(other_kind.or(no_group_id))
 }
@@ -226,11 +205,9 @@ fn rule_judge(key: &str) -> Pred {
             .nullable(),
     );
     let not_a_group: Pred = Box::new(
-        NotMatchesAnyCase::new(
-            coalesce_text(meta_text("group_id"), ""),
-            UUID_TEXT.into_sql::<Text>(),
-        )
-        .nullable(),
+        coalesce(meta_text("group_id"), "")
+            .regex_not_match_insensitive(UUID_TEXT)
+            .nullable(),
     );
     let dimension: TextExpr = Box::new(
         case_when(

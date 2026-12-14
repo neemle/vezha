@@ -39,6 +39,24 @@ pub fn baseline_schema_sql() -> &'static str {
     BASELINE_MIGRATION
 }
 
+/// The plain-Postgres (partitioned) form of the metrics schema of VEZHA-31, as the backend's source carries it (S-RAW-2: the
+/// reflection of the three metrics tables; the live TimescaleDB form needs the extension, which the disposable server lacks).
+const PARTITIONED_METRICS_SOURCE: &str =
+    include_str!("../../../vezha-backend/src/metrics_schema_partitioned.rs");
+
+/// The text of `PARTITIONED_METRICS_SCHEMA_SQL`: the raw string literal after the constant's name.
+pub fn partitioned_metrics_schema_sql() -> &'static str {
+    let at = PARTITIONED_METRICS_SOURCE
+        .find("PARTITIONED_METRICS_SCHEMA_SQL")
+        .expect("the partitioned metrics constant");
+    let rest = &PARTITIONED_METRICS_SOURCE[at..];
+    let start = rest.find("r#\"").expect("a raw string") + 3;
+    let end = rest[start..]
+        .find("\"#;")
+        .expect("the end of the raw string");
+    &rest[start..start + end]
+}
+
 /// `url` with the database name replaced by `database` (the path of a `postgres://` URL).
 pub fn url_for_database(url: &str, database: &str) -> String {
     let (head, query) = match url.split_once('?') {
@@ -107,6 +125,17 @@ impl FavoritesDb {
             admin_url,
             url,
         }
+    }
+
+    /// [`create`](Self::create) and the partitioned metrics schema of VEZHA-31 on top (`metric_samples`, `metric_samples_1m`,
+    /// `metric_maintenance_state`): the schema the reflection test of the three metrics tables reads.
+    pub async fn create_with_metrics() -> Self {
+        let db = Self::create().await;
+        let mut conn = db.connection().await;
+        conn.batch_execute(partitioned_metrics_schema_sql())
+            .await
+            .expect("the partitioned metrics schema applies");
+        db
     }
 
     /// The URL of the database (credentials of the admin URL, the database name of this one).

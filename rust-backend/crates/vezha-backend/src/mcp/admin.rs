@@ -42,11 +42,14 @@ use std::collections::HashMap;
 use std::sync::Arc;
 use uuid::Uuid;
 
-use super::audit::{self, AdminRecord, AuditFailed};
+use super::audit::{self, AdminRecord};
 use super::authz;
 use super::capabilities::CAP_MCP_FS_V1;
-use super::repo::{self, Db, NewToken, ServerMcp};
 use super::token;
+use vezha_application::mcp_store::{
+    AdminAuditRow, MintOutcome, MintToken, NewToken, RevokeOutcome, ServerMcp, SettingsOutcome,
+    SettingsVerdict, Step, StepError, TokenBrief,
+};
 // canonical module paths, not the `compat` facade (it becomes test-only in VEZHA-37 F1)
 use crate::app_state::AppState;
 use crate::client_ip::extract_client_ip;
@@ -57,7 +60,7 @@ use crate::http::api_error::ApiError;
 use crate::http::auth_support::{AuthContext, require_user};
 use crate::http::middleware::{refuse_role, role_label};
 use crate::http::server_ops::execute_agent_command;
-use crate::http::support::{db_error, parse_uuid};
+use crate::http::support::{parse_uuid, repo_api_error};
 use vezha_domain::access::cluster_role_rank;
 
 /// Active tokens a cluster may hold at once (not revoked, not expired).
@@ -122,11 +125,13 @@ pub(crate) async fn admin_gate(
     if need == Need::Manage {
         return Ok(());
     }
-    let db = state.business_db.get().await?;
     // creating access: the EXPLICIT role (decision Q3), not the rank the ladder derives
-    let explicit = repo::explicit_role(&*db, cluster_id, auth.user_id)
+    let explicit = state
+        .ports
+        .mcp_store
+        .explicit_role(cluster_id, auth.user_id)
         .await
-        .map_err(|err| db_error("failed to check the membership for MCP access", err))?;
+        .map_err(|err| repo_api_error("failed to check the membership for MCP access", err))?;
     let explicit_rank = explicit.as_deref().map(cluster_role_rank);
     if explicit_rank.unwrap_or(u8::MAX) > admin_rank {
         return Err(refuse_role(
@@ -139,9 +144,11 @@ pub(crate) async fn admin_gate(
         ));
     }
     if need == Need::GrantFull {
-        let owner = authz::explicit_owner_may_grant(Db::new(&db), cluster_id, auth.user_id)
+        let owner = authz::explicit_owner_may_grant(state, cluster_id, auth.user_id)
             .await
-            .map_err(|err| db_error("failed to check the cluster owner for MCP access", err))?;
+            .map_err(|err| {
+                repo_api_error("failed to check the cluster owner for MCP access", err)
+            })?;
         if !owner {
             return Err(refuse_role(
                 auth,
@@ -176,27 +183,14 @@ fn token_not_found() -> ApiError {
     ApiError::not_found(codes::ERR_MCP_TOKEN_NOT_FOUND, "token not found")
 }
 
-/// The commit of an administrative transaction when the work succeeded, its rollback (the connection
-/// stays usable) when it did not.
-async fn finish<T>(
-    tx: crate::pg_pool::Tx<'_>,
-    outcome: Result<T, ApiError>,
-    what: &str,
-) -> Result<T, ApiError> {
-    match outcome {
-        Ok(value) => {
-            tx.commit().await.map_err(|err| db_error(what, err))?;
-            Ok(value)
-        }
-        Err(error) => {
-            let _ = tx.rollback().await;
-            Err(error)
-        }
+/// The answer to a unit of the store that failed at a step (`McpStore::mint_token` and the other three): the text each step has always had,
+/// per handler (`message`), except the AUDIT step, which is fail closed: 503 `ERR_MCP_AUDIT_UNAVAILABLE`, counted and logged by the
+/// pipeline's gauge under `action`. The change was rolled back with it.
+fn unit_error(failed: StepError, action: &str, message: impl Fn(Step) -> &'static str) -> ApiError {
+    if failed.step == Step::Audit {
+        return audit::admin_audit_failed(action, &failed.error).into_api_error();
     }
-}
-
-fn audit_error(failed: AuditFailed) -> ApiError {
-    failed.into_api_error()
+    repo_api_error(message(failed.step), failed.error)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -435,7 +429,6 @@ pub(crate) async fn create_mcp_token(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Grant).await?;
-    let mut conn = state.business_db.get().await?;
 
     let name = validate_name(&payload.name)?;
     let ttl_secs = validate_ttl(payload.expires_in_seconds)?;
@@ -448,74 +441,65 @@ pub(crate) async fn create_mcp_token(
     let token_id = Uuid::new_v4();
     let ip = extract_client_ip(&headers);
 
-    let tx = conn
-        .begin()
+    let record = AdminRecord {
+        cluster_id,
+        actor: auth.user_id,
+        action: audit::ACTION_TOKEN_CREATE,
+        resource_type: "McpToken",
+        resource_id: Some(token_id),
+        metadata: json!({
+            "tokenId": token_id.to_string(),
+            "tokenName": name,
+            "prefix": generated.prefix,
+            "level": "read",
+            "serverIds": server_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
+            "expiresInSeconds": ttl_secs,
+        }),
+        ip: ip.as_deref(),
+    }
+    .to_row();
+    let new_token = NewToken {
+        id: token_id,
+        cluster_id,
+        created_by: auth.user_id,
+        name: name.clone(),
+        prefix: generated.prefix.clone(),
+        hash: generated.hash.to_vec(),
+        ttl_secs,
+    };
+    // ONE unit of the store: the lock of the cluster's tokens, the cap, the servers, the audit row (first: no row, no change), the token,
+    // its grants; a refusal writes nothing, a failure takes the row with it
+    let outcome = state
+        .ports
+        .mcp_store
+        .mint_token(MintToken {
+            token: &new_token,
+            servers: &server_ids,
+            max_active: MAX_ACTIVE_TOKENS,
+            audit: &record,
+        })
         .await
-        .map_err(|err| db_error("failed to start the token mint", err))?;
-    let outcome: Result<Timestamp, ApiError> = async {
-        let db = &*tx;
-        repo::lock_cluster_tokens(db, cluster_id)
-            .await
-            .map_err(|err| db_error("failed to lock the tokens of the cluster", err))?;
-        let active = repo::count_active_tokens(db, cluster_id)
-            .await
-            .map_err(|err| db_error("failed to count the tokens of the cluster", err))?;
-        if active >= MAX_ACTIVE_TOKENS {
+        .map_err(|failed| {
+            unit_error(failed, audit::ACTION_TOKEN_CREATE, |step| match step {
+                Step::Begin => "failed to start the token mint",
+                Step::Lock => "failed to lock the tokens of the cluster",
+                Step::CountActive => "failed to count the tokens of the cluster",
+                Step::CountServers => "failed to check the servers of the grant",
+                Step::InsertToken => "failed to store the token",
+                Step::InsertGrant => "failed to store the grant",
+                _ => "failed to commit the token",
+            })
+        })?;
+    let expires_at: Timestamp = match outcome {
+        MintOutcome::Minted(expires_at) => expires_at,
+        MintOutcome::LimitReached => {
             return Err(ApiError::conflict(
                 codes::ERR_MCP_TOKEN_LIMIT,
                 "the cluster already has 20 active tokens; revoke one first",
             ));
         }
-        let known = repo::count_servers_in_cluster(db, cluster_id, &server_ids)
-            .await
-            .map_err(|err| db_error("failed to check the servers of the grant", err))?;
-        if known != server_ids.len() as i64 {
-            return Err(server_not_found());
-        }
-        let record = AdminRecord {
-            cluster_id,
-            actor: auth.user_id,
-            action: audit::ACTION_TOKEN_CREATE,
-            resource_type: "McpToken",
-            resource_id: Some(token_id),
-            metadata: json!({
-                "tokenId": token_id.to_string(),
-                "tokenName": name,
-                "prefix": generated.prefix,
-                "level": "read",
-                "serverIds": server_ids.iter().map(Uuid::to_string).collect::<Vec<_>>(),
-                "expiresInSeconds": ttl_secs,
-            }),
-            ip: ip.as_deref(),
-        };
-        // the row first: no row, no change (and a change that fails takes the row with it: one transaction)
-        audit::write_admin(db, &record).await.map_err(audit_error)?;
-        let expires_at = repo::insert_token(
-            db,
-            &NewToken {
-                id: token_id,
-                cluster_id,
-                created_by: auth.user_id,
-                name: &name,
-                prefix: &generated.prefix,
-                hash: &generated.hash,
-                ttl_secs,
-            },
-        )
-        .await
-        .map_err(|err| db_error("failed to store the token", err))?;
-        for server in &server_ids {
-            let granted = repo::insert_grant(db, token_id, *server, "read", false)
-                .await
-                .map_err(|err| db_error("failed to store the grant", err))?;
-            if granted != 1 {
-                return Err(server_not_found());
-            }
-        }
-        Ok(expires_at)
-    }
-    .await;
-    let expires_at = finish(tx, outcome, "failed to commit the token").await?;
+        MintOutcome::ServerNotFound => return Err(server_not_found()),
+    };
     // TL-V25-02: a token this process has just created EXISTS, so it is marked seen-valid now and its first
     // use is never asked of the brake on credentials that fail: a flood from its own source cannot hold up
     // the first call of a token minted while it lasts. Only THIS replica knows (the set is in process): the
@@ -554,14 +538,16 @@ pub(crate) async fn list_mcp_tokens(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
-    let conn = state.business_db.get().await?;
 
-    let items = repo::list_tokens(&conn, cluster_id)
+    let store = &state.ports.mcp_store;
+    let items = store
+        .list_tokens(cluster_id)
         .await
-        .map_err(|err| db_error("failed to list the MCP tokens", err))?;
-    let grants = repo::list_grants(&*conn, cluster_id)
+        .map_err(|err| repo_api_error("failed to list the MCP tokens", err))?;
+    let grants = store
+        .list_grants(cluster_id)
         .await
-        .map_err(|err| db_error("failed to list the MCP grants", err))?;
+        .map_err(|err| repo_api_error("failed to list the MCP grants", err))?;
     let now = datetime::now();
     let mut active = 0;
     let tokens: Vec<Value> = items
@@ -575,9 +561,8 @@ pub(crate) async fn list_mcp_tokens(
                 active += 1;
                 "active"
             };
-            let mine: Vec<&(Uuid, Uuid, String)> =
-                grants.iter().filter(|(token, _, _)| *token == item.id).collect();
-            let level = if mine.iter().any(|(_, _, level)| level == "full") {
+            let mine: Vec<_> = grants.iter().filter(|g| g.token_id == item.id).collect();
+            let level = if mine.iter().any(|g| g.level == "full") {
                 Some("full")
             } else if mine.is_empty() {
                 None
@@ -591,7 +576,7 @@ pub(crate) async fn list_mcp_tokens(
                 "level": level,
                 "servers": mine
                     .iter()
-                    .map(|(_, server, level)| json!({"serverId": server.to_string(), "level": level}))
+                    .map(|g| json!({"serverId": g.server_id.to_string(), "level": g.level}))
                     .collect::<Vec<_>>(),
                 "createdBy": item.created_by.to_string(),
                 "createdAt": to_rfc3339(item.created_at),
@@ -623,26 +608,12 @@ pub(crate) async fn revoke_mcp_token(
     let cluster_id = parse_uuid(&cluster_id)?;
     let token_id = parse_uuid(&token_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
-    let mut conn = state.business_db.get().await?;
     let ip = extract_client_ip(&headers);
 
-    let tx = conn
-        .begin()
-        .await
-        .map_err(|err| db_error("failed to start the token revoke", err))?;
-    let outcome: Result<(), ApiError> = async {
-        let db = &*tx;
-        repo::lock_cluster_tokens(db, cluster_id)
-            .await
-            .map_err(|err| db_error("failed to lock the tokens of the cluster", err))?;
-        let brief = repo::token_in_cluster(db, cluster_id, token_id)
-            .await
-            .map_err(|err| db_error("failed to load the token", err))?
-            .ok_or_else(token_not_found)?;
-        if brief.revoked {
-            return Ok(());
-        }
-        let record = AdminRecord {
+    // ONE unit of the store: the lock, the token INSIDE the cluster, (when it is not revoked yet) the audit row built from the token
+    // as the unit found it, and the revoke
+    let audit_of = |brief: &TokenBrief| -> AdminAuditRow {
+        AdminRecord {
             cluster_id,
             actor: auth.user_id,
             action: audit::ACTION_TOKEN_REVOKE,
@@ -653,21 +624,32 @@ pub(crate) async fn revoke_mcp_token(
                 "tokenName": audit::clean_text(&brief.name, token::NAME_MAX_CHARS),
             }),
             ip: ip.as_deref(),
-        };
-        audit::write_admin(db, &record).await.map_err(audit_error)?;
-        repo::revoke_token(
-            db,
+        }
+        .to_row()
+    };
+    let outcome = state
+        .ports
+        .mcp_store
+        .revoke_token(
             cluster_id,
             token_id,
-            Some(auth.user_id),
+            auth.user_id,
             "revoked_by_user",
+            &audit_of,
         )
         .await
-        .map(|_| ())
-        .map_err(|err| db_error("failed to revoke the token", err))
+        .map_err(|failed| {
+            unit_error(failed, audit::ACTION_TOKEN_REVOKE, |step| match step {
+                Step::Begin => "failed to start the token revoke",
+                Step::Lock => "failed to lock the tokens of the cluster",
+                Step::LoadToken => "failed to load the token",
+                Step::Revoke => "failed to revoke the token",
+                _ => "failed to commit the revoke",
+            })
+        })?;
+    if outcome == RevokeOutcome::NotFound {
+        return Err(token_not_found());
     }
-    .await;
-    finish(tx, outcome, "failed to commit the revoke").await?;
     // the limiter's buckets of a revoked token are of no use; the next call is refused by the database
     state.mcp.tokens.forget(token_id);
     Ok(StatusCode::NO_CONTENT.into_response())
@@ -683,22 +665,10 @@ pub(crate) async fn revoke_all_mcp_tokens(
     require_enabled(&state)?;
     let cluster_id = parse_uuid(&cluster_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
-    let mut conn = state.business_db.get().await?;
     let ip = extract_client_ip(&headers);
 
-    let tx = conn
-        .begin()
-        .await
-        .map_err(|err| db_error("failed to start the revoke of all tokens", err))?;
-    let outcome: Result<Vec<Uuid>, ApiError> = async {
-        let db = &*tx;
-        repo::lock_cluster_tokens(db, cluster_id)
-            .await
-            .map_err(|err| db_error("failed to lock the tokens of the cluster", err))?;
-        let ids = repo::unrevoked_token_ids(db, cluster_id)
-            .await
-            .map_err(|err| db_error("failed to list the tokens to revoke", err))?;
-        let record = AdminRecord {
+    let audit_of = |ids: &[Uuid]| -> AdminAuditRow {
+        AdminRecord {
             cluster_id,
             actor: auth.user_id,
             action: audit::ACTION_REVOKE_ALL,
@@ -709,15 +679,23 @@ pub(crate) async fn revoke_all_mcp_tokens(
                 "tokenIds": ids.iter().take(50).map(Uuid::to_string).collect::<Vec<_>>(),
             }),
             ip: ip.as_deref(),
-        };
-        audit::write_admin(db, &record).await.map_err(audit_error)?;
-        repo::revoke_all_tokens(db, cluster_id, Some(auth.user_id), "revoked_all_by_user")
-            .await
-            .map_err(|err| db_error("failed to revoke the tokens", err))?;
-        Ok(ids)
-    }
-    .await;
-    let ids = finish(tx, outcome, "failed to commit the revoke of all tokens").await?;
+        }
+        .to_row()
+    };
+    let ids = state
+        .ports
+        .mcp_store
+        .revoke_all_tokens(cluster_id, auth.user_id, "revoked_all_by_user", &audit_of)
+        .await
+        .map_err(|failed| {
+            unit_error(failed, audit::ACTION_REVOKE_ALL, |step| match step {
+                Step::Begin => "failed to start the revoke of all tokens",
+                Step::Lock => "failed to lock the tokens of the cluster",
+                Step::ListUnrevoked => "failed to list the tokens to revoke",
+                Step::RevokeAll => "failed to revoke the tokens",
+                _ => "failed to commit the revoke of all tokens",
+            })
+        })?;
     for id in &ids {
         state.mcp.tokens.forget(*id);
     }
@@ -739,10 +717,12 @@ pub(crate) async fn get_server_mcp(
     let cluster_id = parse_uuid(&cluster_id)?;
     let server_id = parse_uuid(&server_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
-    let conn = state.business_db.get().await?;
-    let server = repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
+    let server = state
+        .ports
+        .mcp_store
+        .server_mcp(cluster_id, server_id, CAP_MCP_FS_V1)
         .await
-        .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
+        .map_err(|err| repo_api_error("failed to load the MCP settings of the server", err))?
         .ok_or_else(server_not_found)?;
     Ok(Json(server_json(&server)).into_response())
 }
@@ -777,10 +757,11 @@ pub(crate) async fn put_server_mcp(
         need_for(&payload.mode, payload.roots.is_some()),
     )
     .await?;
-    let mut conn = state.business_db.get().await?;
-    if repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
+    let store = &state.ports.mcp_store;
+    if store
+        .server_mcp(cluster_id, server_id, CAP_MCP_FS_V1)
         .await
-        .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
+        .map_err(|err| repo_api_error("failed to load the MCP settings of the server", err))?
         .is_none()
     {
         return Err(server_not_found());
@@ -811,26 +792,12 @@ pub(crate) async fn put_server_mcp(
         .map(str::to_string);
     let ip = extract_client_ip(&headers);
 
-    let tx = conn
-        .begin()
-        .await
-        .map_err(|err| db_error("failed to start the change of the MCP settings", err))?;
-    let outcome: Result<ServerMcp, ApiError> = async {
-        let db = &*tx;
-        repo::lock_server_settings(db, server_id)
-            .await
-            .map_err(|err| db_error("failed to lock the MCP settings of the server", err))?;
-        // read again under the lock: the name the typed confirmation is compared with, and the roots
-        // the change is compared with, are the ones the write will replace
-        let current = repo::server_mcp(db, cluster_id, server_id, CAP_MCP_FS_V1)
-            .await
-            .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
-            .ok_or_else(server_not_found)?;
+    // ONE unit of the store: the lock of the server's settings, the settings AGAIN under it (the name the typed confirmation is compared with
+    // and the roots the change is compared with are the ones the write will replace), this verdict, the audit rows (the mode, then the roots
+    // when they change: no row, no change), the write and the read back
+    let decide = |current: &ServerMcp| -> SettingsVerdict {
         if mode == "full" && confirm.as_deref() != Some(current.name.as_str()) {
-            return Err(ApiError::bad_request(
-                codes::ERR_MCP_CONFIRMATION_REQUIRED,
-                "type the name of the server in confirmServerName to enable full access",
-            ));
+            return SettingsVerdict::Refuse;
         }
         let old_roots = parse_roots_json(&current.roots_json);
         // the SET of roots decides whether there is a change (the order of the array is not one)
@@ -877,32 +844,37 @@ pub(crate) async fn put_server_mcp(
             }),
             ip: ip.as_deref(),
         });
-        let roots_text = roots.as_ref().map(|new| json!(new).to_string());
-        // the rows first (the mode, then the roots when they change): no row, no change
-        audit::write_admin(db, &mode_record)
-            .await
-            .map_err(audit_error)?;
-        if let Some(record) = &roots_record {
-            audit::write_admin(db, record).await.map_err(audit_error)?;
+        let mut audits = vec![mode_record.to_row()];
+        audits.extend(roots_record.map(|record| record.to_row()));
+        SettingsVerdict::Apply {
+            audits,
+            mode: mode.to_string(),
+            full_for_secs: full_minutes.map(|minutes| minutes * 60),
+            roots_json: roots.as_ref().map(|new| json!(new).to_string()),
+            updated_by: auth.user_id,
         }
-        repo::set_server_settings(
-            db,
-            server_id,
-            mode,
-            full_minutes.map(|minutes| minutes * 60),
-            roots_text.as_deref(),
-            auth.user_id,
-        )
+    };
+    let outcome = store
+        .change_server_settings(cluster_id, server_id, CAP_MCP_FS_V1, &decide)
         .await
-        .map_err(|err| db_error("failed to store the MCP settings", err))?;
-        repo::server_mcp(db, cluster_id, server_id, CAP_MCP_FS_V1)
-            .await
-            .map_err(|err| db_error("failed to read back the MCP settings", err))?
-            .ok_or_else(server_not_found)
+        .map_err(|failed| {
+            unit_error(failed, audit::ACTION_MODE_SET, |step| match step {
+                Step::Begin => "failed to start the change of the MCP settings",
+                Step::Lock => "failed to lock the MCP settings of the server",
+                Step::LoadServer => "failed to load the MCP settings of the server",
+                Step::WriteSettings => "failed to store the MCP settings",
+                Step::ReadBack => "failed to read back the MCP settings",
+                _ => "failed to commit the MCP settings",
+            })
+        })?;
+    match outcome {
+        SettingsOutcome::Changed(server) => Ok(Json(server_json(&server)).into_response()),
+        SettingsOutcome::NotFound => Err(server_not_found()),
+        SettingsOutcome::Refused => Err(ApiError::bad_request(
+            codes::ERR_MCP_CONFIRMATION_REQUIRED,
+            "type the name of the server in confirmServerName to enable full access",
+        )),
     }
-    .await;
-    let server = finish(tx, outcome, "failed to commit the MCP settings").await?;
-    Ok(Json(server_json(&server)).into_response())
 }
 
 /// `GET /api/clusters/{cluster_id}/servers/{server_id}/mcp/probe`: what the agent says about itself.
@@ -922,13 +894,13 @@ pub(crate) async fn probe_server_mcp(
     let cluster_id = parse_uuid(&cluster_id)?;
     let server_id = parse_uuid(&server_id)?;
     admin_gate(&state, &auth, cluster_id, Need::Manage).await?;
-    let server = {
-        let conn = state.business_db.get().await?;
-        repo::server_mcp(&*conn, cluster_id, server_id, CAP_MCP_FS_V1)
-            .await
-            .map_err(|err| db_error("failed to load the MCP settings of the server", err))?
-            .ok_or_else(server_not_found)?
-    };
+    let server = state
+        .ports
+        .mcp_store
+        .server_mcp(cluster_id, server_id, CAP_MCP_FS_V1)
+        .await
+        .map_err(|err| repo_api_error("failed to load the MCP settings of the server", err))?
+        .ok_or_else(server_not_found)?;
     if !server.agent_capable {
         return Err(ApiError::conflict(
             codes::ERR_MCP_AGENT_INCAPABLE,

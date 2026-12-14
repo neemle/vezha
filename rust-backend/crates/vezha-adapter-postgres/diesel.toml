@@ -1,9 +1,27 @@
 # VEZHA-35 PG1: what `diesel print-schema` would write, and where. `src/schema.rs` is written by hand from the baseline schema of
 # the backend (rust-backend/crates/vezha-backend/src/bootstrap/schema.rs) and compared with it, column by column, by the database
 # tier test `tests/schema_reflection.rs`; the diesel CLI is NOT part of the build (it needs libpq, which this repository does not
-# link). Regenerating the file with the CLI against a database the baseline built must give the same tables; keep only the
-# tables the repositories use (`only_tables`), and add the table of a query to the list when the slice that moves it does.
+# link). Regenerating the file with the CLI against a database the baseline built must give the same tables.
+#
+# VEZHA-29 S-RAW-2: `only_tables` names the 37 tables of the business baseline (every one of them is declared now, so the slice
+# that moves a statement declares no table). Two things in `src/schema.rs` are NOT the generator's output and are patched by hand
+# after a regeneration (the reflection test fails on each if they are lost): the array columns `servers.agent_capabilities`,
+# `email_verification_sends.sent_at` and `email_verification_user_sends.sent_at` are `Array<Text>` / `Array<Timestamptz>` (the
+# generator writes `Array<Nullable<..>>`; the baseline has no NULL element), and the three METRICS tables are written by hand and
+# left out of the list: `metric_samples` has no primary key (a TimescaleDB hypertable; the generator skips a table without one,
+# diesel's `table!` needs one, so the declaration carries a key that is not a constraint), `metric_samples_1m` is the partitioned
+# plain-Postgres form of VEZHA-31 (the live aggregate lacks its ninth column) and `metric_maintenance_state` lives in the same
+# metrics database. The catalogue relations (`src/catalog.rs`) are hand-written too: print-schema does not reflect `pg_catalog`.
 [print_schema]
 file = "src/schema.rs"
 custom_type_derives = ["diesel::query_builder::QueryId", "Clone"]
-filter = { only_tables = ["app_users", "audit_log", "cluster_members", "clusters", "incidents", "notification_channels", "notification_deliveries", "process_favorites"] }
+filter = { only_tables = [
+    "alert_rule_groups", "alert_rules", "app_users", "audit_log", "bootstrap_tokens", "ca_credentials",
+    "cluster_invitations", "cluster_join_otps", "cluster_members", "clusters", "email_verification_daily_total",
+    "email_verification_sends", "email_verification_user_sends", "geo_blocks", "global_geo_blocks", "incident_events",
+    "incident_metric_snapshots", "incidents", "licenses", "mcp_token_grants", "mcp_tokens", "notification_channels",
+    "notification_dead_letters", "notification_deliveries", "notification_policy_clusters", "notification_policy_log",
+    "notification_policy_outbox", "notification_policy_rows", "otps", "process_favorites", "refresh_tokens",
+    "revoked_agent_certs", "server_license_assignments", "server_mcp_settings", "server_reconnect_otps", "servers",
+    "telegram_link_tokens",
+] }

@@ -261,6 +261,8 @@ impl std::io::Write for LogBuf {
 /// next one that is not a power of two logs nothing.
 #[test]
 fn a_drop_is_logged_with_its_reason_and_counts() {
+    // the repo's one global subscriber first (F-QA10-7): no call site is cached as disabled for the capture below
+    crate::config::install_global_log_capture();
     let buf = LogBuf::default();
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()

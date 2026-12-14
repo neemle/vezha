@@ -128,6 +128,7 @@ pub(crate) fn grpc_runtime_from_parts(
     nats_client: Option<SharedBus>,
     enrolment_guard: Option<Arc<grpc_modes::EnrolmentGuard>>,
     ingress_guard: Option<Arc<grpc_modes::IngressGuard>>,
+    mcp_store: Arc<dyn vezha_application::McpStore>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<grpc_modes::GrpcRuntimeState, String> {
     // VEZHA-177: both gRPC modes read the forwarded-certificate settings (CLIENT_CERT_MODE,
@@ -136,6 +137,7 @@ pub(crate) fn grpc_runtime_from_parts(
     let client_cert = client_cert_header::ClientCertConfig::from_lookup_checked(lookup)?;
     let mut state =
         grpc_modes::GrpcRuntimeState::new(pool, agent_hub, geoip_reader, cache, nats_client)
+            .with_mcp_store(mcp_store)
             .with_client_cert(Arc::new(client_cert_header::ClientCertRuntime::new(
                 client_cert,
                 Default::default(),
@@ -166,6 +168,10 @@ pub(crate) async fn build_grpc_runtime_state(
     let nats_settings = load_nats_settings()?;
     // the bus of the process (VEZHA-36 O1b: the process-wide sealer, the bounded start; `None` for no NATS, as before)
     let nats_client = configured(&crate::bootstrap::bus::compose_bus(&nats_settings).await.bus);
+    // VEZHA-29 S-RAW-3: the Hello admission records the capabilities of an agent through the MCP store (a lazy pool of the favourites
+    // class, nothing dialled until the first hello)
+    let mcp_store =
+        crate::bootstrap::config::open_mcp_store(&business_conn, pool.stats().max_size)?;
     let state = grpc_runtime_from_parts(
         pool,
         agent_hub,
@@ -174,6 +180,7 @@ pub(crate) async fn build_grpc_runtime_state(
         nats_client,
         enrolment_guard,
         ingress_guard,
+        mcp_store,
         &env_lookup,
     )
     .map_err(|m| anyhow!(m))?;
@@ -208,6 +215,7 @@ pub(crate) async fn start_embedded_grpc(
             state.nats(),
             None,
             Some(ingress_guard),
+            state.ports.mcp_store.clone(),
             &env_lookup,
         )
         .map_err(|message| anyhow!(message))?

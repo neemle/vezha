@@ -310,18 +310,41 @@ fn the_production_entry_points_write_through_the_process_gate() {
         with_gate.contains("warn_repositories_disabled_bounds(connection, gate,"),
         "{with_gate}"
     );
-    let pool = body("async fn open_business_pool(");
-    let warned = pool
-        .find("warn_in_tree_disabled_bounds(")
-        .expect("the in-tree WARN");
-    let dialled = pool.find("PgPool::new(").expect("the pool");
-    assert!(
-        warned < dialled,
-        "the WARN is written before the pool dials: {pool}"
-    );
+    // (PG2c-9, F-2 of the PG2c-8 QA: the in-tree pool's WARN moved from `open_business_pool`, the business API's start alone, into the
+    // pool's own start, `PgPool::with_config_warning_to`, so that all six starts of an in-tree pool write it; the property pinned here is
+    // the same, the call is before the dial and uses the process's own gate. `qa_pg2c8_every_production_start_of_an_in_tree_pool_..`
+    // pins the six starts and the chain `new` -> `with_config` -> this one, and `pg2c9_tests` the behaviour of every label.)
+    // (`pg_pool.rs` is outside the corpus: read its production text itself)
+    let pool_file = include_str!("pg_pool.rs").replace("\r\n", "\n");
+    let pool_file = &pool_file[..crate::source_corpus::production_end(&pool_file)];
+    let pool_body = |signature: &str| {
+        let at = pool_file
+            .find(signature)
+            .unwrap_or_else(|| panic!("{signature}"));
+        pool_file[at..]
+            .split("\n    }\n")
+            .next()
+            .expect("the end of the method")
+            .to_string()
+    };
+    let pool = pool_body("async fn with_config(");
     assert!(
         pool.contains("&crate::pg_bounds_warning::PROCESS_GATE"),
         "{pool}"
+    );
+    let start = pool_body("async fn with_config_warning_to(");
+    let warned = start
+        .find("warn_in_tree_pool_disabled_bounds(")
+        .expect("the in-tree WARN");
+    let dialled = start.find("connect_postgres(").expect("the pool's dial");
+    assert!(
+        warned < dialled,
+        "the WARN is written before the pool dials: {start}"
+    );
+    let business = body("async fn open_business_pool(");
+    assert!(
+        !business.contains("warn_in_tree_disabled_bounds("),
+        "the business pool's start does not write a second line of its own: {business}"
     );
     // the gate of the process outlives a start: one line per hour
     assert_eq!(WARNING_INTERVAL, Duration::from_secs(3600));

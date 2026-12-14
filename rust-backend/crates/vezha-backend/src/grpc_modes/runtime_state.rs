@@ -32,6 +32,11 @@ pub struct GrpcRuntimeState {
     /// The forwarded client certificate as a second factor (`CLIENT_CERT_MODE`, VEZHA-177): `off`
     /// until `with_client_cert`.
     pub(super) client_cert: Arc<crate::client_cert_header::ClientCertRuntime>,
+    /// The MCP store (VEZHA-29 S-RAW-3): where the Hello admission records the capabilities of an admitted agent
+    /// (`mcp::capabilities::record_hello_capabilities`). NOT WIRED until [`GrpcRuntimeState::with_mcp_store`] (a call then fails and is
+    /// logged, the capabilities stay as they were, which can only make the MCP gate refuse): the embedded ingress is given the one of the
+    /// API process's ports, the standalone `MODE=ingress` builds its own over a lazy pool of its own.
+    pub(super) mcp_store: Arc<dyn vezha_application::McpStore>,
 }
 
 /// The bound of the database part of `JoinWithOtp`, `ReconnectWithOtp` and `MintCert` (VEZHA-251
@@ -118,7 +123,20 @@ impl GrpcRuntimeState {
             hello_replay,
             trusted_proxies: Arc::new(crate::client_ip::TrustedProxies::default()),
             client_cert: Arc::new(crate::client_cert_header::ClientCertRuntime::off()),
+            mcp_store: vezha_application::Ports::unwired(Arc::new(crate::app_state::BackendClock))
+                .mcp_store,
         }
+    }
+
+    /// This runtime recording the Hello capabilities through `store` (see the field).
+    pub(crate) fn with_mcp_store(mut self, store: Arc<dyn vezha_application::McpStore>) -> Self {
+        self.mcp_store = store;
+        self
+    }
+
+    /// The MCP store this runtime records capabilities through.
+    pub(crate) fn mcp_store(&self) -> &dyn vezha_application::McpStore {
+        &*self.mcp_store
     }
 
     /// This runtime with the given forwarded-certificate settings (`CLIENT_CERT_MODE`,

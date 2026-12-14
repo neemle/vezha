@@ -282,14 +282,9 @@ glob = "rust-backend/crates/vezha-backend/src/integration/**"
 layer = "adapters"
 note = "interim home of the mail client until VEZHA-36 O4, and of the Keycloak facades (thin delegates to the identity ports since VEZHA-36 O3b: the exchanges themselves are in vezha-adapter-keycloak)"
 
-# mcp/ (VEZHA-25 A3, decision Q13): the SQL of the module lives in repo.rs only, mapped to the adapters layer; every other
-# file is the backend layer and holds no statement (mcp_routes_tests::only_repo_rs_holds_sql). One entry per file on
-# purpose: a file a later slice adds (A4 and A5: protocol.rs, tools/...) is `unmapped-file` until it is decided here.
-[[module]]
-glob = "rust-backend/crates/vezha-backend/src/mcp/repo.rs"
-layer = "adapters"
-note = "the MCP tables, the MCP audit insert and the agent capabilities store (VEZHA-25 A3, Q13): the module's only SQL"
-
+# mcp/ (VEZHA-25 A3, decision Q13; VEZHA-29 S-RAW-3): the module holds NO SQL and no database handle: what repo.rs held is the McpStore
+# port of the application crate and PgMcpStore of the Postgres adapter (mcp_routes_tests::the_module_holds_no_sql_and_no_database_handle).
+# One entry per file on purpose: a file a later slice adds is `unmapped-file` until it is decided here.
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/mod.rs"
 layer = "backend"
@@ -298,7 +293,7 @@ note = "the MCP module root: the switch, the runtime state, the module map (VEZH
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/admin.rs"
 layer = "backend"
-note = "the REST administration of MCP (VEZHA-25 A4): tokens, the per-server mode and roots, the probe; no SQL (repo.rs), one gate, one transaction per action"
+note = "the REST administration of MCP (VEZHA-25 A4): tokens, the per-server mode and roots, the probe; no SQL (the McpStore port), one gate, one unit of the store per action"
 
 [[module]]
 glob = "rust-backend/crates/vezha-backend/src/mcp/endpoint.rs"
@@ -480,6 +475,11 @@ layer = "adapters"
 note = "PgIncidentReads: the application's IncidentReads port on diesel (VEZHA-208 E-INC-8): the legacy keyless-incident lookup of the alert evaluator in the typed query builder (two statements in one snapshot, declared functions, the regular-expression operators declared with infix_operator!) and the database clock; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs"
+layer = "adapters"
+note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
 layer = "adapters"
 note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"
@@ -525,9 +525,24 @@ layer = "adapters"
 note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs"
+layer = "adapters"
+note = "the nine-column form of metric_samples_1m (the partitioned plain form of VEZHA-31, with the generated labels_key): kept apart from the eight-column read table because the live TimescaleDB aggregate has no ninth column; only the rollup of S-RAW-16 imports it (VEZHA-29 S-RAW-2b, QA finding QF-2)"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema.rs"
 layer = "adapters"
-note = "the table! declarations of the tables the repositories touch (app_users, audit_log, cluster_members, clusters, notification_channels, notification_deliveries, the four notification_policy_* tables, process_favorites), reflected from the baseline schema and compared with it by a database-tier test (VEZHA-35 PG1, PG2b, VEZHA-208 S7b-1, S9b)"
+note = "the table! declarations of the business and the metrics schemas, 40 tables (VEZHA-35 PG1 .. S9b declared 11 of them as the repositories needed them; VEZHA-29 S-RAW-2 the other 26 business tables and the 3 metrics ones), reflected from the baseline schema and compared with it by a database-tier test"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs"
+layer = "adapters"
+note = "the table! declarations of the catalogue relations the application reads (pg_class, pg_index, pg_indexes, pg_inherits, pg_extension, information_schema.columns), compared with the server by a database-tier test (VEZHA-29 S-RAW-2)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/functions.rs"
+layer = "adapters"
+note = "the typed function library: define_sql_function! bindings of the PostgreSQL built-ins (advisory locks, hashing, settings, to_regclass, jsonb_typeof, date_trunc, sizes, ..) and the regular-expression and text-to-jsonb operators; no string statement reaches the store (VEZHA-29 S-RAW-2)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"

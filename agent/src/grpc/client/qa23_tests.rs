@@ -17,6 +17,8 @@ fn captured_log(f: impl FnOnce()) -> String {
             Ok(())
         }
     }
+    // the one global subscriber of the test process first (E-CONT-10: see process/docker_econt4_body_tests.rs)
+    crate::config::install_global_log_capture();
     let buf = Buf(Arc::new(Mutex::new(Vec::new())));
     let writer = buf.clone();
     let subscriber = tracing_subscriber::fmt()

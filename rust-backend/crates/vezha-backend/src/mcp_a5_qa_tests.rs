@@ -1763,55 +1763,33 @@ async fn qa_a5_every_fact_is_read_again_before_the_bytes_leave() {
     }
 }
 
-/// The re-check fails CLOSED when the database cannot answer: every connection of the pool is taken while a
-/// read is in flight, so the re-check cannot read its facts; the bytes are withheld (`unavailable`,
-/// retryable) and the row is not `ok`. (Found by the planted failure N10, which survived the dev suite: no
-/// test made the database unavailable at that step.)
+/// The re-check fails CLOSED when the database cannot answer: while a read is in flight the table the facts of the decision are read from
+/// goes away, so the re-check cannot read its facts; the bytes are withheld (`unavailable`, retryable) and the row is not `ok`. (Found by the
+/// planted failure N10, which survived the dev suite: no test made the database unavailable at that step.)
+///
+/// VEZHA-29 S-RAW-3: the decision reads its facts through the MCP store (a pool of its own), no longer on a connection of the in-tree pool, so
+/// "every connection of the in-tree pool is taken" (the way this test made the database unavailable before) no longer reaches it; a statement
+/// of the store that fails does, and that is the failure of the same class that the database can produce (a missing relation).
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qa_a5_the_re_check_fails_closed_when_the_database_cannot_answer() {
-    let mut world =
-        World::create_with(&[("MCP_ENABLED", "1"), ("MCP_TOOL_TIMEOUT_SECS", "20")]).await;
-    // the same database behind an application whose pool gives up after 600 ms (the test process default is 60 s)
-    let db = world.app.db.take().expect("the world holds its database");
-    let own = crate::PgPool::new(db.url(), "qa-short-pool")
-        .await
-        .expect("a pool")
-        .with_acquire_limit(Duration::from_millis(600));
-    world.app = crate::http_harness::TestApp::builder()
-        .database(db)
-        .business_pool(own)
-        .config_value("MCP_ENABLED", "1")
-        .config_value("MCP_TOOL_TIMEOUT_SECS", "20")
-        .build()
-        .await;
+    let world = World::create_with(&[("MCP_ENABLED", "1"), ("MCP_TOOL_TIMEOUT_SECS", "20")]).await;
     let rig = Rig::over(world).await;
-    let pool = rig.world.app.state.business_db.clone();
-    // The agent is parked until the pool is taken: the squeeze starts on the call's `started` row (the call is
-    // on its way to the agent and holds no connection while it waits) and goes on until EVERY place of the
-    // pool is held (its own count, not a `get` that gave up: a fixed `sleep(500 ms)` before it, and a `get`
-    // that took more than 300 ms on a loaded host and ended the squeeze early, left a pool that could still
-    // answer the re-check). Only then does the agent answer, so the re-check meets a pool with no place.
+    // The agent is parked until the facts cannot be read: the break starts on the call's `started` row (the call is on its way to the agent
+    // and reads nothing while it waits). Only then does the agent answer, so the re-check meets a database whose grants are gone.
     rig.agent.stop_reading();
     let call = rig.read("/var/log/app.log");
     let squeeze = async {
         rig.wait_for_started_row().await;
-        let mut held = Vec::new();
-        tokio::time::timeout(Duration::from_secs(60), async {
-            while pool.stats().in_use < pool.stats().max_size {
-                if let Ok(guard) = pool.get().await {
-                    held.push(guard);
-                }
-            }
-        })
-        .await
-        .expect("the pool could not be taken");
+        rig.world
+            .exec("ALTER TABLE mcp_token_grants RENAME TO qa_grants_gone")
+            .await;
         rig.agent.start_reading();
-        held
     };
-    let (answer, held) = tokio::join!(call, squeeze);
-    assert!(!held.is_empty(), "the pool was not taken");
-    drop(held);
+    let (answer, ()) = tokio::join!(call, squeeze);
+    rig.world
+        .exec("ALTER TABLE qa_grants_gone RENAME TO mcp_token_grants")
+        .await;
     let text = answer.text();
     assert!(
         !text.contains("login ok") && !text.contains(SECRET),

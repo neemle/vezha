@@ -44,9 +44,9 @@ use uuid::Uuid;
 use super::audit::{self, CallOutcome, CallRecord, CallRequest, Outcome, Permit, Settled};
 use super::authz::{Denial, Granted, Level, Mode};
 use super::protocol::Fault;
-use super::repo::{self, Db, GrantRow, TokenRow};
 use super::token;
 use crate::{ApiError, AppState, codes};
+use vezha_application::mcp_store::{GrantRow, TokenRow};
 
 pub(crate) mod fs;
 
@@ -318,17 +318,13 @@ fn unavailable() -> Failure {
 }
 
 async fn load_grants(state: &AppState, caller: &Caller) -> Result<Vec<GrantRow>, Failure> {
-    let guard = state.business_db.get().await.map_err(|err| {
-        tracing::warn!(
-            code = format_args!("0x{:08X}", err.code),
-            "mcp: no database connection"
-        );
-        unavailable()
-    })?;
-    repo::list_grant_rows(&guard, caller.token.id, GRANTS_CONSIDERED)
+    state
+        .ports
+        .mcp_store
+        .list_grant_rows(caller.token.id, GRANTS_CONSIDERED)
         .await
         .map_err(|err| {
-            tracing::warn!(error = %crate::error_chain(&err), "mcp: the grants of a token could not be read");
+            tracing::warn!(error = %err, "mcp: the grants of a token could not be read");
             unavailable()
         })
 }
@@ -546,57 +542,48 @@ where
 {
     let state = Arc::clone(state);
     let caller = caller.clone();
-    let task = tokio::spawn(async move {
-        let started = Instant::now();
-        let refund = |kept: u64| {
-            state.mcp.tokens.refund_read_bytes(
-                caller.token.id,
-                reserved_bytes.saturating_sub(kept),
-                Instant::now(),
-            );
-        };
-        let permit = {
-            let guard = match state.business_db.get().await {
-                Ok(guard) => guard,
-                Err(err) => {
-                    tracing::warn!(
-                        code = format_args!("0x{:08X}", err.code),
-                        "mcp: no database connection"
-                    );
-                    refund(0);
-                    return Err(unavailable());
-                }
+    let task =
+        tokio::spawn(async move {
+            let started = Instant::now();
+            let refund = |kept: u64| {
+                state.mcp.tokens.refund_read_bytes(
+                    caller.token.id,
+                    reserved_bytes.saturating_sub(kept),
+                    Instant::now(),
+                );
             };
-            match audit::begin_call(Db::new(&guard), &granted, &plan.request(&caller)).await {
-                Ok(permit) => permit,
-                Err(failed) => {
-                    // a call that was not performed costs no bytes
-                    refund(0);
-                    return Err(Failure::Http(failed.into_api_error()));
-                }
-            }
-        };
-        state.mcp.metrics.audit_row(Outcome::Started.as_str());
-        let done = perform(&permit).await;
-        let done = recheck(&state, &caller, &permit, plan.path.as_deref(), done).await;
-        state.mcp.metrics.call(done.outcome.as_str());
-        // the bytes are charged by what the client is handed: a refusal of the re-check hands nothing
-        refund(if done.outcome == Outcome::Ok {
-            done.bytes.unwrap_or(0)
-        } else {
-            0
+            let permit =
+                match audit::begin_call(&*state.ports.mcp_store, &granted, &plan.request(&caller))
+                    .await
+                {
+                    Ok(permit) => permit,
+                    Err(failed) => {
+                        // a call that was not performed costs no bytes
+                        refund(0);
+                        return Err(Failure::Http(failed.into_api_error()));
+                    }
+                };
+            state.mcp.metrics.audit_row(Outcome::Started.as_str());
+            let done = perform(&permit).await;
+            let done = recheck(&state, &caller, &permit, plan.path.as_deref(), done).await;
+            state.mcp.metrics.call(done.outcome.as_str());
+            // the bytes are charged by what the client is handed: a refusal of the re-check hands nothing
+            refund(if done.outcome == Outcome::Ok {
+                done.bytes.unwrap_or(0)
+            } else {
+                0
+            });
+            let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            let outcome = CallOutcome {
+                status: settled(done.outcome),
+                error_code: done.reason,
+                bytes: done.bytes,
+                sha256: done.sha256.clone(),
+                duration_ms,
+            };
+            finish_row(&state, permit, &outcome).await;
+            Ok(done.reply)
         });
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let outcome = CallOutcome {
-            status: settled(done.outcome),
-            error_code: done.reason,
-            bytes: done.bytes,
-            sha256: done.sha256.clone(),
-            duration_ms,
-        };
-        finish_row(&state, permit, &outcome).await;
-        Ok(done.reply)
-    });
     match task.await {
         Ok(result) => result,
         Err(_) => Err(Failure::Http(ApiError::internal(
@@ -629,35 +616,21 @@ async fn recheck(
         return done;
     }
     let server = permit.granted().server_id();
-    let refusal = match state.business_db.get().await {
-        Ok(guard) => {
-            match super::authz::authorize(
-                Db::new(&guard),
-                &caller.token,
-                server,
-                super::authz::FS_READ,
-            )
-            .await
-            {
-                Ok(fresh) => {
-                    if fs::roots_still_cover(
-                        permit.granted().roots_json(),
-                        fresh.roots_json(),
-                        path,
-                    ) {
-                        return done;
-                    }
-                    (
-                        "roots_changed",
-                        "the roots of this server changed while the call was running",
-                        false,
-                    )
+    let refusal =
+        match super::authz::authorize(state, &caller.token, server, super::authz::FS_READ).await {
+            Ok(fresh) => {
+                if fs::roots_still_cover(permit.granted().roots_json(), fresh.roots_json(), path) {
+                    return done;
                 }
-                Err(denial) => (denial.reason(), denial.text(), false),
+                (
+                    "roots_changed",
+                    "the roots of this server changed while the call was running",
+                    false,
+                )
             }
-        }
-        Err(_) => ("unavailable", Denial::Unavailable.text(), true),
-    };
+            // (a decision that could not be read is `Unavailable`: its reason word and text, and the call ends as an error below)
+            Err(denial) => (denial.reason(), denial.text(), false),
+        };
     Done {
         reply: ToolReply::error(refusal.0, refusal.1, refusal.2),
         outcome: if refusal.0 == "unavailable" {
@@ -677,18 +650,8 @@ async fn recheck(
 /// (`audit::finish_call` does both) and the row stays `started` ("outcome unknown"). With
 /// `audit::begin_call` in [`performed`] this is the ONLY place where a performed tool call is audited.
 async fn finish_row(state: &AppState, permit: Permit<'_>, outcome: &CallOutcome) {
-    match state.business_db.get().await {
-        Ok(guard) => {
-            let _ = audit::finish_call(Db::new(&guard), permit, outcome).await;
-        }
-        Err(err) => {
-            tracing::warn!(
-                code = format_args!("0x{:08X}", err.code),
-                "mcp: no database connection to finish the audit row"
-            );
-            crate::record_audit_write_failure(audit::ACTION_CALL, "finish failed: no connection");
-        }
-    }
+    // (a store that cannot be reached is `Finished::Unrecorded` like any failure of the write: `finish_call` counts and logs it)
+    let _ = audit::finish_call(&*state.ports.mcp_store, permit, outcome).await;
 }
 
 /// How the [`Outcome`] of a [`Done`] reads as the settled status of a row. A `Done` never ends `started`
@@ -718,13 +681,6 @@ where
     let started = Instant::now();
     let done = build().await;
     let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-    let guard = state.business_db.get().await.map_err(|err| {
-        tracing::warn!(
-            code = format_args!("0x{:08X}", err.code),
-            "mcp: no database connection"
-        );
-        unavailable()
-    })?;
     let record = plan.record(
         caller,
         Ending {
@@ -736,7 +692,7 @@ where
             coalesced: 0,
         },
     );
-    audit::write(Db::new(&guard), &record)
+    audit::write(&*state.ports.mcp_store, &record)
         .await
         .map_err(|failed| Failure::Http(failed.into_api_error()))?;
     state.mcp.metrics.audit_row(done.outcome.as_str());
@@ -760,9 +716,6 @@ pub(crate) async fn audit_refused(
         state.mcp.metrics.coalesced();
         return;
     };
-    let Ok(guard) = state.business_db.get().await else {
-        return;
-    };
     let record = plan.record(
         caller,
         Ending {
@@ -774,7 +727,7 @@ pub(crate) async fn audit_refused(
             coalesced: carried,
         },
     );
-    if audit::write(Db::new(&guard), &record).await.is_ok() {
+    if audit::write(&*state.ports.mcp_store, &record).await.is_ok() {
         state.mcp.metrics.audit_row(outcome.as_str());
     }
 }
@@ -797,13 +750,14 @@ pub(crate) async fn audit_denied_request(
     let Some(plain) = bearer.filter(|text| token::looks_like_token(text)) else {
         return;
     };
-    let Ok(guard) = state.business_db.get().await else {
+    let Ok(Some(row)) = state
+        .ports
+        .mcp_store
+        .find_token_by_hash(&token::hash(plain))
+        .await
+    else {
         return;
     };
-    let Ok(Some(row)) = repo::find_token_by_hash(&guard, &token::hash(plain)).await else {
-        return;
-    };
-    drop(guard);
     let caller = Caller {
         token: row,
         ip: ip.map(str::to_string),

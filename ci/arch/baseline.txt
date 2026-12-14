@@ -127,10 +127,6 @@
 1 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 raw-sql-literal rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
-1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/mcp/repo.rs
-26 raw-sql-call rust-backend/crates/vezha-backend/src/mcp/repo.rs
-26 raw-sql-literal rust-backend/crates/vezha-backend/src/mcp/repo.rs
-3 sql-interpolated rust-backend/crates/vezha-backend/src/mcp/repo.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/metrics_maintenance.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/metrics_maintenance.rs
 11 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/metrics_partition.rs

@@ -21,7 +21,6 @@ use crate::http_harness::{TestApp, TestRequest, next_client_ip};
 use crate::mcp::audit::{self, CallRecord, Outcome};
 use crate::mcp::authz::{self, Denial, FS_READ, Granted, Level, Requirement};
 use crate::mcp::limits::{LimitSettings, TokenLimiter};
-use crate::mcp::repo::Db;
 use crate::mcp::token;
 use crate::mcp_store_tests::World;
 use crate::oidc_stub::SeedUser;
@@ -360,7 +359,6 @@ fn qa_no_tracing_call_in_the_mcp_module_names_the_credential_or_its_hash() {
         ("audit.rs", include_str!("mcp/audit.rs")),
         ("capabilities.rs", include_str!("mcp/capabilities.rs")),
         ("limits.rs", include_str!("mcp/limits.rs")),
-        ("repo.rs", include_str!("mcp/repo.rs")),
         ("token.rs", include_str!("mcp/token.rs")),
         ("endpoint.rs", include_str!("mcp/endpoint.rs")),
         ("admin.rs", include_str!("mcp/admin.rs")),
@@ -1461,9 +1459,9 @@ async fn qa_a_transfer_of_the_cluster_owner_revokes_the_tokens_of_both_owners() 
 async fn qa_who_may_grant_is_the_explicit_owner_in_good_standing() {
     let world = World::create().await;
     let may = |user: Uuid, cluster: Uuid| {
-        let client = &world.client;
+        let state = &world.app.state;
         async move {
-            authz::explicit_owner_may_grant(Db::new(client), cluster, user)
+            authz::explicit_owner_may_grant(state, cluster, user)
                 .await
                 .unwrap()
         }
@@ -1548,8 +1546,8 @@ async fn qa_the_gate_follows_the_last_hello_and_matches_the_capability_exactly()
     let world = World::create().await;
     let (tok, _) = world.mint(&world.owner, &[world.server]).await;
     let say = |list: Vec<String>| {
-        let (client, server) = (&world.client, world.server);
-        async move { record_hello_capabilities(Db::new(client), server, &list).await }
+        let (store, server) = (world.store(), world.server);
+        async move { record_hello_capabilities(store, server, &list).await }
     };
     let strings = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
     say(strings(&["mcp_fs_v1"])).await;
@@ -1673,18 +1671,14 @@ async fn qa_the_audit_row_of_a_failed_call_says_error_and_claims_nothing_the_cal
         length: Some(100),
         ip: None,
     };
-    let outcome: Result<Result<u8, &str>, _> = audit::audited(
-        Db::new(&world.client),
-        &granted,
-        &request,
-        async |_permit| {
+    let outcome: Result<Result<u8, &str>, _> =
+        audit::audited(world.store(), &granted, &request, async |_permit| {
             (
                 Err("the agent did not answer"),
                 audit::CallOutcome::error("mcp_fs_timeout"),
             )
-        },
-    )
-    .await;
+        })
+        .await;
     assert_eq!(outcome, Ok(Err("the agent did not answer")));
     let meta: serde_json::Value =
         serde_json::from_str(&world.scalar("SELECT metadata::text FROM audit_log").await).unwrap();
@@ -1712,7 +1706,7 @@ async fn qa_hostile_text_in_a_record_is_cleaned_and_bounded_so_the_row_is_writte
     hostile.tool = "read\0_file\r\n";
     hostile.path = Some(&long_path);
     hostile.sha256 = Some(&long_sha);
-    audit::write(Db::new(&world.client), &hostile)
+    audit::write(world.store(), &hostile)
         .await
         .expect("the row");
     let row = world
@@ -1755,14 +1749,12 @@ async fn qa_the_ip_of_a_record_is_stored_only_when_it_is_an_address() {
         world.exec("DELETE FROM audit_log").await;
         let mut rec = record(&world, id, "ci bot");
         rec.ip = Some(given);
-        audit::write(Db::new(&world.client), &rec)
-            .await
-            .unwrap_or_else(|e| {
-                panic!(
-                    "the row must be written for {:?}: {e:?}",
-                    &given[..given.len().min(30)]
-                )
-            });
+        audit::write(world.store(), &rec).await.unwrap_or_else(|e| {
+            panic!(
+                "the row must be written for {:?}: {e:?}",
+                &given[..given.len().min(30)]
+            )
+        });
         let row = world
             .client
             .query_one("SELECT ip FROM audit_log", &[])
@@ -1785,12 +1777,9 @@ async fn qa_the_ip_of_a_record_is_stored_only_when_it_is_an_address() {
 async fn qa_the_audit_route_never_shows_the_human_behind_an_mcp_row() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(
-        Db::new(&world.client),
-        &record(&world, id, "nightly report"),
-    )
-    .await
-    .unwrap();
+    audit::write(world.store(), &record(&world, id, "nightly report"))
+        .await
+        .unwrap();
     // a row whose metadata has no name, and one with a name that is not text
     world
         .exec(&format!(
@@ -2281,7 +2270,7 @@ async fn qa_five_unknown_tokens_no_longer_throttle_a_valid_token() {
 async fn qa_the_mcp_audit_rows_die_with_their_cluster_today() {
     let world = World::create().await;
     let (_, id) = world.mint(&world.owner, &[world.server]).await;
-    audit::write(Db::new(&world.client), &record(&world, id, "ci bot"))
+    audit::write(world.store(), &record(&world, id, "ci bot"))
         .await
         .unwrap();
     assert_eq!(
@@ -2425,7 +2414,7 @@ async fn qa_a_failed_audit_insert_echoes_neither_the_row_nor_a_token_into_its_er
     let mut refused = record(&world, id, "SECRET-NAME-8841");
     refused.path = Some("/srv/SECRET-PATH-5531/key");
     let mut causes = vec![
-        audit::write(Db::new(&world.client), &missing_cluster)
+        audit::write(world.store(), &missing_cluster)
             .await
             .unwrap_err()
             .cause,
@@ -2439,7 +2428,7 @@ async fn qa_a_failed_audit_insert_echoes_neither_the_row_nor_a_token_into_its_er
         )
         .await;
     causes.push(
-        audit::write(Db::new(&world.client), &refused)
+        audit::write(world.store(), &refused)
             .await
             .unwrap_err()
             .cause,
@@ -2514,7 +2503,9 @@ async fn qa_the_address_of_a_token_use_is_stored_only_when_it_is_an_address() {
         );
     }
     assert!(
-        crate::mcp::repo::touch_token(&world.client, id, Some(&"8".repeat(65)))
+        world
+            .store()
+            .touch_token(id, Some(&"8".repeat(65)))
             .await
             .is_err(),
         "the table refuses an address text over 64 characters"
@@ -2537,30 +2528,15 @@ async fn tl_a_hello_with_unchanged_capabilities_writes_no_row_version() {
     let same = vec!["mcp_fs_v1".to_string()];
     // the world's server already advertises exactly this set
     let before = xmin(&world).await;
-    crate::mcp::capabilities::record_hello_capabilities(
-        Db::new(&world.client),
-        world.server,
-        &same,
-    )
-    .await;
-    crate::mcp::capabilities::record_hello_capabilities(
-        Db::new(&world.client),
-        world.server,
-        &same,
-    )
-    .await;
+    crate::mcp::capabilities::record_hello_capabilities(world.store(), world.server, &same).await;
+    crate::mcp::capabilities::record_hello_capabilities(world.store(), world.server, &same).await;
     assert_eq!(
         xmin(&world).await,
         before,
         "an unchanged set wrote a new row version"
     );
     let none: Vec<String> = Vec::new();
-    crate::mcp::capabilities::record_hello_capabilities(
-        Db::new(&world.client),
-        world.server,
-        &none,
-    )
-    .await;
+    crate::mcp::capabilities::record_hello_capabilities(world.store(), world.server, &none).await;
     assert_ne!(xmin(&world).await, before, "a changed set is written");
     assert_eq!(
         world
