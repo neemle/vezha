@@ -728,6 +728,61 @@ add 211 "S-RAW-0c: a path-loaded .rs that cannot be read is not reported" tool/s
   'if path.extension().is_some_and(|x| x == "rs") {' \
   'if false && path.extension().is_some_and(|x| x == "rs") {'
 
+# ---- S-RAW-0d: the typed function library (settings.sql_library_files). 216, 221, 222 and 223 are killed by the unit tests of the checker
+# (cargo test, the harness default), the others by section 21 of test-arch-gate.sh or by test-baseline-guard.sh. The mutants of the
+# compiler-guard side (the exemption list read by check-sql-lint.sh) are 32 to 50 of scripts/ci/test-check-sql-lint-mutants.sh.
+add 212 "S-RAW-0d: the PR guard does not notice sql_library_files gaining a file" bg \
+  '    for entry in sorted(set(str_list(head_path, hs, "sql_library_files")) - set(str_list(base_path, bs, "sql_library_files"))):' \
+  '    for entry in sorted(set(str_list(head_path, hs, "sql_library_files")) & set()):'
+add 213 "S-RAW-0d: no file is a library file (the declarations-only rules never apply)" tool/src/main.rs \
+  '.any(|f| f.as_str() == rel.as_str()),' \
+  '.any(|f| f.as_str() == "-"),'
+add 214 "S-RAW-0d: a library file that does not exist is accepted (pre-authorisation of a file someone creates later)" tool/src/main.rs \
+  'if !universe.iter().any(|u| u == f) {' \
+  'if false && !universe.iter().any(|u| u == f) {'
+add 215 "S-RAW-0d: a free function with a body in a library file is accepted" tool/src/visit.rs \
+  '        if self.cx.library {
+            self.escape(
+                &format!(
+                    "a free function' \
+  '        if false && self.cx.library {
+            self.escape(
+                &format!(
+                    "a free function'
+add 216 "S-RAW-0d: a string literal outside the typed declarations of a library file is accepted" tool/src/visit.rs \
+  'if self.cx.library && !self.in_library_macro() {' \
+  'if false && self.cx.library && !self.in_library_macro() {'
+add 217 "S-RAW-0d: an impl QueryFragment in a library file is accepted (the file is a binding module)" tool/src/visit.rs \
+  '&& (!self.cx.binding_ok || self.cx.library)' \
+  '&& (!self.cx.binding_ok)'
+add 218 "S-RAW-0d: a macro other than the typed declarations in a library file is accepted" tool/src/visit.rs \
+  'if self.cx.library && !LIBRARY_MACROS.contains(&name.as_str()) {' \
+  'if false && self.cx.library && !LIBRARY_MACROS.contains(&name.as_str()) {'
+add 219 "S-RAW-0d: a mod in a library file is accepted" tool/src/visit.rs \
+  '        if self.cx.library {
+            self.escape(
+                &format!(
+                    "a `mod {}`' \
+  '        if false && self.cx.library {
+            self.escape(
+                &format!(
+                    "a `mod {}`'
+add 220 "S-RAW-0d: the whitelist of operator tokens takes any text that starts with :: (a second cast token)" tool/src/config.rs \
+  'if t == "::jsonb" {' \
+  'if t.starts_with("::") {'
+add 221 "S-RAW-0d: the closed list of library macros is widened with format" tool/src/visit.rs \
+  '    "joinable",
+];' \
+  '    "joinable",
+    "format",
+];'
+add 222 "S-RAW-0d: a library file need not be named by sql_binding_globs" tool/src/config.rs \
+  'if !self.settings.sql_binding_globs.iter().any(|g| g == f) {' \
+  'if false && !self.settings.sql_binding_globs.iter().any(|g| g == f) {'
+add 223 "S-RAW-0d: a library file may be a glob (a whole directory of declarations-only files)" tool/src/config.rs \
+  'if f.contains(['"'"'*'"'"', '"'"'?'"'"', '"'"'\\'"'"'])' \
+  'if f.contains(['"'"'?'"'"', '"'"'\\'"'"'])'
+
 check_targets() { # dry pass: every selected mutant's old text must still exist in the file it targets (QA of S-RAW-0, finding 14)
   local i src content stale=0
   for i in "${!ids[@]}"; do

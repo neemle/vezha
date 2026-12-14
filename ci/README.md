@@ -1160,7 +1160,7 @@ The two test-code twins are informational **by construction** (`ALWAYS_INFORMATI
 counted state needs none. They are printed in the report and never fail a mode. The PR guard also reads the new config entries:
 `sql_migration_globs` and `sql_file_skip_dirs` may not gain an entry and a `[[sql_file_allow]]` may not be new without the owner.
 S-RAW-0b adds to that list: `sql_binding_globs`, `sql_operator_tokens`, `process_spawn_globs` and `ffi_extern_globs` may not gain an
-entry, `db_crate_names` / `db_crate_name_parts` may not lose one, a `[[db_crate_allow]]` entry (or a crate in one) and a
+entry (S-RAW-0d: nor may `sql_library_files`, the typed function library whose binding macros both gates count as zero), `db_crate_names` / `db_crate_name_parts` may not lose one, a `[[db_crate_allow]]` entry (or a crate in one) and a
 `[[rust_out_of_scope]]` directory may not be new, and `no_sql_waivers` may not stop being `true`.
 
 **The waiver switch (`settings.no_sql_waivers = true`, S-RAW-0b).** The plan says `[[allow_sql]]` "is empty and stays empty" and that
@@ -1243,6 +1243,32 @@ It FAILS CLOSED on a run that did not finish, output that is not JSON, a build t
 listed item (a config problem) and a missing source or dep-info. The ordinary clippy gate is untouched: it reads `rust-backend/clippy.toml`
 (the `tonic::Status` list of VEZHA-253), the SQL lists live in `ci/sql-lint/` and are reached by `CLIPPY_CONF_DIR`.
 
+**The typed function library is allowed there BY CONFIG, counted as zero, and only there (S-RAW-0d; owner decision 2026-12-13, working
+default D7: a typed binding of a database function is not raw SQL, it is a Rust signature and no string reaches the store).** The typed
+binding macros are disallowed paths (a binding anywhere is a site of the pin), and the library of S-RAW-2 is made of them (25
+`define_sql_function!`, four `infix_operator!`, one `postfix_operator!` in `functions.rs`; the `table!` declarations of `catalog.rs`), so the
+two gates exempt exactly one thing: `settings.sql_library_files` of `ci/arch/architecture.toml`, a list of EXACT files, each also named by
+`sql_binding_globs`. The scan reads the list natively (rule `diesel-raw-escape`); `check-sql-lint.sh` reads the same list (`sql_lint.py
+library`, an independent reader of the source text) and SUBTRACTS the typed-binding macro reports (`diesel::define_sql_function`,
+`infix_operator`, `postfix_operator`, `prefix_operator`, `declare_sql_function`) of those files from the production run BEFORE it compares
+with the pin: a call, a type, an `unsafe` or a driver call in a library file is a site like any other, and so is the same macro in any other
+file, a binding module included (`channels.rs` and `tx.rs` hold real code beside their one binding each; they are NOT library files and their two
+bindings stay in the pin until they move into `functions.rs`). The pin therefore does not rise for the library (318 before S-RAW-3, 292 on
+the merged tree: only S-RAW-3's removal of `mcp/repo.rs` moved it). The exemption is void unless the file **holds declarations only**, and
+both gates check that on every run, so it cannot outlive what it was granted to: the file exists, is tracked and is a binding module; no
+free function with a body (`fn main`, a helper that builds text), no `impl QueryFragment`, no `unsafe`, no `mod`, `extern`,
+`static` or `macro_rules!`; no macro invocation but the typed declarations (`define_sql_function!`, the operator macros, `table!`,
+`allow_tables_to_appear_in_same_query!`, `joinable!`: no `format!`, `concat!`, `include_str!`); no string literal anywhere but the text of a
+typed declaration, where every `sql_name` is a plain lower-case identifier off the deny-list (`sql_dangerous_functions`) and every operator
+text is on the closed list `sql_operator_tokens` (the one cast token is `::jsonb`, the library's `text -> jsonb` postfix operator; another
+cast is refused by the config check). The methods of an `impl` / trait (the glue of the regular-expression operators, the `FromSql` of a
+marker type) may have a body: they hold no string, macro or `unsafe`, and every database sink in them is a site of the pin anyway. The
+list is a PR-guard kind (`baseline_guard.py`: a new entry needs the owner's `baseline-accepted` label; removing one is free), the checker
+stops when a listed file does not exist (a file that is not there yet is not authorised in advance, the same rule as the place lists), and
+`migrator.rs` / `diesel_migrations` of S-RAW-1 are NOT listed because that slice is not in this tree: the integration that merges S-RAW-1
+adds the file, the binding entry and the `[[db_crate_allow]]` allowance together (`test-check-sql-lint.sh` fails when `migrator.rs` exists and
+the map does not list it, and when the map lists it while it does not; `test-arch-gate.sh` section 21 plants both refusals).
+
 What it does NOT cover: code that a Linux build does not compile (`cfg(windows)`, `cfg(not(unix))`: the scan reads it); a macro defined in
 ANOTHER crate (clippy does not lint the expansion of an external macro: measured; so the scan refuses `#[macro_export]`, a proc-macro crate
 and a proc-macro function, rule `exported-macro`, none exist); a driver whose paths are not in the list (the dependency graph is the control
@@ -1254,12 +1280,12 @@ script prints the count of the sites in test code, the owner's question D2). The
 not apply to it: there is nothing to waive, a line of the pin is the only exemption. Typed bindings: the names of SQL functions are
 reviewed against the closed deny-list `settings.sql_dangerous_functions` (`query_to_xml*`, `dblink*`, `lo_*`, `pg_read_*`, `pg_ls_*`,
 `pg_terminate_*`, `pg_sleep*`, `copy`, ...) in EVERY module, the pinned ones too; `sql_binding_globs` names only files that exist (the checker
-stops otherwise: the plan's `functions.rs` / `catalog.rs` were listed before they existed). The one reviewed exception is `set_config`,
+stops otherwise: the plan's `functions.rs` / `catalog.rs` were listed before they existed; they exist since S-RAW-2 and are listed since S-RAW-0d). The one reviewed exception is `set_config`,
 bound in `tx.rs` for the per-transaction timeouts (typed, bound arguments): it can change any setting of the session, which is why it is
 reviewed in `rust-backend/TESTING.md` and not on the deny-list.
 
-`bash scripts/ci/test-check-sql-lint.sh` (51 cases, 38 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 25 s),
-`bash scripts/ci/test-check-sql-lint-mutants.sh` (31 mutants of the guard, each must turn the self-test red) and
+`bash scripts/ci/test-check-sql-lint.sh` (91 cases, 73 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 1 min),
+`bash scripts/ci/test-check-sql-lint-mutants.sh` (50 mutants of the guard, each must turn the self-test red) and
 `bash scripts/ci/test-evasion-acceptance.sh` (the 456 evasion shapes of `tools/arch-check/qa`, each judged by the compiler guard, the scan or a
 documented limit; by hand, it compiles two generated crates) run it down.
 
@@ -1333,7 +1359,7 @@ bash scripts/ci/test-arch-gate.sh                  # the self-test: planted viol
 bash scripts/ci/test-arch-gate-mutants.sh          # by hand: 211 mutants of the tool, the gate, baseline-guard and check-ci-guards must all be killed (the unit tests of the tool count)
 bash scripts/ci/check-sql-lint.sh                  # S-RAW-0c, the compiler-resolved guard (a full clippy run of rust-backend, three times); --refresh after a removal
 bash scripts/ci/test-check-sql-lint.sh             # its self-test (a fake cargo, no compile)
-bash scripts/ci/test-check-sql-lint-mutants.sh     # by hand: 31 mutants of the guard, each must turn that self-test red
+bash scripts/ci/test-check-sql-lint-mutants.sh     # by hand: 50 mutants of the guard, each must turn that self-test red
 bash scripts/ci/test-evasion-acceptance.sh         # by hand: the 456 evasion shapes, each flagged by the compiler guard, the scan or a named limit
 ```
 

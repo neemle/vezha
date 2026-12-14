@@ -74,6 +74,8 @@ exec python3 -I "$FAKE_HELPER" "$mode" "$FAKE_REPO" "$FAKE_TARGET"
 FAKE
 chmod +x "$tmp/bin/cargo"
 
+ADAPTER_SRC=rust-backend/crates/vezha-adapter-postgres/src
+LIBFILE=$ADAPTER_SRC/functions.rs
 # the tree of the guard: its scripts, its configuration, a fake workspace of three crates, a git repository around them
 build_tree() {
   rm -rf "$tmp/t" "$tmp/target" "$tmp/cargo-home"
@@ -83,6 +85,10 @@ build_tree() {
   cp "$root/ci/baselines/sql-lint.txt" "$tmp/t/ci/baselines/"
   cp "$root/rust-backend/Cargo.lock" "$tmp/t/rust-backend/Cargo.lock"
   cp "$root/rust-backend/.cargo/config.toml" "$tmp/t/rust-backend/.cargo/config.toml"
+  # S-RAW-0d: the arch map (settings.sql_library_files is read from it) and the two files of the typed function library
+  mkdir -p "$tmp/t/ci/arch" "$tmp/t/$ADAPTER_SRC"
+  cp "$root/ci/arch/architecture.toml" "$tmp/t/ci/arch/architecture.toml"
+  for f in functions.rs catalog.rs tx.rs channels.rs; do cp "$root/$ADAPTER_SRC/$f" "$tmp/t/$ADAPTER_SRC/$f"; done
   for f in crates/vezha-backend/src/main.rs crates/vezha-adapter-postgres/src/lib.rs crates/a/src/lib.rs crates/a/tests/t.rs; do
     mkdir -p "$(dirname "$tmp/t/rust-backend/$f")"
     echo "fn main() {}" >"$tmp/t/rust-backend/$f"
@@ -181,6 +187,149 @@ if diff <(grep -v '^#' "$tmp/t/ci/baselines/sql-lint.txt" | sort) <(grep -v '^#'
   cases=$((cases + 1)); echo "ok: the refreshed pin equals the committed one (the fake reported the pin)"
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: --refresh changed the pin although the run reported the pin"
+fi
+
+# ------------------------------------------------------------------------------- S-RAW-0d: the typed function library
+# The typed-binding macros (`define_sql_function!`, the operator macros) of the files of settings.sql_library_files (ci/arch/architecture.toml)
+# are counted as zero, and only while the file holds declarations only; the same macro anywhere else is a site of the pin.
+build_tree
+run
+check "PASS the real arch map: the library files hold declarations only" 0 'library OK: 2 file\(s\) hold typed declarations only'
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::define_sql_function $LIBFILE" FAKE_ONLY=prod
+check "PASS a define_sql_function! of the typed library is counted as zero (the pin does not rise for the library)" 0 'check-sql-lint: OK'
+printf '%s\n' "$out" | grep -q '1 typed bindings of 1 library file(s) counted as zero (define_sql_function 1)' \
+  && { cases=$((cases + 1)); echo "ok: the summary line says how many bindings were counted as zero"; } \
+  || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the summary line does not say what was counted as zero"; }
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::infix_operator $ADAPTER_SRC/catalog.rs" FAKE_ONLY=prod
+check "PASS an operator macro of the second library file is counted as zero too" 0 'check-sql-lint: OK'
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/other.rs" FAKE_ONLY=prod
+check "PLANTED a define_sql_function! anywhere else is a site of the pin (the library is the ONE home)" 1 'other.rs'
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::define_sql_function $ADAPTER_SRC/tx.rs" FAKE_ONLY=prod
+check "PLANTED a second binding in tx.rs (a binding module that is NOT a library file stays in the pin)" 1 'tx.rs'
+
+build_tree
+run FAKE_EXTRA_SITE="diesel::sql_query $LIBFILE" FAKE_ONLY=prod
+check "PLANTED a diesel::sql_query in a library file (only the typed-binding MACROS are exempt there)" 1 'diesel::sql_query'
+
+build_tree
+run FAKE_EXTRA_SITE="tokio_postgres::Client::batch_execute $LIBFILE" FAKE_ONLY=prod
+check "PLANTED a driver call in a library file" 1 'batch_execute'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/ghost.rs",#'
+run
+check "PLANTED the library list is widened to a file that does not exist (no pre-authorisation of a file someone creates later)" 1 'ghost.rs: settings.sql_library_files names a file that does not exist'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",#'
+run
+check "PLANTED the library list is widened to a binding module that is not a library file (tx.rs holds real code)" 1 'tx.rs: line [0-9]+: a (free function|string literal)'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/other.rs",#'
+printf 'pub struct Other;\n' >"$tmp/t/$ADAPTER_SRC/other.rs"
+(cd "$tmp/t" && git add -A && git commit -qm other)
+run
+check "PLANTED a library file that sql_binding_globs does not name (a library file is a binding module first)" 1 'other.rs: not named by settings.sql_binding_globs'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/untracked.rs",#'
+tedit ci/arch/architecture.toml 's#^(sql_binding_globs = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/untracked.rs",#'
+printf 'pub struct Untracked;\n' >"$tmp/t/$ADAPTER_SRC/untracked.rs"
+run
+check "PLANTED a library file that git does not track" 1 'untracked.rs: settings.sql_library_files names a file that git does not track'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",#'
+run
+check "PLANTED a library file listed twice" 1 'lists .*functions.rs twice'
+
+build_tree
+tedit ci/arch/architecture.toml 's#^(sql_library_files = \[)$#\1\n  "rust-backend/crates/vezha-adapter-postgres/src/*.rs",#'
+run
+check "PLANTED a glob in the library list" 1 'a library file is a concrete relative path'
+
+build_tree
+tedit ci/arch/architecture.toml '/^sql_library_files = \[/,/^\]/d'
+run FAKE_EXTRA_SITE="diesel::define_sql_function $LIBFILE" FAKE_ONLY=prod
+check "PLANTED the library list is emptied: nothing is exempt any more (the same binding is a site of the pin again)" 1 'functions.rs'
+
+for plant in \
+  'pub fn helper() -> i32 { 1 }|a free function with a body' \
+  'fn main() {}|a free function with a body' \
+  'pub const Q: &str = "SELECT id FROM users WHERE id = 1";|a string literal outside the typed declarations' \
+  'pub const Q: &str = "hello";|a string literal outside the typed declarations' \
+  'pub const Q: &[u8] = b"hello";|a string literal outside the typed declarations' \
+  'impl QueryFragment<Pg> for Raw { fn walk_ast(&self) -> i32 { 1 } }|impl QueryFragment' \
+  'pub trait Fmt { fn q(&self) -> String { format!("{}", 1) } }|macro `format!`' \
+  'pub const Q: &str = include_str!("q.txt");|macro `include_str!`' \
+  'macro_rules! sneaky { () => {} }|macro_rules!' \
+  'pub mod inner { pub struct S; }|a `mod`' \
+  'mod elsewhere;|a `mod`' \
+  'pub static S: i32 = 1;|a `static`' \
+  'extern "C" { pub fn f(); }|an `extern` item' \
+  'pub unsafe fn danger() {}|`unsafe`' \
+  'pub trait Danger { fn f(&self) { unsafe { } } }|`unsafe`' \
+  'pub trait Nest { fn f(&self) { fn inner() {} } }|nested in a body' \
+  'diesel::define_sql_function! { #[sql_name = "pg_sleep"] fn nap(a: Text) -> Text; }|settings.sql_dangerous_functions' \
+  'diesel::define_sql_function! { fn lo_import(a: Text) -> Text; }|settings.sql_dangerous_functions' \
+  'diesel::define_sql_function! { #[sql_name = "1) OR (true"] fn evil(a: Text) -> Text; }|not a plain \(schema-qualified\)' \
+  'diesel::infix_operator!(Eq, " = ", backend: Pg);|not one of settings.sql_operator_tokens' \
+  'diesel::postfix_operator!(Cast, "::text", Text, backend: Pg);|not one of settings.sql_operator_tokens' \
+  'diesel::infix_operator!(Two, " ~ ", " = ", backend: Pg);|a second string literal'; do
+  text=${plant%%|*}
+  why=${plant#*|}
+  build_tree
+  printf '%s\n' "$text" >>"$tmp/t/$LIBFILE"
+  run
+  check "PLANTED in a library file: $text" 1 "functions.rs: line [0-9]+: .*($why)"
+done
+
+build_tree
+printf '%s\n' 'diesel::define_sql_function! { #[sql_name = "pg_sleep"] fn nap(a: Text) -> Text; }' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED the exemption is void when the library is not declarations only: the run stops, it does not fall back to the pin" 1 'the exemption of the typed bindings from the pin is void'
+
+build_tree
+printf '%s\n' 'pub const BROKEN: &str = "unterminated;' >>"$tmp/t/$LIBFILE"
+run
+check "PLANTED a library file that cannot be read as Rust is not exempt (fails closed)" 1 'cannot be read as Rust'
+
+build_tree
+tedit ci/arch/architecture.toml 's#, "::jsonb"\]#]#'
+run
+check "PLANTED the cast token leaves the whitelist: the postfix_operator of the library has no allowed text any more" 1 'the operator text .::jsonb. is not one of settings.sql_operator_tokens'
+
+# the integration of S-RAW-1 adds migrator.rs and diesel_migrations: they are not in this tree, so they are not listed (the arch checker stops on
+# a place that names no file and on an allowance for a crate the manifest does not name: s0d8, s0d8b, s0d8c of test-arch-gate.sh). The pin
+# below makes the integration add them: once migrator.rs exists the config must list it AND the allowance, and until then it must not.
+MIGRATOR=$ADAPTER_SRC/migrator.rs
+listed_binding=$(grep -c "^ *\"$MIGRATOR\"," "$root/ci/arch/architecture.toml" || true)
+listed_crate=$(awk '/^\[\[/ { insec = ($0 == "[[db_crate_allow]]"); adapter = 0 }
+  insec && /^manifest = .*vezha-adapter-postgres\/Cargo.toml/ { adapter = 1 }
+  insec && adapter && /^crates = / && /"diesel_migrations"/ { n++ }
+  END { print n + 0 }' "$root/ci/arch/architecture.toml")
+cases=$((cases + 1))
+if [ -e "$root/$MIGRATOR" ]; then
+  if [ "$listed_binding" = 1 ] && [ "$listed_crate" -ge 1 ]; then
+    echo "ok: migrator.rs exists and the arch map lists it in sql_binding_globs and diesel_migrations in [[db_crate_allow]] (the S-RAW-1 integration did)"
+  else
+    failures=$((failures + 1)); echo "FAIL: $MIGRATOR exists: the S-RAW-1 integration must add it to settings.sql_binding_globs and diesel_migrations to the [[db_crate_allow]] of the adapter in ci/arch/architecture.toml (TODO(S-RAW-1 integration))"
+  fi
+else
+  if [ "$listed_binding" = 0 ] && [ "$listed_crate" = 0 ]; then
+    echo "ok: $MIGRATOR is not in the tree and is not listed (the S-RAW-1 integration adds the file, the binding entry and the diesel_migrations allowance together)"
+  else
+    failures=$((failures + 1)); echo "FAIL: ci/arch/architecture.toml lists migrator.rs / diesel_migrations although $MIGRATOR is not in the tree (a place that does not exist is not authorised in advance)"
+  fi
 fi
 
 # ------------------------------------------------------------------------------------------- PLANTED: the configuration

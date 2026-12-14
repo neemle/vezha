@@ -26,6 +26,14 @@
 #      compared with ci/baselines/sql-lint.txt, the PIN of the places that may still hold such a call: a new (path, file) group or a
 #      higher count FAILS, and (no slack) so does a lower one that the baseline does not record yet. The legacy places are DEBT, each
 #      removed by the S-RAW slice that owns the file (ci/README.md); the production sources carry NO `#[allow]` for it.
+#      ONE exemption (S-RAW-0d): the typed-binding macros (`define_sql_function!`, the operator macros) of the files of
+#      `settings.sql_library_files` in ci/arch/architecture.toml, the typed function library of the Postgres adapter, are counted as
+#      zero. A typed binding is a Rust signature, no string reaches the store (D7); it is allowed THERE BY CONFIG and a macro anywhere
+#      else is a site of the pin. A library file is exempt only while `sql_lint.py library` says it holds declarations only (exists,
+#      tracked, a binding module, no free function with a body, no `impl QueryFragment`, no string literal or macro but the typed
+#      declarations, every `sql_name` a plain identifier off the deny-list, every operator text on the closed list); the run stops
+#      otherwise, so the exemption cannot outlive the file it was granted to. Only the MACRO reports are subtracted: a call, a type or
+#      an `unsafe` in a library file is a site like any other.
 #   3. the ALL-TARGETS run: every tracked `.rs` file of the workspace must be compiled by some target (the dep-info of the run lists
 #      every source rustc read), or be named in ci/sql-lint/uncompiled-allow.txt; a non-.rs file that a production target compiles in
 #      (include_str!, include!, #[path]) must be named in ci/sql-lint/compiled-data-allow.txt. A file the compiler never reads is a
@@ -79,6 +87,10 @@ FLAGS=(-A clippy::all --force-warn clippy::disallowed_methods --force-warn clipp
 echo "check-sql-lint: 0. preconditions"
 lint cargo-config "$root"
 lint check-config "$conf/clippy.toml"
+# S-RAW-0d: the typed function library (settings.sql_library_files of the arch map) holds declarations only; the typed-binding macros of
+# those files are counted as zero below, and only while this check passes
+arch_map="$root/ci/arch/architecture.toml"
+lint library "$root" "$arch_map"
 export CARGO_TERM_COLOR=never CLIPPY_CONF_DIR="$conf"
 for f in "$canary_backend" "$canary_adapter"; do
   [ ! -e "$f" ] || fail "$f exists before the run (a leftover of an interrupted run, or a file of that name that someone committed): remove it"
@@ -116,7 +128,7 @@ lint canary "$conf/clippy.toml" "$work/canary-backend.json" "$work/canary-adapte
 # 2. the production run against the pin
 echo "check-sql-lint: 2. production targets (--workspace --lib --bins) against ci/baselines/sql-lint.txt"
 run_clippy "$work/prod.json" --workspace --lib --bins
-lint sites "$root" "$ws" "$work/prod.json" >"$work/current.txt"
+lint sites "$root" "$ws" "$arch_map" "$work/prod.json" >"$work/current.txt"
 hint="scripts/ci/check-sql-lint.sh --refresh   # then review 'git diff ci/baselines/sql-lint.txt'; the baseline may only SHRINK (the PR guard refuses a rise)"
 if [ "$refresh" -eq 1 ]; then
   python3 -I "$root/scripts/ci/baseline.py" refresh-counted "$baseline" "$work/current.txt" \

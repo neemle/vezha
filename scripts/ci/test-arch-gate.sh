@@ -1715,6 +1715,99 @@ plant_file s0c14 outside/bad.rs "$(printf 'pub fn f() {} // \xff\xfe')"
 printf '#[path = "../../../outside/bad.rs"]\nmod bad;\n' >>"$work/s0c14/crates/core-domain/src/pure.rs"
 hit s0c14 outside/bad.rs parse-error "S-RAW-0c planted: a #[path]-loaded .rs file that is not valid UTF-8 is a parse-error finding"
 
+# ---- 21. S-RAW-0d (VEZHA-29): the typed function LIBRARY (settings.sql_library_files) is the one explicit home of the typed-binding
+# macros and holds declarations ONLY. A library file is a plant of `functions.rs` in the adapter of ok/ (declared by `pub mod functions;`),
+# named by sql_binding_globs AND sql_library_files; each plant breaks the declarations-only rule in one way and must be a diesel-raw-escape
+# finding in that file. The cast token `::jsonb` is the one operator text that carries a letter (config unit tests pin `::text` refused).
+LIBF=crates/core-adapter/src/functions.rs
+LIBCFG='sql_binding_globs = ["crates/core-adapter/src/functions.rs"]\nsql_library_files = ["crates/core-adapter/src/functions.rs"]\nsql_operator_tokens = ["~", "::jsonb"]\nsql_dangerous_functions = ["pg_sleep*", "lo_*"]'
+LIBBODY='use diesel::sql_types::{BigInt, Text};
+diesel::define_sql_function! {
+    /// the key of a lock
+    fn pg_advisory_xact_lock(key: BigInt) -> BigInt;
+}
+diesel::define_sql_function! {
+    #[sql_name = "coalesce"]
+    fn coalesce_text(a: Text, b: Text) -> Text;
+}
+diesel::infix_operator!(RegexMatch, " ~ ", backend: Pg);
+diesel::postfix_operator!(TextAsJsonb, "::jsonb", Jsonb, backend: Pg);
+pub trait Glue: Sized {
+    fn glue(self) -> i32 { 1 }
+}'
+libplant() { # libplant <name> [text appended to the library file]: ok/ + a clean library file (+ the text) wired into the adapter
+  plant_file "$1" "$LIBF" "$LIBBODY"
+  [ -z "${2:-}" ] || printf '%s\n' "$2" >>"$work/$1/$LIBF"
+  printf 'pub mod functions;\n' >>"$work/$1/crates/core-adapter/src/lib.rs"
+  setcfg "$1" "$LIBCFG"
+}
+libplant s0d1
+quiet s0d1 "S-RAW-0d control: a declarations-only library file (functions with the typed macros, an operator, a cast token, a glue method with a body) is green"
+libplant s0d1b
+sed -i 's#^sql_library_files = .*##' "$work/s0d1b/architecture.toml"
+sed -i 's#^sql_binding_globs = .*#sql_binding_globs = ["crates/core-adapter/src/functions.rs"]#' "$work/s0d1b/architecture.toml"
+quiet s0d1b "S-RAW-0d control: the same file as a plain binding module (not a library file) is green too"
+n=0
+for plant in \
+  'pub fn helper() -> i32 { 1 }' \
+  'fn main() {}' \
+  'pub fn nested() { fn inner() {} }' \
+  'pub const Q: &str = "SELECT id FROM users WHERE id = 1";' \
+  'pub const Q: &str = "hello";' \
+  'pub const Q: &[u8] = b"hello";' \
+  'impl QueryFragment<Pg> for Raw { fn walk_ast<'"'"'b>(&'"'"'b self, pass: AstPass<'"'"'_, '"'"'b, Pg>) -> QueryResult<()> { Ok(()) } }' \
+  'pub trait Fmt { fn q(&self) -> String { format!("{}", 1) } }' \
+  'pub const Q: &str = include_str!("q.txt");' \
+  'macro_rules! sneaky { () => {} }' \
+  'pub mod inner { pub struct S; }' \
+  'diesel::define_sql_function! { #[sql_name = "pg_sleep"] fn nap(a: Text) -> Text; }' \
+  'diesel::define_sql_function! { fn pg_sleep(a: Text) -> Text; }' \
+  'diesel::define_sql_function! { #[sql_name = "1) OR (true"] fn evil(a: Text) -> Text; }' \
+  'diesel::infix_operator!(Eq, " = ", backend: Pg);' \
+  'diesel::postfix_operator!(Cast, "::text", Text, backend: Pg);'; do
+  n=$((n + 1))
+  libplant "s0d2$n" "$plant"
+  hit "s0d2$n" "$LIBF" diesel-raw-escape "S-RAW-0d planted: $plant in a library file"
+done
+libplant s0d3 'pub fn helper() -> i32 { 1 }'
+sed -i 's#^sql_library_files = .*##' "$work/s0d3/architecture.toml"
+quiet s0d3 "S-RAW-0d control: a free function in a binding module that is NOT a library file is not a finding"
+# (b) the list is a list of files that exist, are binding modules, and are exact paths
+libplant s0d4
+printf 'diesel::infix_operator!(Raw, " = ", backend: Pg);\n' >>"$work/s0d4/$LIBF"
+sed -i 's#^sql_operator_tokens = .*#sql_operator_tokens = ["~", "::jsonb", "="]#' "$work/s0d4/architecture.toml"
+quiet s0d4 "S-RAW-0d control: an operator that IS on the closed list is green in a library file (the list is the whitelist)"
+libplant s0d5
+sed -i 's#^sql_library_files = .*#sql_library_files = ["crates/core-adapter/src/ghost.rs"]#' "$work/s0d5/architecture.toml"
+sed -i 's#^sql_binding_globs = .*#sql_binding_globs = ["crates/core-adapter/src/functions.rs", "crates/core-adapter/src/ghost.rs"]#' "$work/s0d5/architecture.toml"
+tool "$work/s0d5" --mode report
+expect_rc 2 "S-RAW-0d planted: sql_library_files naming a file that does not exist stops the run (no pre-authorisation of a file someone creates later)"
+expect_out 'sql_library_files .*ghost.rs.* is not a file of the tree' "S-RAW-0d: the refusal says why"
+libplant s0d6
+sed -i 's#^sql_library_files = .*#sql_library_files = ["crates/core-adapter/src/lib.rs"]#' "$work/s0d6/architecture.toml"
+tool "$work/s0d6" --mode report
+expect_rc 2 "S-RAW-0d planted: a library file that sql_binding_globs does not name is refused (a library file is a binding module first)"
+for bad in '"crates/core-adapter/src/*.rs"' '"crates/core-adapter/src/../src/functions.rs"' '"crates/core-adapter/src/functions.txt"' '"crates/core-adapter/src/functions.rs", "crates/core-adapter/src/functions.rs"'; do
+  libplant s0d7
+  sed -i "s#^sql_library_files = .*#sql_library_files = [$bad]#" "$work/s0d7/architecture.toml"
+  tool "$work/s0d7" --mode report
+  expect_rc 2 "S-RAW-0d planted: sql_library_files = [$bad] is refused (concrete .rs files, no glob, no duplicate)"
+done
+# (c) the same rules hold for the two entries the S-RAW-1 integration adds: accepted when the file exists, refused when it does not
+fresh s0d8 ok
+setcfg s0d8 'sql_binding_globs = ["crates/core-adapter/src/migrator.rs"]'
+quiet s0d8 "S-RAW-0d: a binding-module entry for migrator.rs is accepted when the file exists"
+fresh s0d8b ok
+setcfg s0d8b 'sql_binding_globs = ["crates/core-adapter/src/migrator_gone.rs"]'
+tool "$work/s0d8b" --mode report
+expect_rc 2 "S-RAW-0d: the same entry for a migrator.rs that is not in the tree stops the run (the S-RAW-1 integration adds it together with the file)"
+fresh s0d8c ok
+dbcfg s0d8c
+sed -i 's#^crates = \["tokio-postgres"\]#crates = ["tokio-postgres", "diesel_migrations"]#' "$work/s0d8c/architecture.toml"
+tool "$work/s0d8c" --mode report
+expect_rc 2 "S-RAW-0d: a [[db_crate_allow]] entry for diesel_migrations stops the run while the manifest does not name the crate (added with the dependency by the S-RAW-1 integration)"
+expect_out 'which the manifest does not name' "S-RAW-0d: the refusal says why"
+
 if [ "$failures" -ne 0 ]; then
   echo "test-arch-gate: $failures check(s) FAILED" >&2
   exit 1

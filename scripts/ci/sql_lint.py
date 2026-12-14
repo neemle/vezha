@@ -9,7 +9,11 @@ looks at the source text. Commands (each prints its findings and exits 1, or exi
   check-config CONFIG            the config is exactly the three REQUIRED lists (no path missing, none extra, every entry has a
                                  reason and allow-invalid = true)
   canary CONFIG JSON...          every REQUIRED path (but the NOT_CANARIED ones) is REPORTED by the canary run
-  sites JSON... > counted        the production run reduced to `<count> <path> <file>`
+  sites ROOT PREFIX ARCH JSON... > counted
+                                 the production run reduced to `<count> <path> <file>`; the typed-binding macros of the files of
+                                 settings.sql_library_files of ARCH (ci/arch/architecture.toml) are counted as zero (S-RAW-0d)
+  library ROOT ARCH              every file of settings.sql_library_files exists, is tracked, is a binding module and holds typed
+                                 declarations only (S-RAW-0d: the condition of that exemption)
   compiled ROOT JSON...          every tracked .rs of the workspace is compiled by some target, or allow-listed; the non-.rs files
                                  that production targets compile in are allow-listed
   inventory                      the pinned public entry points of the SQL crates that take SQL text
@@ -271,9 +275,14 @@ def cmd_canary(argv):
 def cmd_sites(argv):
     root = argv[0]
     prefix = argv[1]  # the workspace directory relative to the repository root, e.g. rust-backend
+    # S-RAW-0d: the typed-binding macros of the typed function library are counted as zero, and only there: a (macro, file) pair is
+    # subtracted when the file is on settings.sql_library_files AND passes the declarations-only check (`library_files` fails the run
+    # otherwise). Every other report of a library file (a call, a type, `unsafe`) stays in the count.
+    library = set(library_files(root, argv[2]))
     counts = collections.Counter()
     ignored = 0
-    for path in argv[2:]:
+    exempt = collections.Counter()
+    for path in argv[3:]:
         run = Run(path)
         seen = set()
         for kind, name, file, line, inner in run.hits():
@@ -288,10 +297,19 @@ def cmd_sites(argv):
             absolute = repo_relative(file, root)  # an absolute path: generated code in an in-tree target directory, or a registry source
             if absolute is not None and absolute.startswith("<external>"):
                 die(f"{path}: a hit in a source outside the repository ({file}): {name}")
-            counts[(name, absolute if absolute is not None else f"{prefix}/{file.replace(chr(92), '/')}")] += 1
+            where = absolute if absolute is not None else f"{prefix}/{file.replace(chr(92), '/')}"
+            if kind == "macro" and name in REQUIRED_MACROS and where in library:
+                exempt[(name, where)] += 1
+                continue
+            counts[(name, where)] += 1
     for (name, file), count in sorted(counts.items(), key=lambda kv: (kv[0][1], kv[0][0])):
         print(f"{count} {name} {file}")
-    print(f"sql-lint: {sum(counts.values())} sites in {len(counts)} (path, file) groups; {ignored} hits inside diesel's own macros ignored", file=sys.stderr)
+    per_macro = collections.Counter()
+    for (name, _), count in exempt.items():
+        per_macro[name.rsplit("::", 1)[-1]] += count
+    print(f"sql-lint: {sum(counts.values())} sites in {len(counts)} (path, file) groups; {ignored} hits inside diesel's own macros ignored; "
+          f"{sum(exempt.values())} typed bindings of {len({f for _, f in exempt})} library file(s) counted as zero "
+          f"({', '.join(f'{n} {c}' for n, c in sorted(per_macro.items())) or 'none'})", file=sys.stderr)
 
 
 def cmd_test_sites(argv):
@@ -567,10 +585,397 @@ def cmd_cargo_config(argv):
     print("sql-lint: cargo configuration OK (no .cargo/config entry or environment variable that can hide a report)")
 
 
+# ------------------------------------------------------------------------------------------------------- the typed library
+# S-RAW-0d. The typed function library of the Postgres adapter (`functions.rs`, `catalog.rs`) is the ONE explicit home of the typed-binding
+# macros (`define_sql_function!`, the operator macros). A binding is a Rust signature: the name is fixed in the source, no string reaches
+# the store (owner decision 2026-12-13, D7 of the removal plan). The clippy guard lists those macros as disallowed so that a binding
+# ANYWHERE ELSE is a site of the pin; in the library files they are counted as zero. The exemption is a list of exact files that lives in
+# ci/arch/architecture.toml (`settings.sql_library_files`: the arch gate reads the same list and applies the same rule to the same files
+# with a syntax tree; this is the second, independent reader), and a file is exempt only while it HOLDS NOTHING BUT DECLARATIONS:
+#   * the file exists, is tracked, is named by `settings.sql_binding_globs` too;
+#   * no free function with a body (a `fn main`, a helper that builds text), no `impl QueryFragment`, no `unsafe`, no `mod`,
+#     `extern`, `static` or `macro_rules!`;
+#   * no macro invocation but the typed declarations (`LIBRARY_MACROS`): no `format!`, `concat!`, `include_str!`, `write!`;
+#   * no string literal anywhere but in an attribute that is not code (`sql_name`, `doc`, `diesel`, ..) or as the text of a typed
+#     declaration; every `sql_name` is a plain lower-case identifier that is not on the deny-list of dangerous SQL functions, and every
+#     operator text is one of `settings.sql_operator_tokens`.
+# The methods of an `impl` / `trait` (the glue of the regex operators, `FromSql` of a marker type) may have a body: they hold no string,
+# no macro, no `unsafe`, and every database sink in them is a site of the pin anyway (this exemption is of the MACROS only).
+LIBRARY_MACROS = ("define_sql_function", "infix_operator", "postfix_operator", "prefix_operator", "table",
+                  "allow_tables_to_appear_in_same_query", "joinable")
+OPERATOR_MACROS = ("infix_operator", "postfix_operator", "prefix_operator")
+ATTRIBUTE_WITH_TEXT = ("doc", "sql_name", "diesel", "cfg", "cfg_attr", "allow", "warn", "deny", "must_use", "deprecated", "derive")
+SQL_NAME = re.compile(r"^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$")
+STRING_START = re.compile(r'(br|cr|r|b|c)?(#*)"')
+IDENT = re.compile(r"(?:r#)?[A-Za-z_][A-Za-z0-9_]*")
+NUMBER = re.compile(r"[0-9][0-9A-Za-z_]*")
+OPENERS = {"(": ")", "[": "]", "{": "}"}
+# an identifier before `!` that is a keyword (`if !(a)`, `while !(b)`), not a macro name
+KEYWORDS_BEFORE_NOT = {"if", "while", "return", "match", "in", "else", "as", "let", "mut", "move", "break", "yield", "await", "unsafe"}
+
+
+class LexError(Exception):
+    pass
+
+
+def lex_rust(text):
+    """[(kind, value, line)]: kinds id, str, char, num, punct, open, close. Comments are dropped (a `///` comment is a doc attribute)."""
+    toks = []
+    i, n, line = 0, len(text), 1
+    while i < n:
+        c = text[i]
+        if c == "\n":
+            line += 1
+            i += 1
+        elif c.isspace():
+            i += 1
+        elif text.startswith("//", i):
+            j = text.find("\n", i)
+            i = n if j < 0 else j
+        elif text.startswith("/*", i):
+            depth, i = 1, i + 2
+            while i < n and depth:
+                if text.startswith("/*", i):
+                    depth, i = depth + 1, i + 2
+                elif text.startswith("*/", i):
+                    depth, i = depth - 1, i + 2
+                else:
+                    line += text[i] == "\n"
+                    i += 1
+            if depth:
+                raise LexError(f"line {line}: an unterminated block comment")
+        else:
+            m = STRING_START.match(text, i)
+            if m and (m.group(1) in ("r", "br", "cr") or (not m.group(2))):
+                prefix, hashes = m.group(1) or "", m.group(2)
+                start_line, j = line, m.end()
+                if prefix in ("r", "br", "cr"):
+                    end = text.find('"' + hashes, j)
+                    if end < 0:
+                        raise LexError(f"line {line}: an unterminated raw string")
+                    body, j = text[j:end], end + 1 + len(hashes)
+                else:
+                    while j < n and text[j] != '"':
+                        j += 2 if text[j] == "\\" else 1
+                    if j >= n:
+                        raise LexError(f"line {line}: an unterminated string")
+                    body, j = text[m.end():j], j + 1
+                line += body.count("\n")
+                toks.append(("str", body, start_line))
+                i = j
+                continue
+            if c == "'":
+                if text.startswith("'\\", i):
+                    j = i + 2
+                    while j < n and text[j] != "'":
+                        j += 1
+                    toks.append(("char", text[i:j + 1], line))
+                    i = j + 1
+                elif i + 2 < n and text[i + 2] == "'":
+                    toks.append(("char", text[i:i + 3], line))
+                    i += 3
+                else:
+                    m = IDENT.match(text, i + 1)
+                    if not m:
+                        raise LexError(f"line {line}: a quote that is neither a character nor a lifetime")
+                    toks.append(("id", "'" + m.group(0), line))
+                    i = m.end()
+                continue
+            m = IDENT.match(text, i)
+            if m:
+                toks.append(("id", m.group(0), line))
+                i = m.end()
+                continue
+            m = NUMBER.match(text, i)
+            if m:
+                toks.append(("num", m.group(0), line))
+                i = m.end()
+                continue
+            if c in OPENERS:
+                toks.append(("open", c, line))
+            elif c in OPENERS.values():
+                toks.append(("close", c, line))
+            else:
+                toks.append(("punct", c, line))
+            i += 1
+    return toks
+
+
+def pair_groups(toks):
+    """match[i] = the index of the closing token of the group that opens at i (and the reverse); fails on unbalanced groups."""
+    match, stack = {}, []
+    for index, (kind, value, line) in enumerate(toks):
+        if kind == "open":
+            stack.append(index)
+        elif kind == "close":
+            if not stack or OPENERS[toks[stack[-1]][1]] != value:
+                raise LexError(f"line {line}: an unbalanced '{value}'")
+            opener = stack.pop()
+            match[opener], match[index] = index, opener
+    if stack:
+        raise LexError(f"line {toks[stack[-1]][2]}: an unclosed '{toks[stack[-1]][1]}'")
+    return match
+
+
+def dangerous_name(name, dangerous):
+    last = name.rsplit(".", 1)[-1].lower()
+    for entry in dangerous:
+        entry = entry.lower()
+        if (last.startswith(entry[:-1]) if entry.endswith("*") else last == entry):
+            return entry
+    return None
+
+
+def library_problems(text, operator_tokens, dangerous):
+    """The reasons a source text is not a declarations-only library file; [] when it is one."""
+    try:
+        toks = lex_rust(text)
+        match = pair_groups(toks)
+    except LexError as error:
+        return [f"cannot be read as Rust: {error}"]
+    problems = []
+
+    def problem(line, what):
+        problems.append(f"line {line}: {what}")
+
+    def text_of_declaration(value, line, what):
+        if what == "name":
+            if not SQL_NAME.match(value):
+                problem(line, f"sql_name {value!r} is not a plain (schema-qualified) lower-case identifier: diesel splices it into the statement")
+            elif dangerous_name(value, dangerous):
+                problem(line, f"a binding of the SQL function {value!r}, which is on settings.sql_dangerous_functions")
+        else:
+            inner = value[1:] if value.startswith(" ") else value
+            inner = inner[:-1] if inner.endswith(" ") else inner
+            if inner not in operator_tokens:
+                problem(line, f"the operator text {value!r} is not one of settings.sql_operator_tokens")
+
+    def walk_macro(name, lo, hi):
+        """The arguments of a typed-declaration macro: the only place a string may stand, and only as a plain name or an operator."""
+        strings = 0
+        index = lo
+        while index < hi:
+            kind, value, line = toks[index]
+            if kind == "str":
+                strings += 1
+                if name in OPERATOR_MACROS:
+                    if strings == 1:
+                        text_of_declaration(value, line, "operator")
+                    else:
+                        problem(line, f"a second string literal in {name}!")
+                elif index >= 2 and toks[index - 1][1] == "=" and toks[index - 2][1] == "sql_name":
+                    text_of_declaration(value, line, "name")
+                else:
+                    problem(line, f"a string literal in {name}! that is not a `sql_name`")
+            elif kind == "id" and value == "fn" and name == "define_sql_function" and index + 1 < hi and toks[index + 1][0] == "id":
+                fname = toks[index + 1][1]
+                if dangerous_name(fname, dangerous):
+                    problem(line, f"a binding of the SQL function {fname!r}, which is on settings.sql_dangerous_functions")
+            elif kind == "id" and value == "unsafe":
+                problem(line, "`unsafe`")
+            elif (kind == "id" and index + 2 < hi and toks[index + 1][1] == "!" and toks[index + 2][0] == "open"
+                  and value not in KEYWORDS_BEFORE_NOT):
+                problem(line, f"macro `{value}!` inside {name}!")
+            index += 1
+
+    def walk(lo, hi):
+        index = lo
+        while index < hi:
+            kind, value, line = toks[index]
+            if kind == "punct" and value == "#" and index + 1 < hi:
+                nxt = index + 1
+                if toks[nxt][1] == "!":
+                    nxt += 1
+                if nxt < hi and toks[nxt][1] == "[":
+                    close = match[nxt]
+                    first = toks[nxt + 1][1] if nxt + 1 < close else ""
+                    for k in range(nxt + 1, close):
+                        if toks[k][0] == "str":
+                            if first not in ATTRIBUTE_WITH_TEXT:
+                                problem(toks[k][2], f"a string literal in the attribute #[{first} ..]")
+                            elif k >= 2 and toks[k - 1][1] == "=" and toks[k - 2][1] == "sql_name":
+                                text_of_declaration(toks[k][1], toks[k][2], "name")
+                    index = close + 1
+                    continue
+            if kind == "str":
+                problem(line, "a string literal outside the typed declarations (the file holds declarations only)")
+            elif kind == "id" and value == "unsafe":
+                problem(line, "`unsafe`")
+            elif kind == "id" and index + 2 < hi and toks[index + 1][1] == "!" and toks[index + 2][0] == "open" and value not in KEYWORDS_BEFORE_NOT:
+                if value in LIBRARY_MACROS:
+                    close = match[index + 2]
+                    walk_macro(value, index + 3, close)
+                    index = close + 1
+                    continue
+                problem(line, f"macro `{value}!` (the typed library invokes the typed-declaration macros and no other)")
+            index += 1
+
+    walk(0, len(toks))
+
+    # the items of the top level: what the token walk cannot see (a free function, a module, a hand-written query fragment)
+    qualifiers = ("const", "async", "unsafe", "extern", "default", "safe")
+    item_words = ("fn", "impl", "trait", "mod", "struct", "enum", "union")
+
+    def keyword_at(index):
+        """Skip the qualifiers of an item (`pub`, `const fn`, `unsafe impl`, `extern "C" fn`); (index of the keyword, its qualifiers)."""
+        found = []
+        while index < len(toks) and toks[index][0] == "id" and toks[index][1] in qualifiers:
+            nxt = index + 1
+            if nxt < len(toks) and toks[nxt][0] == "str":
+                nxt += 1
+            if nxt < len(toks) and toks[nxt][0] == "id" and toks[nxt][1] in qualifiers + item_words:
+                found.append(toks[index][1])
+                index = nxt
+                continue
+            break
+        return index, found
+
+    def end_of(index, stop_at_brace):
+        """The index of the last token of the item that starts at `index`: the end of its first `{ .. }` group or its `;`."""
+        j = index
+        while j < len(toks):
+            if toks[j][0] == "open" and toks[j][1] == "{" and stop_at_brace:
+                return match[j]
+            if toks[j][0] == "open":
+                j = match[j] + 1
+                continue
+            if toks[j][1] == ";":
+                return j
+            j += 1
+        return len(toks) - 1
+
+    index = 0
+    while index < len(toks):
+        while index < len(toks) and toks[index][1] == "#":  # attributes of the item
+            index += 1
+            if index < len(toks) and toks[index][1] == "!":
+                index += 1
+            if index >= len(toks) or toks[index][1] != "[":
+                break
+            index = match[index] + 1
+        if index >= len(toks):
+            break
+        start = index
+        if toks[index][1] == "pub":
+            index += 1
+            if index < len(toks) and toks[index][1] == "(":
+                index = match[index] + 1
+        index, _ = keyword_at(index)
+        if index >= len(toks):
+            break
+        kind, word, line = toks[index]
+        if kind == "id" and word in item_words:
+            end = end_of(index, True)
+            if word == "fn":
+                name = toks[index + 1][1] if index + 1 < len(toks) else "?"
+                problem(line, f"a free function with a body (`fn {name}`): the file holds declarations only")
+            elif word == "mod":
+                problem(line, "a `mod`: the file holds declarations only")
+            elif word == "impl" and "QueryFragment" in [t[1] for t in toks[index:end] if t[0] == "id"]:
+                problem(line, "`impl QueryFragment`: a hand-written query fragment writes SQL text")
+        elif kind == "id" and word in ("use", "type", "const"):
+            end = end_of(index, False)
+        elif kind == "id" and word == "static":
+            problem(line, "a `static`: the file holds declarations only")
+            end = end_of(index, False)
+        elif kind == "id" and word == "extern":
+            problem(line, "an `extern` item: the file holds declarations only")
+            end = end_of(index, True)
+        elif kind == "id" and word == "macro_rules":
+            problem(line, "`macro_rules!`: the file holds declarations only")
+            end = end_of(index, True)
+        else:
+            # a macro invocation `path ! group [;]`: its name is judged by the token walk; here only its extent is needed
+            j = index
+            while j < len(toks) and toks[j][0] == "id" or (j < len(toks) and toks[j][1] == ":"):
+                j += 1
+            if j + 1 < len(toks) and toks[j][1] == "!" and toks[j + 1][0] == "open":
+                end = match[j + 1]
+                if end + 1 < len(toks) and toks[end + 1][1] == ";":
+                    end += 1
+            else:
+                # a shape this reader cannot place: refuse rather than skip (a token pattern it does not know may hide code)
+                problem(line, f"an item the checker cannot place (it starts with {word!r}): the file holds declarations only")
+                end = end_of(index, True)
+        index = max(end, start) + 1
+    # a function item nested in a body (an `fn name` inside the braces of another function)
+    bodies = []
+    for index, (kind, value, line) in enumerate(toks):
+        if kind == "id" and value == "fn" and index + 1 < len(toks) and toks[index + 1][0] == "id":
+            if any(opener < index < closer for opener, closer in bodies):
+                problem(line, f"a function item (`fn {toks[index + 1][1]}`) nested in a body")
+            j = index + 2  # the body of this function, if it has one: the first `{` before a `;`
+            while j < len(toks) and toks[j][1] != ";" and not (toks[j][0] == "open" and toks[j][1] == "{"):
+                j = match[j] + 1 if toks[j][0] == "open" else j + 1
+            if j < len(toks) and toks[j][0] == "open" and toks[j][1] == "{":
+                bodies.append((j, match[j]))
+    return sorted(set(problems), key=lambda p: (int(re.match(r"line (\d+)", p).group(1)) if p.startswith("line ") else 0, p))
+
+
+def library_files(root, arch_toml):
+    """The list of settings.sql_library_files after the structural checks; fails (exit 1) when a file is not a declarations-only
+    library file. Returns (files, number of declarations-only files)."""
+    config = read_toml(arch_toml)
+    settings = config.get("settings")
+    if not isinstance(settings, dict):
+        die(f"{arch_toml}: no [settings] table")
+    files = settings.get("sql_library_files", [])
+    bindings = settings.get("sql_binding_globs", [])
+    operators = settings.get("sql_operator_tokens", [])
+    dangerous = settings.get("sql_dangerous_functions", [])
+    if not all(isinstance(x, list) and all(isinstance(e, str) for e in x) for x in (files, bindings, operators, dangerous)):
+        die(f"{arch_toml}: sql_library_files / sql_binding_globs / sql_operator_tokens / sql_dangerous_functions must be lists of strings")
+    problems = []
+    seen = set()
+    for f in files:
+        if f in seen:
+            problems.append(f"settings.sql_library_files lists {f} twice")
+            continue
+        seen.add(f)
+        shape_ok = (f.endswith(".rs") and not f.startswith("/") and "\\" not in f and not any(c in f for c in "*?")
+                    and all(p not in ("", ".", "..") for p in f.split("/")) and "/" in f)
+        if not shape_ok:
+            problems.append(f"{f}: a library file is a concrete relative path of a .rs file (no glob, no '..')")
+            continue
+        if f not in bindings:
+            problems.append(f"{f}: not named by settings.sql_binding_globs (a library file is a binding module first)")
+        path = os.path.join(root, f)
+        if not os.path.isfile(path):
+            problems.append(f"{f}: settings.sql_library_files names a file that does not exist (a library file that is not there yet is not "
+                            "authorised in advance: the change that creates the file adds it)")
+            continue
+        try:
+            tracked = subprocess.run(["git", "-C", root, "ls-files", "--error-unmatch", "--", f], capture_output=True, text=True)
+        except OSError as error:
+            die(f"git cannot be run to check that {f} is tracked ({error})")
+        if tracked.returncode != 0:
+            problems.append(f"{f}: settings.sql_library_files names a file that git does not track")
+            continue
+        try:
+            with open(path, encoding="utf-8") as handle:
+                source = handle.read()
+        except (OSError, UnicodeDecodeError) as error:
+            die(f"{f}: cannot be read ({error})")
+        for p in library_problems(source, operators, dangerous):
+            problems.append(f"{f}: {p}")
+    if problems:
+        fail([f"the typed function library check failed (the exemption of the typed bindings from the pin is void): {p}" for p in problems])
+    return files
+
+
+def cmd_library(argv):
+    """library ROOT ARCH-TOML: every file of settings.sql_library_files exists and holds typed declarations only."""
+    root, arch_toml = argv
+    files = library_files(root, arch_toml)
+    print(f"sql-lint: library OK: {len(files)} file(s) hold typed declarations only ({', '.join(files) or 'none'})")
+
+
+
 COMMANDS = {
     "check-config": cmd_check_config,
     "canary": cmd_canary,
     "sites": cmd_sites,
+    "library": cmd_library,
     "compiled": cmd_compiled,
     "inventory": cmd_inventory,
     "cargo-config": cmd_cargo_config,

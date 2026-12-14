@@ -816,6 +816,15 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
     let universe = files::list(root, &skip_dirs);
     // S-RAW-0: SQL files outside the migrations directory (a walk of the tree, not of the Rust sources)
     findings.extend(sqlfiles::scan(config, &universe));
+    // S-RAW-0d: a library file the tree does not hold is not a library (the compiler guard subtracts the typed bindings of these files
+    // from its pin, so a name that exists nowhere would pre-authorise whoever creates the file): the run stops
+    for f in &config.settings.sql_library_files {
+        if !universe.iter().any(|u| u == f) {
+            die(&format!(
+                "settings.sql_library_files '{f}' is not a file of the tree: a library file that does not exist yet is not authorised in advance; add it in the change that creates the file"
+            ));
+        }
+    }
     // S-RAW-0c (QA finding 5 of S-RAW-0b): a place list that names a file the tree does not hold pre-authorises that file for whoever
     // creates it later (`functions.rs`, `catalog.rs`, `channels.rs` of the plan were listed before they existed). The run stops.
     for (what, globs) in [
@@ -1275,6 +1284,11 @@ fn scan(root: &Path, config: &Config, config_rel: &str, today: i64) -> Scan {
                 aliases: &aliases,
                 diesel_file: text.contains("diesel"),
                 binding_ok: any_glob(&config.settings.sql_binding_globs),
+                library: config
+                    .settings
+                    .sql_library_files
+                    .iter()
+                    .any(|f| f.as_str() == rel.as_str()),
                 operator_tokens: &config.settings.sql_operator_tokens,
                 process_ok: any_glob(&config.settings.process_spawn_globs),
                 ffi_ok: any_glob(&config.settings.ffi_extern_globs),

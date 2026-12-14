@@ -54,9 +54,31 @@ no_sql_waivers = true
 # stops when a place names no file: the plan's `functions.rs` / `catalog.rs` of S-RAW-2 and the incident reads of E-INC-8 were listed
 # before they existed, which pre-authorised whoever created them); the change that creates a binding module adds it here, with the
 # owner's label on the PR guard. Another module or operator is a change of THIS file.
+# S-RAW-0d: the typed function library of S-RAW-2 exists now and is listed: `functions.rs` (the `define_sql_function!` bindings of the
+# PostgreSQL built-ins, the regular-expression and text-to-jsonb operators) and `catalog.rs` (the `table!` declarations of the catalogue
+# relations). TODO(S-RAW-1 integration): `migrator.rs` of the embedded-migrations slice is NOT listed because it is not in this tree (the
+# run stops on a place that names no file); the integration that merges S-RAW-1 adds it here, to `[[db_crate_allow]]` of the adapter
+# (`diesel_migrations`) and to `sql_library_files` only if it holds declarations only (`scripts/ci/test-arch-gate.sh`, section 21, pins that
+# the two entries are accepted when the file exists and refused when it does not; `scripts/ci/test-check-sql-lint.sh` fails when
+# `migrator.rs` exists and is not listed). The same holds for `incident_reads.rs` of E-INC-8 / S-RAW-1b, which is not in this tree either.
 sql_binding_globs = [
   "rust-backend/crates/vezha-adapter-postgres/src/channels.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
   "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",
+]
+# S-RAW-0d (owner decision 2026-12-13 and the working default D7: a typed binding of a database function is NOT raw SQL, it is a Rust
+# signature and no string reaches the store): the typed function LIBRARY is the ONE explicit home of the binding macros, allowed there BY
+# CONFIG and counted as zero by both gates; the same macro anywhere else is a finding (the scan: `diesel-raw-escape`; the compiler guard:
+# a site of its pin). A file is listed only while it HOLDS NOTHING BUT DECLARATIONS, and both gates check that on every run: the file
+# exists and is tracked, is also a `sql_binding_globs` entry, has no free function with a body, no `impl QueryFragment`, no `unsafe`, no
+# `mod`, no macro but the typed declarations, and no string literal but the text of a declaration (a `sql_name`, an operator text
+# below). `channels.rs` and `tx.rs` hold real code beside their one binding each (a repository, the transaction helper): they are binding
+# modules, NOT library files, and their two bindings stay in the pin of `ci/baselines/sql-lint.txt` until they move into `functions.rs`.
+# The PR guard refuses a new entry (the owner's label); `scripts/ci/check-sql-lint.sh` reads this same list.
+sql_library_files = [
+  "rust-backend/crates/vezha-adapter-postgres/src/functions.rs",
+  "rust-backend/crates/vezha-adapter-postgres/src/catalog.rs",
 ]
 # S-RAW-0c (QA finding 5): a typed binding of one of these SQL functions is refused EVERYWHERE, the pinned modules included (the shape
 # check only said "an identifier"): functions that run SQL given as a VALUE (query_to_xml, cursor_to_xml, table_to_xml: a typed
@@ -71,7 +93,10 @@ sql_dangerous_functions = [
   "pg_stat_file", "pg_file_*", "pg_terminate_*", "pg_cancel_*", "pg_sleep*", "pg_reload_conf", "pg_rotate_*", "pg_switch_*", "pg_promote",
   "pg_logical_*", "pg_create_*", "pg_drop_*", "pg_replication_*", "pg_execute_*", "pg_import_*", "copy",
 ]
-sql_operator_tokens = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||"]
+# S-RAW-0d: `::jsonb` is the one cast token: the postfix operator of the library's text-to-jsonb conversion (`TextAsJsonb`, a typed
+# `Expression` whose SQL type is `Jsonb`, no text is taken from a caller). It is a closed token like the others: another cast
+# (`::text`, `::jsonb; ..`) is not on the list, and the config check accepts this one letter-bearing token and no other.
+sql_operator_tokens = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||", "::jsonb"]
 # `Command::new` (a `psql`, `pg_dump`, `sh -c "psql .."` run by the application is a database access that no SQL rule reads) and
 # foreign-function `extern` blocks (libpq without a crate) may appear in production code only in the modules listed here: none today.
 process_spawn_globs = []

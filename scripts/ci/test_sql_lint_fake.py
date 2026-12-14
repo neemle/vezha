@@ -8,7 +8,7 @@ that went the way the self-test wants, changed by the FAKE_* environment variabl
 
   FAKE_OMIT_PATH=<path>        the canary run does not report this path
   FAKE_NO_UNSAFE=1             the canary run does not report unsafe_code (the flag is not passed, or the canary has no unsafe)
-  FAKE_EXTRA_SITE=<path> <file>  the production run reports one more site
+  FAKE_EXTRA_SITE=<path> <file>  the production run reports one more site (a macro path is reported as a disallowed macro)
   FAKE_DROP_SITE=<path> <file>   the production run reports one site less
   FAKE_NO_FINISH=1             no `build-finished` message (a cut stream)
   FAKE_FAILED=1                `build-finished` with success=false
@@ -98,7 +98,8 @@ elif mode == "prod":
     extra = os.environ.get("FAKE_EXTRA_SITE")
     if extra:
         path, file = extra.split()
-        diag("method", path, file.removeprefix("rust-backend/"), 9999)
+        kind = "macro" if path in paths["macro"] else ("type" if path in paths["type"] else "method")
+        diag(kind, path, file.removeprefix("rust-backend/"), 9999)
     if os.environ.get("FAKE_EXPANSION"):
         diag("method", "tokio_postgres::Client::query", os.environ["FAKE_EXPANSION"], 7,
              expansion={"macro_decl_name": "mine!", "span": {"file_name": os.environ["FAKE_EXPANSION"], "line_start": 3, "expansion": None},

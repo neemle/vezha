@@ -99,6 +99,58 @@ add 30 "a path of the required methods is dropped from clippy.toml (mutated conf
 add 31 "the diesel type SqlQuery is dropped from the disallowed types" $T \
   '{ path = "diesel::query_builder::SqlQuery", ' '{ path = "diesel::query_builder::SqlQueryX", '
 
+# S-RAW-0d: the typed function library (settings.sql_library_files of ci/arch/architecture.toml). The mutants of the PR guard that
+# refuses a new library entry and of the whitelist are 170 and 212 of scripts/ci/test-arch-gate-mutants.sh; those of the scan side
+# (the library flag, the declarations-only rules) are 213 and later.
+A=ci/arch/architecture.toml
+add 32 "the declarations-only check of the library files is skipped (a function, a literal, a QueryFragment in a library file passes)" $P \
+  '        for p in library_problems(source, operators, dangerous):' '        for p in []:'
+add 33 "the typed-binding exemption applies to every file, not only the library files" $P \
+  'and name in REQUIRED_MACROS and where in library:' 'and name in REQUIRED_MACROS and True:'
+add 34 "the exemption applies to every report of a library file, not only to the typed-binding macros" $P \
+  'if kind == "macro" and name in REQUIRED_MACROS and where in library:' 'if where in library:'
+add 35 "the exemption list is not read from the arch map (the sites are counted as before)" $P \
+  'library = set(library_files(root, argv[2]))' 'library = set()'
+add 36 "a library file that does not exist is accepted" $P \
+  '        if not os.path.isfile(path):' '        if False:'
+add 37 "a library file that sql_binding_globs does not name is accepted" $P \
+  '        if f not in bindings:' '        if False:'
+add 38 "a library file that git does not track is accepted" $P \
+  '        if tracked.returncode != 0:' '        if False:'
+add 39 "a free function with a body in a library file is accepted" $P \
+  '            if word == "fn":' '            if False:'
+add 40 "a string literal outside the typed declarations of a library file is accepted" $P \
+  'problem(line, "a string literal outside the typed declarations (the file holds declarations only)")' 'pass'
+add 41 "an impl QueryFragment in a library file is accepted" $P \
+  '            elif word == "impl" and "QueryFragment" in' '            elif word == "impl" and False and "QueryFragment" in'
+add 42 "a macro other than the typed declarations (format!, include_str!) in a library file is accepted" $P \
+  '                problem(line, f"macro `{value}!` (the typed library invokes the typed-declaration macros and no other)")' '                pass'
+add 43 "the operator whitelist is not applied to the operator texts of a library file" $P \
+  '            if inner not in operator_tokens:' '            if False:'
+add 44 "the shape of a sql_name of a library file is not checked" $P \
+  '            if not SQL_NAME.match(value):' '            if False:'
+add 45 "the dangerous-function deny-list is not applied to a sql_name of a library file" $P \
+  '            elif dangerous_name(value, dangerous):' '            elif False:'
+add 46 "a failing library check does not stop the run (the exemption stays, the pin is not consulted for the bindings)" $P \
+  '    if problems:
+        fail([f"the typed function library check failed' '    if False:
+        fail([f"the typed function library check failed'
+add 47 "an unsafe block in a method body of a library file is accepted" $P \
+  '            elif kind == "id" and value == "unsafe":
+                problem(line, "`unsafe`")
+            elif kind == "id" and index + 2 < hi' '            elif kind == "id" and value == "unsafe_x":
+                problem(line, "`unsafe`")
+            elif kind == "id" and index + 2 < hi'
+add 48 "the library list is widened to a binding module that holds real code (tx.rs)" $A \
+  'sql_library_files = [
+' 'sql_library_files = [
+  "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",
+'
+add 49 "a nested function item in a method body of a library file is accepted" $P \
+  '            if any(opener < index < closer for opener, closer in bodies):' '            if False:'
+add 50 "an inline mod in a library file is accepted" $P \
+  '            elif word == "mod":' '            elif word == "mod_x":'
+
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'
 import sys
@@ -118,6 +170,10 @@ mutant_root() { # mutant_root DIR: a copy of the files the self-test builds its 
   cp "$root/ci/baselines/sql-lint.txt" "$d/ci/baselines/"
   cp "$root/rust-backend/Cargo.lock" "$d/rust-backend/Cargo.lock"
   cp "$root/rust-backend/.cargo/config.toml" "$d/rust-backend/.cargo/config.toml"
+  # S-RAW-0d: the arch map (settings.sql_library_files) and the files the self-test copies into its tree from the root
+  mkdir -p "$d/ci/arch" "$d/rust-backend/crates/vezha-adapter-postgres/src"
+  cp "$root/ci/arch/architecture.toml" "$d/ci/arch/architecture.toml"
+  for f in functions.rs catalog.rs tx.rs channels.rs; do cp "$root/rust-backend/crates/vezha-adapter-postgres/src/$f" "$d/rust-backend/crates/vezha-adapter-postgres/src/$f"; done
 }
 
 # dry pass: every target text must exist (a stale mutant is an error before anything runs)

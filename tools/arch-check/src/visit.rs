@@ -67,6 +67,8 @@ pub struct FileCtx<'a> {
     pub diesel_file: bool,
     /// The file is one of `settings.sql_binding_globs`: `define_sql_function!` and the operator macros may be declared here.
     pub binding_ok: bool,
+    /// S-RAW-0d: the file is one of `settings.sql_library_files`: it may hold typed declarations ONLY (see [`LIBRARY_MACROS`]).
+    pub library: bool,
     /// `settings.sql_operator_tokens`: the only operators an `infix_operator!` family macro may splice into SQL.
     pub operator_tokens: &'a [String],
     /// The file is one of `settings.process_spawn_globs`.
@@ -223,6 +225,19 @@ const BINDING_MACROS: &[&str] = &[
     "prefix_operator",
 ];
 const OPERATOR_MACROS: &[&str] = &["infix_operator", "postfix_operator", "prefix_operator"];
+
+/// S-RAW-0d: the macros a file of `settings.sql_library_files` may invoke: the typed-binding macros (their text is validated by
+/// [`Visitor::binding_macro`]) and diesel's declarations of tables. Any other macro (`format!`, `concat!`, `include_str!`, a
+/// `macro_rules!` of the file's own, ..) can make or carry text, and is a finding there.
+const LIBRARY_MACROS: &[&str] = &[
+    "define_sql_function",
+    "infix_operator",
+    "postfix_operator",
+    "prefix_operator",
+    "table",
+    "allow_tables_to_appear_in_same_query",
+    "joinable",
+];
 
 /// A `#[sql_name = ".."]` value: a (schema-qualified) lower-case identifier, `^[a-z_][a-z0-9_]*(\.[a-z_][a-z0-9_]*)?$`.
 pub fn valid_sql_name(name: &str) -> bool {
@@ -426,6 +441,13 @@ impl<'a> Visitor<'a> {
         self.cx.file_is_test || self.test_depth > 0
     }
 
+    /// S-RAW-0d: is the visitor inside the arguments of a typed-declaration macro (`define_sql_function! { .. }`, `table! { .. }`)?
+    fn in_library_macro(&self) -> bool {
+        self.macros
+            .iter()
+            .any(|m| LIBRARY_MACROS.contains(&m.as_str()))
+    }
+
     fn push(&mut self, rule: &'static str, line: usize, message: String) {
         self.out.push(Finding {
             rule,
@@ -476,6 +498,14 @@ impl<'a> Visitor<'a> {
             .chars()
             .take(60)
             .collect();
+        // S-RAW-0d: a typed-library file holds declarations only; the text of a declaration (a `sql_name`, an operator) lives inside a
+        // typed-declaration macro and is judged there, so a literal anywhere else is text that could be SQL
+        if self.cx.library && !self.in_library_macro() {
+            self.escape(
+                &format!("a string literal in a typed-library file (settings.sql_library_files holds declarations only): {shown}"),
+                line,
+            );
+        }
         if self.concat_sql == 0 && is_sql(value) {
             let formatted = self
                 .macros
@@ -1342,6 +1372,17 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         if test {
             self.test_depth += 1;
         }
+        // S-RAW-0d: a typed-library file holds declarations only: a free function with a body (a `fn main`, a helper that builds
+        // text) is not one. The glue methods of an `impl` / trait (the extension traits of the operators) are items of their own.
+        if self.cx.library {
+            self.escape(
+                &format!(
+                    "a free function with a body (`fn {}`) in a typed-library file (settings.sql_library_files holds declarations only)",
+                    node.sig.ident
+                ),
+                node.sig.ident.span().start().line,
+            );
+        }
         if !self.in_test()
             && node.attrs.iter().any(|a| {
                 a.path().is_ident("proc_macro")
@@ -1373,10 +1414,14 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
                 .segments
                 .last()
                 .is_some_and(|s| s.ident == "QueryFragment")
-            && !self.cx.binding_ok
+            && (!self.cx.binding_ok || self.cx.library)
         {
             self.escape(
-                "`impl QueryFragment` outside the modules of settings.sql_binding_globs: a hand-written query fragment writes SQL text",
+                if self.cx.library {
+                    "`impl QueryFragment` in a typed-library file (settings.sql_library_files holds declarations only): a hand-written query fragment writes SQL text"
+                } else {
+                    "`impl QueryFragment` outside the modules of settings.sql_binding_globs: a hand-written query fragment writes SQL text"
+                },
                 node.impl_token.span.start().line,
             );
         }
@@ -1392,6 +1437,17 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             self.test_depth += 1;
         }
         let inline = node.content.is_some();
+        // S-RAW-0d: a module of a typed-library file (inline code the declarations-only rule cannot read at a glance, or a file that
+        // `mod x;` pulls in under the exemption's name) is not a declaration
+        if self.cx.library {
+            self.escape(
+                &format!(
+                    "a `mod {}` in a typed-library file (settings.sql_library_files holds declarations only)",
+                    node.ident
+                ),
+                node.ident.span().start().line,
+            );
+        }
         if inline {
             self.inline.push(node.ident.to_string());
         }
@@ -1704,6 +1760,13 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             .segments
             .last()
             .map_or(0, |s| s.ident.span().start().line);
+        // S-RAW-0d: a typed-library file invokes the typed-declaration macros and no other
+        if self.cx.library && !LIBRARY_MACROS.contains(&name.as_str()) {
+            self.escape(
+                &format!("macro `{name}!` in a typed-library file (settings.sql_library_files holds declarations only)"),
+                line,
+            );
+        }
         // SQL kept in a .sql file and pulled in at compile time is SQL in this file
         let include = matches!(name.as_str(), "include_str" | "include_bytes" | "include");
         if include {
@@ -1846,6 +1909,45 @@ mod s_raw0_tests {
         others: &[&str],
         binding_ok: bool,
     ) -> BTreeMap<&'static str, usize> {
+        run_full(src, test_file, adapter, others, binding_ok, false)
+    }
+
+    /// S-RAW-0d: the source is a file of `settings.sql_library_files` (and so of `sql_binding_globs`).
+    pub(super) fn run_library(src: &str) -> BTreeMap<&'static str, usize> {
+        run_full(src, false, false, &[], true, true)
+    }
+
+    /// The findings of the library rule as messages (the rule is `diesel-raw-escape`; the text says which part of it).
+    pub(super) fn run_library_messages(src: &str) -> Vec<String> {
+        run_full_findings(src, false, false, &[], true, true)
+            .into_iter()
+            .map(|f| f.message)
+            .collect()
+    }
+
+    fn run_full(
+        src: &str,
+        test_file: bool,
+        adapter: bool,
+        others: &[&str],
+        binding_ok: bool,
+        library: bool,
+    ) -> BTreeMap<&'static str, usize> {
+        let mut map = BTreeMap::new();
+        for f in run_full_findings(src, test_file, adapter, others, binding_ok, library) {
+            *map.entry(f.rule).or_insert(0) += 1;
+        }
+        map
+    }
+
+    fn run_full_findings(
+        src: &str,
+        test_file: bool,
+        adapter: bool,
+        others: &[&str],
+        binding_ok: bool,
+        library: bool,
+    ) -> Vec<Finding> {
         let ast = syn::parse_file(src).expect("the case parses");
         let mut raw = crate::alias::collect(&ast);
         for other in others {
@@ -1854,10 +1956,12 @@ mod s_raw0_tests {
             ));
         }
         let aliases = Aliases::build(raw);
-        let operators: Vec<String> = ["~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||"]
-            .iter()
-            .map(|s| (*s).to_string())
-            .collect();
+        let operators: Vec<String> = [
+            "~", "!~", "~*", "!~*", "??", "#>", "#>>", "@>", "<@", "||", "::jsonb",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
         let (forbidden, banned) = (HashSet::new(), HashSet::new());
         let migrations = vec!["crates/a/migrations/**".to_string()];
         let dangerous: Vec<String> = [
@@ -1889,6 +1993,7 @@ mod s_raw0_tests {
             aliases: &aliases,
             diesel_file: src.contains("diesel"),
             binding_ok,
+            library,
             operator_tokens: &operators,
             process_ok: false,
             ffi_ok: false,
@@ -1908,25 +2013,25 @@ mod s_raw0_tests {
         };
         let mut visitor = Visitor::new(&cx, &ci, &world);
         syn::visit::Visit::visit_file(&mut visitor, &ast);
-        let mut counts = BTreeMap::new();
-        for f in visitor.out {
-            if matches!(
-                f.rule,
-                rules::DIESEL_RAW_ESCAPE
-                    | rules::DIESEL_RAW_ESCAPE_TEST
-                    | rules::SQL_FILE_OUTSIDE_MIGRATIONS
-                    | rules::EMBED_MIGRATIONS
-                    | rules::EMBED_MIGRATIONS_TEST
-                    | rules::UNKNOWN_DB_SINK
-                    | rules::UNKNOWN_DB_SINK_TEST
-                    | rules::EXPORTED_MACRO
-                    | rules::RAW_SQL_CALL
-                    | rules::RAW_SQL_CALL_TEST
-            ) {
-                *counts.entry(f.rule).or_insert(0) += 1;
-            }
-        }
-        counts
+        visitor
+            .out
+            .into_iter()
+            .filter(|f| {
+                matches!(
+                    f.rule,
+                    rules::DIESEL_RAW_ESCAPE
+                        | rules::DIESEL_RAW_ESCAPE_TEST
+                        | rules::SQL_FILE_OUTSIDE_MIGRATIONS
+                        | rules::EMBED_MIGRATIONS
+                        | rules::EMBED_MIGRATIONS_TEST
+                        | rules::UNKNOWN_DB_SINK
+                        | rules::UNKNOWN_DB_SINK_TEST
+                        | rules::EXPORTED_MACRO
+                        | rules::RAW_SQL_CALL
+                        | rules::RAW_SQL_CALL_TEST
+                )
+            })
+            .collect()
     }
 
     fn one(rule: &'static str) -> BTreeMap<&'static str, usize> {
@@ -2555,6 +2660,149 @@ mod s_raw0b_tests {
                 "fn f() { tokio::select! { v = async { include_str!(\"../migrations/1/up.sql\") } => {} } }"
             ),
             0
+        );
+    }
+}
+
+/// S-RAW-0d: a file of `settings.sql_library_files` holds typed declarations only.
+#[cfg(test)]
+mod s_raw0d_tests {
+    use super::s_raw0_tests::{run_library, run_library_messages, run_with_pub};
+    use super::*;
+
+    const LIBRARY: &str = r#"
+use diesel::sql_types::{BigInt, Bool, Nullable, SqlType, Text};
+
+pub struct Void;
+
+diesel::define_sql_function! {
+    /// `pg_advisory_xact_lock(key)`
+    fn pg_advisory_xact_lock(key: BigInt) -> Void;
+}
+
+diesel::define_sql_function! {
+    #[sql_name = "coalesce"]
+    fn coalesce<ST: SqlType + SingleValue>(value: Nullable<ST>, fallback: ST) -> ST;
+}
+
+diesel::infix_operator!(RegexMatch, " ~ ", backend: Pg);
+diesel::postfix_operator!(TextAsJsonb, "::jsonb", ConditionalNullability diesel::sql_types::Jsonb, backend: Pg);
+
+pub trait RegexExpressionMethods: Expression + Sized {
+    fn regex_match<T>(self, pattern: T) -> RegexMatch<Self, T::Expression> {
+        RegexMatch::new(self, pattern.as_expression())
+    }
+}
+
+impl FromSql<Void, Pg> for Returned {
+    fn from_sql(_: PgValue<'_>) -> Result<Self> {
+        Ok(Self)
+    }
+}
+"#;
+
+    fn escapes(src: &str) -> usize {
+        run_library(src)
+            .get(rules::DIESEL_RAW_ESCAPE)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The declarations the real library holds are clean, with the library flag on, and so are glue methods with a body.
+    #[test]
+    fn typed_declarations_and_glue_methods_are_clean() {
+        assert_eq!(
+            run_library(LIBRARY),
+            BTreeMap::new(),
+            "{:?}",
+            run_library_messages(LIBRARY)
+        );
+    }
+
+    /// The cast token of the text-to-jsonb conversion is an allowed operator text; another cast is not.
+    #[test]
+    fn the_cast_token_is_the_one_cast() {
+        let in_list = |src: &str| run_with_pub(src, false, false, &[], true);
+        assert!(in_list(r#"diesel::postfix_operator!(T, "::jsonb", J, backend: Pg);"#).is_empty());
+        assert_eq!(
+            in_list(r#"diesel::postfix_operator!(T, "::text", J, backend: Pg);"#),
+            BTreeMap::from([(rules::DIESEL_RAW_ESCAPE, 1)])
+        );
+        assert_eq!(
+            in_list(r#"diesel::postfix_operator!(T, "::jsonb; SELECT 1", J, backend: Pg);"#),
+            BTreeMap::from([(rules::DIESEL_RAW_ESCAPE, 1)])
+        );
+    }
+
+    /// A free function with a body is not a declaration: a `fn main`, a helper, in a library file only.
+    #[test]
+    fn a_free_function_with_a_body_is_a_finding_in_the_library_only() {
+        for case in [
+            "fn main() {}",
+            "pub fn helper(x: i32) -> i32 { x + 1 }",
+            "fn outer() { fn inner() {} }",
+        ] {
+            assert!(escapes(case) >= 1, "{case}");
+            assert!(
+                run_with_pub(case, false, false, &[], true).is_empty(),
+                "a plain binding module may hold functions: {case}"
+            );
+        }
+    }
+
+    /// A hand-written query fragment is refused in the library even though the file is a binding module.
+    #[test]
+    fn an_impl_query_fragment_is_a_finding_in_the_library() {
+        let fragment =
+            "impl QueryFragment<Pg> for X { fn walk_ast(&self, p: AstPass<Pg>) -> R { Ok(()) } }";
+        assert_eq!(escapes(fragment), 1);
+        assert!(run_with_pub(fragment, false, false, &[], true).is_empty());
+    }
+
+    /// A string literal that is not the text of a typed declaration is a finding, SQL-looking or not.
+    #[test]
+    fn a_string_literal_outside_the_declaration_macros_is_a_finding() {
+        for case in [
+            r#"const Q: &str = "SELECT 1";"#,
+            r#"const Q: &str = "hello";"#,
+            r#"impl X { fn q(&self) -> &'static str { "SELECT now()" } }"#,
+            r#"const B: &[u8] = b"SELECT 1";"#,
+            r#"const C: &std::ffi::CStr = c"SELECT 1";"#,
+        ] {
+            assert!(escapes(case) >= 1, "{case}");
+        }
+        // the same constant outside a library file is no library finding
+        assert!(run_with_pub(r#"const Q: &str = "hello";"#, false, false, &[], true).is_empty());
+    }
+
+    /// Macros other than the typed declarations are refused (they can build or carry text); an inline `mod` too.
+    #[test]
+    fn other_macros_and_inline_modules_are_findings() {
+        for case in [
+            r#"fn_like!(a);"#,
+            "impl X { fn q(&self) -> String { format!(\"{}\", 1) } }",
+            "macro_rules! m { () => {} }",
+            "mod inner { pub struct S; }",
+            "mod elsewhere;",
+            r#"const Q: &str = include_str!("q.txt");"#,
+        ] {
+            assert!(
+                escapes(case) >= 1,
+                "{case}: {:?}",
+                run_library_messages(case)
+            );
+        }
+    }
+
+    /// The `table!` declarations of the catalogue file pass.
+    #[test]
+    fn table_declarations_pass() {
+        let tables = "diesel::table! { pg_class (oid) { oid -> Oid, relname -> Text, } }\ndiesel::allow_tables_to_appear_in_same_query!(pg_class,);";
+        assert_eq!(
+            run_library(tables),
+            BTreeMap::new(),
+            "{:?}",
+            run_library_messages(tables)
         );
     }
 }

@@ -78,6 +78,14 @@ pub struct Settings {
     /// macros. A declaration anywhere else is `diesel-raw-escape`; the `sql_name` of one anywhere is validated.
     #[serde(default)]
     pub sql_binding_globs: Vec<String>,
+    /// S-RAW-0d: the typed function LIBRARY, the ONE explicit home of the typed-binding macros that holds nothing else: exact
+    /// files (no glob), each also matched by `sql_binding_globs`, each existing in the tree (the run stops otherwise). A binding
+    /// macro in these files is not raw SQL (a Rust signature, no string reaches the store) and the compiler guard
+    /// (`scripts/ci/check-sql-lint.sh`) counts it as zero; in return the file may hold DECLARATIONS ONLY: no free function with a
+    /// body, no `impl QueryFragment`, no string literal outside the binding macros, no macro but the typed-declaration ones, no
+    /// `mod` (each a `diesel-raw-escape` finding). The PR guard refuses a new entry; the same list is read by the compiler guard.
+    #[serde(default)]
+    pub sql_library_files: Vec<String>,
     /// S-RAW-0b: the operator strings an `infix_operator!` / `prefix_operator!` / `postfix_operator!` may declare (one space on
     /// each side is allowed). A closed list: another operator needs a change of this file, which the PR guard refuses.
     #[serde(default)]
@@ -646,7 +654,33 @@ impl Config {
                 }
             }
         }
+        // S-RAW-0d: the library is a list of concrete files, each of which the binding list already names
+        let mut seen_library = BTreeSet::new();
+        for f in &self.settings.sql_library_files {
+            let bad = |why: &str| Err(format!("settings.sql_library_files '{f}': {why}"));
+            if f.contains(['*', '?', '\\'])
+                || f.starts_with('/')
+                || !f.ends_with(".rs")
+                || f.split('/').any(|p| p.is_empty() || p == "." || p == "..")
+                || f.split('/').count() < 2
+            {
+                return bad("a concrete relative path of a `.rs` file (no glob, no `..`)");
+            }
+            if !seen_library.insert(f.as_str()) {
+                return bad("listed twice");
+            }
+            if !self.settings.sql_binding_globs.iter().any(|g| g == f) {
+                return bad(
+                    "not named (the same exact path) by settings.sql_binding_globs: a library file is a binding module first",
+                );
+            }
+        }
         for t in &self.settings.sql_operator_tokens {
+            // S-RAW-0d: `::jsonb` is the one cast token (the text-to-jsonb conversion of the typed library); an operator is otherwise
+            // symbol characters only
+            if t == "::jsonb" {
+                continue;
+            }
             let ok = !t.is_empty() && t.chars().all(|c| "~!?#@<>|&-+*/%=^".contains(c));
             if !ok {
                 return Err(format!(
@@ -1008,10 +1042,49 @@ mod tests {
             )
             .is_ok()
         );
-        for bad in ["\"LIKE\"", "\" ~ \"", "\"\"", "\"a~\""] {
+        for bad in [
+            "\"LIKE\"",
+            "\" ~ \"",
+            "\"\"",
+            "\"a~\"",
+            "\"::text\"",
+            "\"::jsonb \"",
+        ] {
             assert!(
                 parse(&format!("sql_operator_tokens = [{bad}]"), "").is_err(),
                 "{bad}"
+            );
+        }
+        // S-RAW-0d: `::jsonb` is the one cast token
+        assert!(parse("sql_operator_tokens = [\"~\", \"::jsonb\"]", "").is_ok());
+
+        // S-RAW-0d: the library is a list of concrete `.rs` files that the binding list names
+        let library = |binding: &str, lib: &str| {
+            parse(
+                &format!("sql_binding_globs = [{binding}]\nsql_library_files = [{lib}]"),
+                "",
+            )
+        };
+        assert!(
+            library(
+                "\"crates/a/src/functions.rs\", \"crates/a/src/tx.rs\"",
+                "\"crates/a/src/functions.rs\""
+            )
+            .is_ok()
+        );
+        for lib in [
+            "\"crates/a/src/other.rs\"",
+            "\"crates/a/src/*.rs\"",
+            "\"crates/a/src/functions.rs\", \"crates/a/src/functions.rs\"",
+            "\"/crates/a/src/functions.rs\"",
+            "\"crates/a/src/../src/functions.rs\"",
+            "\"crates/a/src/functions.txt\"",
+            "\"functions.rs\"",
+            "\"\"",
+        ] {
+            assert!(
+                library("\"crates/a/src/functions.rs\"", lib).is_err(),
+                "{lib}"
             );
         }
 

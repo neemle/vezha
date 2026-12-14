@@ -900,6 +900,31 @@ commit
 guard
 check "PLANTED sql_operator_tokens gains an operator (S-RAW-0b)" 1 "settings.sql_operator_tokens gains '='"
 
+# S-RAW-0d: the whitelist stays closed (`::jsonb` is the one cast token) and the typed function library is a list the owner extends
+fresh
+cedit 's#^sql_operator_tokens = \[#sql_operator_tokens = ["::text", #'
+commit
+guard
+check "PLANTED sql_operator_tokens gains a second cast token (S-RAW-0d: the whitelist was widened)" 1 "settings.sql_operator_tokens gains '::text'"
+
+fresh
+cedit 's#^sql_library_files = \[$#sql_library_files = [\n  "rust-backend/crates/vezha-adapter-postgres/src/tx.rs",#'
+commit
+guard
+check "PLANTED sql_library_files gains a file (S-RAW-0d: the typed-binding macros of one more file are counted as zero)" 1 "settings.sql_library_files gains 'rust-backend/crates/vezha-adapter-postgres/src/tx.rs'"
+
+fresh
+cedit '/^sql_library_files = \[/,/^\]/{/catalog\.rs/d}'
+commit
+guard
+check "PASS sql_library_files loses a file (the exemption shrinks: tightening is free)" 0 'OK'
+
+fresh
+cedit '/^sql_library_files = \[/,/^\]/d'
+commit
+guard
+check "PASS sql_library_files removed altogether (nothing exempt any more)" 0 'OK'
+
 fresh
 cedit 's#^process_spawn_globs = \[\]#process_spawn_globs = ["rust-backend/crates/vezha-backend/src/runner.rs"]#'
 commit

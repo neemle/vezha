@@ -37,7 +37,9 @@ What counts as weaker, per file kind (by file name):
                            `expires` is later, `sql_migration_globs` / `sql_file_skip_dirs` (S-RAW-0) gain an entry, a
                            `[[sql_file_allow]]` operator script is new, S-RAW-0b: `no_sql_waivers` goes from true to anything
                            else, `sql_binding_globs` / `sql_operator_tokens` / `process_spawn_globs` / `ffi_extern_globs` gain an
-                           entry, `db_crate_names` / `db_crate_name_parts` lose one, a `[[db_crate_allow]]` entry or a crate in
+                           entry, S-RAW-0d: `sql_library_files` (the typed function library whose binding macros both gates count as
+                           zero) gains a file (the gates themselves stop when the listed file does not exist or holds more than
+                           typed declarations, so the owner reviews only the decision to extend the library), `db_crate_names` / `db_crate_name_parts` lose one, a `[[db_crate_allow]]` entry or a crate in
                            one is new, a `[[rust_out_of_scope]]` directory is new, a `[[module]]` glob or a `[[crate]]` is mapped to
                            another layer. A new `[[module]]` / `[[crate]]` / `[[layer]]` entry is free (new files must be mapped), tightening is
                            free. An unparseable file or a wrong shape fails closed (exit 2); a base branch without the file
@@ -297,6 +299,9 @@ def check_arch_config(name, base_path, head_path):
                 "sql_binding_globs", "sql_operator_tokens", "process_spawn_globs", "ffi_extern_globs"):
         for entry in sorted(set(str_list(head_path, hs, key)) - set(str_list(base_path, bs, key))):
             findings.append(f"{name}: settings.{key} gains '{entry}' (an entry that is not on the base may be wider: it needs the owner)")
+    # S-RAW-0d: the typed function library: the typed-binding macros of these files are counted as zero by both gates
+    for entry in sorted(set(str_list(head_path, hs, "sql_library_files")) - set(str_list(base_path, bs, "sql_library_files"))):
+        findings.append(f"{name}: settings.sql_library_files gains '{entry}' (the typed-binding macros of one more file are counted as zero: it needs the owner)")
     # S-RAW-0b: the lists that decide what a database crate IS shrink the gate when an entry goes; the waiver switch may not be turned off
     # S-RAW-0c: the lists of the resolved-graph check and the deny-list of SQL function names shrink the gate when an entry goes
     for key in ("db_crate_names", "db_crate_name_parts", "db_graph_manifests", "db_links", "db_description_parts", "sql_dangerous_functions"):
