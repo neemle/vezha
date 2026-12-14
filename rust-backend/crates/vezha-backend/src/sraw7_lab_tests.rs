@@ -169,11 +169,19 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
 
     // the old path: the in-tree pool as business-api builds it (10 connections); the new path: the agent pool as the composition builds it
     let old_pool = PgPool::new(db.url(), "sraw7-lab-old").await.expect("the in-tree pool");
-    let runtime = crate::bootstrap::config::open_agent_runtime(db.url(), 10).expect("the agent runtime");
+    // `SRAW7_LAB_POOL`: the size of the agent pool under test (default: the product's, `AGENT_POOL_MAX_SIZE`), for the sweep of the decision
+    let pool_size = env_number("SRAW7_LAB_POOL", vezha_adapter_postgres::AGENT_POOL_MAX_SIZE as u64) as usize;
+    let mut config = crate::bootstrap::config::agent_pool_config(db.url(), 10).expect("the agent pool's configuration");
+    config.max_size = pool_size;
+    let runtime: Arc<dyn vezha_application::AgentRuntime> = Arc::new(
+        vezha_adapter_postgres::PgAgentRepositories::lazy(&config)
+            .expect("the agent runtime")
+            .runtime,
+    );
     let rate = (agents / 30).max(1);
     eprintln!(
         "SRAW7-LAB agents={agents} refresh_rate={rate}/s secs={secs} rounds={rounds} hellos={hellos} agent_pool={} in_tree_pool={}",
-        vezha_adapter_postgres::AGENT_POOL_MAX_SIZE,
+        pool_size,
         old_pool.stats().max_size
     );
     // warm both (a connection each, the statement prepared)
