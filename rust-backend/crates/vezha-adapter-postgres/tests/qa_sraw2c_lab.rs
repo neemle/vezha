@@ -231,8 +231,10 @@ async fn qa_sraw2c_lab_cell_matrix() {
     let repeat = env_u64("QA2C_REPEAT", 5);
     let run = Duration::from_millis(env_u64("QA2C_RUN_MS", 2500));
     let cluster = rows[0].0;
-    let mut results: std::collections::BTreeMap<(String, &str), Vec<(f64, f64, f64)>> =
-        Default::default();
+    // (calls/s, p50, p95) of every run, by (cell, arm)
+    type Sample = (f64, f64, f64);
+    type Runs = std::collections::BTreeMap<(String, &'static str), Vec<Sample>>;
+    let mut results: Runs = Default::default();
     for _ in 0..repeat {
         for cell in cells.split(',') {
             let (w, p) = cell.split_once('/').expect("writers/pool");

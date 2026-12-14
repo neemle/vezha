@@ -691,8 +691,7 @@ async fn qa_sraw2c_a_death_the_client_has_read_is_never_handed_out_even_inside_t
             .with_verify_idle_after(ONE_HOUR),
     )
     .unwrap();
-    for round in 0..20 {
-        let (id, expected) = &rows[round];
+    for (round, (id, expected)) in rows.iter().enumerate().take(20) {
         assert_eq!(&lookup(&pool, *id).await.unwrap(), expected);
         kill_all(&mut admin().await, &name).await;
         // the local check (`is_broken`) sees the closed connection once the client's task has read the server's FIN, a few microseconds
