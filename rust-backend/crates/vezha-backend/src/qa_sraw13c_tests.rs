@@ -162,7 +162,7 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_one_thread() {
     while failed < FAILED || unavailable < UNAVAILABLE {
         clock += 3; // ms per row: 10,000 rows = 30 s
         let now = start + Duration::from_millis(clock);
-        if failed < FAILED && (clock % 5 != 0 || unavailable >= UNAVAILABLE) {
+        if failed < FAILED && (!clock.is_multiple_of(5) || unavailable >= UNAVAILABLE) {
             record_audit_write_failure_gated(
                 &gate,
                 now,
@@ -251,7 +251,7 @@ fn qac_ten_thousand_failures_are_lines_plus_held_back_exactly_eight_threads() {
                 let _guard = tracing::subscriber::set_default(subscriber);
                 for i in 0..PER_THREAD {
                     let now = start + Duration::from_millis(tick.fetch_add(3, Ordering::SeqCst));
-                    if (i + thread) % 2 == 0 {
+                    if (i + thread).is_multiple_of(2) {
                         record_audit_write_failure_gated(
                             &gate,
                             now,
