@@ -274,11 +274,11 @@ async fn the_dead_letter_names_the_oldest_identical_channel_of_the_owner_and_no_
         attempts,
         error_class: "server_error",
     };
-    retry::record_dead_letter(&w.pool, w.user, config, &letter(3))
+    retry::record_dead_letter(w.pool.as_ref(), w.user, config, &letter(3))
         .await
         .unwrap();
     // a configuration that is no channel of this owner leaves NULL
-    retry::record_dead_letter(&w.pool, w.user, r#"{"chat_id":1}"#, &letter(1))
+    retry::record_dead_letter(w.pool.as_ref(), w.user, r#"{"chat_id":1}"#, &letter(1))
         .await
         .unwrap();
     let ids: Vec<Option<Uuid>> = w

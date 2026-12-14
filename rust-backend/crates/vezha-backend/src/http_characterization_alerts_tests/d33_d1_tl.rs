@@ -586,8 +586,12 @@ fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
         source[start..start + 600].contains("FROM clusters WHERE id = $1 FOR KEY SHARE"),
         "the cluster lock is a key-share lock of the cluster row"
     );
+    // (VEZHA-29 S-RAW-12: the sweep of the link tokens is the adapter's `sweep_query!`, the same statement in the typed DSL)
+    let adapter = include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs");
     assert!(
-        source.contains("LIMIT 100 \\\n               FOR UPDATE SKIP LOCKED)"),
+        adapter.contains(
+            ".limit($limit)\n            .for_update()\n            .skip_locked();\n        diesel::delete(links::table.filter(links::id.eq_any(old)))"
+        ),
         "the sweep of the link tokens skips rows another sweep holds"
     );
 }

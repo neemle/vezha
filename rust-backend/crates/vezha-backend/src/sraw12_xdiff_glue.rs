@@ -3,13 +3,16 @@
 //! before the slice, the `PersonalChannels` port after it. This file builds that argument from a database URL and calls the worker's
 //! entry points; nothing else of the differential names a database type.
 //!
-//! BEFORE (this file, as recorded on `17ee4c99`): the in-tree pool.
+//! AFTER (this file): the port, over the adapter's pool (the favourites class of production: a lazy pool of the adapter, the very type
+//! `PgRepositories::personal_channels` is built on).
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use uuid::Uuid;
+use vezha_adapter_postgres::{PgConfig, PgPersonalChannels, PgPool};
+use vezha_application::PersonalChannels;
 
-use crate::PgPool;
 use crate::notify::PollLimits;
 use crate::notify::retry::{self, DeadLetter};
 
@@ -22,14 +25,18 @@ pub(crate) fn poll_limits() -> PollLimits {
     }
 }
 
+fn store(url: &str) -> Arc<dyn PersonalChannels> {
+    let config = PgConfig::new(url, 2).expect("a usable connection string");
+    Arc::new(PgPersonalChannels::new(
+        PgPool::build(&config).expect("the adapter's pool"),
+    ))
+}
+
 /// Starts `telegram_poll_with` on the database at `url`.
 pub(crate) async fn spawn_poller(url: &str, token: String) -> tokio::task::JoinHandle<()> {
-    let pool = PgPool::new(url, "sraw12-xdiff-poller")
-        .await
-        .expect("the poller's pool");
     tokio::spawn(crate::notify::telegram_poll_with(
         poll_limits(),
-        pool,
+        store(url),
         Some(token),
     ))
 }
@@ -46,11 +53,9 @@ pub(crate) async fn dead_letter(
     attempts: u32,
     error_class: &'static str,
 ) -> Result<(), String> {
-    let pool = PgPool::new(url, "sraw12-xdiff-dead-letter")
-        .await
-        .map_err(|e| format!("pool: {e}"))?;
+    let store = store(url);
     retry::record_dead_letter(
-        &pool,
+        store.as_ref(),
         user_id,
         config_json,
         &DeadLetter {

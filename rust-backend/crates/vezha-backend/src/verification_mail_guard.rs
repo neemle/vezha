@@ -51,10 +51,12 @@ use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use axum::http::HeaderMap;
 use tracing::warn;
 use uuid::Uuid;
+use vezha_application::MailGuard;
 
+use crate::ApiError;
 use crate::client_ip::{self, ClientIpPolicy};
 use crate::datetime::{self, Timestamp};
-use crate::{ApiError, db_error};
+use crate::http::support::repo_api_error;
 
 /// Default of `VERIFICATION_MAIL_DAILY_CEILING`: verification mails the platform sends in a UTC
 /// day. A real deployment sends a few per new notification channel; this is generous for that and
@@ -509,10 +511,11 @@ impl VerificationMailGuard {
 
     /// The global ceiling: takes one slot of the UTC day of `now` in the database in ONE
     /// statement (concurrent requests, from any replica, are admitted one after the other and
-    /// exactly `daily_ceiling` get through). `Ok(None)` when the ceiling is off.
+    /// exactly `daily_ceiling` get through). `Ok(None)` when the ceiling is off. A failed statement is
+    /// an error and the caller refuses the mail (FAIL CLOSED): nothing here reads a failure as "allowed".
     pub(crate) async fn take_day_slot(
         &self,
-        client: &tokio_postgres::Client,
+        store: &dyn MailGuard,
         user_id: Uuid,
         now: Timestamp,
     ) -> Result<Option<Timestamp>, ApiError> {
@@ -521,27 +524,17 @@ impl VerificationMailGuard {
             return Ok(None);
         }
         let day_start = utc_day_start(now);
-        let taken = client
-            .query_opt(
-                "INSERT INTO email_verification_daily_total AS d (day_start, sent) \
-                 VALUES ($1, 1) \
-                 ON CONFLICT (day_start) DO UPDATE SET sent = d.sent + 1 \
-                 WHERE d.sent < $2::bigint \
-                 RETURNING 1",
-                &[&day_start, &ceiling],
-            )
+        let taken = store
+            .take_day_slot(day_start, ceiling)
             .await
-            .map_err(|e| db_error("failed to record verification mail", e))?;
-        if taken.is_none() {
+            .map_err(|e| repo_api_error("failed to record verification mail", e))?;
+        if !taken {
             self.refused(Refusal::Ceiling, user_id, None, datetime::unix_secs(now));
             return Err(Refusal::Ceiling.into_api_error());
         }
         // Housekeeping, not part of the decision: a week of rows at most.
-        if let Err(e) = client
-            .execute(
-                "DELETE FROM email_verification_daily_total WHERE day_start < $1",
-                &[&datetime::minus_seconds(day_start, 7 * DAY_SECS)],
-            )
+        if let Err(e) = store
+            .purge_day_slots(datetime::minus_seconds(day_start, 7 * DAY_SECS))
             .await
         {
             warn!(%e, "failed to purge old verification-mail day counters");
@@ -551,16 +544,10 @@ impl VerificationMailGuard {
 
     /// Gives back everything `permit` took (best effort for the database part: a failure keeps
     /// the slot, which only costs the day's ceiling one mail).
-    pub(crate) async fn release(&self, client: &tokio_postgres::Client, permit: Permit) {
+    pub(crate) async fn release(&self, store: &dyn MailGuard, permit: Permit) {
         self.release_sources(permit.sources);
         if let Some(day_start) = permit.day_start
-            && let Err(e) = client
-                .execute(
-                    "UPDATE email_verification_daily_total SET sent = GREATEST(sent - 1, 0) \
-                     WHERE day_start = $1",
-                    &[&day_start],
-                )
-                .await
+            && let Err(e) = store.release_day_slot(day_start).await
         {
             warn!(%e, "failed to give back a verification-mail day slot");
         }
@@ -570,7 +557,7 @@ impl VerificationMailGuard {
     /// stays taken.
     pub(crate) async fn admit(
         &self,
-        client: &tokio_postgres::Client,
+        store: &dyn MailGuard,
         source_key: Option<&str>,
         domain: Option<&str>,
         user_id: Uuid,
@@ -579,7 +566,7 @@ impl VerificationMailGuard {
         let sources = self
             .admit_sources(source_key, domain, user_id, now)
             .map_err(Refusal::into_api_error)?;
-        match self.take_day_slot(client, user_id, now).await {
+        match self.take_day_slot(store, user_id, now).await {
             Ok(day_start) => Ok(Permit { sources, day_start }),
             Err(e) => {
                 self.release_sources(sources);

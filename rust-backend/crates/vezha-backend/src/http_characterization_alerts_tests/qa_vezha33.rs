@@ -83,15 +83,15 @@ fn qa_send_channel_otp_gives_the_connection_back_before_the_mail() {
     let mail = body
         .find("send_verification_email(")
         .expect("the mail is sent");
-    let release = body
-        .find("drop(_pool_guard);")
-        .expect("the connection is given back");
-    let retake = body[mail..]
-        .find("pool.get().await")
-        .expect("the store of the code takes a connection again");
+    // VEZHA-29 S-RAW-12: the handler holds NO connection of its own any more: every call of the port takes one for the length of its
+    // statements and gives it back before it returns, so nothing is held across the relay. The pin is that the handler names no pool
+    // handle, and that the code is stored by a port call AFTER the mail.
     assert!(
-        release < mail,
-        "the connection is given back before the mail"
+        !body.contains("_pool_guard") && !body.contains("pool.get()"),
+        "the handler holds no connection across the mail relay"
     );
-    assert!(retake > 0, "and taken again after it");
+    let store = body[mail..]
+        .find(".store_verification_code(")
+        .expect("the store of the code is a call of the port, after the mail");
+    assert!(store > 0, "and the code is stored after the mail");
 }

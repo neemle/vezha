@@ -2108,10 +2108,12 @@ fn every_insert_into_otps_in_production_code_has_its_result_handled() {
         .match_indices("INTO otps")
         .map(|(at, _)| at)
         .collect();
+    // (VEZHA-29 S-RAW-12: the third writer, the channel code of `send-otp`, is the `PersonalChannels` port's `store_verification_code`
+    // now, in the adapter, typed; its result is the `?` of a `Result`-returning call that `send_channel_otp` maps, never a dropped one)
     assert_eq!(
         writers.len(),
-        3,
-        "the writers of `otps` changed: the join mint, the reconnect mint, the channel code"
+        2,
+        "the writers of `otps` changed: the join mint, the reconnect mint (the channel code is the port's)"
     );
     for at in writers {
         let before = &source[at.saturating_sub(100)..at];

@@ -595,8 +595,8 @@ fn the_composition_scan_finds_a_forgotten_port_a_tail_and_the_placeholder() {
     assert!(composition_problems(&text, &fields).is_empty());
     // a tail
     let tail = text.replace(
-        "        mcp_store,\n    })",
-        "        mcp_store,\n        ..vezha_application::Ports::unwired(clock)\n    })",
+        "        mail_guard,\n    })",
+        "        mail_guard,\n        ..vezha_application::Ports::unwired(clock)\n    })",
     );
     assert_ne!(tail, text, "the plant changed the text");
     let problems = composition_problems(&tail, &fields);

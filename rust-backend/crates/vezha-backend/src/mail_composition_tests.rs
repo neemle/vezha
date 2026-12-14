@@ -312,7 +312,7 @@ fn the_notifications_mode_composes_a_mailer_and_hands_it_to_the_worker() {
         "the mode composes its mailer"
     );
     assert!(
-        notifications.contains("notify::run(business_db, nats, mailer, tg_token)"),
+        notifications.contains("notify::run(channels.clone(), nats, mailer, tg_token)"),
         "and the worker gets it"
     );
     let code: String = notifications
@@ -348,6 +348,8 @@ async fn business_ports_carries_the_composed_mailer_not_the_placeholder() {
         clusters: crate::app_state::unwired_ports().clusters.clone(),
         cluster_access: crate::app_state::unwired_ports().cluster_access.clone(),
         mcp_store: crate::app_state::unwired_ports().mcp_store.clone(),
+        personal_channels: crate::app_state::unwired_ports().personal_channels.clone(),
+        mail_guard: crate::app_state::unwired_ports().mail_guard.clone(),
         identity,
         cache: crate::redis_stub::disabled_cache(),
         mailer: mailer.clone(),

@@ -32,9 +32,11 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod incident_reads;
+pub mod mail_guard;
 pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
+pub mod personal_channels;
 pub mod policy_backoff;
 pub mod policy_eval;
 pub mod policy_message;
@@ -82,12 +84,14 @@ pub use identity::{
     UserProfile,
 };
 pub use incident_reads::{IncidentReads, LegacyIncident};
+pub use mail_guard::MailGuard;
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use mcp_store::McpStore;
 pub use notification::{
     ChannelConfig, ChannelError, ChannelErrorKind, ChannelRegistry, Delivery, DuplicateKind,
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
 };
+pub use personal_channels::PersonalChannels;
 pub use policy_backoff::{Backoff, Jitter, Pause};
 pub use policy_eval::{
     DECISION_RETENTION_SECS, Evaluated, MAX_ERROR_TEXT_CHARS, MAX_REPORTED_FAILURES, PolicyError,
@@ -142,6 +146,8 @@ mod gateway_tests;
 #[cfg(test)]
 mod identity_tests;
 #[cfg(test)]
+mod mail_guard_tests;
+#[cfg(test)]
 mod mailer_tests;
 #[cfg(test)]
 mod mcp_store_qa_tests;
@@ -149,6 +155,8 @@ mod mcp_store_qa_tests;
 mod mcp_store_tests;
 #[cfg(test)]
 mod notification_tests;
+#[cfg(test)]
+mod personal_channels_tests;
 #[cfg(test)]
 mod pg2c2_mutants_tests;
 #[cfg(test)]

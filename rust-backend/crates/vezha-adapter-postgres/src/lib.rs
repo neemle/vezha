@@ -30,8 +30,11 @@ pub mod favorites;
 pub mod functions;
 pub mod gate;
 pub mod incident_reads;
+mod legacy_channel_shapes;
+pub mod mail_guard;
 pub mod mcp_store;
 pub mod migrator;
+pub mod personal_channels;
 pub mod plan_cache;
 pub mod policy;
 mod policy_json;
@@ -56,6 +59,7 @@ pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
+pub use mail_guard::PgMailGuard;
 pub use mcp_store::{
     PgMcpStore, call_facts_statement, token_by_hash_statement, unfinished_statement,
 };
@@ -64,6 +68,7 @@ pub use migrator::{
     MigrateError, MigrationLimits, MigrationOutcome, MigrationSet, concurrent_index_names,
     concurrent_indexes, migrate_up, migrate_up_with,
 };
+pub use personal_channels::{PgPersonalChannels, sweep_statement};
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{NOTIFICATION_POOL_MAX_SIZE, PgNotificationRepositories, PgRepositories};

@@ -457,8 +457,7 @@ impl World {
         path: &str,
         body: Option<&str>,
     ) -> (u16, String, String) {
-        let mut request =
-            TestRequest::new(method, path).client_ip(&next_client_ip());
+        let mut request = TestRequest::new(method, path).client_ip(&next_client_ip());
         if let Some(user) = who {
             let spec = user.token_spec();
             let token = self
@@ -486,7 +485,8 @@ impl World {
     /// The rows of the nine tables as lines.
     async fn state(&self) -> Vec<String> {
         let mut lines: Vec<String> = Vec::new();
-        let mut push = |tag: &str, rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>,
+        let mut push = |tag: &str,
+                        rows: Result<Vec<tokio_postgres::Row>, tokio_postgres::Error>,
                         f: &dyn Fn(&tokio_postgres::Row) -> String,
                         sorted: bool| {
             match rows {
@@ -722,9 +722,13 @@ fn normal_body(body: &str, names: &[(String, String)]) -> String {
                     }
                 }
             }
-            Value::Array(items) => Value::Array(items.iter().map(|v| walk(v, key, names)).collect()),
+            Value::Array(items) => {
+                Value::Array(items.iter().map(|v| walk(v, key, names)).collect())
+            }
             Value::Object(map) => Value::Object(
-                map.iter().map(|(k, v)| (k.clone(), walk(v, k, names))).collect(),
+                map.iter()
+                    .map(|(k, v)| (k.clone(), walk(v, k, names)))
+                    .collect(),
             ),
             other => other.clone(),
         }
@@ -751,40 +755,280 @@ const OWNER: &[&str] = &["owner"];
 const FOUR_WRITERS: &[&str] = &["anonymous", "owner", "other", "admin"];
 
 const STEPS: &[Step] = &[
-    Step { label: "list", method: "GET", path: "/api/notifications/channels", body: None, callers: ALL, writes: false },
-    Step { label: "create email", method: "POST", path: "/api/notifications/channels", body: Some(r#"{"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}"#), callers: FOUR_WRITERS, writes: true },
-    Step { label: "create email twice", method: "POST", path: "/api/notifications/channels", body: Some(r#"{"type":"email","configJson":"{\"email\":\"second@vezha.test\"}"}"#), callers: OWNER, writes: true },
-    Step { label: "create telegram", method: "POST", path: "/api/notifications/channels", body: Some(r#"{"type":"Telegram","configJson":"{\"chat_id\":99}"}"#), callers: OWNER, writes: true },
-    Step { label: "create refused type", method: "POST", path: "/api/notifications/channels", body: Some(r#"{"type":"Sms","configJson":"{}"}"#), callers: OWNER, writes: true },
-    Step { label: "create refused address", method: "POST", path: "/api/notifications/channels", body: Some(r#"{"type":"Email","email":"nope"}"#), callers: OWNER, writes: true },
-    Step { label: "display-name unverified", method: "PUT", path: "/api/notifications/channels/{unv}/display-name", body: Some(r#"{"displayName":"Renamed"}"#), callers: ALL, writes: true },
-    Step { label: "display-name cluster channel", method: "PUT", path: "/api/notifications/channels/{cl}/display-name", body: Some(r#"{"displayName":"Hijack"}"#), callers: OWNER, writes: true },
-    Step { label: "display-name foreign", method: "PUT", path: "/api/notifications/channels/{foreign}/display-name", body: Some(r#"{"displayName":"Hijack"}"#), callers: OWNER, writes: true },
-    Step { label: "display-name unknown", method: "PUT", path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001/display-name", body: Some(r#"{"displayName":"x"}"#), callers: OWNER, writes: true },
-    Step { label: "display-name cleared", method: "PUT", path: "/api/notifications/channels/{ver}/display-name", body: Some(r#"{"displayName":null}"#), callers: OWNER, writes: true },
-    Step { label: "delete unverified", method: "DELETE", path: "/api/notifications/channels/{unv}", body: None, callers: ALL, writes: true },
-    Step { label: "delete verified", method: "DELETE", path: "/api/notifications/channels/{ver}", body: None, callers: OWNER, writes: true },
-    Step { label: "delete foreign", method: "DELETE", path: "/api/notifications/channels/{foreign}", body: None, callers: &["owner", "admin"], writes: true },
-    Step { label: "delete cluster channel", method: "DELETE", path: "/api/notifications/channels/{cl}", body: None, callers: &["owner", "admin"], writes: true },
-    Step { label: "delete unknown", method: "DELETE", path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001", body: None, callers: OWNER, writes: true },
-    Step { label: "delete not a uuid", method: "DELETE", path: "/api/notifications/channels/not-a-uuid", body: None, callers: OWNER, writes: true },
-    Step { label: "telegram link", method: "POST", path: "/api/notifications/telegram/link", body: None, callers: &["anonymous", "owner", "other"], writes: true },
-    Step { label: "send-otp unverified", method: "POST", path: "/api/notifications/channels/{unv}/send-otp", body: None, callers: ALL, writes: true },
-    Step { label: "send-otp unverified (again)", method: "POST", path: "/api/notifications/channels/{unv}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp verified", method: "POST", path: "/api/notifications/channels/{ver}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp telegram", method: "POST", path: "/api/notifications/channels/{tg}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp bad address", method: "POST", path: "/api/notifications/channels/{bad}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp no address", method: "POST", path: "/api/notifications/channels/{noaddr}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp foreign", method: "POST", path: "/api/notifications/channels/{foreign}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp cluster channel", method: "POST", path: "/api/notifications/channels/{cl}/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "send-otp unknown", method: "POST", path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001/send-otp", body: None, callers: OWNER, writes: true },
-    Step { label: "verify-otp right", method: "POST", path: "/api/notifications/channels/{unv}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: ALL, writes: true },
-    Step { label: "verify-otp wrong", method: "POST", path: "/api/notifications/channels/{unv}/verify-otp", body: Some(r#"{"otp":"000000"}"#), callers: OWNER, writes: true },
-    Step { label: "verify-otp verified", method: "POST", path: "/api/notifications/channels/{ver}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: OWNER, writes: true },
-    Step { label: "verify-otp telegram", method: "POST", path: "/api/notifications/channels/{tg}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: OWNER, writes: true },
-    Step { label: "verify-otp no code", method: "POST", path: "/api/notifications/channels/{noaddr}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: OWNER, writes: true },
-    Step { label: "verify-otp foreign", method: "POST", path: "/api/notifications/channels/{foreign}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: OWNER, writes: true },
-    Step { label: "verify-otp cluster channel", method: "POST", path: "/api/notifications/channels/{cl}/verify-otp", body: Some(r#"{"otp":"TEST-CODE"}"#), callers: OWNER, writes: true },
+    Step {
+        label: "list",
+        method: "GET",
+        path: "/api/notifications/channels",
+        body: None,
+        callers: ALL,
+        writes: false,
+    },
+    Step {
+        label: "create email",
+        method: "POST",
+        path: "/api/notifications/channels",
+        body: Some(
+            r#"{"type":"Email","email":"new-address@vezha.test","displayName":"Night shift"}"#,
+        ),
+        callers: FOUR_WRITERS,
+        writes: true,
+    },
+    Step {
+        label: "create email twice",
+        method: "POST",
+        path: "/api/notifications/channels",
+        body: Some(r#"{"type":"email","configJson":"{\"email\":\"second@vezha.test\"}"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "create telegram",
+        method: "POST",
+        path: "/api/notifications/channels",
+        body: Some(r#"{"type":"Telegram","configJson":"{\"chat_id\":99}"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "create refused type",
+        method: "POST",
+        path: "/api/notifications/channels",
+        body: Some(r#"{"type":"Sms","configJson":"{}"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "create refused address",
+        method: "POST",
+        path: "/api/notifications/channels",
+        body: Some(r#"{"type":"Email","email":"nope"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "display-name unverified",
+        method: "PUT",
+        path: "/api/notifications/channels/{unv}/display-name",
+        body: Some(r#"{"displayName":"Renamed"}"#),
+        callers: ALL,
+        writes: true,
+    },
+    Step {
+        label: "display-name cluster channel",
+        method: "PUT",
+        path: "/api/notifications/channels/{cl}/display-name",
+        body: Some(r#"{"displayName":"Hijack"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "display-name foreign",
+        method: "PUT",
+        path: "/api/notifications/channels/{foreign}/display-name",
+        body: Some(r#"{"displayName":"Hijack"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "display-name unknown",
+        method: "PUT",
+        path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001/display-name",
+        body: Some(r#"{"displayName":"x"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "display-name cleared",
+        method: "PUT",
+        path: "/api/notifications/channels/{ver}/display-name",
+        body: Some(r#"{"displayName":null}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "delete unverified",
+        method: "DELETE",
+        path: "/api/notifications/channels/{unv}",
+        body: None,
+        callers: ALL,
+        writes: true,
+    },
+    Step {
+        label: "delete verified",
+        method: "DELETE",
+        path: "/api/notifications/channels/{ver}",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "delete foreign",
+        method: "DELETE",
+        path: "/api/notifications/channels/{foreign}",
+        body: None,
+        callers: &["owner", "admin"],
+        writes: true,
+    },
+    Step {
+        label: "delete cluster channel",
+        method: "DELETE",
+        path: "/api/notifications/channels/{cl}",
+        body: None,
+        callers: &["owner", "admin"],
+        writes: true,
+    },
+    Step {
+        label: "delete unknown",
+        method: "DELETE",
+        path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "delete not a uuid",
+        method: "DELETE",
+        path: "/api/notifications/channels/not-a-uuid",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "telegram link",
+        method: "POST",
+        path: "/api/notifications/telegram/link",
+        body: None,
+        callers: &["anonymous", "owner", "other"],
+        writes: true,
+    },
+    Step {
+        label: "send-otp unverified",
+        method: "POST",
+        path: "/api/notifications/channels/{unv}/send-otp",
+        body: None,
+        callers: ALL,
+        writes: true,
+    },
+    Step {
+        label: "send-otp unverified (again)",
+        method: "POST",
+        path: "/api/notifications/channels/{unv}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp verified",
+        method: "POST",
+        path: "/api/notifications/channels/{ver}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp telegram",
+        method: "POST",
+        path: "/api/notifications/channels/{tg}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp bad address",
+        method: "POST",
+        path: "/api/notifications/channels/{bad}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp no address",
+        method: "POST",
+        path: "/api/notifications/channels/{noaddr}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp foreign",
+        method: "POST",
+        path: "/api/notifications/channels/{foreign}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp cluster channel",
+        method: "POST",
+        path: "/api/notifications/channels/{cl}/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "send-otp unknown",
+        method: "POST",
+        path: "/api/notifications/channels/00000000-0000-4000-8000-000000000001/send-otp",
+        body: None,
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp right",
+        method: "POST",
+        path: "/api/notifications/channels/{unv}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: ALL,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp wrong",
+        method: "POST",
+        path: "/api/notifications/channels/{unv}/verify-otp",
+        body: Some(r#"{"otp":"000000"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp verified",
+        method: "POST",
+        path: "/api/notifications/channels/{ver}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp telegram",
+        method: "POST",
+        path: "/api/notifications/channels/{tg}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp no code",
+        method: "POST",
+        path: "/api/notifications/channels/{noaddr}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp foreign",
+        method: "POST",
+        path: "/api/notifications/channels/{foreign}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: OWNER,
+        writes: true,
+    },
+    Step {
+        label: "verify-otp cluster channel",
+        method: "POST",
+        path: "/api/notifications/channels/{cl}/verify-otp",
+        body: Some(r#"{"otp":"TEST-CODE"}"#),
+        callers: OWNER,
+        writes: true,
+    },
 ];
 
 fn who<'a>(world: &'a World, caller: &str) -> Option<&'a SeedUser> {
@@ -856,7 +1100,10 @@ async fn situation_lines(situation: &Situation) -> (String, usize) {
         let (status, body, retry) = world
             .call(Some(owner), "POST", &format!("{unv}/send-otp"), None)
             .await;
-        let _ = writeln!(out, "{label} | flow send | {status} {body} retry-after={retry}");
+        let _ = writeln!(
+            out,
+            "{label} | flow send | {status} {body} retry-after={retry}"
+        );
         for mail in world.new_mail() {
             let _ = writeln!(out, "{label} | flow send | {mail}");
         }
@@ -870,7 +1117,12 @@ async fn situation_lines(situation: &Situation) -> (String, usize) {
             let body = format!(r#"{{"otp":"{code}"}}"#);
             for attempt in ["right", "again"] {
                 let (status, body, retry) = world
-                    .call(Some(owner), "POST", &format!("{unv}/verify-otp"), Some(&body))
+                    .call(
+                        Some(owner),
+                        "POST",
+                        &format!("{unv}/verify-otp"),
+                        Some(&body),
+                    )
                     .await;
                 requests += 1;
                 let _ = writeln!(
@@ -954,8 +1206,32 @@ async fn qa_sraw12_the_personal_channel_path_answers_the_same_before_and_after_i
         std::fs::write(&path, &out).expect("write the transcript");
         return;
     }
+    // The committed transcript is the one of the code BEFORE S-RAW-12 (`17ee4c99`): a line that differs is a line this slice owns, and the
+    // ones it owns are pinned here, each with its reason (TESTING.md `## VEZHA-29 S-RAW-12`, section "the differential"):
+    //
+    // 1. the TEXT of four fixed 500 answers whose statements the move merged into one unit of the port (the status and the code of the
+    //    answer are the same except the create's, whose 0x00060004 was the answer to a table with no config column): the delete of a
+    //    channel and of its code ("failed to remove the verification code of a deleted channel" -> "failed to delete notification
+    //    channel"), the verification ("failed to consume the verification code" -> "failed to verify channel"), the create on a table that
+    //    is gone;
+    // 2. the situation `column-missing-channels-display-name`: the OLD routes tolerated a table with no `display_name` column on the reads
+    //    (`try_get(..).ok()`); the typed reads select it, so every read of a channel of such a table is a FAILED READ (a 500), never an
+    //    answer: they fail closed. The column is created by the baseline migration at every start (`ADD COLUMN IF NOT EXISTS`), so a
+    //    service whose table lacks it did not start. The new answers are committed in `..._display_name_new.txt`.
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the committed transcript");
-    let (recorded, now): (Vec<_>, Vec<_>) = (recorded.lines().collect(), out.lines().collect());
+    let display_name_new = std::fs::read_to_string(DISPLAY_NAME_NEW_FILE)
+        .expect("the committed answers of the display-name situation");
+    let situation = |line: &&str| line.starts_with(DISPLAY_NAME_SITUATION);
+    let recorded: Vec<String> = recorded
+        .lines()
+        .filter(|l| !situation(l))
+        .map(known_difference)
+        .collect();
+    let now: Vec<String> = out
+        .lines()
+        .filter(|l| !situation(l))
+        .map(known_difference)
+        .collect();
     let different: Vec<_> = recorded
         .iter()
         .zip(now.iter())
@@ -968,6 +1244,38 @@ async fn qa_sraw12_the_personal_channel_path_answers_the_same_before_and_after_i
         recorded.len(),
         now.len()
     );
+    let new_lines: Vec<&str> = out.lines().filter(situation).collect();
+    assert_eq!(
+        new_lines,
+        display_name_new.lines().collect::<Vec<_>>(),
+        "the display-name situation changed"
+    );
+}
+
+const DISPLAY_NAME_NEW_FILE: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/src/notifications_sraw12_xdiff_display_name_new.txt"
+);
+
+const DISPLAY_NAME_SITUATION: &str = "column-missing-channels-display-name |";
+
+/// A line with the text of the four answers the move changed (and nothing else of it) put into one spelling, whichever tree wrote it.
+fn known_difference(line: &str) -> String {
+    line.replace(
+        "failed to remove the verification code of a deleted channel",
+        "<delete failed>",
+    )
+    .replace("failed to delete notification channel", "<delete failed>")
+    .replace("failed to consume the verification code", "<verify failed>")
+    .replace("failed to verify channel", "<verify failed>")
+    .replace(
+        r#"{"code":"0x00060004","error":"notification_channels table is missing config/config_json column"}"#,
+        "<create failed>",
+    )
+    .replace(
+        r#"{"code":"0x00FF0002","error":"failed to create notification channel"}"#,
+        "<create failed>",
+    )
 }
 
 /// What nothing about a run decides: an id nobody named is `<uuid>`, a SHA-256 that is not a known address key stays (the keys of the
@@ -1021,7 +1329,9 @@ async fn concurrent_lines() -> (String, usize) {
                 world.call(
                     Some(owner),
                     "POST",
-                    Box::leak(format!("/api/notifications/channels/{id}/send-otp").into_boxed_str()),
+                    Box::leak(
+                        format!("/api/notifications/channels/{id}/send-otp").into_boxed_str(),
+                    ),
                     None,
                 )
             })
@@ -1030,12 +1340,18 @@ async fn concurrent_lines() -> (String, usize) {
         requests += answers.len();
         let mut tally = std::collections::BTreeMap::new();
         for (status, body, retry) in &answers {
-            *tally.entry(format!("{status} {body} retry-after={retry}")).or_insert(0usize) += 1;
+            *tally
+                .entry(format!("{status} {body} retry-after={retry}"))
+                .or_insert(0usize) += 1;
         }
         for (line, n) in tally {
             let _ = writeln!(out, "concurrent address cap | {n} x {line}");
         }
-        let _ = writeln!(out, "concurrent address cap | state\n{}", world.state().await.join("\n"));
+        let _ = writeln!(
+            out,
+            "concurrent address cap | state\n{}",
+            world.state().await.join("\n")
+        );
         let _ = writeln!(
             out,
             "concurrent address cap | mails delivered {}",
@@ -1045,7 +1361,11 @@ async fn concurrent_lines() -> (String, usize) {
 
     // 12 senders to 12 distinct addresses under a ceiling of 5 a day: exactly five go through
     {
-        let world = World::create(&[("VERIFICATION_MAIL_DAILY_CEILING", "5")], MailMode::Accept).await;
+        let world = World::create(
+            &[("VERIFICATION_MAIL_DAILY_CEILING", "5")],
+            MailMode::Accept,
+        )
+        .await;
         let owner = &world.owner;
         let mut ids = Vec::new();
         for n in 0..12 {
@@ -1067,7 +1387,9 @@ async fn concurrent_lines() -> (String, usize) {
                 world.call(
                     Some(owner),
                     "POST",
-                    Box::leak(format!("/api/notifications/channels/{id}/send-otp").into_boxed_str()),
+                    Box::leak(
+                        format!("/api/notifications/channels/{id}/send-otp").into_boxed_str(),
+                    ),
                     None,
                 )
             })
@@ -1076,12 +1398,18 @@ async fn concurrent_lines() -> (String, usize) {
         requests += answers.len();
         let mut tally = std::collections::BTreeMap::new();
         for (status, body, retry) in &answers {
-            *tally.entry(format!("{status} {body} retry-after={retry}")).or_insert(0usize) += 1;
+            *tally
+                .entry(format!("{status} {body} retry-after={retry}"))
+                .or_insert(0usize) += 1;
         }
         for (line, n) in tally {
             let _ = writeln!(out, "concurrent day ceiling | {n} x {line}");
         }
-        let _ = writeln!(out, "concurrent day ceiling | state\n{}", world.state().await.join("\n"));
+        let _ = writeln!(
+            out,
+            "concurrent day ceiling | state\n{}",
+            world.state().await.join("\n")
+        );
         let _ = writeln!(
             out,
             "concurrent day ceiling | mails delivered {}",
@@ -1108,7 +1436,12 @@ async fn concurrent_lines() -> (String, usize) {
                 let body: &'static str = Box::leak(
                     format!(r#"{{"type":"Email","email":"race-{n}@vezha.test"}}"#).into_boxed_str(),
                 );
-                world.call(Some(owner), "POST", "/api/notifications/channels", Some(body))
+                world.call(
+                    Some(owner),
+                    "POST",
+                    "/api/notifications/channels",
+                    Some(body),
+                )
             })
             .collect();
         let answers = futures_util::future::join_all(calls).await;
@@ -1116,7 +1449,11 @@ async fn concurrent_lines() -> (String, usize) {
         let mut tally = std::collections::BTreeMap::new();
         for (status, body, _) in &answers {
             // (the created channel names its own id and address: the status and the code are what the cap decides)
-            let shown = if *status == 200 { "created".to_string() } else { body.clone() };
+            let shown = if *status == 200 {
+                "created".to_string()
+            } else {
+                body.clone()
+            };
             *tally.entry(format!("{status} {shown}")).or_insert(0usize) += 1;
         }
         for (line, n) in tally {
@@ -1131,7 +1468,10 @@ async fn concurrent_lines() -> (String, usize) {
             .await
             .map(|r| r.get(0))
             .unwrap_or(-1);
-        let _ = writeln!(out, "concurrent channel cap | unverified email channels {count}");
+        let _ = writeln!(
+            out,
+            "concurrent channel cap | unverified email channels {count}"
+        );
     }
 
     // 20 wrong guesses at one code: exactly five are compared
@@ -1146,12 +1486,18 @@ async fn concurrent_lines() -> (String, usize) {
         requests += answers.len();
         let mut tally = std::collections::BTreeMap::new();
         for (status, body, retry) in &answers {
-            *tally.entry(format!("{status} {body} retry-after={retry}")).or_insert(0usize) += 1;
+            *tally
+                .entry(format!("{status} {body} retry-after={retry}"))
+                .or_insert(0usize) += 1;
         }
         for (line, n) in tally {
             let _ = writeln!(out, "concurrent guesses | {n} x {line}");
         }
-        let _ = writeln!(out, "concurrent guesses | state\n{}", world.state().await.join("\n"));
+        let _ = writeln!(
+            out,
+            "concurrent guesses | state\n{}",
+            world.state().await.join("\n")
+        );
     }
     (out, requests)
 }
@@ -1163,22 +1509,55 @@ async fn worker_lines() -> (String, usize) {
     let hash = |t: &str| sha_hex(t);
     // (label, stored token column, text the chat sends)
     let cases: Vec<(&str, Option<String>, &str, &str)> = vec![
-        ("valid hash", Some(hash("tok-valid")), "/link tok-valid", "live"),
-        ("valid hash, padded", Some(hash("tok-valid")), "/link   tok-valid  ", "live"),
-        ("raw 32-char token of the previous release", Some("a".repeat(32)), &"/link aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "live"),
-        ("the stored hash itself is not redeemable", Some(hash("tok-valid")), &"/link 0000", "live"),
+        (
+            "valid hash",
+            Some(hash("tok-valid")),
+            "/link tok-valid",
+            "live",
+        ),
+        (
+            "valid hash, padded",
+            Some(hash("tok-valid")),
+            "/link   tok-valid  ",
+            "live",
+        ),
+        (
+            "raw 32-char token of the previous release",
+            Some("a".repeat(32)),
+            &"/link aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "live",
+        ),
+        (
+            "the stored hash itself is not redeemable",
+            Some(hash("tok-valid")),
+            &"/link 0000",
+            "live",
+        ),
         ("expired", Some(hash("tok-old")), "/link tok-old", "expired"),
-        ("already used", Some(hash("tok-used")), "/link tok-used", "used"),
+        (
+            "already used",
+            Some(hash("tok-used")),
+            "/link tok-used",
+            "used",
+        ),
         ("unknown token", None, "/link nobody-minted-this", "live"),
         ("empty token", Some(hash("tok-valid")), "/link ", "live"),
-        ("not a link command", Some(hash("tok-valid")), "hello", "live"),
+        (
+            "not a link command",
+            Some(hash("tok-valid")),
+            "hello",
+            "live",
+        ),
     ];
     for (label, stored, text, kind) in cases {
         let world = World::create(&[], MailMode::Accept).await;
         if let Some(stored) = &stored {
             let (expires, used) = match kind {
                 "expired" => ("NOW() - interval '1 minute'", "NULL"),
-                "used" => ("NOW() + interval '5 minutes'", "NOW() - interval '1 minute'"),
+                "used" => (
+                    "NOW() + interval '5 minutes'",
+                    "NOW() - interval '1 minute'",
+                ),
                 _ => ("NOW() + interval '15 minutes'", "NULL"),
             };
             world
@@ -1197,7 +1576,9 @@ async fn worker_lines() -> (String, usize) {
             text.to_string()
         };
         let bot = TelegramStub::start().await;
-        bot.push_update(serde_json::json!({"update_id": 7, "message": {"text": text, "chat": {"id": 777}}}));
+        bot.push_update(
+            serde_json::json!({"update_id": 7, "message": {"text": text, "chat": {"id": 777}}}),
+        );
         let task = glue::spawn_poller(&world.url, bot.token.clone()).await;
         let mut waited = 0;
         while bot.calls_of("getUpdates").len() < 2 && waited < 200 {
@@ -1206,8 +1587,17 @@ async fn worker_lines() -> (String, usize) {
         }
         task.abort();
         requests += 1;
-        let _ = writeln!(out, "telegram link | {label} | polls {}", bot.calls_of("getUpdates").len());
-        for line in world.state().await.into_iter().filter(|l| l.starts_with("channels") || l.starts_with("link-tokens")) {
+        let _ = writeln!(
+            out,
+            "telegram link | {label} | polls {}",
+            bot.calls_of("getUpdates").len()
+        );
+        for line in world
+            .state()
+            .await
+            .into_iter()
+            .filter(|l| l.starts_with("channels") || l.starts_with("link-tokens"))
+        {
             let _ = writeln!(out, "telegram link | {label} | {line}");
         }
     }
@@ -1259,7 +1649,12 @@ async fn worker_lines() -> (String, usize) {
                 row.get::<_, String>(2)
             );
         }
-        for line in world.state().await.into_iter().filter(|l| l.starts_with("link-tokens")) {
+        for line in world
+            .state()
+            .await
+            .into_iter()
+            .filter(|l| l.starts_with("link-tokens"))
+        {
             let _ = writeln!(out, "telegram link race | {line}");
         }
     }
@@ -1269,16 +1664,75 @@ async fn worker_lines() -> (String, usize) {
         let world = World::create(&[], MailMode::Accept).await;
         let owner = world.owner.id;
         let incident = Uuid::new_v4();
-        let letters: Vec<(&str, &str, &str, &'static str, &'static str, Option<Uuid>, u32, &'static str)> = vec![
-            ("email of a known channel", "owner", r#"{"email":"unv@vezha.test"}"#, "Email", "alert", Some(incident), 3, "smtp_transient"),
-            ("telegram of a known channel", "owner", r#"{"chat_id":4242}"#, "Telegram", "resolved", None, 1, "client_error"),
-            ("a channel deleted since", "owner", r#"{"email":"deleted@vezha.test"}"#, "Email", "group_alert", Some(incident), 3, "timeout"),
-            ("another user's channel", "other", r#"{"email":"unv@vezha.test"}"#, "Email", "other", None, 2, "network"),
+        let letters: Vec<(
+            &str,
+            &str,
+            &str,
+            &'static str,
+            &'static str,
+            Option<Uuid>,
+            u32,
+            &'static str,
+        )> = vec![
+            (
+                "email of a known channel",
+                "owner",
+                r#"{"email":"unv@vezha.test"}"#,
+                "Email",
+                "alert",
+                Some(incident),
+                3,
+                "smtp_transient",
+            ),
+            (
+                "telegram of a known channel",
+                "owner",
+                r#"{"chat_id":4242}"#,
+                "Telegram",
+                "resolved",
+                None,
+                1,
+                "client_error",
+            ),
+            (
+                "a channel deleted since",
+                "owner",
+                r#"{"email":"deleted@vezha.test"}"#,
+                "Email",
+                "group_alert",
+                Some(incident),
+                3,
+                "timeout",
+            ),
+            (
+                "another user's channel",
+                "other",
+                r#"{"email":"unv@vezha.test"}"#,
+                "Email",
+                "other",
+                None,
+                2,
+                "network",
+            ),
         ];
         for (label, user, config, channel_type, kind, incident_id, attempts, class) in letters {
-            let user_id = if user == "owner" { owner } else { world.other.id };
+            let user_id = if user == "owner" {
+                owner
+            } else {
+                world.other.id
+            };
             requests += 1;
-            let result = glue::dead_letter(&world.url, user_id, config, channel_type, kind, incident_id, attempts, class).await;
+            let result = glue::dead_letter(
+                &world.url,
+                user_id,
+                config,
+                channel_type,
+                kind,
+                incident_id,
+                attempts,
+                class,
+            )
+            .await;
             let _ = writeln!(out, "dead letter | {label} | {result:?}");
         }
         // two identical channels: the oldest is named
@@ -1297,20 +1751,48 @@ async fn worker_lines() -> (String, usize) {
         let _ = writeln!(
             out,
             "dead letter | twins | {:?}",
-            glue::dead_letter(&world.url, owner, r#"{"email":"twin@vezha.test"}"#, "Email", "alert", None, 3, "timeout").await
+            glue::dead_letter(
+                &world.url,
+                owner,
+                r#"{"email":"twin@vezha.test"}"#,
+                "Email",
+                "alert",
+                None,
+                3,
+                "timeout"
+            )
+            .await
         );
-        for line in world.state().await.into_iter().filter(|l| l.starts_with("dead-letters")) {
+        for line in world
+            .state()
+            .await
+            .into_iter()
+            .filter(|l| l.starts_with("dead-letters"))
+        {
             let _ = writeln!(out, "dead letter | after the first letters | {line}");
         }
         // the table keeps the newest 1000: from 998 rows, three more letters
-        let _ = world.probe.batch_execute("DELETE FROM notification_dead_letters").await;
+        let _ = world
+            .probe
+            .batch_execute("DELETE FROM notification_dead_letters")
+            .await;
         let _ = world
             .probe
             .batch_execute("INSERT INTO notification_dead_letters (channel_id, incident_id, kind, channel_type, attempts, error_class) SELECT NULL, NULL, 'seed', 'Email', 1, 'timeout' FROM generate_series(1, 998)")
             .await;
         for n in 0..4 {
             requests += 1;
-            let _ = glue::dead_letter(&world.url, owner, "{}", "Email", "alert", None, 3 + n, "timeout").await;
+            let _ = glue::dead_letter(
+                &world.url,
+                owner,
+                "{}",
+                "Email",
+                "alert",
+                None,
+                3 + n,
+                "timeout",
+            )
+            .await;
             let row = world
                 .probe
                 .query_one(
@@ -1333,8 +1815,15 @@ async fn worker_lines() -> (String, usize) {
             .probe
             .batch_execute("ALTER TABLE notification_dead_letters RENAME TO qa12_gone_letters")
             .await;
-        let result = glue::dead_letter(&world.url, owner, "{}", "Email", "alert", None, 3, "timeout").await;
-        let _ = writeln!(out, "dead letter | table missing | is_err {}", result.is_err());
+        let result = glue::dead_letter(
+            &world.url, owner, "{}", "Email", "alert", None, 3, "timeout",
+        )
+        .await;
+        let _ = writeln!(
+            out,
+            "dead letter | table missing | is_err {}",
+            result.is_err()
+        );
     }
     (out, requests)
 }

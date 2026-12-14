@@ -3570,10 +3570,13 @@ async fn forty_attempts_from_forty_connections_are_given_the_code_to_compare_exa
         .expect("insert the code");
     let mut clients = Vec::new();
     for n in 0..40 {
+        // (S-RAW-12: a client of the test that is also the port, over the REAL adapter: `sraw12_test_store_tests`)
         clients.push(
-            connect_postgres(db.url(), &format!("attempt-race-{n}"))
-                .await
-                .expect("connect"),
+            crate::sraw12_test_store_tests::StoreClient::connect(
+                db.url(),
+                &format!("attempt-race-{n}"),
+            )
+            .await,
         );
     }
     let barrier = std::sync::Arc::new(tokio::sync::Barrier::new(clients.len()));
@@ -3646,9 +3649,11 @@ async fn a_code_is_never_given_out_more_than_five_times_while_send_otp_keeps_res
     let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     let mut guessers = Vec::new();
     for n in 0..16 {
-        let client = connect_postgres(db.url(), &format!("rearm-race-{n}"))
-            .await
-            .expect("connect");
+        let client = crate::sraw12_test_store_tests::StoreClient::connect(
+            db.url(),
+            &format!("rearm-race-{n}"),
+        )
+        .await;
         let stop = stop.clone();
         guessers.push(tokio::spawn(async move {
             let mut given = Vec::new();
@@ -4187,33 +4192,33 @@ async fn twenty_parallel_sends_to_one_address_let_exactly_three_through() {
     );
 }
 
-async fn raw_client(db: &TestDb, label: &str) -> tokio_postgres::Client {
-    connect_postgres(db.url(), label)
-        .await
-        .expect("connect a probe")
+/// A probe connection that is also the two ports (S-RAW-12: the helpers under test take the ports; the probe SQL stays the test's own).
+async fn raw_client(db: &TestDb, label: &str) -> crate::sraw12_test_store_tests::StoreClient {
+    crate::sraw12_test_store_tests::StoreClient::connect(db.url(), label).await
 }
 
 /// A pool of `size` places on the test database (VEZHA-33 D1: the insert of a notification channel
 /// runs in a transaction, so it takes a pooled connection, not a bare client).
-async fn channel_pool(db: &TestDb, label: &str, size: usize) -> crate::PgPool {
-    crate::PgPool::new(db.url(), label)
-        .await
-        .expect("a pool on the test database")
-        .with_max_size(size)
+async fn channel_pool(
+    db: &TestDb,
+    _label: &str,
+    size: usize,
+) -> crate::sraw12_test_store_tests::ChannelPool {
+    // (S-RAW-12: the create is the port's now; the adapter's pool of `size` places on the test database)
+    crate::sraw12_test_store_tests::ChannelPool::new(db.url(), size, None)
 }
 
-/// `insert_notification_channel` on a connection of `pool`, given back at once.
+/// `insert_notification_channel` through the port over `pool`.
 async fn insert_via(
-    pool: &crate::PgPool,
+    pool: &crate::sraw12_test_store_tests::ChannelPool,
     channel: &super::NotificationChannel,
 ) -> Result<super::ChannelInsert, super::ApiError> {
-    let mut conn = pool.get().await?;
-    super::insert_notification_channel(&mut conn, channel).await
+    super::insert_notification_channel(pool.store.as_ref(), channel).await
 }
 
 /// `true` when the send was recorded.
 async fn reserve_at(
-    client: &tokio_postgres::Client,
+    client: &crate::sraw12_test_store_tests::StoreClient,
     address: &str,
     now: crate::datetime::Timestamp,
 ) -> bool {
@@ -4510,7 +4515,7 @@ fn whole_second_now() -> crate::datetime::Timestamp {
 
 /// Records one send per entry of `seconds` (offsets from `t0`) for `address`; each must be admitted.
 async fn fill_address(
-    client: &tokio_postgres::Client,
+    client: &crate::sraw12_test_store_tests::StoreClient,
     address: &str,
     t0: crate::datetime::Timestamp,
     seconds: &[i64],
@@ -5221,10 +5226,13 @@ async fn forty_connections_creating_channels_never_leave_more_than_ten() {
             let barrier = barrier.clone();
             let pool = pool.clone();
             tokio::spawn(async move {
-                let mut conn = pool.get().await.expect("a connection");
+                // (S-RAW-12: the connection is the port's own per call; the forty are open before the barrier, then given back for the
+                // forty creates to take)
+                let conn = pool.get().await.expect("a connection");
                 barrier.wait().await;
+                drop(conn);
                 let channel = email_channel_of(user, n as u32);
-                let outcome = super::insert_notification_channel(&mut conn, &channel)
+                let outcome = super::insert_notification_channel(pool.store.as_ref(), &channel)
                     .await
                     .map_err(|err| format!("{err:?}"))
                     .expect("the statements run");
@@ -8905,10 +8913,12 @@ async fn a_link_token_from_the_route_is_redeemed_by_the_poller_into_a_verified_c
     bot.push_update(serde_json::json!({
         "update_id": 7, "message": {"text": format!("/link {token}"), "chat": {"id": 4711}}
     }));
-    let pool = super::PgPool::new(built.app.db.as_ref().unwrap().url(), "link-poller")
-        .await
-        .expect("pool");
-    let poller = tokio::spawn(super::notify::telegram_poll(pool, Some(bot.token.clone())));
+    let (channels, _) =
+        crate::sraw12_test_store_tests::adapters(built.app.db.as_ref().unwrap().url(), 2);
+    let poller = tokio::spawn(super::notify::telegram_poll(
+        channels,
+        Some(bot.token.clone()),
+    ));
     // the second long poll is sent after the first update was handled
     super::alert_pipeline::wait_until("the poller to reach its second poll", || {
         bot.calls_of("getUpdates").len() >= 2

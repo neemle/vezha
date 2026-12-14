@@ -22,9 +22,11 @@ pub mod contract_directory;
 pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
+pub mod contract_mail_guard;
 pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
 pub mod contract_notification;
+pub mod contract_personal_channels;
 pub mod contract_policy_repo;
 mod contract_policy_scenarios;
 pub mod contract_qa;
@@ -34,9 +36,11 @@ pub mod exec;
 pub mod favorites;
 pub mod gateway;
 pub mod identity;
+pub mod mail_guard;
 pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
+pub mod personal_channels;
 pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
@@ -71,6 +75,11 @@ pub use contract_gateway::{
     port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
 };
 pub use contract_kinds::port_contract_event_bus_kinds;
+pub use contract_mail_guard::{
+    MailGuardFixture, base_instant as mail_guard_base_instant,
+    contract_a_failing_store_is_an_error as contract_mail_guard_failing_store_is_an_error,
+    port_contract_mail_guard,
+};
 pub use contract_mcp_store::{
     AuditEntry as McpAuditEntry, Identity as McpIdentity, McpFixture, ServerSpec as McpServerSpec,
     TokenMarks, port_contract_mcp_store,
@@ -80,6 +89,11 @@ pub use contract_notification::{
     CONTRACT_LIMITS, hostile_messages, port_contract_notification_channel,
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
+};
+pub use contract_personal_channels::{
+    PersonalFixture, StoredChannel, StoredCode, StoredLetter, StoredLink,
+    contract_a_failing_store_is_an_error as contract_personal_channels_failing_store_is_an_error,
+    port_contract_personal_channels,
 };
 pub use contract_policy_repo::{
     PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
@@ -96,9 +110,11 @@ pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
+pub use mail_guard::{InMemoryMailGuard, MailFlaw};
 pub use mailer::RecordingMailer;
 pub use mcp_store::InMemoryMcpStore;
 pub use notification::{RecordingChannel, unavailable_error};
+pub use personal_channels::{InMemoryPersonalChannels, PersonalFlaw};
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
@@ -124,6 +140,10 @@ pub struct Doubles {
     pub clusters: Arc<InMemoryClusters>,
     /// The MCP store (Persistence): tokens, grants, settings and audit rows, its own small database.
     pub mcp_store: Arc<InMemoryMcpStore>,
+    /// The legacy per-user channels (Persistence): channels, codes, link tokens, dead letters.
+    pub personal_channels: Arc<InMemoryPersonalChannels>,
+    /// The database side of the verification-mail limits (Persistence).
+    pub mail_guard: Arc<InMemoryMailGuard>,
 }
 
 impl Doubles {
@@ -140,6 +160,8 @@ impl Doubles {
             agent_directory: Arc::new(InMemoryAgentDirectory::new()),
             favorites: Arc::new(InMemoryFavorites::over(clock.clone(), clusters.clone())),
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
+            personal_channels: Arc::new(InMemoryPersonalChannels::new(clock.clone())),
+            mail_guard: Arc::new(InMemoryMailGuard::new()),
             clusters,
             clock,
         }
@@ -161,6 +183,8 @@ impl Doubles {
             clusters: self.clusters.clone(),
             cluster_access: self.clusters.clone(),
             mcp_store: self.mcp_store.clone(),
+            personal_channels: self.personal_channels.clone(),
+            mail_guard: self.mail_guard.clone(),
         }
     }
 }

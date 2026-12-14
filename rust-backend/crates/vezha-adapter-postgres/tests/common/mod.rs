@@ -7,6 +7,7 @@ pub mod favorites_db;
 pub mod mcp_db;
 pub mod migrator_db;
 pub mod netfault;
+pub mod personal_db;
 pub mod policy_db;
 pub mod qa_hole;
 pub mod qa_s9b;

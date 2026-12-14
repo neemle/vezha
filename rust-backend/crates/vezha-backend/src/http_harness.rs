@@ -576,6 +576,8 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
+        personal_channels: Arc::new(repositories.personal_channels),
+        mail_guard: Arc::new(repositories.mail_guard),
         ..(*owned.ports).clone()
     });
     Arc::new(owned)

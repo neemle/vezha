@@ -460,6 +460,8 @@ mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
 #[cfg(test)]
+mod sraw12_test_store_tests;
+#[cfg(test)]
 mod sraw12_xdiff_glue;
 #[cfg(test)]
 mod sraw2c_tests;
@@ -758,9 +760,11 @@ mod tests {
             // VEZHA-33 D1 QA (finding 4): the pool's `0x00090001` is a 503 (`ApiError::pool_unavailable`),
             // for the handler's own pool lookup and for `pool.get()` alike. Swagger documents it as
             // the 503 of the shared `ServiceUnavailable` response and never under 500.
+            // (VEZHA-29 S-RAW-12: the handlers reach the database through the ports, whose `Unavailable` is the same fixed 503 by
+            // `repo_api_error`/`ApiError::pool_unavailable`; the in-tree pool's own checkout is no longer in these two handlers)
             assert!(
-                body.contains("pool.get().await?"),
-                "{route}: the handler is expected to answer the pool's 503 (the checkout of a connection)"
+                body.contains("pool.get().await?") || body.contains("repo_api_error("),
+                "{route}: the handler is expected to answer the pool's 503 (the checkout of a connection, or the port's Unavailable)"
             );
             assert!(
                 source.contains(
