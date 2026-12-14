@@ -15686,11 +15686,31 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     );
     jump(Duration::from_secs(11)).await;
     tokio::time::sleep(Duration::from_millis(500)).await;
+    // VEZHA-29 S-RAW-9: the DASHBOARD's own loop is no longer stuck on the dead connection: its snapshot reads the database through the
+    // port's directory pool, which gives up at its acquire bound (`DIRECTORY_ACQUIRE_TIMEOUT`, 3 s; the clock was jumped past it), and a
+    // failing snapshot ends the socket (the path of the comment of `build_admin_dashboard_snapshot`: it is the SNAPSHOT that failed, not
+    // the session tick that decided). So the dashboard socket may be gone here; what the tick must not do, ends nothing: the terminal and
+    // the stream stay. The dashboard is ended at the latest by the tick after the heal, asserted below as before.
     assert!(
-        ws_is_still_open(&mut terminal).await
-            && ws_is_still_open(&mut dashboard).await
-            && sse_is_still_open(&mut stream).await,
+        ws_is_still_open(&mut terminal).await && sse_is_still_open(&mut stream).await,
         "a tick nobody answers keeps every session"
+    );
+    let _dashboard_may_have_ended_by_its_own_snapshot = ws_is_still_open(&mut dashboard).await;
+    // VEZHA-29 S-RAW-9b (F-8 of the S-RAW-9 QA): the property of VEZHA-218 for the DASHBOARD is not that its socket stays open (its own
+    // snapshot may end it, above) but that THE TICK keeps it when nothing answers: the platform admin's re-check, asked in the hole with a
+    // short bound, is "no answer, keep". A tick that ended the dashboard on a timeout (the verdict `End` in the arm of the bound that ran
+    // out) is RED here, and was green in every black-hole test before this assertion existed.
+    let tick = crate::http::ws_session::session_tick_outcome_within(
+        &built.app.state,
+        fixture.id("platform_admin_user_id"),
+        &crate::http::ws_session::SessionRecheck::PlatformAdmin,
+        Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        (tick.verdict, tick.answered),
+        (crate::http::ws_session::SessionVerdict::Keep, false),
+        "the dashboard's tick in the hole is unanswered and keeps the session: {tick:?}"
     );
 
     // the network is back: the next tick asks on a new connection and ends all three

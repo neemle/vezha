@@ -151,6 +151,103 @@ async fn under_a_stalled_metrics_database<'a>(
     (answers, times, missed)
 }
 
+/// The state of the dashboard test: the app of the test with the platform-admin read port over pools of the adapter that have the production
+/// sizes (the directory pool 6, the metrics pool 2) and the acquire bound of the in-tree test pools (60 s), so that a tick that waits for a
+/// metrics connection waits as it waited for the in-tree one. Answers the two pools to watch and the state.
+fn dashboard_pools(
+    built: &Built,
+) -> (
+    vezha_adapter_postgres::PgPool,
+    vezha_adapter_postgres::PgPool,
+    Arc<crate::AppState>,
+) {
+    let url = built.app.db.as_ref().expect("a database").url().to_string();
+    let metrics_url = built
+        .app
+        .metrics_db
+        .as_ref()
+        .expect("a metrics stand-in")
+        .url()
+        .to_string();
+    let pool = |url: &str, size: usize| {
+        let mut config =
+            vezha_adapter_postgres::PgConfig::new(url, size).expect("a connection string");
+        config.acquire_timeout = Duration::from_secs(60);
+        config.connect_timeout = Duration::from_secs(60);
+        vezha_adapter_postgres::PgPool::build(&config).expect("a pool")
+    };
+    let directory = pool(&url, 6);
+    let metrics_pool = pool(&metrics_url, 2);
+    let read = vezha_adapter_postgres::PgPlatformAdminRead::new(directory.clone())
+        .with_metrics_pool(metrics_pool.clone());
+    let mut state = (*built.app.state).clone();
+    state.ports = Arc::new(vezha_application::Ports {
+        platform_admin_read: Arc::new(read),
+        ..(*state.ports).clone()
+    });
+    (directory, metrics_pool, Arc::new(state))
+}
+
+/// [`under_a_stalled_metrics_database`] for the dashboard, whose pools are the adapter's: `callers` ticks pile up behind the two places of the
+/// metrics pool while the metrics tables are locked, and the ordinary requests ask the DIRECTORY pool (the business side the tick must not hold).
+async fn dashboard_under_a_stalled_metrics_database<'a>(
+    built: &'a Built,
+    directory: &vezha_adapter_postgres::PgPool,
+    metrics_pool: &vezha_adapter_postgres::PgPool,
+    make: impl Fn() -> LocalBoxFuture<'a, String>,
+) -> (Vec<String>, Vec<Duration>, usize) {
+    let holder = connect_postgres(
+        built.app.metrics_db.as_ref().unwrap().url(),
+        "d3fix-dashboard-holder",
+    )
+    .await
+    .expect("connect the lock holder");
+    holder
+        .batch_execute(
+            "BEGIN; LOCK TABLE metric_samples, metric_samples_1m IN ACCESS EXCLUSIVE MODE",
+        )
+        .await
+        .expect("lock the metrics tables");
+    let all = join_all((0..CALLERS).map(|_| make()));
+    let ordinary = async {
+        // every tick is parked at the metrics pool: its two places are held and the others wait
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            let m = metrics_pool.stats();
+            if m.size - m.idle == m.max_size && m.waiters == CALLERS - m.max_size {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the ticks never parked: metrics {m:?}, directory {:?}",
+                directory.stats()
+            );
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let one = |_: usize| async move {
+            let at = Instant::now();
+            let answered = tokio::time::timeout(ANSWER_BOUND, directory.health()).await;
+            (matches!(answered, Ok(Ok(_))), at.elapsed())
+        };
+        let results = join_all((0..ORDINARY_REQUESTS).map(one)).await;
+        let missed = results.iter().filter(|(ok, _)| !ok).count();
+        let mut times: Vec<Duration> = results
+            .into_iter()
+            .filter(|(ok, _)| *ok)
+            .map(|(_, t)| t)
+            .collect();
+        times.sort();
+        holder
+            .batch_execute("COMMIT")
+            .await
+            .expect("release the metrics tables");
+        (times, missed)
+    };
+    let (answers, (times, missed)) = tokio::join!(all, ordinary);
+    (answers, times, missed)
+}
+
 fn p50(times: &[Duration]) -> Duration {
     times
         .get(times.len() / 2)
@@ -165,7 +262,6 @@ fn p50(times: &[Duration]) -> Duration {
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one() {
     let built = production_sized_app().await;
-    let state = built.app.state.clone();
     let owner = built.fixture.as_ref().unwrap().id("owner_user_id");
     let routes: Vec<(&str, String)> = vec![
         (
@@ -190,10 +286,13 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
     // every handler is measured; the failures are collected so one run names all of them
     let mut failures: Vec<String> = Vec::new();
 
-    // the dashboard: 200 ticks beside 50 ordinary requests
+    // the dashboard: 200 ticks beside 50 ordinary requests. VEZHA-29 S-RAW-9 (701.1): its reads are the platform-admin read port's now, on
+    // pools of the ADAPTER (the directory pool and the metrics pool of the production sizes, 6 and 2): the property is the same (no
+    // connection of the business side is held while a tick waits for a metrics one), measured on those pools
     {
+        let (directory, metrics_pool, dashboard_state) = dashboard_pools(&built);
         let make = || -> LocalBoxFuture<'_, String> {
-            let state = state.clone();
+            let state = dashboard_state.clone();
             async move {
                 let snapshot = crate::build_admin_dashboard_snapshot(&state)
                     .await
@@ -205,7 +304,8 @@ async fn no_handler_holds_a_business_connection_while_it_waits_for_a_metrics_one
         let baseline: serde_json::Value = serde_json::from_str(&make().await).unwrap();
         let started = Instant::now();
         let (answers, times, missed) =
-            under_a_stalled_metrics_database(&built, CALLERS, make).await;
+            dashboard_under_a_stalled_metrics_database(&built, &directory, &metrics_pool, make)
+                .await;
         eprintln!(
             "D3FIX F4 dashboard: {CALLERS} ticks, ordinary requests answered {} of {ORDINARY_REQUESTS} \
              (p50 {:?}, max {:?}), whole run {:?}",

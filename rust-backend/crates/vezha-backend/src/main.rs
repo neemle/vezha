@@ -420,6 +420,10 @@ mod platform_admin_error_mapping_tests;
 #[cfg(test)]
 mod platform_admin_race_qa_tests;
 #[cfg(test)]
+mod platform_admin_sraw9_qa_xdiff_tests;
+#[cfg(test)]
+mod platform_admin_sraw9_xdiff_tests;
+#[cfg(test)]
 mod pool_backoff_tests;
 mod prom_text;
 #[cfg(test)]

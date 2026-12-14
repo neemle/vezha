@@ -17,6 +17,7 @@ use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
+use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -59,6 +60,9 @@ pub struct Ports {
     pub audit_log: Arc<dyn AuditLog>,
     /// The store side of the audit retention worker (Postgres, VEZHA-29 S-RAW-13): a session of its own per run.
     pub audit_retention: Arc<dyn AuditRetention>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
+    pub platform_admin_read: Arc<dyn PlatformAdminRead>,
 }
 
 impl Ports {
@@ -86,7 +90,8 @@ impl Ports {
             cluster_access: unwired.clone(),
             mcp_store: unwired.clone(),
             audit_log: unwired.clone(),
-            audit_retention: unwired,
+            audit_retention: unwired.clone(),
+            platform_admin_read: unwired,
         }
     }
 }

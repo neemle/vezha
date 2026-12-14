@@ -123,6 +123,9 @@ pub(crate) struct BusinessAdapters {
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
     /// The store side of the audit retention worker over the Postgres adapter (VEZHA-29 S-RAW-13): a connection of its own per run.
     pub(crate) audit_retention: Arc<dyn vezha_application::AuditRetention>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the gauges and the identity reconciliation read
+    /// (VEZHA-29 S-RAW-9), over the Postgres adapter (on the directory pool; the online count on a pool of the metrics database).
+    pub(crate) platform_admin_read: Arc<dyn vezha_application::PlatformAdminRead>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
     /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
@@ -157,6 +160,7 @@ impl BusinessAdapters {
             mcp_store: unwired.mcp_store.clone(),
             audit_log: unwired.audit_log.clone(),
             audit_retention: unwired.audit_retention.clone(),
+            platform_admin_read: unwired.platform_admin_read.clone(),
             identity,
             cache: crate::redis_stub::disabled_cache(),
             mailer,
@@ -189,6 +193,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         mcp_store,
         audit_log,
         audit_retention,
+        platform_admin_read,
         identity,
         cache,
         mailer,
@@ -218,6 +223,7 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         mcp_store,
         audit_log,
         audit_retention,
+        platform_admin_read,
     })
 }
 

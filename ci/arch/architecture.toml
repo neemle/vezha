@@ -593,6 +593,11 @@ layer = "adapters"
 note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/platform_admin_read.rs"
+layer = "adapters"
+note = "PgPlatformAdminRead: the application's PlatformAdminRead port on diesel (VEZHA-29 S-RAW-9): the 22 statements of the backend's platform_admin_lists.rs, health_docs.rs and integration/keycloak.rs (the admin lists with their filters and six sorts, the customers page, the counts, the geo blocks, the licence labels on the database's CURRENT_DATE) in the typed DSL, boxed queries for the two dynamic ones, the online count on a pool of the metrics database; read-only; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
 layer = "adapters"
 note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"
@@ -636,6 +641,11 @@ note = "what every repository does around its statements: the checkout of a stan
 glob = "rust-backend/crates/vezha-adapter-postgres/src/repositories.rs"
 layer = "adapters"
 note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/views.rs"
+layer = "adapters"
+note = "the three migration-defined views of the customers list's counts (vezha_cluster_counts, vezha_server_counts, vezha_license_counts, created by business migration 00000000000010) declared as read-only tables: the typed form of the old statement's derived tables, which diesel cannot write in a FROM (VEZHA-29 S-RAW-9b, F-2 of the S-RAW-9 QA); declarations only, no SQL text"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs"

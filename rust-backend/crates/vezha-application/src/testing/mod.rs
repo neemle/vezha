@@ -29,6 +29,7 @@ pub mod contract_kinds;
 pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
 pub mod contract_notification;
+pub mod contract_platform_admin_read;
 pub mod contract_policy_repo;
 mod contract_policy_scenarios;
 pub mod contract_qa;
@@ -41,6 +42,7 @@ pub mod identity;
 pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
+pub mod platform_admin_read;
 pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
@@ -91,6 +93,11 @@ pub use contract_notification::{
     port_contract_notification_channel_delivery, port_contract_notification_channel_failure,
     sample_message,
 };
+pub use contract_platform_admin_read::{
+    AccountSpec as AdminAccountSpec, AdminLicenceSpec, AdminReadFixture,
+    ClusterSpec as AdminClusterSpec, ServerSpec as AdminServerSpec, at_minutes, day_after, day_of,
+    port_contract_platform_admin_read,
+};
 pub use contract_policy_repo::{
     PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
     rich_state,
@@ -109,6 +116,7 @@ pub use identity::InMemoryIdentity;
 pub use mailer::RecordingMailer;
 pub use mcp_store::InMemoryMcpStore;
 pub use notification::{RecordingChannel, unavailable_error};
+pub use platform_admin_read::InMemoryPlatformAdminRead;
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
@@ -138,6 +146,8 @@ pub struct Doubles {
     pub audit_log: Arc<InMemoryAuditLog>,
     /// The audit retention store (Persistence): its own list of rows.
     pub audit_retention: Arc<InMemoryAuditRetention>,
+    /// What the platform administrator's lists read (Persistence), its own small database.
+    pub platform_admin_read: Arc<InMemoryPlatformAdminRead>,
 }
 
 impl Doubles {
@@ -156,6 +166,7 @@ impl Doubles {
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
             audit_log: Arc::new(InMemoryAuditLog::new(clock.clone())),
             audit_retention: Arc::new(InMemoryAuditRetention::new(clock.clone())),
+            platform_admin_read: Arc::new(InMemoryPlatformAdminRead::new(clock.clone())),
             clusters,
             clock,
         }
@@ -179,6 +190,7 @@ impl Doubles {
             mcp_store: self.mcp_store.clone(),
             audit_log: self.audit_log.clone(),
             audit_retention: self.audit_retention.clone(),
+            platform_admin_read: self.platform_admin_read.clone(),
         }
     }
 }
