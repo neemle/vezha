@@ -71,6 +71,22 @@ async fn pool_sessions(probe: &tokio_postgres::Client) -> i64 {
         .get(0)
 }
 
+/// Every connection of the pool open (each has a driver task of the runtime): the baseline of the tasks is taken with them.
+async fn warm(port: &PgAuditLog, cluster: Uuid, owner: Uuid, tag: &str) {
+    for round in 0..4 {
+        let all: Vec<_> = (0..16)
+            .map(|i| {
+                let port = port.clone();
+                let e = entry(cluster, owner, &format!("{tag}{round}-{i}"));
+                tokio::spawn(async move { port.append(&e).await })
+            })
+            .collect();
+        for a in all {
+            let _ = a.await;
+        }
+    }
+}
+
 fn rss_bytes() -> u64 {
     std::fs::read_to_string("/proc/self/statm")
         .ok()
@@ -195,7 +211,7 @@ async fn settle_books(url: &str, prefix: &str, calls: &[(String, Kind)]) -> Book
     b
 }
 
-fn assert_books(b: &Books, cut_counter: u64) {
+fn assert_books(b: &Books, cut_counter: u64, exact: bool) {
     assert_eq!(b.silent, 0, "told stored, absent: a silent loss");
     assert_eq!(b.duplicate, 0, "a row stored twice");
     assert_eq!(b.phantom, 0, "a row nobody asked for");
@@ -205,10 +221,18 @@ fn assert_books(b: &Books, cut_counter: u64) {
         b.ok + b.cut + b.refused + b.other >= b.calls,
         "stored + counted >= calls"
     );
-    assert_eq!(
-        cut_counter, b.cut,
-        "PgAuditLog::cut_writes() is the number of writes the port answered as cut"
-    );
+    if exact {
+        assert_eq!(
+            cut_counter, b.cut,
+            "PgAuditLog::cut_writes() is the number of writes the port answered as cut"
+        );
+    } else {
+        assert!(
+            cut_counter <= b.cut,
+            "cut_writes() {cut_counter} counts more cuts than there were `ConnectionLost` answers {}",
+            b.cut
+        );
+    }
     assert_eq!(b.stored_of_refused, 0, "a refused write was never sent");
 }
 
@@ -341,7 +365,7 @@ async fn qae_db_writes_under_a_lock_that_heals_leave_no_task_no_connection_and_n
         stats.waiters,
         sessions
     );
-    assert_books(&books, port.cut_writes());
+    assert_books(&books, port.cut_writes(), true);
     assert!(
         tasks <= baseline_tasks + 2,
         "tasks left over: {tasks} against {baseline_tasks}"
@@ -350,14 +374,14 @@ async fn qae_db_writes_under_a_lock_that_heals_leave_no_task_no_connection_and_n
     assert_eq!(stats.size, stats.idle, "no connection of the pool is held");
     assert!(stats.size <= 8);
     assert!(peak_size.load(Ordering::SeqCst) <= 8, "the pool never grew");
-    // (`connect_postgres` sets no application name, so the harness's own sessions are counted: the probe and the locker, and the sampler
-    // while it runs)
+    // (`connect_postgres` sets no application name, so the harness's own sessions are counted: the probe and the locker, the sampler while it
+    // runs, and the connection `settle_books` opens for the final reading while the sampler still runs: four)
     assert!(
         sessions <= stats.size as i64 + 2,
         "backends of the pool: {sessions}"
     );
     assert!(
-        peak_sessions.load(Ordering::SeqCst) <= 8 + 3,
+        peak_sessions.load(Ordering::SeqCst) <= 8 + 4,
         "peak backends {}",
         peak_sessions.load(Ordering::SeqCst)
     );
@@ -384,25 +408,29 @@ async fn qae_db_dropped_callers_have_their_valid_rows_written_and_their_failures
     let pool = PgPool::build(&config).expect("pool");
     let port = audit_log_policy(PgAuditLog::new(pool.clone()));
     let total = number("QAE_DROPS", 4_000);
-    // every caller is a task that drops its own call at a random instant of 0 to 40 ms (the 4,000 calls queue for the pool's eight
-    // connections, so most of them are still waiting for a connection or inside their statement at the instant they are dropped)
+    // every caller is a task that drops its own call at a random instant of 0 to 8 ms (the 4,000 calls queue for the pool's eight
+    // connections: a healthy insert takes a millisecond or two, so the drops fall at every stage, from the wait for a connection to the
+    // answer)
     let answered = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]); // [valid, bad] answered before the drop
     let counted_bad = Arc::new(AtomicU64::new(0));
     let dropped = Arc::new([AtomicU64::new(0), AtomicU64::new(0)]);
     let mut handles = Vec::new();
+    // 16 callers at a time (the others wait for a permit BEFORE their call starts, so every drop falls inside a call that has begun)
+    let gate = Arc::new(tokio::sync::Semaphore::new(16));
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
     for n in 0..total {
         seed ^= seed << 13;
         seed ^= seed >> 7;
         seed ^= seed << 17;
-        let delay = Duration::from_micros(seed % 40_000);
-        let valid = n % 2 == 0;
+        let delay = Duration::from_micros(seed % 8_000);
+        let valid = n.is_multiple_of(2);
         let idx = usize::from(!valid);
         let action = format!("Qae2-{}-{n}", if valid { "ok" } else { "bad" });
         let mut e = entry(cluster, owner, &action);
         if !valid {
             e.metadata_json = Some("this is not json".to_string());
         }
+        let gate = gate.clone();
         let (port, answered, counted_bad, dropped) = (
             port.clone(),
             answered.clone(),
@@ -410,6 +438,7 @@ async fn qae_db_dropped_callers_have_their_valid_rows_written_and_their_failures
             dropped.clone(),
         );
         handles.push(tokio::spawn(async move {
+            let _permit = gate.acquire_owned().await.expect("gate");
             match tokio::time::timeout(delay, port.append(&e)).await {
                 Ok(outcome) => {
                     answered[idx].fetch_add(1, Ordering::SeqCst);
@@ -507,12 +536,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
     let config = audit_pool_config(db.url(), 10).expect("class");
     let pool = PgPool::build(&config).expect("pool");
     let port = audit_log_policy(PgAuditLog::new(pool.clone()));
-    // warm the pool
-    for i in 0..16 {
-        let _ = port
-            .append(&entry(cluster, owner, &format!("Qae3warm-{i}")))
-            .await;
-    }
+    warm(&port, cluster, owner, "Qae3warm").await;
     let baseline_tasks = tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks();
@@ -538,7 +562,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
                     inflight_now.fetch_sub(1, Ordering::SeqCst);
                 }));
                 seq += 1;
-                if seq % 4096 == 0 {
+                if seq.is_multiple_of(4096) {
                     inflight.retain(|h| !h.is_finished());
                 }
             }
@@ -572,7 +596,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
         peak_tasks = peak_tasks.max(tasks);
         peak_sessions = peak_sessions.max(sessions);
         peak_waiters = peak_waiters.max(stats.waiters);
-        if second % 10 == 0 || lock <= 20 {
+        if second.is_multiple_of(10) || lock <= 20 {
             eprintln!(
                 "QAE-LAB lock t={second}s: rss {} MB, tasks {} (callers in flight {}), pool size {} idle {} waiters {}, sessions {}, cut_writes {}",
                 rss / 1_000_000,
@@ -636,7 +660,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
         stats.idle,
         stats.waiters
     );
-    assert_books(&books, port.cut_writes());
+    assert_books(&books, port.cut_writes(), true);
     assert!(peak_sessions <= 8 + 2, "peak backends {peak_sessions}");
     assert!(
         herd_sessions <= 8 + 2,
@@ -662,11 +686,7 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
     let config = audit_pool_config(faulty.url(), 10).expect("class");
     let pool = PgPool::build(&config).expect("pool");
     let port = audit_log_policy(PgAuditLog::new(pool.clone()));
-    for i in 0..16 {
-        let _ = port
-            .append(&entry(cluster, owner, &format!("Qae4warm-{i}")))
-            .await;
-    }
+    warm(&port, cluster, owner, "Qae4warm").await;
     let baseline_tasks = tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks();
@@ -688,7 +708,7 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
                     calls.lock().await.push((action, kind_of(&outcome)));
                 }));
                 seq += 1;
-                if seq % 4096 == 0 {
+                if seq.is_multiple_of(4096) {
                     inflight.retain(|h| !h.is_finished());
                 }
             }
@@ -764,13 +784,28 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
     faulty.restore();
     let books_calls = calls.lock().await.clone();
     let books = settle_books(db.url(), "Qae4-", &books_calls).await;
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    // the owning tasks of the last fault end at the statement bound (15.1 s) at the latest and give their connections back or throw them
+    // away: poll (a bound counted in polls) until the pool is whole and the runtime has its tasks again
+    let settling = Instant::now();
+    let mut polls = 0;
+    loop {
+        let stats = pool.stats();
+        let tasks = tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks();
+        if (stats.size == stats.idle && tasks <= baseline_tasks + 2) || polls >= 1_500 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        polls += 1;
+    }
+    let settled_in = settling.elapsed();
     let tasks_after = tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks();
     let stats = pool.stats();
     eprintln!(
-        "QAE-LAB storm: {seconds}s at {rate}/s, episodes {episodes:?} | calls {} ok {} cut {} (stored {}) refused {} (stored {}) other {} | silent {} dup {} phantom {} | cut_writes {} | accounted {} (stored+never stored >= calls) | after: tasks {} (baseline {}), pool size {} idle {} waiters {}",
+        "QAE-LAB storm: {seconds}s at {rate}/s, episodes {episodes:?} | calls {} ok {} cut {} (stored {}) refused {} (stored {}) other {} | silent {} dup {} phantom {} | cut_writes {} | accounted {} (stored+never stored >= calls) | after {:.1}s of settling: tasks {} (baseline {}), pool size {} idle {} waiters {}",
         books.calls,
         books.ok,
         books.cut,
@@ -783,13 +818,15 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
         books.phantom,
         port.cut_writes(),
         books.ok + books.cut + books.refused + books.other,
+        settled_in.as_secs_f64(),
         tasks_after,
         baseline_tasks,
         stats.size,
         stats.idle,
         stats.waiters
     );
-    assert_books(&books, port.cut_writes());
+    // (`ConnectionLost` also comes from a backend that was killed and from a connection that was cut: the counter is the cuts at the bound)
+    assert_books(&books, port.cut_writes(), false);
     assert!(tasks_after <= baseline_tasks + 2, "tasks left over");
     assert_eq!(stats.waiters, 0);
     assert_eq!(stats.size, stats.idle, "no connection of the pool is held");
@@ -1013,7 +1050,6 @@ async fn qae_lab_the_page_deadline_in_real_time_and_the_backends_it_leaves_behin
         let began = Instant::now();
         let page = {
             let log = log.clone();
-            let window = window.clone();
             tokio::spawn(async move {
                 let outcome = log.page(cluster, &window, 50, 0).await;
                 (outcome, Instant::now())
@@ -1031,7 +1067,6 @@ async fn qae_lab_the_page_deadline_in_real_time_and_the_backends_it_leaves_behin
         let second_began = Instant::now();
         let second = {
             let log = log.clone();
-            let window = window.clone();
             tokio::spawn(async move { log.page(cluster, &window, 50, 0).await })
         };
         // wait for the server to end whatever is left of the first page
