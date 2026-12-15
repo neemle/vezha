@@ -182,9 +182,6 @@
 1 fe2c7d33ef14a08d rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 1 02615e03ec31b61a rust-backend/crates/vezha-backend/src/http/ws.rs
 1 b083cfb3bdcdae7a rust-backend/crates/vezha-backend/src/incident_visibility.rs
-1 060f485c919eb096 rust-backend/crates/vezha-backend/src/integration/keycloak.rs
-1 54c875a1c6ba596f rust-backend/crates/vezha-backend/src/ip_stick.rs
-1 f17f17fbb94180a3 rust-backend/crates/vezha-backend/src/ip_stick.rs
 1 17d09b01fe2cc6b0 rust-backend/crates/vezha-backend/src/metrics_partition.rs
 1 2685d46490744f3f rust-backend/crates/vezha-backend/src/metrics_partition.rs
 1 4f745a103d472ae6 rust-backend/crates/vezha-backend/src/metrics_partition.rs
