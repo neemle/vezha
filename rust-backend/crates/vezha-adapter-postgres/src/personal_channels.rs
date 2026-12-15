@@ -38,7 +38,7 @@ use vezha_application::personal_channels::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::catalog::columns;
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
@@ -617,7 +617,7 @@ async fn create(
                 .filter(nc::type_.eq("Email"))
                 .filter(nc::verified.eq(false))
                 .count()
-                .get_result(tx)
+                .first_row(tx)
                 .await?;
             if unverified >= cap {
                 step.set(CreateStep::Commit);

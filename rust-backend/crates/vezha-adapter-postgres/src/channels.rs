@@ -45,7 +45,7 @@ use vezha_application::channel_repo::{
 };
 use vezha_application::{ChannelRegistry, SecretCipher, SecretError};
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::channel_json::{legacy_kind, parse_config, parse_sealed, plain_to_json, sealed_to_json};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
@@ -433,7 +433,7 @@ async fn create_channel(
         let held: i64 = notification_channels::table
             .filter(notification_channels::cluster_id.eq(new.cluster_id))
             .count()
-            .get_result(tx)
+            .first_row(tx)
             .await?;
         if usize::try_from(held).unwrap_or(usize::MAX) >= MAX_CHANNELS_PER_CLUSTER {
             return Ok(None);
@@ -460,7 +460,7 @@ async fn create_channel(
         let stored = diesel::insert_into(notification_channels::table)
             .values(&row)
             .returning(ChannelRow::as_returning())
-            .get_result(tx)
+            .first_row(tx)
             .await?;
 
         // VEZHA-106: the audit row is part of the write: the same transaction
@@ -554,7 +554,7 @@ async fn update_channel(
                 notification_channels::version.eq(notification_channels::version + 1),
             ))
             .returning(ChannelRow::as_returning())
-            .get_result(tx)
+            .first_row(tx)
             .await?;
 
         diesel::insert_into(audit_log::table)
@@ -600,7 +600,7 @@ async fn delete_channel(
             notification_channels::display_name,
             notification_channels::kind,
         ))
-        .get_result::<(Option<Uuid>, Option<String>, Option<String>)>(tx)
+        .first_row::<(Option<Uuid>, Option<String>, Option<String>)>(tx)
         .await
         .optional()?;
         // a delete that finds nothing (the second of a pair, an id that was never there, a legacy row) writes nothing

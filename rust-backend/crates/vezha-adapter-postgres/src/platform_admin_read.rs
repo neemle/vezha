@@ -49,7 +49,7 @@ use vezha_application::platform_admin_read::{
 };
 use vezha_domain::datetime::{self, Day, Timestamp};
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{coalesce, set_config, to_regclass};
@@ -196,7 +196,7 @@ macro_rules! in_database_zone {
 
 async fn ping(conn: &mut Conn) -> Result<(), RepoError> {
     let one = diesel::select(1_i32.into_sql::<Integer>())
-        .get_result::<i32>(conn)
+        .first_row::<i32>(conn)
         .await?;
     if one != 1 {
         return Err(RepoError::Internal("the probe did not answer 1".into()));
@@ -210,7 +210,7 @@ async fn platform_totals(conn: &mut Conn) -> Result<PlatformTotals, RepoError> {
         clusters::table.count().single_value(),
         app_users::table.count().single_value(),
     ))
-    .get_result::<(Option<i64>, Option<i64>, Option<i64>)>(conn)
+    .first_row::<(Option<i64>, Option<i64>, Option<i64>)>(conn)
     .await?;
     Ok(PlatformTotals {
         servers: servers_n.unwrap_or(0),
@@ -229,7 +229,7 @@ async fn entity_counts(conn: &mut Conn) -> Result<EntityCounts, RepoError> {
         clusters::table.count().single_value(),
         servers::table.count().single_value(),
     ))
-    .get_result::<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>(conn)
+    .first_row::<(Option<i64>, Option<i64>, Option<i64>, Option<i64>)>(conn)
     .await?;
     Ok(EntityCounts {
         users: users.unwrap_or(0),
@@ -255,7 +255,7 @@ async fn online_servers(conn: &mut Conn, within_secs: u32) -> Result<i64, RepoEr
     Ok(metric_samples::table
         .filter(metric_samples::recorded_at.gt(clock!() - seconds(i64::from(within_secs))))
         .select(diesel::dsl::count(metric_samples::server_id).aggregate_distinct())
-        .get_result::<i64>(conn)
+        .first_row::<i64>(conn)
         .await?)
 }
 
@@ -926,7 +926,7 @@ pub fn owner_counts_statements(owners: &[Uuid]) -> [String; 3] {
 async fn count_customers(conn: &mut Conn, filter: &CustomerFilter) -> Result<i64, RepoError> {
     Ok(
         customers_filtered!(app_users::table.select(count_star()).into_boxed(), filter)
-            .get_result::<i64>(conn)
+            .first_row::<i64>(conn)
             .await?,
     )
 }
@@ -1056,7 +1056,7 @@ async fn list_customers(
     query: &CustomerPageQuery,
 ) -> Result<Vec<CustomerRow>, RepoError> {
     let has_licences = diesel::select(to_regclass("public.licenses").is_not_null())
-        .get_result::<bool>(conn)
+        .first_row::<bool>(conn)
         .await?;
     let by_count = match query.sort {
         CustomerSortField::ClusterCount => Some(Count::Clusters),
@@ -1192,7 +1192,7 @@ async fn customer_licences(
 ) -> Result<Vec<CustomerLicence>, RepoError> {
     // a deployment without the licence table lists none (the route answered an empty list before its statement)
     let has_licences = diesel::select(to_regclass("public.licenses").is_not_null())
-        .get_result::<bool>(conn)
+        .first_row::<bool>(conn)
         .await?;
     if !has_licences {
         return Ok(Vec::new());

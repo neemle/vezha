@@ -44,7 +44,7 @@ use vezha_domain::ip_stick::PinState;
 use vezha_domain::policy::{GeoRule, LicenceFacts};
 
 use crate::access::licences_of_server;
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{coalesce, coalesce_nullable};
@@ -349,7 +349,7 @@ async fn restore(
     expires_at: Timestamp,
 ) -> Result<bool, RepoError> {
     let at = instant(expires_at)?;
-    let still_good: bool = diesel::select(clock!().lt(at)).get_result(conn).await?;
+    let still_good: bool = diesel::select(clock!().lt(at)).first_row(conn).await?;
     if !still_good {
         return Ok(false);
     }

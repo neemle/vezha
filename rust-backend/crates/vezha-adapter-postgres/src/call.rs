@@ -7,10 +7,51 @@
 //! not go back to the pool in that state (the next caller would find its tables locked, the server would keep the transaction until
 //! `idle_in_transaction_session_timeout`, 30 s), so [`checkout`] hands the connection out CONDEMNED and only [`finish`] lets it live.
 
+use std::future::Future;
+
+use diesel::QueryResult;
+use diesel::result::Error as DieselError;
+use diesel_async::methods::LoadQuery;
+use diesel_async::{AsyncPgConnection, RunQueryDsl};
 use vezha_application::RepoError as PortError;
 
 use crate::error::{RepoError, Unavailable};
 use crate::pool::{PgPool, PooledConn};
+
+/// The ONE way this crate reads "the row" of a statement (VEZHA-29 S-RAW-12c): the FIRST row of the WHOLE answer, `Err(NotFound)` when
+/// the statement answers no row, exactly the contract of diesel-async's `get_result`, but the stream is read to its END.
+///
+/// Why not `get_result`: it is `LoadNext`, which takes the first row and DROPS the stream, so what the server sends after the rows is
+/// read by nobody, and for an AUTOCOMMIT statement that is the COMMIT. A deferred constraint trigger that raises at COMMIT left
+/// `get_result` (and `get_result(..).optional()`) answering `Ok(row)` for a write the server rolled back (S-RAW-12 QA F-1, the
+/// write-ahead audit row of an MCP call; S-RAW-7b, five more sites). That is why `diesel_async::RunQueryDsl::get_result` is a
+/// `disallowed-method` of the compiler guard (`ci/sql-lint/clippy.toml`, pinned in `ci/baselines/sql-lint.txt`: a new call anywhere is a
+/// line the PR guard refuses): this method reads `get_results` (the whole answer: a COMMIT that fails afterwards is an error) and takes
+/// its first row. A multi-row answer yields its first row, as `get_result` did (the rest is read and dropped).
+///
+/// `.optional()` of the result is `None` for the empty answer, as before. Inside a transaction the COMMIT is a statement of its own and
+/// every reader is immune; the method is used there too, so there is one reader and no per-site judgement of "is this a transaction".
+pub trait FirstRow: RunQueryDsl<AsyncPgConnection> + Sized {
+    /// The first row of the whole answer, or `Err(NotFound)` (see the trait).
+    fn first_row<'query, 'conn, U>(
+        self,
+        conn: &'conn mut AsyncPgConnection,
+    ) -> impl Future<Output = QueryResult<U>> + Send
+    where
+        U: Send + 'conn,
+        Self: LoadQuery<'query, AsyncPgConnection, U> + Send + 'query,
+    {
+        async move {
+            self.get_results::<U>(conn)
+                .await?
+                .into_iter()
+                .next()
+                .ok_or(DieselError::NotFound)
+        }
+    }
+}
+
+impl<T: RunQueryDsl<AsyncPgConnection>> FirstRow for T {}
 
 /// A connection for a standard caller (a session tick inside `as_session_tick`: the ambient class), verified when handed out
 /// (PG1 decision F3, see TESTING.md), refused as the port's error.

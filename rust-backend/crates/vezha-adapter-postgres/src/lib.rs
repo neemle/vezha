@@ -20,7 +20,8 @@ pub mod agent_runtime;
 pub mod audit_log;
 pub mod audit_retention;
 pub mod bounds;
-mod call;
+// `pub` for the ONE reader of the crate, `call::FirstRow` (S-RAW-12c; its contract test is in tests/): the rest of the module is `pub(crate)`
+pub mod call;
 pub mod catalog;
 mod channel_json;
 pub mod channels;

@@ -29,7 +29,7 @@ use vezha_application::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::channels::PgChannels;
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
@@ -237,7 +237,7 @@ async fn append_row(conn: &mut Conn, entry: &NewDelivery) -> Result<i64, RepoErr
         Ok(diesel::insert_into(notification_deliveries::table)
             .values(&row)
             .returning(notification_deliveries::id)
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await?)
     })
     .await
@@ -476,7 +476,7 @@ async fn count_rows(
             if let Some(channel) = channel {
                 query = query.filter(notification_deliveries::channel_id.eq(channel));
             }
-            Ok(query.count().get_result(tx).await?)
+            Ok(query.count().first_row(tx).await?)
         })
         .await?;
     Ok(u32::try_from(count).unwrap_or(u32::MAX))

@@ -35,7 +35,7 @@ use vezha_application::audit_log::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
-use crate::call::{checkout, finish, within_statement_bound};
+use crate::call::{FirstRow, checkout, finish, within_statement_bound};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{TextToJsonbMethods, coalesce, to_regclass};
@@ -299,7 +299,7 @@ async fn page_on(
 ) -> Result<AuditPage, (PageStep, RepoError)> {
     // a database that has no audit table answers an empty page, as the route always did
     let exists = diesel::select(to_regclass("public.audit_log").is_not_null())
-        .get_result::<bool>(conn)
+        .first_row::<bool>(conn)
         .await
         .map_err(|e| (PageStep::Exists, RepoError::from(e)))?;
     if !exists {
@@ -314,7 +314,7 @@ async fn page_on(
         to
     );
     let total = count
-        .get_result::<i64>(conn)
+        .first_row::<i64>(conn)
         .await
         .map_err(|e| (PageStep::Count, RepoError::from(e)))?;
     let rows = rows_query!(cluster_id, from, to, limit, offset)

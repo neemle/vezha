@@ -59,7 +59,7 @@ use vezha_domain::notification_policy::{
     AlertState, Decision, GroupState, HeldClear, LegacyIncident, Notice, PolicySet, Secs,
 };
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::policy_json::{decode, encode};
 use crate::pool::{Conn, PgPool};
@@ -349,7 +349,7 @@ async fn bump_policy(
             clusters::full_tick_at.eq(now),
         ))
         .returning(clusters::policy_version)
-        .get_result::<i64>(tx)
+        .first_row::<i64>(tx)
         .await;
     Ok(saved.optional()?)
 }
@@ -705,13 +705,13 @@ async fn bump_version(
                 clusters::retention_failures.eq(streak_column(change.retention_failures)),
             ))
             .returning(clusters::state_version)
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await
     } else {
         diesel::update(target)
             .set(clusters::state_version.eq(clusters::state_version + 1))
             .returning(clusters::state_version)
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await
     };
     Ok(bumped.optional()?)

@@ -34,6 +34,7 @@ use vezha_application::audit_retention::{
     AuditRetention, DUE_COUNT_LIMIT, Due, RetentionRun, RowClass, RunBounds,
 };
 
+use crate::call::FirstRow;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::functions::{current_setting, left};
@@ -420,7 +421,7 @@ impl RetentionRun for PgRetentionRun {
             current_setting("statement_timeout"),
             current_setting("lock_timeout"),
         ))
-        .get_result::<(String, String)>(&mut self.conn)
+        .first_row::<(String, String)>(&mut self.conn)
         .await
         .map_err(cause);
         self.in_flight = false;
@@ -430,7 +431,7 @@ impl RetentionRun for PgRetentionRun {
     async fn plan_cache_mode(&mut self) -> Result<String, String> {
         self.enter()?;
         let mode = diesel::select(current_setting("plan_cache_mode"))
-            .get_result::<String>(&mut self.conn)
+            .first_row::<String>(&mut self.conn)
             .await
             .map_err(cause);
         self.in_flight = false;

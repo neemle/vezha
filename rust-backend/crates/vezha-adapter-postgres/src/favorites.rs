@@ -37,7 +37,7 @@ use vezha_application::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::pool::{Conn, PgPool};
 use crate::schema::{audit_log, process_favorites};
@@ -221,7 +221,7 @@ async fn create_favorite(
             .values(&row)
             .on_conflict_do_nothing()
             .returning(FavoriteRow::as_returning())
-            .get_result(tx)
+            .first_row(tx)
             .await
             .optional()?;
         let Some(stored) = inserted else {
@@ -261,7 +261,7 @@ async fn delete_favorite(
                     process_favorites::cluster_id,
                     process_favorites::display_name,
                 ))
-                .get_result::<(Uuid, String)>(tx)
+                .first_row::<(Uuid, String)>(tx)
                 .await
                 .optional()?;
         // a delete that finds nothing (the second of a pair, an id that was never there) writes nothing

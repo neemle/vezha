@@ -48,7 +48,7 @@ use vezha_application::mcp_store::{
     SettingsOutcome, SettingsVerdict, Step, StepError, TokenBrief, TokenListItem, TokenRow,
 };
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{hashtextextended, pg_advisory_xact_lock};
@@ -507,7 +507,7 @@ async fn unfinished_within(
         .execute(tx)
         .await?;
         Ok(unfinished_query!(older_than_secs, window_secs)
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await?)
     })
     .await
@@ -816,7 +816,7 @@ async fn mint(
             .filter(mcp_tokens::revoked_at.is_null())
             .filter(mcp_tokens::expires_at.gt(clock!()))
             .count()
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await
             .map_err(at(Step::CountActive))?;
         if active >= max_active {
@@ -826,7 +826,7 @@ async fn mint(
             .filter(servers::cluster_id.eq(token.cluster_id))
             .filter(servers::id.eq_any(granted))
             .count()
-            .get_result::<i64>(tx)
+            .first_row::<i64>(tx)
             .await
             .map_err(at(Step::CountServers))?;
         if known != granted.len() as i64 {
@@ -867,7 +867,7 @@ async fn insert_token(
             mcp_tokens::expires_at.eq(clock!() + seconds(token.ttl_secs)),
         ))
         .returning(mcp_tokens::expires_at)
-        .get_result::<OffsetDateTime>(tx)
+        .first_row::<OffsetDateTime>(tx)
         .await
 }
 

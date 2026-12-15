@@ -33,7 +33,7 @@ use uuid::Uuid;
 use vezha_application::{IncidentReads, LegacyIncident, RepoError as PortError};
 use vezha_domain::datetime::Timestamp;
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{
@@ -294,7 +294,7 @@ async fn legacy_open_in_snapshot(
                 return Ok(None);
             }
             let judged: Option<(Uuid, String, bool)> =
-                legacy_judge(ids, key).get_result(tx).await.optional()?;
+                legacy_judge(ids, key).first_row(tx).await.optional()?;
             Ok(judged.map(|(id, severity, acked)| LegacyIncident {
                 id,
                 severity,
@@ -305,6 +305,6 @@ async fn legacy_open_in_snapshot(
 }
 
 async fn read_clock(conn: &mut Conn) -> Result<Timestamp, RepoError> {
-    let at: time::OffsetDateTime = diesel::select(database_clock()).get_result(conn).await?;
+    let at: time::OffsetDateTime = diesel::select(database_clock()).first_row(conn).await?;
     to_timestamp(at)
 }

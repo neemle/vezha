@@ -116,6 +116,7 @@ use diesel_async::async_connection_wrapper::AsyncConnectionWrapper;
 use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
 use diesel_migrations::{EmbeddedMigrations, MigrationHarness, embed_migrations};
 
+use crate::call::FirstRow;
 use crate::config::normalize_connection_string;
 use crate::functions::{
     hashtextextended, pg_advisory_unlock, pg_backend_pid, pg_try_advisory_lock, set_config,
@@ -433,7 +434,7 @@ async fn reset_session_limits(conn: &mut AsyncPgConnection) {
 /// Releases the start-up lock at the end of the run.
 async fn release_lock(conn: &mut AsyncPgConnection, lock_name: &str) {
     match diesel::select(pg_advisory_unlock(hashtextextended(lock_name, 0i64)))
-        .get_result::<bool>(conn)
+        .first_row::<bool>(conn)
         .await
     {
         Ok(true) => {}
@@ -512,13 +513,13 @@ async fn take_lock(
             pg_try_advisory_lock(hashtextextended(lock_name, 0i64)),
             pg_backend_pid(),
         ))
-        .get_result::<(bool, i32)>(conn)
+        .first_row::<(bool, i32)>(conn)
         .await
         .map_err(|e| MigrateError::Lock(pooler_hint(e.to_string())))?;
         if on != backend {
             if held {
                 let _ = diesel::select(pg_advisory_unlock(hashtextextended(lock_name, 0i64)))
-                    .get_result::<bool>(conn)
+                    .first_row::<bool>(conn)
                     .await;
             }
             return check_same_backend(backend, on);
@@ -564,7 +565,7 @@ trait PidSource {
 impl PidSource for AsyncPgConnection {
     async fn backend_pid(&mut self) -> Result<i32, String> {
         diesel::select(pg_backend_pid())
-            .get_result::<i32>(self)
+            .first_row::<i32>(self)
             .await
             .map_err(|e| e.to_string())
     }
@@ -1198,7 +1199,12 @@ mod invalid {
             Some(schema) => format!("{}.{}", quoted(schema), quoted(table)),
             None => quoted(table),
         };
-        diesel::select(to_regclass(name)).get_result::<Option<u32>>(conn)
+        // the whole answer, then its first row (the sync `get_result` leaves the rest of the cursor unread: S-RAW-12c); `NotFound` for none
+        diesel::select(to_regclass(name))
+            .load::<Option<u32>>(conn)?
+            .into_iter()
+            .next()
+            .ok_or(diesel::result::Error::NotFound)
     }
 }
 
@@ -1417,7 +1423,7 @@ mod tests {
             for name in SESSION_SETTINGS {
                 values.push(
                     diesel::select(crate::functions::current_setting(name))
-                        .get_result::<String>(conn)
+                        .first_row::<String>(conn)
                         .await
                         .expect(name),
                 );

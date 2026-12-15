@@ -27,7 +27,7 @@ use vezha_application::RepoError as PortError;
 use vezha_application::server_registry::{AliasChange, ServerRegistry, ServerUpdate};
 use vezha_domain::entities::Server;
 
-use crate::call::{checkout, finish};
+use crate::call::{FirstRow, checkout, finish};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{coalesce, coalesce_nullable, to_regclass};
@@ -231,7 +231,7 @@ async fn pause(conn: &mut Conn, server: Uuid, paused: bool) -> Result<Option<Ser
 /// deletes always were): the probe failing skips the cleanup, the delete runs in a savepoint so its failure does not end the transaction.
 async fn clear_legacy_rows(tx: &mut AsyncPgConnection, server: Uuid) {
     let present = match diesel::select(to_regclass("enrollment_otps").is_not_null())
-        .get_result::<bool>(tx)
+        .first_row::<bool>(tx)
         .await
     {
         Ok(present) => present,

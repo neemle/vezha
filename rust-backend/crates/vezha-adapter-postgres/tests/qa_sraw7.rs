@@ -755,16 +755,15 @@ async fn populate(w: &World, registry_fixture: &RealRegistryFixture, server: Uui
         .licence(server, "360", -1, 30, -1, (true, false, false, false))
         .await;
     let rt = runtime(w.db.url(), 2, None);
-    rt.issue_bootstrap_token(vec![server.as_bytes()[0]; 32], server, 30)
+    // S-RAW-12c (S-RAW-7b QA QF-5): BOTH keys are derived from the WHOLE uuid. The first byte of a random uuid as the token hash made the
+    // `bootstrap_tokens_pkey` of two servers collide once in 256 pairs (about 1.5% of the full runs of this test: 4 pairs a run), and the
+    // low 32 bits of it as the certificate serial collided once in 2^32 pairs, so the second server's row was silently not written.
+    rt.issue_bootstrap_token(server.as_bytes().repeat(2), server, 30)
         .await
         .expect("a token");
-    rt.revoke_cert(
-        &format!("{:x}", server.as_u128() & 0xffff_ffff),
-        Some(server),
-        "qa",
-    )
-    .await
-    .expect("a revoked cert");
+    rt.revoke_cert(&format!("{:032x}", server.as_u128()), Some(server), "qa")
+        .await
+        .expect("a revoked cert");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
