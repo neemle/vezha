@@ -536,7 +536,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
         return;
     }
     let db = TestDb::create().await.expect("a test database");
-    let (probe, owner, cluster) = seeded(&db).await;
+    let (_probe, owner, cluster) = seeded(&db).await;
     let locker = crate::connect_postgres(db.url(), "qae-locker")
         .await
         .expect("locker");
@@ -588,9 +588,14 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
     };
     tokio::time::sleep(Duration::from_secs(5)).await;
     let rss0 = rss_bytes();
+    let mut dropped_packets = DropRules(None);
     match fault.as_str() {
         "blackhole" => faulty.as_ref().expect("the endpoint").blackhole(),
-        "iptables" => iptables_drop(&database_address(db.url()), true),
+        "iptables" => {
+            let host = database_address(db.url());
+            iptables_drop(&host, true);
+            dropped_packets.0 = Some(host);
+        }
         _ => locker
             .batch_execute("BEGIN; LOCK TABLE audit_log IN SHARE MODE")
             .await
@@ -609,7 +614,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
         let tasks = tokio::runtime::Handle::current()
             .metrics()
             .num_alive_tasks();
-        let sessions = pool_sessions(&probe).await;
+        let sessions = sessions_at(db.url()).await;
         let rss = rss_bytes();
         peak_rss = peak_rss.max(rss);
         peak_tasks = peak_tasks.max(tasks);
@@ -631,7 +636,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
     }
     match fault.as_str() {
         "blackhole" => faulty.as_ref().expect("the endpoint").restore(),
-        "iptables" => iptables_drop(&database_address(db.url()), false),
+        "iptables" => drop(dropped_packets),
         _ => locker.batch_execute("ROLLBACK").await.expect("unlock"),
     }
     // the herd: sample what the server and the pool do right after the heal
@@ -641,7 +646,7 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
     let mut drained_after = None;
     while healed.elapsed() < Duration::from_secs(15) {
         tokio::time::sleep(Duration::from_millis(100)).await;
-        herd_sessions = herd_sessions.max(pool_sessions(&probe).await);
+        herd_sessions = herd_sessions.max(sessions_at(db.url()).await);
         let stats = pool.stats();
         herd_waiters = herd_waiters.max(stats.waiters);
         if drained_after.is_none() && inflight_now.load(Ordering::SeqCst) < 10 {
@@ -684,12 +689,15 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
         stats.waiters
     );
     assert_books(&books, port.cut_writes(), true);
-    assert!(peak_sessions <= 8 + 2, "peak backends {peak_sessions}");
+    // a network that swallows packets leaves what it swallowed: the connections the pool threw away stay open on the server side (their
+    // backends wait for the kernel to give up) and, behind the user-space endpoint, as its own relay tasks: up to one pool's worth of each
+    let stale = if fault == "lock" { 0 } else { 8 };
+    assert!(peak_sessions <= 8 + 3, "peak backends {peak_sessions}");
     assert!(
-        herd_sessions <= 8 + 2,
+        herd_sessions <= 8 + 3 + stale as i64,
         "peak backends after the heal {herd_sessions}"
     );
-    assert!(tasks_after <= baseline_tasks + 2);
+    assert!(tasks_after <= baseline_tasks + 2 + stale);
     assert_eq!(stats.size, stats.idle);
 }
 
@@ -858,7 +866,41 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
         .expect("the pool serves the next write");
 }
 
+/// The backends of the database, counted over a connection of its own that is dialled for the sample and given up at once (a real drop of
+/// the packets takes the probe's connection too: a fresh dial that does not answer in 2 s is `-1`, "not sampled").
+async fn sessions_at(url: &str) -> i64 {
+    let sample = async {
+        let probe = crate::connect_postgres(url, "qae-probe").await.ok()?;
+        Some(pool_sessions(&probe).await)
+    };
+    tokio::time::timeout(Duration::from_secs(2), sample)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(-1)
+}
+
 /// A real drop of the packets between this host and the database (`on`), or the removal of the rules.
+/// The rules of a real drop, removed when this goes out of scope, a panic included (a lab that panics under a drop must not leave the
+/// worker without its database).
+struct DropRules(Option<String>);
+
+impl Drop for DropRules {
+    fn drop(&mut self) {
+        if let Some(host) = self.0.take() {
+            for rule in [
+                format!("OUTPUT -d {host} -p tcp --dport 5432 -j DROP"),
+                format!("INPUT -s {host} -p tcp --sport 5432 -j DROP"),
+            ] {
+                let _ = std::process::Command::new("sh")
+                    .arg("-c")
+                    .arg(format!("iptables -D {rule}"))
+                    .status();
+            }
+        }
+    }
+}
+
 fn iptables_drop(host: &str, on: bool) {
     let flag = if on { "-I" } else { "-D" };
     for rule in [
