@@ -1151,3 +1151,37 @@ async fn qae_lab_the_page_deadline_in_real_time_and_the_backends_it_leaves_behin
         .expect("unlock users");
     let _ = probe;
 }
+
+/// Plain tier, a source pin (the plants M5 and M9 of the QA SURVIVED the whole suite): the two facts of `audit_log.rs` that no behaviour in
+/// the suite reaches.
+/// 1. A write whose task ended without an answer (it panicked, or its runtime stopped) is told to its caller as an ERROR, never as a stored
+///    row: `Answered::TaskEnded => Ok(())` is a silent loss that every test stayed green on (the tests of `answered_within` stop at the
+///    `Answered` value, the mapping to the port's answer is in `append`, and no write can be made to panic on a real server).
+/// 2. The page's ONE deadline is taken BEFORE the wait for the connection (the doc says "the wait for the connection is inside it"): a
+///    deadline taken after `checkout` lets a page that waited 5 s for a connection own the place for 20.1 s, and every test stayed green.
+#[test]
+fn qae_the_task_that_ended_without_an_answer_is_an_error_and_the_page_deadline_starts_before_the_connection_wait()
+ {
+    let text = include_str!("../../vezha-adapter-postgres/src/audit_log.rs").replace("\r\n", "\n");
+    let arm = text
+        .find("Answered::TaskEnded =>")
+        .expect("the arm of a task that ended without an answer");
+    let arm_text = &text[arm..arm
+        + text[arm..]
+            .find("\n        }\n")
+            .expect("the end of the match")];
+    assert!(
+        arm_text.contains("Err(") && !arm_text.contains("Ok(())"),
+        "a task that ended without an answer must be told as an error: {arm_text}"
+    );
+    let run = text.find("async fn run_page(").expect("run_page");
+    let body = &text[run..run + text[run..].find("\n}\n").expect("its end")];
+    let deadline = body
+        .find("let deadline = tokio::time::Instant::now() + pool.statement_bound();")
+        .expect("the page's deadline is taken in run_page");
+    let checkout = body.find("checkout(&pool)").expect("the checkout");
+    assert!(
+        deadline < checkout,
+        "the deadline of the page is taken before the wait for the connection"
+    );
+}
