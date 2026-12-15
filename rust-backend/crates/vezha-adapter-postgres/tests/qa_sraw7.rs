@@ -881,7 +881,7 @@ async fn qa_sraw7_t4b_frame_updates_racing_the_delete_of_their_server_never_fail
                                     agent_version: Some(format!("v{n}")),
                                     arch: Some("x86_64".into()),
                                     last_ip: Some("198.51.100.7".into()),
-                                    has_gui: n % 2 == 0,
+                                    has_gui: n.is_multiple_of(2),
                                 },
                             )
                             .await

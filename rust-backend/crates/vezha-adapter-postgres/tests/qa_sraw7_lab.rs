@@ -157,8 +157,8 @@ async fn qa_sraw7_lab_blackhole() {
         ));
         // warm four connections: concurrent callers
         let mut warm = Vec::new();
-        for k in 0..8 {
-            let (rt, s) = (rt.clone(), servers[k]);
+        for s in servers.iter().take(8).copied() {
+            let rt = rt.clone();
             warm.push(tokio::spawn(async move {
                 for _ in 0..40 {
                     let _ = rt.touch_last_seen(s).await;
@@ -313,7 +313,7 @@ async fn qa_sraw7_lab_locks() {
                 let r = tokio::time::timeout(Duration::from_secs(1), rt1.touch_last_seen(s1)).await;
                 (matches!(r, Ok(Ok(()))), t.elapsed().as_millis())
             }));
-            if k % 8 == 0 {
+            if k.is_multiple_of(8) {
                 let (rt2, s2) = (rt.clone(), others[(k * 3) % others.len()]);
                 hellos.push(tokio::spawn(async move {
                     let t = Instant::now();
