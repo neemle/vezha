@@ -83,6 +83,8 @@ mod policy_refresh_tests;
 mod qa_d34d2_lookup_tests;
 mod qa_d34d2_trace_tests;
 mod qa_eux1_tests;
+mod qa_sraw7_agent_xdiff_tests;
+mod qa_sraw7_http_xdiff_tests;
 mod qa_vezha161;
 mod qa_vezha164;
 mod sraw7_agent_xdiff_tests;

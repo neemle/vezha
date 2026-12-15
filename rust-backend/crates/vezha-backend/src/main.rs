@@ -258,6 +258,8 @@ mod mcp_sraw3_xdiff_tests;
 #[cfg(test)]
 mod mcp_store_tests;
 #[cfg(test)]
+mod qa_sraw7_pool_tests;
+#[cfg(test)]
 mod server_delete_fixtures_tests;
 #[cfg(test)]
 mod sraw7_lab_tests;

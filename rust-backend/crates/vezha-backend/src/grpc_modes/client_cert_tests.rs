@@ -22,6 +22,7 @@ use axum::http::HeaderMap;
 
 mod qa;
 mod qa_fix;
+mod qa_sraw7;
 
 const ENROLLED_SECRET_HEX: &str =
     "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff";
