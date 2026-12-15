@@ -258,7 +258,8 @@ fn the_connection_budget_of_a_replica_is_pinned_with_the_audit_class() {
     let in_tree = crate::pg_pool::PoolConfig::default_max_size(crate::ServiceMode::BusinessApi);
     let classes = [
         ("directory", REPOSITORY_POOL_MAX_SIZE, 6),
-        ("account", ACCOUNT_POOL_MAX_SIZE, 2),
+        // (VEZHA-29 S-RAW-11, 701.1: 2 -> 4; the user lookup of every request joined the standing read on this class, D9)
+        ("account", ACCOUNT_POOL_MAX_SIZE, 4),
         ("favourites", FAVORITES_POOL_MAX_SIZE, 2),
         (
             "notification",
@@ -277,9 +278,9 @@ fn the_connection_budget_of_a_replica_is_pinned_with_the_audit_class() {
     let total = in_tree + classes.iter().map(|(_, actual, _)| actual).sum::<usize>();
     assert_eq!(
         total,
-        22 + PINNED_AUDIT_POOL,
-        "a business-api replica holds at most {} connections (22 before the audit class)",
-        22 + PINNED_AUDIT_POOL
+        24 + PINNED_AUDIT_POOL,
+        "a business-api replica holds at most {} connections (22 before the audit class, 30 before the account class grew)",
+        24 + PINNED_AUDIT_POOL
     );
 }
 

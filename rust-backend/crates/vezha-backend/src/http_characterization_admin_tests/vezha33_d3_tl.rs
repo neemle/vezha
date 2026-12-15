@@ -95,7 +95,8 @@ async fn the_attach_and_the_server_delete_do_not_deadlock_and_the_attach_to_the_
     let delete = async {
         let waited = crate::pg_test_harness::wait_for_a_queued_statement(
             &probe,
-            "SELECT 1 FROM servers WHERE id",
+            // VEZHA-29 S-RAW-11 (701.1): the attach is the licence port's unit now; its lock of the server's row is the typed `FOR KEY SHARE` read
+            "SELECT \"servers\".\"cluster_id\" FROM \"servers\"",
         )
         .await;
         let deleted = holder

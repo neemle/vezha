@@ -256,9 +256,15 @@ async fn a_crowd_of_requests_through_the_access_helpers_holds_at_most_the_direct
         "some of the {total} requests were not served: {wrong:?}"
     );
     let peak = peak.get().max(repository_connections(&probe).await);
+    // VEZHA-29 S-RAW-11 (701.1; the property is unchanged): the sessions named `pg2b-repositories` are the directory pool AND the account
+    // pool (both are built from that string, the business pool size here is 4): the ceiling was `REPOSITORY_POOL_MAX_SIZE` = 6 only because
+    // 4 of the directory pool and 2 of the account pool happened to add up to it. With the account class at 4 it is 4 + 4: the two classes'
+    // sizes under the business pool's own cap, which is what the line always meant.
+    let ceiling = 4usize.min(crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE)
+        + 4usize.min(crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE);
     assert!(
-        peak <= crate::bootstrap::config::REPOSITORY_POOL_MAX_SIZE,
-        "{peak} connections of the repositories' pool under {total} requests: at most REPOSITORY_POOL_MAX_SIZE"
+        peak <= ceiling,
+        "{peak} connections of the repositories' pools under {total} requests: at most {ceiling} (the directory and the account classes)"
     );
     // none of these routes touches a favourite: the access reads are on the directory pool and the favourites' pool was never dialled
     assert_eq!(

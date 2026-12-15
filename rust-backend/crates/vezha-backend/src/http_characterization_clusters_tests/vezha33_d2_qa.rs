@@ -818,6 +818,12 @@ fn rewire_directory_acquire(
         favorites: std::sync::Arc::new(repositories.favorites.clone()),
         clusters: std::sync::Arc::new(repositories.clusters.clone()),
         cluster_access: std::sync::Arc::new(repositories.access.clone()),
+        // VEZHA-29 S-RAW-11 (701.1; the property and the crowd are unchanged): the user lookup of every request is the accounts port's now, on
+        // the ACCOUNT pool, so it is a queue of this crowd like the standing read and the gates, and its acquire bound covers the crowd
+        // here too (it ran on the in-tree pool, whose bound this test sets to the crowd's already); left on the composition root's own
+        // 3 s bound, 200 requests in flight on a host whose CPU is taken were refused at the lookup with the pool's 503
+        accounts: std::sync::Arc::new(repositories.accounts.clone()),
+        licences: std::sync::Arc::new(repositories.licences.clone()),
         ..(*state.ports).clone()
     });
     let state = std::sync::Arc::new(state);

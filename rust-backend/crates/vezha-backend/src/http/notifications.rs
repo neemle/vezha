@@ -145,7 +145,7 @@ pub(crate) async fn create_notification_channel(
 
     let pool = &state.business_db;
     let mut _pool_guard = pool.get().await?;
-    ensure_legacy_user_row(&_pool_guard, auth.user_id).await?;
+    ensure_legacy_user_row(&_pool_guard, state.ports.accounts.as_ref(), auth.user_id).await?;
     let channel = NotificationChannel {
         id: Uuid::new_v4(),
         user_id: auth.user_id,

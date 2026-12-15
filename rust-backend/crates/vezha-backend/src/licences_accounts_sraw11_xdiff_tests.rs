@@ -1,10 +1,12 @@
 //! VEZHA-29 S-RAW-11: the differential of the licence lifecycle (`http/licences.rs`, the cancel route of `http/platform_admin_ops.rs`) and
 //! of the account provisioning (`http/auth_support.rs`: the user lookups of every authenticated request, the OIDC upsert, the
 //! admin-flag sync, the legacy `users` / `customers` read and the acceptance of pending cluster invitations), recorded on the tree
-//! BEFORE those statements moved behind the `Licences` / `Accounts` ports (`6627b51f`, the statements still on the in-tree pool) and
-//! committed as `licences_accounts_sraw11_xdiff_matrix.txt`; the tree that moves them runs the SAME file against that transcript, so a
-//! line that changes is a line the move owns (TESTING.md `## VEZHA-29 S-RAW-11` lists every one). It uses nothing of the moved code: only
-//! the HTTP stack, the stub of the identity provider and the database of a probe connection, so the identical file compiles on both trees.
+//! BEFORE those statements moved behind the `Licences` / `Accounts` ports (`6627b51f`, the statements still on the in-tree pool; the first
+//! version of this file is committed with its transcript as the red-first record), and run by the tree that moves them: a line that
+//! changes is a line the move owns (TESTING.md `## VEZHA-29 S-RAW-11` lists every one; the transcript committed with this file,
+//! `licences_accounts_sraw11_xdiff_matrix.txt`, is the MOVED tree's, and `licences_accounts_sraw11_xdiff_old_to_moved.diff` is what separates
+//! it from the old tree's). It uses nothing of the moved code: only the HTTP stack, the stub of the identity provider and the database of a
+//! probe connection, so the identical file compiles on both trees.
 //!
 //! What it covers, routes x callers x situations, one line per row of an answer and, after every WRITE, the state the database is left in
 //! (the licences, the assignments, the audit rows, the servers' ingest mode; the accounts, the memberships, the pending invitations):
@@ -78,6 +80,9 @@ const USERS: [(u32, &str, &str, bool, bool, bool, bool); 10] = [
     (9, "Ivy@sraw11.test", "Ivy", false, false, false, false),
 ];
 
+/// A licence of the world: (number, customer, level, start offset, end offset, paused, cancelled, deleted, trial).
+type LicenceSeed = (u32, u32, &'static str, i32, i32, bool, bool, bool, bool);
+
 /// The world, as SQL (test code: raw SQL is the exempt tier). Instants are absolute and fixed; dates are relative to the database's
 /// `CURRENT_DATE` so that every label is the same on every day the suite runs.
 fn seed_sql() -> String {
@@ -89,8 +94,16 @@ fn seed_sql() -> String {
              ip_mismatch_policy, blocked_at, deleted_at) VALUES ('{}', '{email}', 'oidc:x', '{name}', {admin}, '2026-01-0{}  00:00:00+00', 'Total', NULL, {paused}, 'Allow', {}, {});",
             uid(n),
             1 + n % 9,
-            if blocked { "'2026-05-01 00:00:00+00'" } else { "NULL" },
-            if deleted { "'2026-06-01 00:00:00+00'" } else { "NULL" },
+            if blocked {
+                "'2026-05-01 00:00:00+00'"
+            } else {
+                "NULL"
+            },
+            if deleted {
+                "'2026-06-01 00:00:00+00'"
+            } else {
+                "NULL"
+            },
         );
     }
     let _ = writeln!(
@@ -125,7 +138,7 @@ fn seed_sql() -> String {
         cid(1)
     );
     // (number, customer, level, start offset, end offset, paused, cancelled, deleted, trial, created minute)
-    let licences: [(u32, u32, &str, i32, i32, bool, bool, bool, bool); 11] = [
+    let licences: [LicenceSeed; 11] = [
         (1, 1, "Total", -10, 355, false, false, false, false),
         (2, 1, "Level360", -5, 360, false, false, false, false),
         (3, 1, "Total", 1, 366, false, false, false, false),
@@ -147,14 +160,26 @@ fn seed_sql() -> String {
              '2026-04-01 00:00:00+00'::timestamptz + interval '{n} minutes', {}, {}, {}, {}, {}, {trial});",
             lid(n),
             uid(customer),
-            if paused { "'2026-04-02 00:00:00+00'" } else { "NULL" },
+            if paused {
+                "'2026-04-02 00:00:00+00'"
+            } else {
+                "NULL"
+            },
             if paused { "'overdue'" } else { "NULL" },
             uid(0),
             !cancelled,
-            if cancelled { "'2026-04-03 00:00:00+00'" } else { "NULL" },
+            if cancelled {
+                "'2026-04-03 00:00:00+00'"
+            } else {
+                "NULL"
+            },
             if cancelled { "'asked'" } else { "NULL" },
             if cancelled { "'bye'" } else { "NULL" },
-            if deleted { "'2026-04-04 00:00:00+00'" } else { "NULL" },
+            if deleted {
+                "'2026-04-04 00:00:00+00'"
+            } else {
+                "NULL"
+            },
         );
     }
     // (assignment, server, licence, activates offset, deactivated offset)
@@ -423,9 +448,9 @@ fn licence_body(customer: &str, level: &str, months: i64, start: Option<&str>) -
         Some(start) => format!(
             r#"{{"customerId":"{customer}","level":"{level}","durationMonths":{months},"startDate":"{start}"}}"#
         ),
-        None => format!(
-            r#"{{"customerId":"{customer}","level":"{level}","durationMonths":{months}}}"#
-        ),
+        None => {
+            format!(r#"{{"customerId":"{customer}","level":"{level}","durationMonths":{months}}}"#)
+        }
     }
 }
 
@@ -525,7 +550,10 @@ fn licence_steps(world: &World, full: bool) -> Vec<Step> {
             Who::Root,
             "POST",
             &format!("{ADMIN}/licenses"),
-            Some(format!(r#"{{"customerId":"{}","durationMonths":1}}"#, uid(1))),
+            Some(format!(
+                r#"{{"customerId":"{}","durationMonths":1}}"#,
+                uid(1)
+            )),
         ));
         for who in [Who::Alice, Who::Anonymous] {
             v.push(create(
@@ -638,13 +666,7 @@ fn licence_steps(world: &World, full: bool) -> Vec<Step> {
             1,
             &lid(9),
         ));
-        v.push(attach(
-            "assign as manager",
-            Who::Carol,
-            1,
-            2,
-            &lid(1),
-        ));
+        v.push(attach("assign as manager", Who::Carol, 1, 2, &lid(1)));
         v.push(attach("assign as stranger", Who::Dave, 1, 2, &lid(1)));
         v.push(attach("assign as anonymous", Who::Anonymous, 1, 2, &lid(1)));
         v.push(attach(
@@ -682,13 +704,7 @@ fn licence_steps(world: &World, full: bool) -> Vec<Step> {
         ("list s2 as cluster admin", Who::Bob, 1, 2),
         ("list s4 as admin", Who::Root, 1, 4),
     ] {
-        v.push(step(
-            label,
-            who,
-            "GET",
-            &assign_path(cluster, server),
-            None,
-        ));
+        v.push(step(label, who, "GET", &assign_path(cluster, server), None));
     }
     if full {
         for (label, who, cluster, server) in [
@@ -742,13 +758,48 @@ fn licence_steps(world: &World, full: bool) -> Vec<Step> {
             &lid(11),
             r#"{"reason":""}"#,
         ));
-        v.push(pause("pause lic11 twice", Who::Root, &lid(11), r#"{"reason":"x"}"#));
-        v.push(pause("pause paused lic5", Who::Root, &lid(5), r#"{"reason":"x"}"#));
-        v.push(pause("pause cancelled lic6", Who::Root, &lid(6), r#"{"reason":"x"}"#));
-        v.push(pause("pause deleted lic7", Who::Root, &lid(7), r#"{"reason":"x"}"#));
-        v.push(pause("pause unknown", Who::Root, &lid(99), r#"{"reason":"x"}"#));
-        v.push(pause("pause bad id", Who::Root, "nope", r#"{"reason":"x"}"#));
-        v.push(pause("pause as owner", Who::Alice, &lid(1), r#"{"reason":"x"}"#));
+        v.push(pause(
+            "pause lic11 twice",
+            Who::Root,
+            &lid(11),
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause paused lic5",
+            Who::Root,
+            &lid(5),
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause cancelled lic6",
+            Who::Root,
+            &lid(6),
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause deleted lic7",
+            Who::Root,
+            &lid(7),
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause unknown",
+            Who::Root,
+            &lid(99),
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause bad id",
+            Who::Root,
+            "nope",
+            r#"{"reason":"x"}"#,
+        ));
+        v.push(pause(
+            "pause as owner",
+            Who::Alice,
+            &lid(1),
+            r#"{"reason":"x"}"#,
+        ));
         v.push(pause("pause without reason", Who::Root, &lid(1), r#"{}"#));
         v.push(pause(
             "pause with a long reason",
@@ -998,11 +1049,35 @@ fn log_steps(world: &World) -> Vec<Step> {
             1,
             format!("?from={}", world.date(-20)),
         ),
-        log("log from and to", Who::Alice, 1, 1, format!("?from={from}&to={to}")),
+        log(
+            "log from and to",
+            Who::Alice,
+            1,
+            1,
+            format!("?from={from}&to={to}"),
+        ),
         log("log to only", Who::Alice, 1, 1, format!("?to={to}")),
-        log("log from only a day", Who::Alice, 1, 1, format!("?from={to}&to={to}")),
-        log("log from after to", Who::Alice, 1, 1, format!("?from={to}&to={from}")),
-        log("log bad from", Who::Alice, 1, 1, "?from=yesterday".to_string()),
+        log(
+            "log from only a day",
+            Who::Alice,
+            1,
+            1,
+            format!("?from={to}&to={to}"),
+        ),
+        log(
+            "log from after to",
+            Who::Alice,
+            1,
+            1,
+            format!("?from={to}&to={from}"),
+        ),
+        log(
+            "log bad from",
+            Who::Alice,
+            1,
+            1,
+            "?from=yesterday".to_string(),
+        ),
         log(
             "log bad to with a good from",
             Who::Alice,
@@ -1011,20 +1086,20 @@ fn log_steps(world: &World) -> Vec<Step> {
             format!("?from={from}&to=never"),
         ),
         log("log of s2", Who::Bob, 1, 2, String::new()),
-        log("log of s3 as the other owner", Who::Erin, 2, 3, String::new()),
+        log(
+            "log of s3 as the other owner",
+            Who::Erin,
+            2,
+            3,
+            String::new(),
+        ),
         log("log as manager", Who::Carol, 1, 1, String::new()),
         log("log as stranger", Who::Dave, 1, 1, String::new()),
         log("log as anonymous", Who::Anonymous, 1, 1, String::new()),
         log("log unknown server", Who::Root, 1, 99, String::new()),
         log("log as admin", Who::Root, 1, 1, String::new()),
     ];
-    v.push(log(
-        "log of s4 (no rows)",
-        Who::Root,
-        1,
-        4,
-        String::new(),
-    ));
+    v.push(log("log of s4 (no rows)", Who::Root, 1, 4, String::new()));
     v
 }
 
@@ -1066,23 +1141,42 @@ fn account_logins(full: bool, legacy: bool) -> Vec<Login> {
     let user = |n: u32| TokenSpec::user(&USERS[n as usize].1.to_lowercase()).sub(parsed(&uid(n)));
     let verified = |n: u32| user(n).email_verified(true);
     let new_sub = |n: u32| parsed(&format!("a5000000-0000-4000-8000-{n:012}"));
-    let mut v: Vec<Login> = Vec::new();
-    v.push(login("alice me verified", verified(1), Route::Me));
-    v.push(login("alice me unverified", user(1).email_verified(false), Route::Me));
+    let mut v: Vec<Login> = vec![login("alice me verified", verified(1), Route::Me)];
+    v.push(login(
+        "alice me unverified",
+        user(1).email_verified(false),
+        Route::Me,
+    ));
     v.push(login("alice me no claim", user(1), Route::Me));
     v.push(login("alice clusters", user(1), Route::Clusters));
     v.push(login("alice becomes admin", user(1).admin(), Route::Me));
-    v.push(login("alice admin again (no write)", user(1).admin(), Route::Me));
-    v.push(login("alice without realm access (no verdict)", user(1).no_realm_access(), Route::Me));
+    v.push(login(
+        "alice admin again (no write)",
+        user(1).admin(),
+        Route::Me,
+    ));
+    v.push(login(
+        "alice without realm access (no verdict)",
+        user(1).no_realm_access(),
+        Route::Me,
+    ));
     v.push(login("alice back to plain", user(1), Route::Me));
     // the standing of the others
     v.push(login("blocked frank me", user(6), Route::Me));
     v.push(login("deleted gina me", user(7), Route::Me));
-    v.push(login("deleted gina admin claim (no rewrite)", user(7).admin(), Route::Me));
+    v.push(login(
+        "deleted gina admin claim (no rewrite)",
+        user(7).admin(),
+        Route::Me,
+    ));
     v.push(login("paused hank me", user(8), Route::Me));
     v.push(login("paused hank clusters", user(8), Route::Clusters));
     v.push(login("paused hank exchange", verified(8), Route::Exchange));
-    v.push(login("blocked frank exchange", verified(6), Route::Exchange));
+    v.push(login(
+        "blocked frank exchange",
+        verified(6),
+        Route::Exchange,
+    ));
     // stored e-mail in another case: the token's e-mail is lower-cased, the stored one is not: a new account
     v.push(login(
         "ivy (stored in another case) me",
@@ -1114,10 +1208,16 @@ fn account_logins(full: bool, legacy: bool) -> Vec<Login> {
         v.push(login("first sign-in with a blank name", blank, Route::Me));
         let mut random = TokenSpec::user("random-id@sraw11.test");
         random.sub = "not-a-uuid".to_string();
-        v.push(login("first sign-in with a subject that is no uuid", random, Route::Me));
+        v.push(login(
+            "first sign-in with a subject that is no uuid",
+            random,
+            Route::Me,
+        ));
         v.push(login(
             "first sign-in admin claim",
-            TokenSpec::user("boss@sraw11.test").sub(new_sub(105)).admin(),
+            TokenSpec::user("boss@sraw11.test")
+                .sub(new_sub(105))
+                .admin(),
             Route::Me,
         ));
         v.push(login(
@@ -1144,14 +1244,42 @@ fn account_logins(full: bool, legacy: bool) -> Vec<Login> {
         ));
     }
     // the sign-in family and the invitations
-    v.push(login("dave exchange unverified", user(4).email_verified(false), Route::Exchange));
+    v.push(login(
+        "dave exchange unverified",
+        user(4).email_verified(false),
+        Route::Exchange,
+    ));
     v.push(login("dave exchange no claim", user(4), Route::Exchange));
-    v.push(login("dave me verified (an ordinary request takes none)", verified(4), Route::Me));
-    v.push(login("dave exchange verified (takes two invitations)", verified(4), Route::Exchange));
-    v.push(login("dave exchange verified again", verified(4), Route::Exchange));
-    v.push(login("carol exchange (a lower role keeps the higher)", verified(3), Route::Exchange));
-    v.push(login("bob exchange (a lower role keeps the higher)", verified(2), Route::Exchange));
-    v.push(login("erin exchange (the owner takes a member row)", verified(5), Route::Exchange));
+    v.push(login(
+        "dave me verified (an ordinary request takes none)",
+        verified(4),
+        Route::Me,
+    ));
+    v.push(login(
+        "dave exchange verified (takes two invitations)",
+        verified(4),
+        Route::Exchange,
+    ));
+    v.push(login(
+        "dave exchange verified again",
+        verified(4),
+        Route::Exchange,
+    ));
+    v.push(login(
+        "carol exchange (a lower role keeps the higher)",
+        verified(3),
+        Route::Exchange,
+    ));
+    v.push(login(
+        "bob exchange (a lower role keeps the higher)",
+        verified(2),
+        Route::Exchange,
+    ));
+    v.push(login(
+        "erin exchange (the owner takes a member row)",
+        verified(5),
+        Route::Exchange,
+    ));
     v.push(login(
         "newbie exchange (Owner and unknown roles are left alone)",
         TokenSpec::verified("newbie@sraw11.test").sub(new_sub(NEW_SUB_1)),
@@ -1172,7 +1300,11 @@ fn account_logins(full: bool, legacy: bool) -> Vec<Login> {
                 .email_verified_raw(serde_json::json!(1)),
             Route::Exchange,
         ));
-        v.push(login("alice login (password flow)", verified(1), Route::Login));
+        v.push(login(
+            "alice login (password flow)",
+            verified(1),
+            Route::Login,
+        ));
         v.push(login(
             "alice login whose identity is another e-mail",
             TokenSpec::verified("bob@sraw11.test").sub(parsed(&uid(2))),
@@ -1324,18 +1456,25 @@ fn render(label: &str, status: u16, retry_after: Option<&str>, body: &str, seen:
             if items.iter().all(|item| item.get("activatesAt").is_some()) {
                 // (no id the handlers made is part of the key: it is random, and the order would follow it)
                 let rest = |v: &Value| {
-                    ["deactivatedAt", "isPending", "serverId", "level", "endDate", "durationMonths"]
-                        .iter()
-                        .map(|key| v[*key].to_string())
-                        .chain(std::iter::once(
-                            v["licenseId"]
-                                .as_str()
-                                .filter(|id| id.get(1..23) == Some("0000000-0000-4000-8000"))
-                                .unwrap_or("")
-                                .to_string(),
-                        ))
-                        .collect::<Vec<_>>()
-                        .join("|")
+                    [
+                        "deactivatedAt",
+                        "isPending",
+                        "serverId",
+                        "level",
+                        "endDate",
+                        "durationMonths",
+                    ]
+                    .iter()
+                    .map(|key| v[*key].to_string())
+                    .chain(std::iter::once(
+                        v["licenseId"]
+                            .as_str()
+                            .filter(|id| id.get(1..23) == Some("0000000-0000-4000-8000"))
+                            .unwrap_or("")
+                            .to_string(),
+                    ))
+                    .collect::<Vec<_>>()
+                    .join("|")
                 };
                 // rows that tie on everything else (the same licence attached twice, both released the same day) are put in the order
                 // their ids first appeared in this transcript (the handlers' answers before this one), which is the order they were made in
@@ -1374,19 +1513,31 @@ async fn snapshot(world: &World, label: &str, tables: &[&str]) -> String {
     let mut out = String::new();
     for table in tables {
         let sql = match *table {
-            "licenses" => "SELECT t::text FROM (SELECT id, customer_id, level, start_date, duration_months, end_date, \
+            "licenses" => {
+                "SELECT t::text FROM (SELECT id, customer_id, level, start_date, duration_months, end_date, \
                 paused_at IS NOT NULL AS paused, pause_reason, created_by_user_id, is_active, cancelled_at IS NOT NULL AS cancelled, \
-                cancel_reason, cancel_comment, deleted_at IS NOT NULL AS deleted, is_trial FROM licenses ORDER BY created_at, id) t",
-            "assignments" => "SELECT t::text FROM (SELECT id, server_id, license_id, activates_at, deactivated_at FROM server_license_assignments \
-                ORDER BY created_at, server_id, activates_at, license_id, id) t",
-            "audit" => "SELECT t::text FROM (SELECT cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip FROM audit_log \
-                ORDER BY created_at, action, resource_id, id) t",
+                cancel_reason, cancel_comment, deleted_at IS NOT NULL AS deleted, is_trial FROM licenses ORDER BY created_at, id) t"
+            }
+            "assignments" => {
+                "SELECT t::text FROM (SELECT id, server_id, license_id, activates_at, deactivated_at FROM server_license_assignments \
+                ORDER BY created_at, server_id, activates_at, license_id, id) t"
+            }
+            "audit" => {
+                "SELECT t::text FROM (SELECT cluster_id, actor_type, actor_id, action, resource_type, resource_id, metadata, ip IS NOT NULL AS has_ip FROM audit_log \
+                ORDER BY created_at, action, resource_id, id) t"
+            }
             "servers" => "SELECT t::text FROM (SELECT id, ingest_mode FROM servers ORDER BY id) t",
-            "accounts" => "SELECT t::text FROM (SELECT id, email, password, name, is_admin, license_level, license_expires_at IS NOT NULL AS expires, \
+            "accounts" => {
+                "SELECT t::text FROM (SELECT id, email, password, name, is_admin, license_level, license_expires_at IS NOT NULL AS expires, \
                 platform_paused, ip_mismatch_policy, blocked_at IS NOT NULL AS blocked, deleted_at IS NOT NULL AS deleted FROM app_users \
-                ORDER BY email, id) t",
-            "members" => "SELECT t::text FROM (SELECT cluster_id, user_id, role FROM cluster_members ORDER BY cluster_id, user_id) t",
-            "invitations" => "SELECT t::text FROM (SELECT id, cluster_id, email, role FROM cluster_invitations ORDER BY id) t",
+                ORDER BY email, id) t"
+            }
+            "members" => {
+                "SELECT t::text FROM (SELECT cluster_id, user_id, role FROM cluster_members ORDER BY cluster_id, user_id) t"
+            }
+            "invitations" => {
+                "SELECT t::text FROM (SELECT id, cluster_id, email, role FROM cluster_invitations ORDER BY id) t"
+            }
             other => panic!("no snapshot for {other}"),
         };
         match world.probe.query(sql, &[]).await {
@@ -1633,7 +1784,10 @@ async fn qa_sraw11_the_licence_routes_and_the_sign_in_answer_the_same_before_and
         std::fs::write(&path, &out).expect("write the transcript");
         return;
     }
-    // The committed transcript is the one of the code BEFORE S-RAW-11 (`6627b51f`): a line that differs is a line this slice owns.
+    // The committed transcript is the one of the MOVED tree. The one of the code BEFORE S-RAW-11 (`6627b51f`, recorded by this same file,
+    // twice, identical) differs from it in exactly one line, in `licences_accounts_sraw11_xdiff_old_to_moved.diff` (the attach of a trial to a
+    // second server, on a database without the audit table: the old statement carried the audit insert and failed for a refusal too, the
+    // unit writes the audit row only for an assignment it made).
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the committed transcript");
     let (recorded, now): (Vec<_>, Vec<_>) = (recorded.lines().collect(), out.lines().collect());
     let different: Vec<_> = recorded

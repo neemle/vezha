@@ -523,16 +523,17 @@ fn the_doc_of_the_pool_budget_states_the_budget_the_constants_make() {
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
         + AUDIT_POOL_MAX_SIZE;
-    assert_eq!(replica, 30);
-    // one container of every mode (the in-tree defaults: 31 with the business API's adapter pools, 20 for the other seven modes)
-    let one_per_mode = 31 + 20;
+    // (VEZHA-29 S-RAW-11, 701.1: 32, was 30: the account class is 4, was 2, D9 of the user lookup)
+    assert_eq!(replica, 32);
+    // one container of every mode (the in-tree defaults: 31 with the business API's adapter pools, 22 for the other seven modes)
+    let one_per_mode = 31 + 22;
     let fits = (100 - 3 - one_per_mode) / replica;
     assert_eq!(
         fits, 1,
         "one EXTRA business-api replica fits a default server"
     );
     let three_replicas = one_per_mode + 2 * replica;
-    assert_eq!(three_replicas, 111);
+    assert_eq!(three_replicas, 117);
     let config = include_str!("bootstrap/config.rs");
     let doc_start = config
         .find("pub(crate) const REPOSITORY_POOL_MAX_SIZE")
@@ -607,6 +608,9 @@ fn the_typed_inserts_into_the_audit_table_of_the_adapter_are_counted_per_file() 
         ("audit_log.rs", 1),
         ("channels.rs", 3),
         ("favorites.rs", 2),
+        // VEZHA-29 S-RAW-11: the licence port's one writer (the `LicenseIssue` and `LicenseAssign` rows of `PgLicences`, metadata of ids
+        // and the validated level; read for unbounded text in `audit_retention_qa_tests`), on the favourites pool like the port's other units
+        ("licences.rs", 1),
         ("mcp_store.rs", 2),
     ]
     .into_iter()

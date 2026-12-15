@@ -5083,7 +5083,7 @@ licences-column-missing | rest assign-foreign-licence | outsider | 403 0x00FF000
 licences-column-missing | rest assign-foreign-licence | blocked | 403 0x00010017 "account has been blocked" retry-after=-
 licences-column-missing | rest assign-foreign-licence | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 licences-column-missing | rest assign-unknown-licence | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
-licences-column-missing | rest assign-unknown-licence | platform-admin | 500 0x00FF0002 "failed to create license assignment" retry-after=-
+licences-column-missing | rest assign-unknown-licence | platform-admin | 404 0x00080039 "license not found" retry-after=-
 licences-column-missing | rest assign-unknown-licence | owner | 404 0x00080039 "license not found" retry-after=-
 licences-column-missing | rest assign-unknown-licence | cluster-admin | 404 0x00080039 "license not found" retry-after=-
 licences-column-missing | rest assign-unknown-licence | manager | 403 0x00FF0005 "server access denied" retry-after=-

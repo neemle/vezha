@@ -67,10 +67,12 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
         account_pool_config, favorites_pool_config,
     };
     // VEZHA-35 PG2c-4 (the F-4 of the PG2c-3 QA): the directory pool has SIX connections and the account standing a pool of TWO of its own,
-    // carved out of the eight (the 22 per replica do not change)
+    // carved out of the eight (the 22 per replica did not change then).
+    // VEZHA-29 S-RAW-11 (701.1): the account class is FOUR now (the user lookup of every request joined the standing read on it and two
+    // connections missed D9: `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-11`, section 5), so the two are ten and the replica holds 2 more
     assert_eq!(REPOSITORY_POOL_MAX_SIZE, 6);
-    assert_eq!(ACCOUNT_POOL_MAX_SIZE, 2);
-    assert_eq!(REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE, 8);
+    assert_eq!(ACCOUNT_POOL_MAX_SIZE, 4);
+    assert_eq!(REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE, 10);
     assert_eq!(FAVORITES_POOL_MAX_SIZE, 2);
     assert_eq!(DIRECTORY_LOCK_TIMEOUT, Duration::from_secs(2));
     // VEZHA-35 PG2c-3 (the F-5 of the PG2c-2 QA, decided with the burst measurements of TESTING.md `## VEZHA-35 PG2c-3`, section 7): 3 s,
@@ -83,21 +85,21 @@ fn the_directory_pool_has_eight_connections_a_lock_timeout_and_a_two_second_acqu
     // pool of 2 (VEZHA-208 S7b-2) the replica holds **22** (the owner's DEPLOY.md line, TESTING.md `## VEZHA-35 PG2c-3`, section 11)
     assert_eq!(
         10 + REPOSITORY_POOL_MAX_SIZE + ACCOUNT_POOL_MAX_SIZE + FAVORITES_POOL_MAX_SIZE,
-        20
+        22
     );
     assert_eq!(
         10 + REPOSITORY_POOL_MAX_SIZE
             + ACCOUNT_POOL_MAX_SIZE
             + FAVORITES_POOL_MAX_SIZE
             + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE,
-        22
+        24
     );
 
     let directory = repository_pool_config("postgres://u@h/d", 10).unwrap();
     assert_eq!(directory.max_size, 6);
     // the account pool: its own size, the directory pool's bounds (a lock bound under the acquire bound) and its own, shorter hold-off
     let account = account_pool_config("postgres://u@h/d", 10).unwrap();
-    assert_eq!(account.max_size, 2);
+    assert_eq!(account.max_size, 4);
     assert_eq!(account.lock_timeout, Some(DIRECTORY_LOCK_TIMEOUT));
     assert_eq!(account.acquire_timeout, DIRECTORY_ACQUIRE_TIMEOUT);
     assert_eq!(account.reconnect_backoff, ACCOUNT_RECONNECT_BACKOFF);

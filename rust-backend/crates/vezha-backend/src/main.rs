@@ -17,7 +17,7 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use client_ip::extract_client_ip;
-use datetime::{Day, Timestamp};
+use datetime::Timestamp;
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use log_gate::{IntervalGate, LogGate, Window};
@@ -453,6 +453,10 @@ mod qa_pg2c8_tests;
 mod qa_pg2c9_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
+#[cfg(test)]
+mod qa_sraw11_hammer_tests;
+#[cfg(test)]
+mod qa_sraw11_lab_tests;
 #[cfg(test)]
 mod qa_sraw2c_tests;
 #[cfg(test)]

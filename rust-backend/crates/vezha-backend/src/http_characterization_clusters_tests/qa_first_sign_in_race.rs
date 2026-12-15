@@ -64,7 +64,17 @@ async fn parallel_first_requests_of_one_new_person_all_succeed_even_when_their_u
                 .client_ip(&next_client_ip());
             built.app.fetch(request)
         }));
-        // let go once all four upserts are parked in the trigger (bounded: 15 s)
+        // let go once all the upserts that CAN be parked are (bounded: 15 s).
+        //
+        // VEZHA-29 S-RAW-11 (701.1; the property, the statement under test and the four parallel requests are unchanged): the upsert is a
+        // call of the accounts port now, on the FAVOURITES pool (the class whose writes may wait for a lock, `FAVORITES_POOL_MAX_SIZE`
+        // connections), where it ran on the in-tree pool of ten. The barrier parks every upsert that HAS a connection, so with four
+        // requests and two connections two are parked and two wait for a connection (the pool serves them when the first two are done, ms
+        // after the barrier opens, well inside the acquire bound); the test waited for FOUR parked, which a pool of two can never show, and
+        // then let go at the 15 s bound, with the two queued requests refused by the acquire bound long before. Two parked statements are the
+        // race: they pass the speculative check together and collide on the primary key about one time in two, so eight rounds still fail
+        // on a defective statement with a probability above 99 %, and the other two requests find the winner's row (the update arm).
+        let parkable = crate::bootstrap::config::FAVORITES_POOL_MAX_SIZE as u32;
         let release = async {
             for _ in 0..300 {
                 let parked = scalar(
@@ -73,7 +83,7 @@ async fn parallel_first_requests_of_one_new_person_all_succeed_even_when_their_u
                      WHERE wait_event_type = 'Lock' AND wait_event = 'advisory' AND datname = current_database()",
                 )
                 .await;
-                if parked.parse::<u32>().unwrap_or(0) >= 4 {
+                if parked.parse::<u32>().unwrap_or(0) >= parkable {
                     break;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;

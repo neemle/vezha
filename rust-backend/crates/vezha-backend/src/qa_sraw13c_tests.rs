@@ -1194,9 +1194,9 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
 // QF-1: the budget figures are DERIVED (the dev's pin types 31 and 20 as literals)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The per-replica figure (30), the one-container-per-mode figure (51) and the replicas a default server carries are derived here from the
+/// The per-replica figure (32), the one-container-per-mode figure (53) and the replicas a default server carries are derived here from the
 /// enum of the modes and the constants, with no number typed: `the_doc_of_the_pool_budget_states_the_budget_the_constants_make` types
-/// `31 + 20`, so a mode whose in-tree default grows (the ingress from 6 to 10) would leave its pin green and its doc wrong.
+/// `31 + 22`, so a mode whose in-tree default grows (the ingress from 6 to 10) would leave its pin green and its doc wrong.
 #[test]
 fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
     use crate::ServiceMode::{
@@ -1234,11 +1234,12 @@ fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
         + crate::bootstrap::config::AUDIT_POOL_MAX_SIZE;
     let replica = crate::pg_pool::PoolConfig::default_max_size(BusinessApi) + adapter_pools;
     let one_per_mode = in_tree + adapter_pools;
-    assert_eq!(replica, 30, "per business-api replica (documented as 30)");
+    // (VEZHA-29 S-RAW-11, 701.1: 32 and 53, were 30 and 51: the account class is 4, was 2, D9 of the user lookup)
+    assert_eq!(replica, 32, "per business-api replica (documented as 32)");
     assert_eq!(in_tree, 31, "the in-tree defaults of the eight modes");
     assert_eq!(
-        one_per_mode, 51,
-        "one container of every mode (documented as 51)"
+        one_per_mode, 53,
+        "one container of every mode (documented as 53)"
     );
     // what a default server (100, 3 kept for superusers) carries
     let replicas_that_fit = 1 + (100 - 3 - one_per_mode) / replica;
@@ -1450,10 +1451,10 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
 // QF-1 on a real server: every adapter class of the composition root saturated at once
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The directory (6), account (2), favourites (2) and audit (8) classes of `open_pg_adapters` are driven past their sizes AT ONCE (the
-/// notification class, 2, has no port that is cheap to saturate here and is counted in the budget by its constant): the sessions of the
-/// database, sampled every 5 ms, never exceed the sum of those four sizes (18), which with the in-tree pool (10) and the notification
-/// class (2) is the 30 of a business-api replica. A slow trigger keeps the audit inserts in flight.
+/// The directory (6), account (4, 2 before VEZHA-29 S-RAW-11), favourites (2) and audit (8) classes of `open_pg_adapters` are driven past
+/// their sizes AT ONCE (the notification class, 2, has no port that is cheap to saturate here and is counted in the budget by its constant):
+/// the sessions of the database, sampled every 5 ms, never exceed the sum of those four sizes (20), which with the in-tree pool (10) and the
+/// notification class (2) is the 32 of a business-api replica. A slow trigger keeps the audit inserts in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() {

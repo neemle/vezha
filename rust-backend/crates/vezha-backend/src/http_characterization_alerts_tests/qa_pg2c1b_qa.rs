@@ -899,15 +899,16 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
             + defaults[0].min(directory)
             + defaults[0].min(account)
             + defaults[0].min(favorites),
-        20,
-        "a business-api replica: in-tree 10 + 6 + 2 + 2"
+        // (VEZHA-29 S-RAW-11, 701.1: 22 and 43, were 20 and 41: the account class is 4, was 2, D9 of the user lookup)
+        22,
+        "a business-api replica: in-tree 10 + 6 + 4 + 2"
     );
     assert_eq!(
         defaults.iter().sum::<usize>()
             + defaults[0].min(directory)
             + defaults[0].min(account)
             + defaults[0].min(favorites),
-        41,
+        43,
         "one container per mode"
     );
 

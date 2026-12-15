@@ -292,13 +292,12 @@ pub(crate) async fn ensure_oidc_user_for_profile(
 
     // The pool's 503 `0x00090001` when it has no connection, after the identity provider vouched for
     // the token (the profile is read first).
-    let pool = &state.business_db;
     // VEZHA-33 S1, step (f): no pooled connection is held across the identity provider's JWKS
-    // call (`ensure_oidc_user_db` takes and gives one back around each group of statements).
+    // call (every call of the accounts port takes one and gives it back before it returns).
     let OidcUserSync {
         user: stored,
         admin_unverified,
-    } = ensure_oidc_user_db(pool, oidc, &state.ports, profile, token, acceptance).await?;
+    } = ensure_oidc_user_db(oidc, &state.ports, profile, token, acceptance).await?;
 
     // What THIS request may do: an unverified admin claim grants no elevation, whatever
     // the stored flag says (the answer is for this request only; nothing is written).
@@ -367,40 +366,59 @@ pub(crate) fn write_without_connection(message: &str, cause: ApiError) -> ApiErr
     ApiError::internal(0x00FF0002, message)
 }
 
-/// The provisioning upsert of `ensure_oidc_user_db` (see the retry there).
-pub(crate) const UPSERT_OIDC_USER_SQL: &str = "INSERT INTO app_users \
-     (id, email, password, name, is_admin, created_at, license_level, \
-      license_expires_at, platform_paused, ip_mismatch_policy) \
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) \
-     ON CONFLICT (email) DO UPDATE SET \
-     name = EXCLUDED.name";
+/// The answer of a STATEMENT of the sign-in that failed (the lookups of the user and the writes of `ensure_oidc_user_db`): the 500 of the
+/// route's own `message`, for every class of failure. That is what the old single-connection code answered (`db_error`: the driver's error
+/// was the 500, whatever its SQLSTATE, a serialization failure and a lost connection included), so a caller sees the same answer as before
+/// the statements moved behind the `Accounts` port; the class-by-class 503s of `repo_api_error` / `repo_read_api_error` are the mapping of
+/// the repositories that were ported with a contract of their own, not of this one. The text of the error (a SQLSTATE, a constraint or
+/// column name, never a bound value) goes to the log.
+fn statement_failed(message: &str, error: &vezha_application::RepoError) -> ApiError {
+    error!(error = %error, "{message}");
+    ApiError::internal(0x00FF0002, message)
+}
+
+/// The answer of a failed READ of the user (`load_user_by_email`, `load_user_by_id`, the legacy read): a connection that could not be had
+/// is the pool's 503 (the old `pool.get().await?`), a statement that failed is [`statement_failed`]. FAIL CLOSED either way: the request
+/// is refused, a read that failed is never "no such user".
+fn lookup_failure(message: &str, error: vezha_application::RepoError) -> ApiError {
+    if matches!(error, vezha_application::RepoError::Unavailable(_)) {
+        return ApiError::pool_unavailable();
+    }
+    statement_failed(message, &error)
+}
+
+/// The answer of a write of `ensure_oidc_user_db`: a connection that could not be had after the verdict is the 500 of the statement that
+/// failed on the old single connection (`write_without_connection`), any other failure is [`statement_failed`].
+fn write_failure(message: &str, error: vezha_application::RepoError) -> ApiError {
+    if matches!(error, vezha_application::RepoError::Unavailable(_)) {
+        return write_without_connection(message, ApiError::pool_unavailable());
+    }
+    statement_failed(message, &error)
+}
 
 /// The user an OIDC token maps to, stored or provisioned.
 ///
 /// VEZHA-33 S1, step (f) of the architecture handoff: `verify_admin_role` may call the identity
 /// provider (JWKS fetch, up to `OIDC_HTTP_TIMEOUT`), and a pooled connection is exclusive, so none
-/// is held across that call. The lookups run on one connection that is given back BEFORE the
-/// verdict is asked for; what the verdict decides (the admin-flag write, the provisioning insert,
-/// the invitations) takes a connection again, as late as possible. The order of the statements and
-/// of the verdict is the one of the single-connection code, and so is every answer.
+/// is held across that call. Every call of the accounts port takes a connection and gives it back before it returns, so the lookups
+/// are done BEFORE the verdict is asked for; what the verdict decides (the admin-flag write, the provisioning insert, the invitations)
+/// is a call of its own, as late as possible. The order of the statements and of the verdict is the one of the single-connection code,
+/// and so is every answer (VEZHA-29 S-RAW-11: the statements are the `Accounts` port, the lookups on the account pool, the writes on the
+/// favourites pool).
 pub(crate) async fn ensure_oidc_user_db(
-    pool: &PgPool,
     oidc: &OidcConfig,
     ports: &Ports,
     profile: &OidcUserInfoResponse,
     token: &str,
     acceptance: InvitationAcceptance,
 ) -> Result<OidcUserSync, ApiError> {
-    let (stored, legacy) = {
-        let conn = pool.get().await?;
-        let client: &tokio_postgres::Client = &conn;
-        match load_user_by_email(client, &profile.email).await? {
-            Some(user) => (Some(user), None),
-            None => (
-                None,
-                load_legacy_user_by_email(client, &profile.email).await?,
-            ),
-        }
+    let accounts = ports.accounts.as_ref();
+    // FAIL CLOSED: a lookup that fails is the failure of the request (the pool's 503, the fixed 500), never "no such user": a user the
+    // database could not be asked about is not provisioned and not let through
+    let stored = load_user_by_email(accounts, &profile.email).await?;
+    let legacy = match &stored {
+        Some(_) => None,
+        None => load_legacy_user_by_email(accounts, &profile.email).await?,
     };
     if let Some(mut user) = stored {
         // The token's admin claim is authoritative, but only when it was VERIFIED
@@ -410,25 +428,17 @@ pub(crate) async fn ensure_oidc_user_db(
         if let Some(kc_admin) = verdict.decided()
             && user.is_admin != kc_admin
         {
-            let conn = pool
-                .get()
+            // A deleted row is a tombstone: the request is refused by the standing
+            // check that follows, and a token must not rewrite what it leaves behind
+            // (VEZHA-33 F1 TL review, L1): the port writes live accounts only.
+            accounts
+                .set_admin_flag(user.id, kc_admin)
                 .await
-                .map_err(|err| write_without_connection("sync admin role", err))?;
-            let client: &tokio_postgres::Client = &conn;
-            client
-                .execute(
-                    // A deleted row is a tombstone: the request is refused by the standing
-                    // check that follows, and a token must not rewrite what it leaves behind
-                    // (VEZHA-33 F1 TL review, L1).
-                    "UPDATE app_users SET is_admin = $2 WHERE id = $1 AND deleted_at IS NULL",
-                    &[&user.id, &kc_admin],
-                )
-                .await
-                .map_err(|e| db_error("sync admin role", e))?;
+                .map_err(|e| write_failure("sync admin role", e))?;
             user.is_admin = kc_admin;
         }
         if acceptance == InvitationAcceptance::AtSignIn {
-            accept_pending_invitations(pool, oidc, &user, profile).await;
+            accept_pending_invitations(accounts, oidc, &user, profile).await;
         }
         return Ok(OidcUserSync {
             user,
@@ -464,40 +474,23 @@ pub(crate) async fn ensure_oidc_user_db(
         }
     };
 
-    let conn = pool
-        .get()
-        .await
-        .map_err(|err| write_without_connection("failed to upsert OIDC user", err))?;
-    let client: &tokio_postgres::Client = &conn;
-    let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
-        &user.id,
-        &user.email,
-        &user.password,
-        &user.name,
-        &user.is_admin,
-        &user.created_at,
-        &user.license_level,
-        &user.license_expires_at,
-        &user.platform_paused,
-        &user.ip_mismatch_policy,
-    ];
     // The statement arbitrates the `email` index only; two first requests of one new person share
     // the id (the token's `sub`), so the loser of a race that passed the check together with the
     // winner fails on the primary key (23505). The winner's row is committed by then: the same
-    // statement again finds it by e-mail and updates the name. Only that SQLSTATE is retried, once.
-    let mut upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
-    if let Err(err) = &upserted
-        && is_unique_violation(err)
-    {
-        upserted = client.execute(UPSERT_OIDC_USER_SQL, &params).await;
-    }
-    upserted.map_err(|err| db_error("failed to upsert OIDC user", err))?;
-
-    let user = load_user_by_email(client, &profile.email)
-        .await?
+    // statement again finds it by e-mail and updates the name. Only that SQLSTATE is retried, once (the port does it).
+    let user = accounts
+        .provision(&user)
+        .await
+        .map_err(|failed| match failed.step {
+            vezha_application::accounts::ProvisionStep::Upsert => {
+                write_failure("failed to upsert OIDC user", failed.error)
+            }
+            vezha_application::accounts::ProvisionStep::Load => {
+                statement_failed("failed to load user by email", &failed.error)
+            }
+        })?
         .ok_or_else(|| ApiError::internal(0x00010022, "failed to load OIDC user after upsert"))?;
-    drop(conn);
-    accept_pending_invitations(pool, oidc, &user, profile).await;
+    accept_pending_invitations(accounts, oidc, &user, profile).await;
     Ok(OidcUserSync {
         user,
         admin_unverified,
@@ -506,12 +499,12 @@ pub(crate) async fn ensure_oidc_user_db(
 
 /// VEZHA-70: turns every PENDING invitation addressed to the signed-in user's VERIFIED e-mail
 /// into a cluster membership with the invited role, and consumes the invitation, in ONE
-/// statement (a data-modifying CTE, so all or nothing, and safe against a parallel sign-in:
+/// unit of the `Accounts` port (all or nothing, and safe against a parallel sign-in:
 /// the `(cluster_id, user_id)` key makes a second accept an update of the same row).
 ///
 /// * Only when the identity provider asserted `email_verified = true` for this token (a
 ///   missing or false claim does nothing: the invitation stays pending) and the account is
-///   neither blocked nor deleted (checked here and again inside the statement).
+///   neither blocked nor deleted (checked here and again inside the unit).
 /// * An existing membership of the same cluster keeps the HIGHER role (never downgrades);
 ///   an invitation whose role is not a grantable one (`Viewer`, `Manager`, `Admin`) is left
 ///   alone, so no invitation can ever make an Owner.
@@ -519,7 +512,7 @@ pub(crate) async fn ensure_oidc_user_db(
 ///   SQLSTATE only (never the e-mail, never the server's message); the invitation stays pending
 ///   and the next request tries again.
 pub(crate) async fn accept_pending_invitations(
-    pool: &PgPool,
+    accounts: &dyn vezha_application::Accounts,
     oidc: &OidcConfig,
     user: &User,
     profile: &OidcUserInfoResponse,
@@ -527,19 +520,11 @@ pub(crate) async fn accept_pending_invitations(
     if !profile.email_verified || user.blocked_at.is_some() || user.deleted_at.is_some() {
         return;
     }
-    // A connection of its own (VEZHA-33 S1, step (f): none is held across the JWKS call before
-    // this). A pool that cannot give one fails like the statement does: the sign-in goes on.
-    let result = match pool.get().await {
-        Ok(conn) => conn
-            .query(ACCEPT_PENDING_INVITATIONS_SQL, &[&user.id, &profile.email])
-            .await
-            .map_err(|err| err.code().map(|code| code.code().to_string())),
-        Err(_) => Err(None),
-    };
-    match result {
+    // A pool that cannot give a connection fails like the statement does: the sign-in goes on.
+    match accounts.accept_invitations(user.id, &profile.email).await {
         // the memberships are rows of `cluster_members` now: nothing mirrors them in memory
         Ok(_) => {}
-        Err(err) => {
+        Err(failure) => {
             // One line per window (VEZHA-70 batch 4): while the statement fails (a table
             // problem, an outage) EVERY sign-in and every first request of a user fails it, so
             // an unbounded warn would be one line per sign-in. The text is unchanged; the line
@@ -550,7 +535,7 @@ pub(crate) async fn accept_pending_invitations(
             {
                 warn!(
                     user_id = %user.id,
-                    sqlstate = err.as_deref().unwrap_or("none"),
+                    sqlstate = failure.sqlstate.as_deref().unwrap_or("none"),
                     similar_warnings_held_back = held_back,
                     "accepting pending cluster invitations failed; the sign-in goes on"
                 );
@@ -559,59 +544,16 @@ pub(crate) async fn accept_pending_invitations(
     }
 }
 
-/// The acceptance statement (VEZHA-70). `$1` the user id, `$2` the verified, lower-cased
-/// e-mail of the token. Rank: lower is higher (Owner 1, Admin 2, Manager 3, Viewer 4).
-pub(crate) const ACCEPT_PENDING_INVITATIONS_SQL: &str = "\
-WITH me AS ( \
-    SELECT id FROM app_users \
-    WHERE id = $1 AND blocked_at IS NULL AND deleted_at IS NULL \
-), pending AS ( \
-    SELECT DISTINCT ON (i.cluster_id) i.cluster_id, i.role \
-    FROM cluster_invitations i CROSS JOIN me \
-    WHERE lower(i.email) = lower($2) AND i.role IN ('Admin', 'Manager', 'Viewer') \
-    ORDER BY i.cluster_id, \
-             CASE i.role WHEN 'Admin' THEN 2 WHEN 'Manager' THEN 3 ELSE 4 END, \
-             i.created_at, i.id \
-), granted AS ( \
-    INSERT INTO cluster_members (cluster_id, user_id, role) \
-    SELECT p.cluster_id, me.id, p.role FROM pending p CROSS JOIN me \
-    ON CONFLICT (cluster_id, user_id) DO UPDATE SET role = CASE \
-        WHEN (CASE EXCLUDED.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
-                                 WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
-           < (CASE cluster_members.role WHEN 'Owner' THEN 1 WHEN 'Admin' THEN 2 \
-                                        WHEN 'Manager' THEN 3 WHEN 'Viewer' THEN 4 ELSE 9 END) \
-        THEN EXCLUDED.role ELSE cluster_members.role END \
-    RETURNING cluster_id, role \
-), consumed AS ( \
-    DELETE FROM cluster_invitations c USING me \
-    WHERE lower(c.email) = lower($2) AND c.role IN ('Admin', 'Manager', 'Viewer') \
-    RETURNING c.id \
-) \
-SELECT cluster_id, role FROM granted";
-
+/// The user the legacy `users` / `customers` tables know under `email`, as an account (a deployment that came from the `.NET` application;
+/// one that never had the tables answers `None`: the port reads that one failure, SQLSTATE 42P01, as "no such user").
 pub(crate) async fn load_legacy_user_by_email(
-    client: &tokio_postgres::Client,
+    accounts: &dyn vezha_application::Accounts,
     email: &str,
 ) -> Result<Option<User>, ApiError> {
-    let row = match client
-        .query_opt(
-            "SELECT u.id AS id, LOWER(u.email) AS email, u.password_hash AS password, \
-                    u.name AS name, u.is_platform_admin AS is_admin, u.created_at AS created_at, \
-                    c.license_level AS license_level, c.license_expires_at AS license_expires_at, \
-                    c.platform_paused AS platform_paused, 'Allow'::TEXT AS ip_mismatch_policy \
-             FROM users u \
-             JOIN customers c ON c.id = u.customer_id \
-             WHERE LOWER(u.email) = LOWER($1)",
-            &[&email],
-        )
+    accounts
+        .legacy_by_email(email)
         .await
-    {
-        Ok(row) => row,
-        Err(err) if is_undefined_table(&err) => return Ok(None),
-        Err(err) => return Err(db_error("failed to load legacy user by email", err)),
-    };
-
-    Ok(row.map(|value| user_from_row(&value)))
+        .map_err(|e| lookup_failure("failed to load legacy user by email", e))
 }
 
 pub(crate) fn oidc_display_name(profile: &OidcUserInfoResponse) -> String {
@@ -1113,36 +1055,25 @@ pub(crate) fn hash_legacy_password(password: &str) -> String {
     base64::engine::general_purpose::STANDARD.encode(combined)
 }
 
+/// The account whose e-mail is exactly `email` (HOT: the first statement of every authenticated request). A failed read is the failure of
+/// the request, never "no such user".
 pub(crate) async fn load_user_by_email(
-    client: &tokio_postgres::Client,
+    accounts: &dyn vezha_application::Accounts,
     email: &str,
 ) -> Result<Option<User>, ApiError> {
-    let row = client
-        .query_opt(
-            "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy, \
-             blocked_at, deleted_at \
-             FROM app_users WHERE email = $1",
-            &[&email],
-        )
+    accounts
+        .by_email(email)
         .await
-        .map_err(|err| db_error("failed to load user by email", err))?;
-    Ok(row.map(|row| user_from_row(&row)))
+        .map_err(|err| lookup_failure("failed to load user by email", err))
 }
 
+/// The account `user_id` (a failed read is the failure of the request, never "no such user").
 pub(crate) async fn load_user_by_id(
-    client: &tokio_postgres::Client,
+    accounts: &dyn vezha_application::Accounts,
     user_id: Uuid,
 ) -> Result<Option<User>, ApiError> {
-    let row = client
-        .query_opt(
-            "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy, \
-             blocked_at, deleted_at \
-             FROM app_users WHERE id = $1",
-            &[&user_id],
-        )
+    accounts
+        .by_id(user_id)
         .await
-        .map_err(|err| db_error("failed to load user by id", err))?;
-    Ok(row.map(|row| user_from_row(&row)))
+        .map_err(|err| lookup_failure("failed to load user by id", err))
 }

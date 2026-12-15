@@ -302,61 +302,10 @@ pub(crate) fn parse_optional_uuid(value: Option<&str>) -> Result<Option<Uuid>, A
     }
 }
 
-// The `is_active` / `is_pending` labels of the licence routes are decided by the DATABASE, from
-// its own `CURRENT_DATE`: the date the ingress's licence checks (`grpc_modes::load_licence_facts`) compare
-// with. Computing them from the application's UTC date (`datetime::today()`) showed a licence
-// the agent is admitted under as inactive or pending, and one that is over as active, for
-// hours every day whenever the database's time zone is not UTC (VEZHA-180). These are macros
-// so that a query can `concat!` them in. Use them in every query that feeds
-// `license_response_from_row` / `assignment_response_from_row`.
-
-/// The condition "this licence licenses a server today" for the `licenses` row aliased `$alias`
-/// (BERSERK fix batch 1, VEZHA-76): the licence-side conditions of `licence_resolver::in_force`
-/// (`is_active`, not paused, not deleted, `start_date <= today <= end_date`; a cancel also sets
-/// `cancelled_at`), on the DATABASE's `CURRENT_DATE`. An assignment statement releases the
-/// server's previous assignment only when the NEW licence passes this, so the server is never
-/// left with no licence today.
-macro_rules! licence_in_force_today {
-    ($alias:literal) => {
-        concat!(
-            $alias,
-            ".is_active AND ",
-            $alias,
-            ".paused_at IS NULL AND ",
-            $alias,
-            ".cancelled_at IS NULL AND ",
-            $alias,
-            ".deleted_at IS NULL AND ",
-            $alias,
-            ".start_date <= CURRENT_DATE AND ",
-            $alias,
-            ".end_date >= CURRENT_DATE"
-        )
-    };
-}
-
-// VEZHA-37 H8: the licence routes moved to `http/licences.rs`, which is declared before this macro: a
-// `macro_rules!` is in scope by TEXT only below its definition, so the three macros are also importable by path.
-pub(crate) use licence_in_force_today;
-
-/// A `licenses` row's label: not paused, cancelled or deleted, and today within its dates.
-macro_rules! license_is_active_today {
-    () => {
-        "(paused_at IS NULL AND cancelled_at IS NULL AND deleted_at IS NULL \
-          AND start_date <= CURRENT_DATE AND end_date >= CURRENT_DATE) AS is_active_today"
-    };
-}
-
-pub(crate) use license_is_active_today;
-
-/// A `server_license_assignments sla` row's label: not deactivated and not yet activated.
-macro_rules! assignment_is_pending_today {
-    () => {
-        "(sla.deactivated_at IS NULL AND sla.activates_at > CURRENT_DATE) AS is_pending_today"
-    };
-}
-
-pub(crate) use assignment_is_pending_today;
+// The `is_active` / `is_pending` labels of the licence routes are decided by the DATABASE, from its own `CURRENT_DATE`: the date the
+// ingress's licence checks (`grpc_modes::load_licence_facts`) compare with (VEZHA-180). Since VEZHA-29 S-RAW-11 the licence routes are
+// the `Licences` port (the labels are typed expressions over `diesel::dsl::today`, in the database's zone: `vezha-adapter-postgres`
+// `licences.rs`), and the macros that `concat!`ed the text into a query are gone with the queries.
 
 /// The response row of a licence assignment of a server.
 pub(crate) fn assignment_response(row: &ServerAssignment) -> ServerLicenseAssignmentResponse {

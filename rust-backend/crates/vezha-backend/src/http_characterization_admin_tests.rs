@@ -5976,7 +5976,7 @@ async fn a_cancel_held_at_the_row_lock_keeps_the_cancellation_a_competing_cancel
     let rival_commits = async {
         // wait (bounded, generously) until the handler's UPDATE is queued behind the lock
         let waited =
-            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET cancelled_at").await;
+            wait_for_a_queued_statement(&watcher, "UPDATE \"licenses\" SET \"cancelled_at\"").await;
         // always release the lock, so that a failed wait cannot hang the cancel
         rival
             .batch_execute(&format!(
@@ -6198,7 +6198,7 @@ async fn a_cancel_held_at_the_row_lock_while_the_licence_is_deleted_answers_404_
     );
     let rival_deletes = async {
         let waited =
-            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET cancelled_at").await;
+            wait_for_a_queued_statement(&watcher, "UPDATE \"licenses\" SET \"cancelled_at\"").await;
         // always release the lock, so that a failed wait cannot hang the cancel
         rival
             .batch_execute(&format!(
@@ -6876,62 +6876,33 @@ async fn a_non_admin_gets_the_same_bytes_whatever_the_body() {
     assert_eq!(issue_state(&built).await, before, "nothing was written");
 }
 
-/// The plain tier, no database: the writes of the issue are ONE statement (a `WITH` of the
-/// activation, the deactivation and the two inserts: no `BEGIN`, no second statement), and the
-/// handler runs it once, after its refusals.
+/// The plain tier, no database: the writes of the issue are ONE unit of the `Licences` port, and the handler calls it once, after its
+/// refusals.
+///
+/// VEZHA-29 S-RAW-11 (701.1): this test pinned the TEXT of `ISSUE_LICENSE_SQL` (one `WITH` statement, `UPDATE servers SET ingest_mode =
+/// 'Active'`, the deactivation, the two inserts, no `BEGIN`) and the handler's `begin / lock_server_licenses / statement / commit`. The
+/// statement is the adapter's unit now: its steps (the same four writes, in the old order, under the server's advisory lock, with the audit row
+/// inside) are scanned in `the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port` (vezha82.rs) and exercised against Postgres
+/// by the contract and the atomicity tests of the adapter; what is pinned HERE is what stays the handler's: the refusals come first, the
+/// unit is called once, the key of the lock is the old statement's.
 #[test]
-fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
-    let sql = crate::ISSUE_LICENSE_SQL;
-    assert!(sql.starts_with("WITH "), "{sql}");
-    assert!(!sql.contains(';'), "one statement only: {sql}");
-    for part in [
-        "UPDATE servers SET ingest_mode = 'Active'",
-        "UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE",
-        "INSERT INTO licenses",
-        "INSERT INTO server_license_assignments",
-    ] {
-        assert_eq!(sql.matches(part).count(), 1, "{part}");
-    }
-    assert!(!sql.to_uppercase().contains("BEGIN"));
-
+fn the_issue_is_one_unit_and_the_handler_refuses_before_running_it() {
     let source = crate::source_corpus::MAIN;
     let start = source.find("async fn issue_license_to_server(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert_eq!(body.matches("ISSUE_LICENSE_SQL").count(), 1);
-    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
-    // FLIPPED (VEZHA-33 S1, D3, the owner-delegated decision): this pin said "no transaction"
-    // because the pool shared ONE connection. With a pool of its own connections the one statement
-    // is not enough for two issues on two connections (the known-gap test below, and
-    // `four_concurrent_issues_leave_one_active_assignment_...`), so the handler runs the statement
-    // inside a transaction that first takes the server's advisory lock. The statement itself is
-    // still ONE statement (asserted above); the transaction is the handler's.
-    assert_eq!(body.matches(".begin()").count(), 1, "one transaction");
-    assert_eq!(body.matches(".commit()").count(), 1, "committed once");
     assert_eq!(
-        body.matches("lock_server_licenses(&tx, server_id, None)")
-            .count(),
+        body.matches(".issue(").count(),
         1,
-        "the server's advisory lock, taken in the transaction"
+        "the unit is called once"
     );
-    assert!(
-        body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
-            && body.find("lock_server_licenses(").unwrap()
-                < body.find("ISSUE_LICENSE_SQL").unwrap()
-            && body.find("ISSUE_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
-        "BEGIN, then the lock, then the statement, then COMMIT"
+    assert_eq!(body.matches(".execute(").count(), 0, "no second write");
+    assert_eq!(
+        body.matches(".begin()").count(),
+        0,
+        "the transaction is the adapter's"
     );
-    let lock_sql = crate::LICENSE_SERVER_LOCK_SQL;
-    assert!(lock_sql.contains("pg_advisory_xact_lock("), "{lock_sql}");
-    assert!(
-        !lock_sql.contains("pg_advisory_lock("),
-        "transaction-scoped, never a session lock: {lock_sql}"
-    );
-    assert!(
-        lock_sql.contains("'vezha:license-server:' || $1::uuid::text"),
-        "keyed on the server: {lock_sql}"
-    );
-    let run = body.find("ISSUE_LICENSE_SQL").unwrap();
+    let run = body.find(".issue(").unwrap();
     for refusal in [
         "is_valid_license_level(&payload.level)",
         "0x00080041",
@@ -6943,103 +6914,14 @@ fn the_issue_is_one_statement_and_the_handler_refuses_before_running_it() {
             "{refusal} comes before the write"
         );
     }
-}
-
-// ---- VEZHA-85 QA: the limits of the one-statement issue ----
-
-/// The limit of the one-statement issue that a single database session cannot show: two
-/// sessions (two backend replicas, each with its own connection) issuing for one server. The
-/// pool of ONE backend shares one connection, so its statements queue and each sees the last
-/// one's rows; a second backend's statement does not. It is READ COMMITTED: the second statement
-/// takes its snapshot when it STARTS, then waits for the server row the first one locked, and
-/// when it goes on it has the first statement's lock but not its rows: it cannot deactivate an
-/// assignment it never saw, so both new assignments stay active.
-///
-/// The first session runs the statement of the route in an open transaction (what a replica's
-/// statement is, between its lock and its commit); the real route is the second and waits on the
-/// server row; the first commits. An advisory lock taken INSIDE the statement (the guard the
-/// ticket considered: `pg_advisory_xact_lock` in the first step) was tried on this test and
-/// changes nothing: the snapshot is already taken when the lock is. What closes it is a lock
-/// taken BEFORE the statement (a second statement: not possible on the shared connection without
-/// a session lock that a cancelled request would leak) or a database guarantee (a partial unique
-/// index on the active assignments of a server, which needs a migration and a clean-up of the
-/// servers that already hold two: VEZHA-86). This test pins the gap as it is, so that adding
-/// either guard flips it on purpose: it documents a KNOWN GAP and goes RED when a guard lands
-/// (then it is rewritten to expect one active assignment, not deleted).
-///
-/// VEZHA-33 S1 (D3): the guard that landed is the lock BEFORE the statement, taken by the route
-/// (`lock_server_licenses` inside the handler's transaction). This test still stands: its first
-/// session runs the bare statement WITHOUT the lock (it stands for a writer that does not take it),
-/// so it shows that the statement alone cannot close the gap and the lock is what does; the route
-/// against the route is `four_concurrent_issues_leave_one_active_assignment_and_consistent_rows`.
-#[tokio::test]
-#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn a_second_session_that_waited_for_the_server_row_leaves_two_active_assignments_a_known_gap()
-{
-    assert_clean_environment();
-    let built = build_database_app(&SUITE, Env::Plain, &TestDirs::create()).await;
-    let url = built.app.db.as_ref().unwrap().url().to_string();
-    let fixture = built.fixture.as_ref().unwrap();
-    let (web, owner, admin) = (
-        fixture.id("server_id"),
-        fixture.id("owner_user_id"),
-        fixture.id("platform_admin_user_id"),
-    );
-    let first = connect_postgres(&url, "vezha85-session-first")
-        .await
-        .unwrap();
-    first.batch_execute("BEGIN").await.unwrap();
-    let start = crate::datetime::parse_day("2020-01-01").unwrap();
-    let end = crate::datetime::parse_day("2120-01-01").unwrap();
-    first
-        .query_opt(
-            crate::ISSUE_LICENSE_SQL,
-            &[
-                &web,
-                &Uuid::new_v4(),
-                &owner,
-                &"Level720",
-                &start,
-                &1200_i32,
-                &end,
-                &admin,
-                &Uuid::new_v4(),
-                &None::<String>,
-            ],
-        )
-        .await
-        .expect("the first session's statement")
-        .expect("a row: the server exists");
-
-    let second = issue(&built, ISSUE_LICENSE, "Total", "2020-01-01", "2120-01-01");
-    let commit_first = async {
-        let probe = connect_postgres(&url, "vezha85-session-probe")
-            .await
-            .unwrap();
-        let waited = wait_for_a_queued_statement(&probe, "WITH locked AS").await;
-        assert!(
-            waited.is_ok(),
-            "the route's statement must be waiting for the row the first session holds, {}",
-            waited.unwrap_err()
-        );
-        first.batch_execute("COMMIT").await.unwrap();
-    };
-    let (second, ()) = futures_util::future::join(second, commit_first).await;
-    assert_eq!(second.status, StatusCode::CREATED, "{}", second.text());
-    assert_eq!(
-        active_of(&built, "server_id").await,
-        "2",
-        "KNOWN GAP: both statements' assignments are active (one backend alone leaves one)"
-    );
-    assert_eq!(
-        scalar(
-            &built,
-            "SELECT count(*)::text FROM server_license_assignments \
-             WHERE server_id = '{server_id}' AND deactivated_at = CURRENT_DATE"
-        )
-        .await,
-        "2",
-        "the two assignments the server held before were deactivated by the first statement"
+    // the unit takes the server's lock first, transaction-scoped (never a session lock), keyed on the server with the text of the old key
+    let adapter = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    assert!(adapter.contains("pg_advisory_xact_lock(hashtextextended("));
+    assert!(!adapter.contains("pg_advisory_lock("));
+    assert!(
+        adapter.contains("lock(tx, \"license-server\", id)")
+            && adapter.contains("format!(\"vezha:{family}:{id}\")"),
+        "keyed on the server, `vezha:license-server:<id>`"
     );
 }
 
@@ -7927,41 +7809,57 @@ async fn the_cluster_list_shows_the_newest_licence_in_force_when_a_server_holds_
 
 // ---- VEZHA-86: the licence lifecycle is consistent (delete, pause, the cluster count) --------
 
-/// The plain tier, no database: the delete of a licence is ONE statement (the delete and the
-/// deactivation of its assignments as `WITH` steps: no `BEGIN`, no second statement), and the
-/// handler runs it once and writes nothing else.
+/// The plain tier, no database: the delete of a licence is ONE unit of the `Licences` port (the delete and the deactivation of its
+/// assignments, in one transaction under the licence's lock), and the handler calls it once and writes nothing else.
+///
+/// VEZHA-29 S-RAW-11 (701.1): this test pinned the text of `DELETE_LICENSE_SQL` (the `WITH deleted AS (..), released AS (..)` of VEZHA-86,
+/// each step's `WHERE`). The statement is the adapter's `delete` now: ONE `UPDATE .. WHERE id AND deleted_at IS NULL RETURNING id` and, only
+/// when it returned the licence, the release of ITS assignments not yet deactivated, both in the unit's transaction (scanned below, and
+/// exercised by the contract's `contract_delete`).
 #[test]
-fn the_licence_delete_is_one_statement_that_also_deactivates_the_assignments() {
-    let sql = crate::DELETE_LICENSE_SQL;
-    assert!(sql.starts_with("WITH "), "{sql}");
-    assert!(!sql.contains(';'), "one statement only: {sql}");
+fn the_licence_delete_is_one_unit_that_also_deactivates_the_assignments() {
+    let adapter = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let start = adapter.find("async fn delete(").unwrap();
+    let unit = &adapter[start..];
+    let unit = &unit[..unit.find("\n}\n").unwrap()];
+    assert_eq!(
+        unit.matches("conn.transaction").count(),
+        1,
+        "one transaction"
+    );
     for part in [
-        "UPDATE licenses SET deleted_at = NOW()",
-        "UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE",
+        "lock_licence(tx, id)",
+        "licenses::id.eq(id)",
+        "licenses::deleted_at.is_null()",
+        "licenses::deleted_at.eq(clock!().nullable())",
+        ".returning(licenses::id)",
+        "release_licence(tx, id)",
     ] {
-        assert_eq!(sql.matches(part).count(), 1, "{part}");
+        assert_eq!(unit.matches(part).count(), 1, "{part}");
     }
-    // VEZHA-86 QA: the WHERE of each step is part of the contract, so a step that is neutralised
-    // in place (`WHERE false`, a dropped filter) cannot keep this test green: the delete takes
-    // the licence by id and only while it is not deleted, the deactivation takes the rows of the
-    // licence that this very statement deleted and only the ones not yet deactivated.
+    assert!(
+        unit.find("lock_licence(tx, id)").unwrap() < unit.find(".returning(licenses::id)").unwrap()
+            && unit.find("if deleted.is_empty()").unwrap()
+                < unit.find("release_licence(tx, id)").unwrap(),
+        "the lock, the delete, and the release only when something was deleted"
+    );
+    let release = &adapter[adapter.find("async fn release_licence(").unwrap()..];
+    let release = &release[..release.find("\n}\n").unwrap()];
     for part in [
-        "WHERE id = $1 AND deleted_at IS NULL RETURNING id",
-        "WHERE license_id IN (SELECT id FROM deleted) AND deactivated_at IS NULL RETURNING id",
+        "server_license_assignments::license_id.eq(licence)",
+        "server_license_assignments::deactivated_at.is_null()",
+        "deactivated_at.eq(today.nullable())",
     ] {
-        assert_eq!(sql.matches(part).count(), 1, "{part}: {sql}");
+        assert_eq!(release.matches(part).count(), 1, "{part}");
     }
-    assert!(sql.ends_with(") SELECT id FROM deleted"), "{sql}");
-    assert!(!sql.contains("false") && !sql.contains("1 = 0"), "{sql}");
-    assert!(!sql.to_uppercase().contains("BEGIN"));
 
     let source = crate::source_corpus::MAIN;
     let start = source.find("async fn delete_license(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert_eq!(body.matches("DELETE_LICENSE_SQL").count(), 1);
+    assert_eq!(body.matches(".delete(").count(), 1);
     assert_eq!(body.matches(".execute(").count(), 0, "no second write");
-    assert!(!body.contains("BEGIN") && !body.contains("transaction"));
+    assert!(!body.contains("BEGIN") && !body.contains("transaction") && !body.contains(".begin()"));
 }
 
 /// Deleting a licence deactivates its assignments (as cancel does: `deactivated_at` is the
@@ -8476,7 +8374,7 @@ async fn a_pause_held_at_the_row_lock_while_the_licence_is_cancelled_answers_409
     );
     let rival_commits = async {
         let waited =
-            wait_for_a_queued_statement(&watcher, "UPDATE licenses SET paused_at = NOW()").await;
+            wait_for_a_queued_statement(&watcher, "UPDATE \"licenses\" SET \"paused_at\"").await;
         // always release the lock, so that a failed wait cannot hang the pause
         rival
             .batch_execute(&format!(

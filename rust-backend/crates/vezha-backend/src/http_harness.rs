@@ -599,6 +599,9 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         cluster_access: Arc::new(repositories.access),
         audit_log: Arc::new(audit.audit),
         mcp_store: Arc::new(repositories.mcp),
+        // VEZHA-29 S-RAW-11: the user lookup of EVERY request and the licence units, on the same pools without the hold-off
+        accounts: Arc::new(repositories.accounts),
+        licences: Arc::new(repositories.licences),
         ..(*owned.ports).clone()
     });
     Arc::new(owned)

@@ -744,14 +744,16 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
         one_per_mode_in_tree, 31,
         "the in-tree pools of the eight modes"
     );
-    assert_eq!(adapter_pools, 20, "the business API's adapter pools");
+    // (VEZHA-29 S-RAW-11, 701.1: the account class is 4, was 2, so 22 adapter pool connections, was 20, and 32 a replica, was 30; D9 of the
+    // user lookup, `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-11`, section 5)
+    assert_eq!(adapter_pools, 22, "the business API's adapter pools");
     assert_eq!(
-        per_extra_replica, 30,
+        per_extra_replica, 32,
         "what one more business-api replica adds"
     );
     let reserved_and_headroom = 3; // superuser_reserved_connections
     let extra_replicas = (100 - reserved_and_headroom - fixed) / per_extra_replica;
-    assert_eq!(fixed, 51, "one container per mode, every pool full");
+    assert_eq!(fixed, 53, "one container per mode, every pool full");
     assert_eq!(
         extra_replicas, 1,
         "a default server (max_connections 100) carries the business API twice with every pool full; a third replica needs a larger \

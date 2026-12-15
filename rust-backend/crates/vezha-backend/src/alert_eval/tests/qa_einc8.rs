@@ -342,11 +342,12 @@ fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_contain
     let repositories = business_api.min(REPOSITORY_POOL_MAX_SIZE)
         + business_api.min(ACCOUNT_POOL_MAX_SIZE)
         + business_api.min(FAVORITES_POOL_MAX_SIZE);
-    assert_eq!(defaults + repositories, 41);
+    // (VEZHA-29 S-RAW-11, 701.1: 43 and 45, were 41 and 43: the account class is 4, was 2, D9 of the user lookup)
+    assert_eq!(defaults + repositories, 43);
     assert_eq!(
         defaults + repositories + reads,
-        43,
-        "one container per mode peaks at 43 since E-INC-8"
+        45,
+        "one container per mode peaks at 45 (it was 43 from E-INC-8 to S-RAW-11)"
     );
 }
 

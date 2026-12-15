@@ -18,6 +18,28 @@ use std::time::{Duration, Instant};
 
 /// Limits for a test: the connect and the phase never fire by themselves on a loaded runner, the
 /// lock timeout is the one the test is about.
+/// The accounts port over the test database (VEZHA-29 S-RAW-11: `ensure_legacy_user_row` reads the account through it, the way a route
+/// does): the adapter's repository on two lazy pools of its own.
+pub(crate) fn accounts_over(url: &str) -> Arc<dyn vezha_application::Accounts> {
+    let pool = || {
+        vezha_adapter_postgres::PgPool::build(
+            &vezha_adapter_postgres::PgConfig::new(url, 2).expect("a usable connection string"),
+        )
+        .expect("a lazy pool")
+    };
+    Arc::new(vezha_adapter_postgres::PgAccounts::new(pool(), pool()))
+}
+
+/// The licences port over the test database (VEZHA-29 S-RAW-11): the adapter's repository on a lazy pool of its own.
+pub(crate) fn licences_over(url: &str) -> Arc<dyn vezha_application::Licences> {
+    Arc::new(vezha_adapter_postgres::PgLicences::new(
+        vezha_adapter_postgres::PgPool::build(
+            &vezha_adapter_postgres::PgConfig::new(url, 2).expect("a usable connection string"),
+        )
+        .expect("a lazy pool"),
+    ))
+}
+
 fn limits(lock_timeout: Duration) -> StartupLimits {
     StartupLimits {
         connect: Duration::from_secs(30),
@@ -891,6 +913,7 @@ async fn the_legacy_mirror_writes_the_customer_and_the_user_together_or_not_at_a
         .await
         .unwrap();
     let pool = world.pool(2).await;
+    let accounts = accounts_over(world.db.url());
     let rows = || async {
         world
             .scalar(&format!(
@@ -908,7 +931,9 @@ async fn the_legacy_mirror_writes_the_customer_and_the_user_together_or_not_at_a
         rows,
         || async {
             let conn = pool.get().await.unwrap();
-            crate::ensure_legacy_user_row(&conn, user).await.is_ok()
+            crate::ensure_legacy_user_row(&conn, accounts.as_ref(), user)
+                .await
+                .is_ok()
         },
     )
     .await;
@@ -923,7 +948,11 @@ async fn the_legacy_mirror_writes_the_customer_and_the_user_together_or_not_at_a
         .await
         .unwrap();
     let conn = pool.get().await.unwrap();
-    assert!(crate::ensure_legacy_user_row(&conn, user).await.is_ok());
+    assert!(
+        crate::ensure_legacy_user_row(&conn, accounts.as_ref(), user)
+            .await
+            .is_ok()
+    );
     assert_eq!(
         world
             .scalar(&format!(

@@ -729,9 +729,13 @@ async fn twelve_callers_of_the_legacy_mirror_for_one_user_all_succeed_with_one_r
             let url = url.clone();
             tokio::spawn(async move {
                 let client = connect_postgres(&url, "startup-qa-mirror").await.unwrap();
-                crate::ensure_legacy_user_row(&client, user)
-                    .await
-                    .map_err(|e| format!("{e:?}"))
+                crate::ensure_legacy_user_row(
+                    &client,
+                    crate::startup_tests::accounts_over(&url).as_ref(),
+                    user,
+                )
+                .await
+                .map_err(|e| format!("{e:?}"))
             })
         })
         .collect();
@@ -773,10 +777,14 @@ async fn the_legacy_mirror_follows_the_admin_flag_the_e_mail_and_the_licence_of_
     let client = connect_postgres(world.db.url(), "startup-qa-mirror")
         .await
         .unwrap();
-    crate::ensure_legacy_user_row(&client, user)
-        .await
-        .map_err(|e| format!("{e:?}"))
-        .expect("the first mirror");
+    crate::ensure_legacy_user_row(
+        &client,
+        crate::startup_tests::accounts_over(world.db.url()).as_ref(),
+        user,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))
+    .expect("the first mirror");
     let mirrored = || async {
         world
             .scalar(&format!(
@@ -799,10 +807,14 @@ async fn the_legacy_mirror_follows_the_admin_flag_the_e_mail_and_the_licence_of_
         ))
         .await
         .unwrap();
-    crate::ensure_legacy_user_row(&client, user)
-        .await
-        .map_err(|e| format!("{e:?}"))
-        .expect("the second mirror");
+    crate::ensure_legacy_user_row(
+        &client,
+        crate::startup_tests::accounts_over(world.db.url()).as_ref(),
+        user,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))
+    .expect("the second mirror");
     assert_eq!(
         mirrored().await,
         "second@vezha.test:Second:true|Level360:true:2031-05-17"
@@ -815,10 +827,14 @@ async fn the_legacy_mirror_follows_the_admin_flag_the_e_mail_and_the_licence_of_
         ))
         .await
         .unwrap();
-    crate::ensure_legacy_user_row(&client, user)
-        .await
-        .map_err(|e| format!("{e:?}"))
-        .expect("the third mirror");
+    crate::ensure_legacy_user_row(
+        &client,
+        crate::startup_tests::accounts_over(world.db.url()).as_ref(),
+        user,
+    )
+    .await
+    .map_err(|e| format!("{e:?}"))
+    .expect("the third mirror");
     assert_eq!(
         mirrored().await,
         "second@vezha.test:Second:false|Level360:true:2031-05-17"
@@ -852,7 +868,12 @@ async fn a_conflict_the_on_conflict_of_the_user_does_not_cover_leaves_no_custome
     let client = connect_postgres(world.db.url(), "startup-qa-mirror")
         .await
         .unwrap();
-    let result = crate::ensure_legacy_user_row(&client, user).await;
+    let result = crate::ensure_legacy_user_row(
+        &client,
+        crate::startup_tests::accounts_over(world.db.url()).as_ref(),
+        user,
+    )
+    .await;
     assert!(result.is_err(), "the e-mail conflict must be an error");
     assert_eq!(
         world
