@@ -78419,6 +78419,6 @@ The ratchet pins moved only DOWN: `ci/arch/baseline.txt` 956 in 182 groups -> 88
 
 ### 12. Leftovers
 
-* Worker container `sraw7-w`, Postgres `sraw7-pg`, network `sraw7-net`, the images built for them and the temporary files: removed at the end of the run (section 8 says what was left, if anything).
+* Worker container `sraw7-w`, Postgres `sraw7-pg`, network `sraw7-net`, the images built for them and the temporary files: removed at the end of the run (`docker stop` then `docker rm -v`, no `-f`; the network removed): nothing of the lab is left in Docker. The two images they ran on (`rust:1.100.0-bookworm`, `neemle/pg.lite`) are shared base images and were left. The scripts and logs of the run stay in the session's scratchpad (`sraw7-*`), outside the repository. Free disk of `C:` after the cleanup: 51 GB (61 GB at the last reading before the builds; the Docker data of the worker, 14 GB of debug target, 17 GB for a copy of it, the release target and the base-tree copy, went with the container).
 * The worktree `.claude/worktrees/sraw7` and the branch `run8-sraw7` stay (local commits, nothing pushed).
 * The synthetic `stack/` stand-ins: two files (`stack.env` with the three `ENROLMENT_*` variables, `DEPLOY.md` naming them) written INSIDE the worker only, never in the worktree; the real `stack/` was not read, listed, copied or grepped.
