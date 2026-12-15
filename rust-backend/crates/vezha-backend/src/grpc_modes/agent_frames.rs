@@ -343,9 +343,11 @@ impl AgentHub {
 /// * BOUNDED FOR THE PROCESS: at most [`LAST_SEEN_MAX_IN_FLIGHT`] refresh statements are in flight
 ///   at once for all the streams together (see there); a stream that finds no free slot asks again
 ///   with its next frame.
-/// * RESPECTS THE POOL (VEZHA-214): nothing is tried while the pool is in its hold-off after a
-///   failed reconnect, and a refresh never reconnects (it uses the connection the pool holds if it
-///   is usable; the stream's policy loop, every 30 s, is what reconnects a pool for the stream).
+/// * RESPECTS THE POOL (VEZHA-214): nothing is tried while the agent runtime's pool is in its
+///   hold-off after a failed connect (`backing_off`). Since VEZHA-29 S-RAW-7 the refresh is a call
+///   of the `AgentRuntime` port on the agent pool, which MAY dial its first connection (the old
+///   refresh never reconnected: it took a usable connection of the in-tree pool within 250 ms or
+///   gave up); a failing database is bounded by the pool's connect gate and the call's own bound.
 ///   Skips and failures are counted ([`AgentFrameCounters`]) and a failure is logged (at most one
 ///   line per second for the process).
 pub(super) struct LastSeenRefresher {
