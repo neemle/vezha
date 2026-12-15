@@ -111,6 +111,12 @@ impl Day {
     pub fn from_date(d: Date) -> Option<Day> {
         Day::checked(d)
     }
+
+    /// The `time::Date` the day is (what an adapter's driver encodes when it binds the day as a `date`; VEZHA-29 S-RAW-11: the licence
+    /// writes bind start and end days).
+    pub fn as_date(self) -> Date {
+        self.0
+    }
 }
 
 #[cfg(feature = "postgres")]

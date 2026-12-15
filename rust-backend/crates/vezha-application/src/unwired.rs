@@ -658,3 +658,125 @@ impl McpStore for Unwired {
         })
     }
 }
+
+#[async_trait]
+impl crate::accounts::Accounts for Unwired {
+    async fn by_email(
+        &self,
+        _email: &str,
+    ) -> Result<Option<vezha_domain::entities::User>, RepoError> {
+        Err(RepoError::NotWired(nw("accounts", "by_email")))
+    }
+
+    async fn by_id(&self, _id: Uuid) -> Result<Option<vezha_domain::entities::User>, RepoError> {
+        Err(RepoError::NotWired(nw("accounts", "by_id")))
+    }
+
+    async fn legacy_by_email(
+        &self,
+        _email: &str,
+    ) -> Result<Option<vezha_domain::entities::User>, RepoError> {
+        Err(RepoError::NotWired(nw("accounts", "legacy_by_email")))
+    }
+
+    async fn set_admin_flag(&self, _id: Uuid, _is_admin: bool) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("accounts", "set_admin_flag")))
+    }
+
+    async fn provision(
+        &self,
+        _user: &vezha_domain::entities::User,
+    ) -> Result<Option<vezha_domain::entities::User>, crate::accounts::ProvisionError> {
+        Err(crate::accounts::ProvisionError {
+            step: crate::accounts::ProvisionStep::Upsert,
+            error: RepoError::NotWired(nw("accounts", "provision")),
+        })
+    }
+
+    async fn accept_invitations(
+        &self,
+        _user: Uuid,
+        _email: &str,
+    ) -> Result<Vec<crate::accounts::Granted>, crate::accounts::AcceptFailure> {
+        Err(crate::accounts::AcceptFailure { sqlstate: None })
+    }
+}
+
+fn licences_unwired<T>(operation: &'static str) -> Result<T, crate::licences::StepError> {
+    Err(crate::licences::StepError {
+        step: crate::licences::Step::Begin,
+        error: RepoError::NotWired(nw("licences", operation)),
+    })
+}
+
+#[async_trait]
+impl crate::licences::Licences for Unwired {
+    async fn create(
+        &self,
+        _licence: &crate::licences::NewLicence,
+    ) -> Result<crate::licences::CreateOutcome, crate::licences::StepError> {
+        licences_unwired("create")
+    }
+
+    async fn pause(
+        &self,
+        _id: Uuid,
+        _reason: &str,
+    ) -> Result<crate::licences::PauseOutcome, crate::licences::StepError> {
+        licences_unwired("pause")
+    }
+
+    async fn unpause(
+        &self,
+        _id: Uuid,
+    ) -> Result<Option<crate::licences::LicenceRow>, crate::licences::StepError> {
+        licences_unwired("unpause")
+    }
+
+    async fn cancellation_state(&self, _id: Uuid) -> Result<Option<bool>, RepoError> {
+        Err(RepoError::NotWired(nw("licences", "cancellation_state")))
+    }
+
+    async fn cancel(
+        &self,
+        _id: Uuid,
+        _reason: &str,
+        _comment: Option<&str>,
+    ) -> Result<crate::licences::CancelOutcome, crate::licences::StepError> {
+        licences_unwired("cancel")
+    }
+
+    async fn delete(&self, _id: Uuid) -> Result<bool, crate::licences::StepError> {
+        licences_unwired("delete")
+    }
+
+    async fn issue(
+        &self,
+        _request: &crate::licences::IssueLicence,
+    ) -> Result<crate::licences::IssueOutcome, crate::licences::StepError> {
+        licences_unwired("issue")
+    }
+
+    async fn assign(
+        &self,
+        _request: &crate::licences::AssignLicence,
+    ) -> Result<crate::licences::AssignOutcome, crate::licences::StepError> {
+        licences_unwired("assign")
+    }
+
+    async fn assignments(
+        &self,
+        _server_id: Uuid,
+    ) -> Result<Vec<crate::licences::AssignmentRow>, RepoError> {
+        Err(RepoError::NotWired(nw("licences", "assignments")))
+    }
+
+    async fn log(
+        &self,
+        _server_id: Uuid,
+        _from: Option<vezha_domain::datetime::Day>,
+        _to: Option<vezha_domain::datetime::Day>,
+    ) -> Result<Vec<crate::licences::LogRow>, crate::licences::StepError> {
+        licences_unwired("log")
+    }
+}
