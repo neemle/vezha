@@ -6143,13 +6143,6 @@ column-missing-channels-verify-failures | ladder guess 7 | 429 {"code":"0x000600
 column-missing-channels-verify-failures | ladder guess 7 | state + otp email_verify | <unv> | TEST-CODE | attempts 5 | expires in 10 min
 column-missing-channels-verify-failures | ladder guess 7 | state - otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
 column-missing-channels-verify-failures | ladder the right code after the lock-out | 429 {"code":"0x00060018","error":"too many attempts, request a new verification code"} retry-after=-
-channels ERR
-otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
-address-sends -
-user-sends -
-day-total -
-link-tokens -
-dead-letters -
 column-missing-sends-last-sent-at | setup | ok
 column-missing-sends-last-sent-at | state after setup
 channels <bad> | <owner> | Email | {"email":"not an address"} | ~ | false | 0 | none | ~
