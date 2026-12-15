@@ -1,62 +1,71 @@
-//! VEZHA-29 S-RAW-12b: a permanent source scan. `get_result` (and its `.optional()` / `.first()` kin) on a WRITE statement outside an explicit
-//! transaction is refused.
+//! VEZHA-29 S-RAW-12b / S-RAW-12c: a permanent source scan, the BACKSTOP of the compiler guard. A reader that takes one row of an answer and
+//! drops the rest (`get_result`, `load_stream`, `load_iter`, `save_changes`, `update_and_fetch`) on a statement that is, or may be, a WRITE
+//! outside an explicit transaction is refused.
 //!
 //! Why. diesel-async's `get_result` is `LoadNext`: it takes the FIRST row of the answer and DROPS the stream. What the server sends after
 //! the rows of a `RETURNING` statement is read by nobody, and for an AUTOCOMMIT statement that includes the COMMIT: a deferred constraint
 //! trigger that raises at COMMIT leaves `get_result` answering `Ok(row)` for a write the server rolled back (S-RAW-12 QA, finding F-1: the
 //! write-ahead audit row of an MCP call, `McpStore::insert_audit_row`, answered an id for a row that was never stored, so the call ran with
 //! no audit row). A write inside an explicit transaction is immune (its COMMIT is a statement of its own whose error the caller reads);
-//! an autocommit write must read the WHOLE stream: `execute` (and its row count) or `get_results`.
+//! an autocommit write must read the WHOLE stream: `execute` (and its row count), `get_results`, or the crate's one reader
+//! `call::FirstRow::first_row` (the whole answer, its first row, `NotFound` for none).
 //!
-//! What it scans: every `.rs` file under `src/` of this crate, comments and string literals blanked. A site is a `.get_result` call (any
-//! turbofish; `get_results` is a different, safe method). It is a WRITE when its builder chain (from the start of the expression to the call)
-//! names `insert_into(`, `update(`, `delete(`, `.returning(` or `.on_conflict(`, or invokes a crate macro whose body does. It is INSIDE a
-//! transaction when an enclosing call is `.transaction(..)` (the adapter's one form: `conn.transaction::<_, E, _>(async |tx| { .. })`) or
-//! `.build_transaction()..run(..)`. A write that is neither is refused, unless it is in [`ALLOWED`]: a named, pinned list (file, function,
-//! number of sites, the reason). **Limits, written down:** a builder bound to a `let` and read on a later line is not seen (the chain of
-//! its `get_result` is the bare name), and a helper that takes the connection as a parameter is judged by where its OWN text is, so a
-//! helper called inside a transaction needs an entry in the allow-list. No wall-clock threshold; plain tier (no database).
+//! The two layers (S-RAW-12c). The PRIMARY guard is the compiler's: every one of those readers is a `disallowed-method` of
+//! `ci/sql-lint/clippy.toml`, resolved by the type system whatever the shape of the call (`scripts/ci/check-sql-lint.sh`, pinned at ZERO
+//! sites in `ci/baselines/sql-lint.txt`: a new call is a new line, which the PR guard refuses without the owner's label). THIS file is the
+//! plain-tier backstop that runs in every `cargo test` and refuses what the pin could be made to allow: it sees the text, so it does not need
+//! the six-configuration clippy run, and a line of the pin that an owner label let in for a READ still fails here when the function is a write.
+//!
+//! What it scans: every `.rs` file under `src/` of EVERY crate of the workspace, comments and string literals blanked. A site is a call of
+//! one of the [`READERS`] (a method `.get_result(..)` or a path `RunQueryDsl::get_result(..)`; `get_results` is a different, safe method).
+//! It is EXPOSED when it is NOT inside a transaction closure (an enclosing call `.transaction(..)`, the adapter's one form
+//! `conn.transaction::<_, E, _>(async |tx| { .. })`, or `.build_transaction()..run(..)`) and either
+//! * its builder chain (from the start of the expression to the call) names `insert_into(`, `update(`, `delete(`, `.returning(` or
+//!   `.on_conflict(`, or invokes a crate macro whose body does (the chain rule of S-RAW-12b), or
+//! * **the function that holds it mentions any write word** (S-RAW-12c, the function-level rule that the S-RAW-12b QA, finding QF-1,
+//!   measured at zero false positives): a builder bound to a `let` and read on a later line (the style of `take_day_slot`), an alias of the
+//!   constructor, a path call, `save_changes` all end here.
+//!
+//! **Limits, written down (the compiler guard has none of them):** a builder made in ANOTHER function (a helper that returns it, a macro that
+//! takes it), a write on a second connection inside a transaction closure, and a function that is called `transaction` and is none are not
+//! seen: they are about what a transaction IS, and the [`BLIND`] table records them. No wall-clock threshold; plain tier (no database).
 
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// The sites allowed to read a write with `get_result` outside a transaction closure of their own text: (file under `src/`, function, number
-/// of sites, the reason). They are the HELPERS of a unit: a private function that takes the transaction's connection as a parameter. The
-/// claim is CHECKED, not trusted: every call of an allowed function (and of a [`RELAYS`] function) must itself sit inside a transaction
-/// closure, or inside another allowed function or relay of the same file, and there must be at least one call. Every entry must still match
-/// (a stale entry fails), and the number is pinned. A new entry is a decision, not a fix: the autocommit form is the defect this scan exists
-/// for.
-const ALLOWED: &[(&str, &str, usize, &str)] = &[
-    (
-        "mcp_store.rs",
-        "insert_token",
-        1,
-        "the token row of the mint unit: called with the connection of the `conn.transaction` closure of `mint_token`",
-    ),
-    (
-        "policy.rs",
-        "bump_policy",
-        1,
-        "the compare-and-set of a policy save: called inside the `conn.transaction` closure of `store_policy`",
-    ),
-    (
-        "policy.rs",
-        "bump_version",
-        2,
-        "the compare-and-set of a state commit: called by `apply_change` (a relay), which `commit_change` calls inside its `conn.transaction` closure",
-    ),
+/// The readers that leave the rest of an answer unread (the same class as the S-RAW-12c entries of `ci/sql-lint/clippy.toml`).
+const READERS: &[&str] = &[
+    "get_result",
+    "load_stream",
+    "load_iter",
+    "save_changes",
+    "update_and_fetch",
 ];
 
-/// Functions that only hand the transaction's connection on to an allowed function (no `get_result` of their own): (file, function).
-const RELAYS: &[(&str, &str)] = &[("policy.rs", "apply_change")];
+// There is NO allow-list (S-RAW-12c). S-RAW-12b had one for three helpers (`insert_token`, `bump_policy`, `bump_version`) that take a
+// transaction's connection and read their write with `get_result`, each with its callers checked. They read with `first_row` now, in a
+// transaction or not, so no site needs the judgement "is the caller a transaction": a site that this scan names is converted, never excused.
 
+/// One call of a [`READERS`] method.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Site {
     file: String,
     line: usize,
     function: String,
+    /// which of the [`READERS`] it is
+    reader: &'static str,
+    /// the builder chain of the call names a write (the chain rule of S-RAW-12b)
     write: bool,
+    /// the function that holds the call names a write word or a write macro (the function-level rule of S-RAW-12c)
+    tainted: bool,
     in_transaction: bool,
+}
+
+impl Site {
+    /// Named by the guard: outside a transaction closure of its own text, and a write by its chain or by its function.
+    fn exposed(&self) -> bool {
+        !self.in_transaction && (self.write || self.tainted)
+    }
 }
 
 /// `src` with every comment and every string / char literal replaced by spaces (newlines kept): the same length, so offsets agree.
@@ -382,40 +391,91 @@ fn enclosing_fn(code: &str, at: usize) -> String {
     best
 }
 
-/// Every `.get_result` site of `src`.
+/// The words that make a function a WRITE function for the function-level rule (a text `has_word` match, followed by `(` where given).
+const WRITE_WORDS: &[(&str, Option<u8>)] = &[
+    ("insert_into", Some(b'(')),
+    ("update", Some(b'(')),
+    ("delete", Some(b'(')),
+    ("returning", Some(b'(')),
+    ("on_conflict", Some(b'(')),
+    ("values", Some(b'(')),
+    ("save_changes", None),
+    ("update_and_fetch", None),
+    ("sql_query", Some(b'(')),
+];
+
+/// The span `[start, end)` of the text of the function that holds `at`: from the nearest `fn ` before it to the next `fn ` after it.
+fn fn_span(code: &str, at: usize) -> (usize, usize) {
+    let b = code.as_bytes();
+    let mut start = 0;
+    let mut from = 0;
+    while let Some(found) = code[from..at].find("fn ") {
+        let s = from + found;
+        from = s + 3;
+        if s > 0 && is_word_byte(b[s - 1]) {
+            continue;
+        }
+        start = s;
+    }
+    let mut end = code.len();
+    let mut from = at;
+    while let Some(found) = code[from..].find("fn ") {
+        let s = from + found;
+        from = s + 3;
+        if s > 0 && is_word_byte(b[s - 1]) {
+            continue;
+        }
+        end = s;
+        break;
+    }
+    (start, end)
+}
+
+/// Every call of a [`READERS`] method in `src` (a method `.reader(..)` or a path `X::reader(..)`; never the definition `fn reader`).
 fn scan(file: &str, src: &str, macros: &[String]) -> Vec<Site> {
     let code = blank(src);
     let b = code.as_bytes();
     let mut sites = Vec::new();
-    let mut from = 0;
-    while let Some(found) = code[from..].find("get_result") {
-        let start = from + found;
-        let end = start + "get_result".len();
-        from = end;
-        // the whole word `get_result` (not `get_results`, not `my_get_result`), as a method call
-        if start > 0 && is_word_byte(b[start - 1]) {
-            continue;
+    for &reader in READERS {
+        let mut from = 0;
+        while let Some(found) = code[from..].find(reader) {
+            let start = from + found;
+            let end = start + reader.len();
+            from = end;
+            // the whole word (not `get_results`, not `my_get_result`)
+            if (start > 0 && is_word_byte(b[start - 1])) || (end < b.len() && is_word_byte(b[end]))
+            {
+                continue;
+            }
+            let mut k = start;
+            while k > 0 && b[k - 1].is_ascii_whitespace() {
+                k -= 1;
+            }
+            let method = k > 0 && b[k - 1] == b'.';
+            let path = k >= 2 && &b[k - 2..k] == b"::";
+            if !(method || path) {
+                continue;
+            }
+            let anchor = if method { k - 1 } else { k - 2 };
+            let write = method && is_write(&code[chain_start(&code, anchor)..anchor], macros);
+            let (s, e) = fn_span(&code, start);
+            let body = &code[s..e];
+            let tainted = WRITE_WORDS
+                .iter()
+                .any(|(word, next)| has_word(body, word, *next))
+                || macros.iter().any(|name| has_word(body, name, Some(b'!')));
+            sites.push(Site {
+                file: file.to_string(),
+                line: code[..start].bytes().filter(|&c| c == b'\n').count() + 1,
+                function: enclosing_fn(&code, start),
+                reader,
+                write,
+                tainted,
+                in_transaction: in_transaction(&code, anchor),
+            });
         }
-        if end < b.len() && is_word_byte(b[end]) {
-            continue;
-        }
-        let mut k = start;
-        while k > 0 && b[k - 1].is_ascii_whitespace() {
-            k -= 1;
-        }
-        if k == 0 || b[k - 1] != b'.' {
-            continue;
-        }
-        let dot = k - 1;
-        let chain = &code[chain_start(&code, dot)..dot];
-        sites.push(Site {
-            file: file.to_string(),
-            line: code[..start].bytes().filter(|&c| c == b'\n').count() + 1,
-            function: enclosing_fn(&code, start),
-            write: is_write(chain, macros),
-            in_transaction: in_transaction(&code, dot),
-        });
     }
+    sites.sort_by_key(|s| s.line);
     sites
 }
 
@@ -434,30 +494,59 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// The (file under `src/`, text) of every `.rs` file of the crate.
-fn crate_texts() -> Vec<(String, String)> {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
-    let mut files = Vec::new();
-    rust_files(&root, &mut files);
-    assert!(
-        files.len() > 20,
-        "the scan found only {} files under src/",
-        files.len()
-    );
-    let texts: Vec<(String, String)> = files
-        .iter()
-        .map(|p| {
+/// The (`<crate>/<file under src/>`, text) of every `.rs` file under `src/` of EVERY crate of the workspace (S-RAW-12c, QF-6 of the S-RAW-12b
+/// QA: a second crate that adds diesel-async was outside the scan), or, with `dir = "tests"`, of the integration tests of THIS crate (the
+/// scan's eyes: they are full of `get_result` calls, so a scan that finds none has lost them).
+fn texts_of(dir: &str) -> Vec<(String, String)> {
+    let this = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let crates = if dir == "src" {
+        let mut dirs: Vec<PathBuf> = fs::read_dir(this.parent().expect("the crates directory"))
+            .expect("the crates directory")
+            .map(|e| e.expect("a directory entry").path())
+            .filter(|p| p.join("src").is_dir())
+            .collect();
+        dirs.sort();
+        dirs
+    } else {
+        vec![this.to_path_buf()]
+    };
+    let mut texts = Vec::new();
+    for krate in crates {
+        let root = krate.join(dir);
+        let mut files = Vec::new();
+        rust_files(&root, &mut files);
+        let label = krate
+            .file_name()
+            .expect("a crate directory")
+            .to_string_lossy()
+            .into_owned();
+        for p in files {
             let name = p
                 .strip_prefix(&root)
-                .expect("under src")
+                .expect("under the directory")
                 .to_string_lossy()
                 .replace('\\', "/");
-            (
-                name,
-                fs::read_to_string(p).unwrap_or_else(|e| panic!("{}: {e}", p.display())),
-            )
-        })
-        .collect();
+            let text = fs::read_to_string(&p).unwrap_or_else(|e| panic!("{}: {e}", p.display()));
+            texts.push((format!("{label}/{name}"), text));
+        }
+    }
+    texts
+}
+
+/// The sources of every crate of the workspace (what the guard judges).
+fn crate_texts() -> Vec<(String, String)> {
+    let texts = texts_of("src");
+    assert!(
+        texts.len() > 500,
+        "the scan found only {} files under src/ of the crates",
+        texts.len()
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|(f, _)| f == "vezha-adapter-postgres/mcp_store.rs"),
+        "the adapter is in the scan"
+    );
     texts
 }
 
@@ -475,163 +564,36 @@ fn crate_sites(texts: &[(String, String)]) -> Vec<Site> {
         .collect()
 }
 
-/// Every CALL of the function `name` in `code` (`name(`, not its definition): the offset of each.
-fn calls_of(code: &str, name: &str) -> Vec<usize> {
-    let b = code.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(found) = code[from..].find(name) {
-        let start = from + found;
-        let end = start + name.len();
-        from = end;
-        if (start > 0 && is_word_byte(b[start - 1])) || (end < b.len() && is_word_byte(b[end])) {
-            continue;
-        }
-        let mut k = end;
-        while k < b.len() && b[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        if b.get(k) != Some(&b'(') {
-            continue;
-        }
-        let mut p = start;
-        while p > 0 && b[p - 1].is_ascii_whitespace() {
-            p -= 1;
-        }
-        if p >= 2 && &b[p - 2..p] == b"fn" && (p == 2 || !is_word_byte(b[p - 3])) {
-            continue; // the definition
-        }
-        out.push(start);
-    }
-    out
-}
-
-/// The problems with the claim of the allow-list: a helper called from outside a transaction (or not at all).
-fn helper_problems(texts: &[(String, String)]) -> Vec<String> {
-    let helpers: Vec<(&str, &str)> = ALLOWED
+/// The problems the whole guard finds in `texts`: one line per exposed site, `file:line (fn name)`.
+fn problems_of(texts: &[(String, String)]) -> Vec<String> {
+    crate_sites(texts)
         .iter()
-        .map(|(f, n, _, _)| (*f, *n))
-        .chain(RELAYS.iter().copied())
-        .collect();
-    let mut problems = Vec::new();
-    for (file, name) in &helpers {
-        let Some((_, text)) = texts.iter().find(|(f, _)| f == file) else {
-            problems.push(format!("{file}: no such file for the helper {name}"));
-            continue;
-        };
-        let code = blank(text);
-        let calls = calls_of(&code, name);
-        if calls.is_empty() {
-            problems.push(format!(
-                "{file}: the helper {name} has no call: a stale entry"
-            ));
-        }
-        for at in calls {
-            let line = code[..at].bytes().filter(|&c| c == b'\n').count() + 1;
-            let inside = in_transaction(&code, at);
-            let caller = enclosing_fn(&code, at);
-            let by_helper = helpers.iter().any(|(f, n)| f == file && *n == caller);
-            if !inside && !by_helper {
-                problems.push(format!(
-                    "{file}:{line}: the helper {name} is called from fn {caller}, which is neither a transaction closure nor another allowed helper"
-                ));
-            }
-        }
-    }
-    problems
+        .filter(|s| s.exposed())
+        .map(|s| {
+            format!(
+                "{}:{} (fn {}): `{}` outside a transaction closure, in a function that is a write: it takes one row and drops the stream, \
+                 so a COMMIT that fails afterwards is never read; use `FirstRow::first_row` (the whole answer, its first row), `get_results` or `execute`",
+                s.file, s.line, s.function, s.reader
+            )
+        })
+        .collect()
 }
 
 #[test]
-fn no_write_is_read_with_get_result_outside_a_transaction() {
-    let texts = crate_texts();
-    let sites = crate_sites(&texts);
-    // the scan sees the adapter: it has dozens of `get_result` sites, writes among them (a scan that finds none has lost its eyes)
-    let writes: Vec<&Site> = sites.iter().filter(|s| s.write).collect();
-    for site in &writes {
-        eprintln!(
-            "write site {}:{} fn {} {}",
-            site.file,
-            site.line,
-            site.function,
-            if site.in_transaction {
-                "in a transaction"
-            } else {
-                "outside a transaction closure of its own text"
-            }
-        );
-    }
+fn no_write_is_read_with_a_reader_that_drops_the_stream_outside_a_transaction() {
+    // the scan's EYES: the integration tests of this crate are full of `get_result` calls, writes among them; a scan that finds none of them
+    // has lost the ability to see one (the production sources hold NONE since S-RAW-12c: the compiler guard pins them at zero)
+    let seen = crate_sites(&texts_of("tests"));
+    let seen_writes = seen.iter().filter(|s| s.write || s.tainted).count();
     assert!(
-        sites.len() > 25 && writes.len() > 6,
-        "the scan found {} sites and {} writes: it no longer sees the adapter",
-        sites.len(),
-        writes.len()
+        seen.len() > 100 && seen_writes > 10 && seen.iter().any(|s| s.write),
+        "the scan found {} sites and {} of writes in the tests of this crate: it no longer sees a call",
+        seen.len(),
+        seen_writes
     );
-    let exposed: Vec<&Site> = writes
-        .iter()
-        .copied()
-        .filter(|s| !s.in_transaction)
-        .collect();
-    let mut problems = helper_problems(&texts);
-    for site in &exposed {
-        let allowed = ALLOWED
-            .iter()
-            .any(|(file, function, _, _)| *file == site.file && *function == site.function);
-        if !allowed {
-            problems.push(format!(
-                "{}:{} (fn {}): `get_result` on a write outside a transaction closure: it takes the first row and drops the stream, so \
-                 a COMMIT that fails afterwards is never read; use `get_results` (the whole stream) or `execute`",
-                site.file, site.line, site.function
-            ));
-        }
-    }
-    for (file, function, count, reason) in ALLOWED {
-        let n = exposed
-            .iter()
-            .filter(|s| s.file == *file && s.function == *function)
-            .count();
-        if n != *count {
-            problems.push(format!(
-                "ALLOWED entry ({file}, {function}, {count}, \"{reason}\") matches {n} site(s) now: a stale or changed entry"
-            ));
-        }
-        assert!(!reason.is_empty(), "every entry names its reason");
-    }
+    // the judgement: nothing in any crate's `src/` is exposed
+    let problems = problems_of(&crate_texts());
     assert!(problems.is_empty(), "{}", problems.join("\n"));
-}
-
-#[test]
-fn the_allow_list_is_pinned() {
-    // an entry is a decision: the list is pinned by name so a new one is a visible edit of THIS test too
-    let names: Vec<(&str, &str, usize)> = ALLOWED.iter().map(|(f, n, c, _)| (*f, *n, *c)).collect();
-    assert_eq!(
-        names,
-        vec![
-            ("mcp_store.rs", "insert_token", 1),
-            ("policy.rs", "bump_policy", 1),
-            ("policy.rs", "bump_version", 2),
-        ]
-    );
-    assert_eq!(RELAYS, &[("policy.rs", "apply_change")]);
-}
-
-#[test]
-fn a_helper_called_outside_a_transaction_is_reported() {
-    // the claim of the allow-list is checked on planted text: `helper` is called once inside a transaction and once outside
-    let src = r#"
-async fn helper(tx: &mut C) { insert_into(t::table).values(x).returning(t::id).get_result::<i64>(tx).await; }
-async fn good(conn: &mut Conn) {
-    conn.transaction::<i64, E, _>(async |tx| { helper(tx).await }).await
-}
-async fn bad(conn: &mut Conn) {
-    helper(conn).await;
-}
-"#;
-    let code = blank(src);
-    let calls = calls_of(&code, "helper");
-    assert_eq!(calls.len(), 2, "the definition is not a call");
-    assert!(in_transaction(&code, calls[0]));
-    assert!(!in_transaction(&code, calls[1]));
-    assert_eq!(enclosing_fn(&code, calls[1]), "bad");
 }
 
 // ---- the scan itself, on planted texts (a guard that cannot fail is no guard) ----
@@ -641,11 +603,9 @@ fn plant(src: &str) -> Vec<Site> {
     scan("plant.rs", src, &macros)
 }
 
+/// How many sites of `src` the guard names.
 fn exposed(src: &str) -> usize {
-    plant(src)
-        .iter()
-        .filter(|s| s.write && !s.in_transaction)
-        .count()
+    plant(src).iter().filter(|s| s.exposed()).count()
 }
 
 #[test]
@@ -859,45 +819,51 @@ fn the_mcp_audit_row_is_not_read_by_get_result_any_more() {
     );
 }
 
+#[test]
+fn the_readers_are_the_class_of_the_compiler_guard() {
+    // the text guard and the compiler guard name the SAME methods: the readers of this file are the method names of the S-RAW-12c entries
+    // of ci/sql-lint/clippy.toml (read here as text; the compiler guard's own canary proves each path resolves)
+    let toml = fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../ci/sql-lint/clippy.toml"),
+    );
+    let Ok(toml) = toml else {
+        // a tree without ci/ (the standalone export): nothing to compare with
+        return;
+    };
+    let mut named: Vec<&str> = toml
+        .lines()
+        .filter(|l| l.trim_start().starts_with("{ path = \"diesel"))
+        .filter_map(|l| l.split("path = \"").nth(1)?.split('"').next())
+        .filter(|p| {
+            [
+                "RunQueryDsl::get_result",
+                "RunQueryDsl::load_stream",
+                "RunQueryDsl::load_iter",
+                "SaveChangesDsl::save_changes",
+                "UpdateAndFetchResults::update_and_fetch",
+            ]
+            .iter()
+            .any(|tail| p.ends_with(tail))
+        })
+        .filter_map(|p| p.rsplit("::").next())
+        .collect();
+    named.sort_unstable();
+    named.dedup();
+    let mut readers: Vec<&str> = READERS.to_vec();
+    readers.sort_unstable();
+    assert_eq!(
+        named, readers,
+        "READERS of this file and the S-RAW-12c entries of ci/sql-lint/clippy.toml must be the same methods"
+    );
+}
+
 // ---- S-RAW-12b QA: the guard attacked (the evasion table, as tests) ----
 //
-// Three tables. `FLAGGED`: shapes of an autocommit `get_result` on a write that the scan MUST name. `PASSING`: shapes that must NOT be named
+// Three tables. `FLAGGED`: shapes of an autocommit one-row reader on a write that the scan MUST name. `PASSING`: shapes that must NOT be named
 // (a read, the whole stream, the transaction forms). `BLIND`: shapes of a real trap (or of a real transaction) that the scan does NOT see
 // today: they are RECORDED here as what the scan does, not as what it should do; a stronger scan turns an entry of `BLIND` red, and the
-// entry then moves to `FLAGGED` (that is the point: the blind spots are a list, not a surprise).
-
-/// The problems the whole guard (the exposed sites with the pinned allow-list and its call check) finds in `texts`.
-fn full_problems(texts: &[(String, String)]) -> Vec<String> {
-    let sites = crate_sites(texts);
-    let exposed: Vec<&Site> = sites
-        .iter()
-        .filter(|s| s.write && !s.in_transaction)
-        .collect();
-    let mut problems = helper_problems(texts);
-    for site in &exposed {
-        if !ALLOWED
-            .iter()
-            .any(|(file, function, _, _)| *file == site.file && *function == site.function)
-        {
-            problems.push(format!(
-                "{}:{} (fn {})",
-                site.file, site.line, site.function
-            ));
-        }
-    }
-    for (file, function, count, _) in ALLOWED {
-        let n = exposed
-            .iter()
-            .filter(|s| s.file == *file && s.function == *function)
-            .count();
-        if n != *count {
-            problems.push(format!(
-                "ALLOWED ({file}, {function}) matches {n}, pinned {count}"
-            ));
-        }
-    }
-    problems
-}
+// entry then moves to `FLAGGED` (that is the point: the blind spots are a list, not a surprise). S-RAW-12c moved six entries of `BLIND` to
+// `FLAGGED` (the function-level rule, and the readers beyond `get_result`); what is left in `BLIND` is what only the compiler guard sees.
 
 const FLAGGED: &[(&str, &str)] = &[
     (
@@ -1031,41 +997,79 @@ const PASSING: &[(&str, &str)] = &[
         "an unrelated function whose name holds the word",
         "async fn f(c: &mut C) { let r = my_get_result(update_all(t)).await; }",
     ),
+    (
+        "the one reader of the crate on a write (S-RAW-12c): first_row reads the whole answer",
+        "async fn f(c: &mut C) { let id = diesel::insert_into(t::table).values(&r).returning(t::id).first_row::<i64>(c).await?; }",
+    ),
+    (
+        "first_row on a let-bound write, read later (the shape that the function-level rule exists for)",
+        "async fn f(c: &mut C) { let upsert = insert_into(t::table).values(x).on_conflict(t::id).do_update().set(a).returning(t::n);\n let n = FilterDsl::filter(upsert, t::n.lt(3)).first_row::<i64>(c).await.optional()?; }",
+    ),
+    (
+        "a function that holds a write read by execute and a read through the crate's reader",
+        "async fn f(c: &mut C) { update(t::table).set(a).execute(c).await?; let n: i64 = t::table.count().first_row(c).await?; }",
+    ),
 ];
 
-/// What the scan does NOT see (a real trap, or a real transaction it takes for none). Each entry is a recorded blind spot.
-const BLIND: &[(&str, &str)] = &[
+/// Shapes that the S-RAW-12b scan (the chain rule alone) did NOT see and that S-RAW-12c's function-level rule and wider readers DO: the six
+/// entries that moved out of `BLIND` (the QA's B01, B02, B04, B05, B07, B08), and the readers beyond `get_result`.
+const PROMOTED: &[(&str, &str)] = &[
     (
-        "a write builder bound to a let, read on a later line (the stated limit)",
+        "a write builder bound to a let, read on a later line (B01, the stated limit of S-RAW-12b)",
         "async fn f(c: &mut C) { let q = diesel::insert_into(t::table).values(&r).returning(t::id);\n let id = q.get_result::<i64>(c).await?; }",
     ),
     (
-        "the returning moved into the let that already holds the write (the shape of take_day_slot's own text)",
+        "the returning moved into the let that already holds the write (B02, the shape of take_day_slot's own text)",
         "async fn f(c: &mut C) { let upsert = insert_into(daily::table).values(x).on_conflict(daily::day).do_update().set(a).returning(daily::sent);\n let n = FilterDsl::filter(upsert, daily::sent.lt(3)).get_result::<i64>(c).await?; }",
     ),
+    (
+        "the trait method called by path, no leading dot (B04)",
+        "async fn f(c: &mut C) { let r = RunQueryDsl::get_result::<i64>(update(t::table).set(a).returning(i), c).await?; }",
+    ),
+    (
+        "the builder constructor imported under another name (B05)",
+        "use diesel::insert_into as ins;\nasync fn f(c: &mut C) { let r = ins(t::table).values(x).get_result::<Row>(c).await?; }",
+    ),
+    (
+        "save_changes (diesel-async's `get_result` inside) (B07)",
+        "async fn f(c: &mut C) { let r = row.save_changes::<Row>(c).await?; }",
+    ),
+    (
+        "a raw statement (the raw-SQL gates are the guard of that too) (B08)",
+        "async fn f(c: &mut C) { let r = sql_query(\"UPDATE t SET a = 1 RETURNING a\").get_result::<R>(c).await?; }",
+    ),
+    (
+        "update_and_fetch by path, the engine of save_changes",
+        "async fn f(c: &mut C) { let r = UpdateAndFetchResults::update_and_fetch(c, row).await?; }",
+    ),
+    (
+        "load_stream on a write: the caller may stop at the first row and drop the stream",
+        "async fn f(c: &mut C) { let s = update(t::table).set(a).returning(i).load_stream::<i64>(c).await?; }",
+    ),
+    (
+        "load_iter on a write (the blocking cursor)",
+        "fn f(c: &mut C) { let s = update(t::table).set(a).returning(i).load_iter::<i64, DefaultLoadingMode>(c)?; }",
+    ),
+    (
+        "the take_day_slot trap re-planted: the statement in a let, `.returning` in it, the reader on a later line",
+        "async fn take_day_slot(c: &mut C) { let upsert = diesel::insert_into(daily::table).values(x).on_conflict(daily::day).do_update().set(a).returning(daily::sent);\n let sent = FilterDsl::filter(upsert, daily::sent.lt(3)).get_result::<i64>(c).await.optional()?; }",
+    ),
+    (
+        "insert_call_row re-planted: the let-bound insert read by get_result",
+        "async fn insert_call_row(c: &mut C) { let stmt = diesel::insert_into(audit_log::table).values(&row).returning(audit_log::id);\n let id = stmt.get_result::<Uuid>(c).await?; }",
+    ),
+];
+
+/// What the scan does NOT see (a real trap, or a real transaction it takes for none). Each entry is a recorded blind spot, and each is seen by
+/// the compiler guard (`get_result` anywhere is a line of the pin, whatever the builder or the transaction looks like).
+const BLIND: &[(&str, &str)] = &[
     (
         "a helper function that returns the builder",
         "fn q() -> impl LoadQuery { update(t::table).set(a).returning(i) }\nasync fn f(c: &mut C) { let r = q().get_result::<i64>(c).await?; }",
     ),
     (
-        "the trait method called by path (no leading dot)",
-        "async fn f(c: &mut C) { let r = RunQueryDsl::get_result::<i64>(update(t::table).set(a).returning(i), c).await?; }",
-    ),
-    (
-        "the builder constructor imported under another name",
-        "use diesel::insert_into as ins;\nasync fn f(c: &mut C) { let r = ins(t::table).values(x).get_result::<Row>(c).await?; }",
-    ),
-    (
         "a macro that takes the builder as an argument",
         "macro_rules! one { ($q:expr, $c:expr) => { $q.get_result::<i64>($c).await } }\nasync fn f(c: &mut C) { let r = one!(update(t::table).set(a).returning(i), c)?; }",
-    ),
-    (
-        "save_changes (diesel-async's `get_result` inside)",
-        "async fn f(c: &mut C) { let r = row.save_changes::<Row>(c).await?; }",
-    ),
-    (
-        "a raw statement (the raw-SQL gates are the guard of that)",
-        "async fn f(c: &mut C) { let r = sql_query(\"UPDATE t SET a = 1 RETURNING a\").get_result::<R>(c).await?; }",
     ),
     (
         "an autocommit write on ANOTHER connection inside a transaction closure",
@@ -1081,159 +1085,35 @@ const BLIND: &[(&str, &str)] = &[
     ),
 ];
 
-// ---- the proposed stronger rule, measured (a function-level taint) ----
+// ---- the function-level rule (S-RAW-12c: the rule the S-RAW-12b QA proposed as `strong_sites`, now THE rule of `scan`) ----
 //
-// A `get_result` (method or path) outside a transaction closure, in a function whose text mentions ANY write word (`insert_into(`,
-// `update(`, `delete(`, `returning(`, `on_conflict(`, `values(`, `save_changes`, `sql_query(`), is named, whatever the builder looks
-// like at the call: a builder bound to a `let`, returned by a helper, passed to a macro, an alias of the constructor, `save_changes`, a
-// raw statement. The price is the false positive of a function that holds a write read by `execute` AND an autocommit read by
-// `get_result`; the test below counts them on this tree.
-
-const WRITE_WORDS: &[(&str, Option<u8>)] = &[
-    ("insert_into", Some(b'(')),
-    ("update", Some(b'(')),
-    ("delete", Some(b'(')),
-    ("returning", Some(b'(')),
-    ("on_conflict", Some(b'(')),
-    ("values", Some(b'(')),
-    ("save_changes", None),
-    ("sql_query", Some(b'(')),
-];
-
-fn fn_span(code: &str, at: usize) -> (usize, usize) {
-    let b = code.as_bytes();
-    let mut start = 0;
-    let mut from = 0;
-    while let Some(found) = code[from..at].find("fn ") {
-        let s = from + found;
-        from = s + 3;
-        if s > 0 && is_word_byte(b[s - 1]) {
-            continue;
-        }
-        start = s;
-    }
-    let mut end = code.len();
-    let mut from = at;
-    while let Some(found) = code[from..].find("fn ") {
-        let s = from + found;
-        from = s + 3;
-        if s > 0 && is_word_byte(b[s - 1]) {
-            continue;
-        }
-        end = s;
-        break;
-    }
-    (start, end)
-}
-
-/// (line, function) of every site the stronger rule names in `src`.
-fn strong_sites(src: &str) -> Vec<(usize, String)> {
-    let code = blank(src);
-    let b = code.as_bytes();
-    let mut out = Vec::new();
-    let mut from = 0;
-    while let Some(found) = code[from..].find("get_result") {
-        let start = from + found;
-        let end = start + "get_result".len();
-        from = end;
-        if (start > 0 && is_word_byte(b[start - 1])) || (end < b.len() && is_word_byte(b[end])) {
-            continue;
-        }
-        // a method call (`.get_result`) or a path (`X::get_result`), never the definition `fn get_result`
-        let mut k = start;
-        while k > 0 && b[k - 1].is_ascii_whitespace() {
-            k -= 1;
-        }
-        let method = k > 0 && b[k - 1] == b'.';
-        let path = k >= 2 && &b[k - 2..k] == b"::";
-        if !(method || path) {
-            continue;
-        }
-        let inside = if method {
-            in_transaction(&code, k - 1)
-        } else {
-            in_transaction(&code, k - 2)
-        };
-        if inside {
-            continue;
-        }
-        let (s, e) = fn_span(&code, start);
-        let body = &code[s..e];
-        if WRITE_WORDS.iter().any(|(w, next)| has_word(body, w, *next)) {
-            out.push((
-                code[..start].bytes().filter(|&c| c == b'\n').count() + 1,
-                enclosing_fn(&code, start),
-            ));
-        }
-    }
-    out
-}
+// A reader outside a transaction closure, in a function whose text mentions ANY write word (`insert_into(`, `update(`, `delete(`,
+// `returning(`, `on_conflict(`, `values(`, `save_changes`, `update_and_fetch`, `sql_query(`), is named, whatever the builder looks like at the
+// call: a builder bound to a `let`, an alias of the constructor, a path call, `save_changes`, a raw statement. The price is the false positive
+// of a function that holds a write read by `execute` AND an autocommit read by a one-row reader; the sources hold none (the QA measured 0
+// on the S-RAW-12b tree; S-RAW-7b added two reads, which are `first_row` now).
 
 #[test]
-fn qa_the_stronger_rule_sees_what_the_scan_is_blind_to() {
-    let missed_by_strong: Vec<&str> = BLIND
-        .iter()
-        .filter(|(_, src)| strong_sites(src).is_empty())
-        .map(|(name, _)| *name)
-        .collect();
-    // what the function-level rule still cannot see: a builder built in ANOTHER function (a helper that returns it, a macro that takes
-    // it), a write on a second connection inside a transaction closure, and a function that is called `transaction` and is none (those
-    // are about what a transaction IS, not about the builder)
-    eprintln!("blind to the stronger rule too: {missed_by_strong:?}");
-    assert_eq!(
-        missed_by_strong,
-        vec![
-            "a helper function that returns the builder",
-            "a macro that takes the builder as an argument",
-            "save_changes (diesel-async's `get_result` inside)",
-            "an autocommit write on ANOTHER connection inside a transaction closure",
-            "a free function that is called `transaction` and is none",
-            "a method called `transaction` of something that is no connection",
-        ]
-    );
-    // and it keeps every shape of the PASSING table quiet (the table has no function that reads with `get_result` beside a write)
-    let loud: Vec<&str> = PASSING
-        .iter()
-        .filter(|(_, src)| !strong_sites(src).is_empty())
-        .map(|(name, _)| *name)
-        .collect();
-    assert!(loud.is_empty(), "{loud:?}");
-}
-
-#[test]
-fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
-    let mut named: Vec<String> = Vec::new();
-    let mut by_name: Vec<String> = Vec::new();
-    for (file, text) in crate_texts() {
-        for (line, function) in strong_sites(&text) {
-            let allowed = ALLOWED
-                .iter()
-                .any(|(f, n, _, _)| *f == file && *n == function);
-            if !allowed {
-                named.push(format!("{file}:{line} fn {function}"));
-                by_name.push(format!("{file} fn {function}"));
-            }
-        }
-    }
+fn the_function_level_rule_costs_nothing_on_the_sources_and_names_what_the_chain_rule_missed() {
+    // the sources: the rule names nothing (the real test above); report how many reader sites there are at all (none since S-RAW-12c: every
+    // reader is `first_row`), so the number is in the log of every run
+    let texts = crate_texts();
+    let sites = crate_sites(&texts);
     eprintln!(
-        "the stronger rule names {} site(s) the scan does not: {named:#?}",
-        named.len()
+        "{} reader site(s) in src/ of the workspace, {} exposed",
+        sites.len(),
+        sites.iter().filter(|s| s.exposed()).count()
     );
-    // the count is the finding. It was zero on the S-RAW-12b tree (the stronger rule a free tightening of the guard). The integration of
-    // S-RAW-7b (batch 18) adds exactly TWO named sites, both READS: a `SELECT` read with `get_result` (a read has no COMMIT to hide, so it is
-    // not the defect this file guards) inside a function that also holds a write or a savepoint, which the function-level rule cannot tell
-    // apart. They are pinned by (file, function), one site each: a THIRD site, a second `get_result` in either function, or a new function
-    // fails here, and either of the two turning into a write is named by the real scan above (no allow-list entry is made for them).
-    by_name.sort();
-    assert_eq!(
-        by_name,
-        vec![
-            // `diesel::select(clock!().lt(at)).get_result(conn)`: the "is this token still good" read before the insert of the restore
-            "agent_runtime.rs fn restore".to_string(),
-            // `diesel::select(to_regclass(..).is_not_null()).get_result::<bool>(tx)`: the probe before the savepoint of the legacy cleanup
-            "server_registry.rs fn clear_legacy_rows".to_string(),
-        ],
-        "{named:#?}"
+    assert!(sites.iter().all(|s| !s.exposed()));
+    // what the chain rule alone does not see, the function-level rule names, one by one (the shapes that moved out of BLIND)
+    let chain_only: Vec<&str> = PROMOTED
+        .iter()
+        .filter(|(_, src)| plant(src).iter().all(|s| !(s.write && !s.in_transaction)))
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        chain_only.len() >= 8,
+        "the promoted shapes are the ones the chain rule alone misses: {chain_only:?}"
     );
 }
 
@@ -1241,6 +1121,7 @@ fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
 fn qa_attack_every_shape_that_must_be_flagged_is_flagged() {
     let missed: Vec<&str> = FLAGGED
         .iter()
+        .chain(PROMOTED.iter())
         .filter(|(_, src)| exposed(src) == 0)
         .map(|(name, _)| *name)
         .collect();
@@ -1248,9 +1129,9 @@ fn qa_attack_every_shape_that_must_be_flagged_is_flagged() {
         missed.is_empty(),
         "the scan does not name these ({} of {}): {missed:?}",
         missed.len(),
-        FLAGGED.len()
+        FLAGGED.len() + PROMOTED.len()
     );
-    assert!(FLAGGED.len() >= 15);
+    assert!(FLAGGED.len() + PROMOTED.len() >= 30);
 }
 
 #[test]
@@ -1285,40 +1166,32 @@ fn qa_a_transaction_wrapper_of_another_name_is_a_false_positive() {
 }
 
 #[test]
-fn qa_an_allowed_helper_called_from_another_file_is_not_checked() {
-    // `bump_policy` made visible to another module and called from there outside a transaction: `helper_problems` reads the calls of the
-    // helper's OWN file only
-    let mut texts = crate_texts();
-    assert!(full_problems(&texts).is_empty(), "the tree is clean");
-    let planted = "async fn qa_plant(conn: &mut Conn) { bump_policy(conn, id, 1, now).await; }\n";
-    let channels = texts
-        .iter_mut()
-        .find(|(f, _)| f == "channels.rs")
-        .expect("channels.rs");
-    channels.1.push_str(planted);
-    assert!(
-        full_problems(&texts).is_empty(),
-        "the scan now follows the helper into other files: move this to the flagged shapes"
-    );
-}
-
-#[test]
-fn qa_a_second_function_with_an_allowed_name_is_caught_by_the_pinned_count() {
-    let mut texts = crate_texts();
-    let policy = texts
-        .iter_mut()
-        .find(|(f, _)| f == "policy.rs")
-        .expect("policy.rs");
-    policy.1.push_str(
-        "\nimpl Other { async fn bump_policy(conn: &mut Conn) { update(t::table).set(a).returning(i).get_result::<i64>(conn).await; } }\n",
-    );
-    let problems = full_problems(&texts);
-    assert!(
-        problems
-            .iter()
-            .any(|p| p.contains("ALLOWED (policy.rs, bump_policy)")),
-        "{problems:?}"
-    );
+fn a_helper_that_took_the_transaction_s_connection_is_named_wherever_it_is_called_from() {
+    // S-RAW-12b allow-listed `insert_token`, `bump_policy` and `bump_version` (helpers called inside a transaction) and QA N1 / N2 pinned how
+    // that list was checked. There is no list any more: a helper whose text reads its write with a one-row reader is NAMED, whoever calls it,
+    // in which file, with whatever name (a second function of an old helper's name included): it reads with `first_row` instead.
+    let helper = "async fn bump_policy(tx: &mut C, id: Uuid) -> QueryResult<i64> { update(t::table).set(a).returning(t::v).get_result::<i64>(tx).await }";
+    assert_eq!(exposed(helper), 1);
+    let texts = crate_texts();
+    assert!(problems_of(&texts).is_empty(), "the tree is clean");
+    // the same helper, as a second function of an old helper's name in an old helper's file, and in another crate
+    for file in [
+        "vezha-adapter-postgres/policy.rs",
+        "vezha-adapter-postgres/channels.rs",
+        "vezha-backend/main.rs",
+    ] {
+        let mut planted = texts.clone();
+        let target = planted
+            .iter_mut()
+            .find(|(f, _)| f == file)
+            .unwrap_or_else(|| panic!("{file}"));
+        target.1.push_str(&format!("\nimpl Other {{ {helper} }}\n"));
+        let problems = problems_of(&planted);
+        assert!(
+            problems.iter().any(|p| p.contains(file)),
+            "{file}: {problems:?}"
+        );
+    }
 }
 
 #[test]
@@ -1329,9 +1202,109 @@ fn qa_a_new_autocommit_write_in_a_new_file_is_caught() {
         "async fn fresh(c: &mut Conn) { update(t::table).set(a).returning(i).get_result::<i64>(c).await; }"
             .to_string(),
     ));
-    let problems = full_problems(&texts);
+    let problems = problems_of(&texts);
     assert!(
         problems.iter().any(|p| p.starts_with("brand_new.rs:1")),
         "{problems:?}"
     );
+}
+
+#[test]
+fn a_new_autocommit_write_in_a_new_crate_is_caught_and_the_one_row_reader_of_the_crate_is_not_a_site()
+ {
+    // QF-6 of the S-RAW-12b QA: the scan covers every crate of the workspace, not only the adapter
+    let mut texts = crate_texts();
+    texts.push((
+        "a-new-crate/lib.rs".to_string(),
+        "async fn fresh(c: &mut Conn) { update(t::table).set(a).returning(i).get_result::<i64>(c).await; }"
+            .to_string(),
+    ));
+    assert!(
+        problems_of(&texts)
+            .iter()
+            .any(|p| p.starts_with("a-new-crate/lib.rs:1")),
+        "a new crate is judged"
+    );
+    // `first_row` is the reader of the crate: the same statement read by it is no site, in a function that is a write or not
+    assert!(
+        plant("async fn fresh(c: &mut Conn) { update(t::table).set(a).returning(i).first_row::<i64>(c).await; }").is_empty()
+    );
+    assert!(
+        plant("async fn fresh(c: &mut Conn) { insert_into(t::table).values(x).returning(i).first_row::<i64>(c).await; }").is_empty()
+    );
+}
+
+#[test]
+fn every_reader_of_the_class_is_named_outside_a_transaction_and_not_inside_one() {
+    for reader in READERS {
+        let outside = format!(
+            "async fn f(c: &mut C) {{ let s = update(t::table).set(a).returning(i).{reader}(c).await?; }}"
+        );
+        assert_eq!(exposed(&outside), 1, "{reader}");
+        let inside = format!(
+            "async fn f(c: &mut C) {{ c.transaction::<_, E, _>(async |tx| {{ update(t::table).set(a).returning(i).{reader}(tx).await }}).await?; }}"
+        );
+        assert_eq!(exposed(&inside), 0, "{reader} inside a transaction");
+        // the path form
+        let path = format!(
+            "async fn f(c: &mut C) {{ let s = X::{reader}(update(t::table).set(a).returning(i), c).await?; }}"
+        );
+        assert_eq!(exposed(&path), 1, "{reader} by path");
+        // its own definition is no call
+        let definition = format!("pub fn {reader}(self) {{ update(t) }}");
+        assert!(plant(&definition).is_empty(), "{reader} as a definition");
+    }
+}
+
+#[test]
+fn a_reader_in_a_function_that_names_no_write_is_not_named_and_its_neighbours_do_not_taint_it() {
+    // the function-level rule judges the text of ONE function: a plain read beside a function that writes is quiet (S-RAW-12c: the rule must
+    // not become "every file that has a write anywhere")
+    let src = r#"
+async fn writes(c: &mut C) { update(t::table).set(a).execute(c).await?; }
+async fn reads(c: &mut C) { let n: i64 = t::table.count().get_result(c).await?; }
+async fn writes_again(c: &mut C) { insert_into(t::table).values(x).execute(c).await?; }
+"#;
+    let sites = plant(src);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(sites[0].function, "reads");
+    assert!(!sites[0].write && !sites[0].tainted && !sites[0].exposed(), "{sites:?}");
+    // the same read in the function that writes IS named: it is read with `first_row` there
+    let tainted = "async fn both(c: &mut C) { update(t::table).set(a).execute(c).await?; let n: i64 = t::table.count().get_result(c).await?; }";
+    let sites = plant(tainted);
+    assert_eq!(sites.len(), 1);
+    assert!(sites[0].tainted && sites[0].exposed(), "{sites:?}");
+}
+
+#[test]
+fn a_reader_inside_a_cfg_test_module_of_src_is_judged_like_any_other() {
+    // the scan reads the TEXT of every file under `src/`: test modules of the sources are not exempt (the compiler guard compiles only
+    // `--lib --bins`, so for such a module this scan is the only judge)
+    let src = r#"
+#[cfg(test)]
+mod tests {
+    async fn t(c: &mut C) { insert_into(t::table).values(x).returning(i).get_result::<i64>(c).await.unwrap(); }
+    async fn read(c: &mut C) { let n: i64 = t::table.count().get_result(c).await.unwrap(); }
+}
+"#;
+    let sites = plant(src);
+    assert_eq!(sites.len(), 2);
+    assert_eq!(sites.iter().filter(|s| s.exposed()).count(), 1, "{sites:?}");
+}
+
+#[test]
+fn a_reader_that_stands_in_a_macro_body_is_found_by_the_function_level_rule_of_the_function_that_uses_it() {
+    // a write macro used in a function taints that function: its reader outside a transaction is named even though the builder's text is in
+    // the macro (the chain rule alone names it only when the call chain itself mentions the macro)
+    let src = r#"
+macro_rules! take { () => { diesel::insert_into(t::table).values(x).on_conflict(t::id).do_nothing() } }
+async fn f(c: &mut C) {
+    let stmt = take!();
+    let n = FilterDsl::filter(stmt, t::n.lt(3)).get_result::<i64>(c).await.optional()?;
+}
+"#;
+    let sites = plant(src);
+    assert_eq!(sites.len(), 1);
+    assert!(!sites[0].write, "the chain is the bare name: {sites:?}");
+    assert!(sites[0].tainted && sites[0].exposed(), "{sites:?}");
 }
