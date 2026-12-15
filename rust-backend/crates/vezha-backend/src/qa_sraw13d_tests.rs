@@ -709,3 +709,75 @@ async fn qad_db_a_page_of_two_slow_statements_owns_the_place_for_their_sum() {
     assert!(second.is_err(), "the place was owned by the first page");
     assert_eq!(log.unanswered_page_statements(), 0);
 }
+
+/// A page whose reader goes away while the page WAITS FOR A CONNECTION starts nothing (the record's D1g, "not planted: the window is a wait
+/// for a connection, which only a saturated pool makes observable"; the QA's plant M24 survived the whole suite: the `select!` of
+/// `run_page` that gives up the checkout when the reader goes could be removed and every test stayed green). The audit pool has ONE
+/// connection and a writer holds it (its INSERT waits for a lock on `audit_log` that a `SHARE` lock keeps); a page takes the place and
+/// waits for the connection; the reader goes; the lock is released. The statements started on the pool are counted: the writer's alone
+/// (a control run without the page) and the writer's with the abandoned page must be EQUAL: the abandoned page, which would run its
+/// existence check and its count once the connection is free, ran nothing.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qad_db_a_page_whose_reader_goes_while_it_waits_for_a_connection_starts_nothing() {
+    async fn statements_started(with_the_page: bool) -> u64 {
+        let db = TestDb::create().await.expect("a test database");
+        let (_probe, owner, cluster) = seeded(&db, 50).await;
+        let locker = crate::connect_postgres(db.url(), "qad-locker")
+            .await
+            .expect("locker");
+        // ONE connection, a short pool class so that the page is the waiter
+        let config = audit_pool_config(db.url(), 1)
+            .expect("class")
+            .with_verify_idle_after(Duration::from_secs(3600));
+        let pool = PgPool::build(&config).expect("pool");
+        assert_eq!(pool.stats().max_size, 1);
+        let log = audit_log_policy(PgAuditLog::new(pool.clone()));
+        log.page(cluster, &all_rows(), 50, 0).await.expect("warm");
+        let activity = pool.activity();
+        locker
+            .batch_execute("BEGIN; LOCK TABLE audit_log IN SHARE MODE")
+            .await
+            .expect("lock");
+        let at = activity.counts();
+        let writer = {
+            let log = log.clone();
+            tokio::spawn(async move { log.append(&entry(cluster, owner, "QadWriter")).await })
+        };
+        // the writer has the only connection and waits for the lock
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        if with_the_page {
+            let page = {
+                let log = log.clone();
+                tokio::spawn(async move { log.page(cluster, &all_rows(), 50, 0).await })
+            };
+            // the page has the place and waits for the connection
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            assert_eq!(pool.stats().waiters, 1, "the page waits for the connection");
+            page.abort();
+            let _ = page.await;
+        }
+        locker.batch_execute("ROLLBACK").await.expect("unlock");
+        writer
+            .await
+            .expect("writer task")
+            .expect("the writer is served when the lock goes");
+        // time for an abandoned page, if it were still alive, to take the connection and run
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        let started = activity.counts().since(at).statements;
+        // and the pool serves the next page whole
+        log.page(cluster, &all_rows(), 50, 0)
+            .await
+            .expect("the place and the connection are free");
+        started
+    }
+    let control = statements_started(false).await;
+    let with_page = statements_started(true).await;
+    eprintln!(
+        "QAD-LAB abandoned while waiting for a connection: statements started {with_page}, control (no page) {control}"
+    );
+    assert_eq!(
+        with_page, control,
+        "the page whose reader had gone started statements once the connection was free"
+    );
+}
