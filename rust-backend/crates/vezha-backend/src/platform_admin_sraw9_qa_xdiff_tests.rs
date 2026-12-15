@@ -377,10 +377,14 @@ fn render(label: &str, status: u16, body: &str) -> String {
 }
 
 /// The status, the number of rows and a digest of the body, then the first two rows: for answers too long to print.
-fn render_brief(label: &str, status: u16, body: &str) -> String {
+///
+/// The digest is of the body WITH ITS DATES SCRUBBED (`scrub_dates`: the days relative to the database's today, as the printed rows are):
+/// the seeds are relative to `CURRENT_DATE`, so a digest of the raw body changes at every midnight and the committed transcript is red
+/// on every day but the one it was recorded on (integration 22: red on 2026-12-15, recorded on 2026-12-14).
+fn render_brief(label: &str, status: u16, body: &str, days: &HashMap<String, i32>) -> String {
     let mut out = String::new();
     let mut hash: u64 = 0xcbf29ce484222325;
-    for b in body.bytes() {
+    for b in scrub_dates(body, days).bytes() {
         hash = (hash ^ u64::from(b)).wrapping_mul(0x100000001b3);
     }
     match serde_json::from_str::<Value>(body) {
@@ -465,6 +469,7 @@ async fn run_brief(world: &World, label: &str, paths: &[(String, String)]) -> St
             &format!("{label} | admin | {name}"),
             status,
             &body,
+            &world.days,
         ));
     }
     out
