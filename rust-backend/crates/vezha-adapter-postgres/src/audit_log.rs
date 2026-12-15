@@ -655,3 +655,7 @@ mod tests {
 #[cfg(test)]
 #[path = "qa_sraw13c_unit_tests.rs"]
 mod qa_sraw13c_unit_tests;
+
+#[cfg(test)]
+#[path = "qa_sraw13d_unit_tests.rs"]
+mod qa_sraw13d_unit_tests;

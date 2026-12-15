@@ -370,6 +370,8 @@ mod qa_sraw13c_lab_tests;
 #[cfg(test)]
 mod qa_sraw13c_tests;
 #[cfg(test)]
+mod qa_sraw13d_tests;
+#[cfg(test)]
 mod sraw13b_pool_lab_tests;
 #[cfg(test)]
 mod sraw13b_tests;
