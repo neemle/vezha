@@ -397,7 +397,9 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
         })
     };
     // the arrivals: open loop, `rate` a second, for 5 s before the stall, the stall, and 12 s after it
-    let calls: Arc<tokio::sync::Mutex<Vec<(String, bool, &'static str)>>> = Arc::default();
+    /// what each call was told: its action, whether it was told stored, and the kind of its answer
+    type Calls = Arc<tokio::sync::Mutex<Vec<(String, bool, &'static str)>>>;
+    let calls: Calls = Arc::default();
     let before = Duration::from_secs(5);
     let after = Duration::from_secs(12);
     let total = before + duration + after;
