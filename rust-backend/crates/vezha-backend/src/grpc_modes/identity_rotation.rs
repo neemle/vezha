@@ -327,9 +327,7 @@ pub(super) async fn renew(
     // remembered, so a refused renewal burns no proof
     let mut presented_serial = None;
     if let Some(headers) = cert_headers {
-        let check = state
-            .client_cert_admits(&db, headers, server_id, CALL)
-            .await;
+        let check = state.client_cert_admits(headers, server_id, CALL).await;
         if !check.admitted {
             return Err(refuse(
                 state,

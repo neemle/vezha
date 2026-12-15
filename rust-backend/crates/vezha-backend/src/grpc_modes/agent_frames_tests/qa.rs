@@ -13,32 +13,25 @@ use super::*;
 async fn many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_process_allows() {
     use super::super::agent_frames::LAST_SEEN_MAX_IN_FLIGHT as MOST;
     const STREAMS: usize = 200;
-    let fake = FaultyPostgres::never_answering_a_query().await;
-    // a connection per refresh in flight (VEZHA-33: exclusive checkout, and a refresh never opens
-    // one): the allowance's worth of connections is open and idle
-    let pool = PgPool::with_config(
-        fake.url(),
-        "vezha173",
-        crate::pg_pool::PoolConfig::new(MOST),
-    )
-    .await
-    .unwrap();
-    let mut warm = Vec::new();
-    for _ in 0..MOST {
-        warm.push(pool.get().await.unwrap());
-    }
-    drop(warm);
+    // (VEZHA-29 S-RAW-7: the runtime is the double of the port; a statement the database never answers is a call that never ends, and the
+    // refresher gives it up at its bound, which drops it)
+    let runtime = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
+    runtime.hang_touches(true);
     let hub = AgentHub::new();
     let mut streams: Vec<LastSeenRefresher> = (0..STREAMS)
-        .map(|_| LastSeenRefresher::new(pool.clone(), Uuid::new_v4(), hub.agent_frames.clone()))
+        .map(|_| LastSeenRefresher::new(runtime.clone(), Uuid::new_v4(), hub.agent_frames.clone()))
         .collect();
 
     past_the_window().await;
     for stream in streams.iter_mut() {
         stream.alive();
     }
-    poll_until("the allowed statements to reach the database", || {
-        fake.swallowed() >= MOST
+    poll_until("the allowed statements to reach the store", || {
+        runtime.touch_calls() >= MOST
     })
     .await;
     tokio::time::sleep(StdDuration::from_millis(200)).await;
@@ -54,9 +47,9 @@ async fn many_streams_on_one_pool_never_have_more_refreshes_in_flight_than_the_p
         "the others were put off: {stats:?}"
     );
     assert!(
-        fake.swallowed() <= 2 * MOST,
-        "{} statement chunks reached the database for {STREAMS} streams (allowance {MOST})",
-        fake.swallowed()
+        runtime.touch_calls() <= 2 * MOST,
+        "{} calls reached the store for {STREAMS} streams (allowance {MOST})",
+        runtime.touch_calls()
     );
 
     // the allowance's statements are given up at their bound and their slots come back

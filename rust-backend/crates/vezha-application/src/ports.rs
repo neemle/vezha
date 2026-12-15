@@ -5,6 +5,7 @@
 use std::sync::Arc;
 
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
+use crate::agent_runtime::AgentRuntime;
 use crate::audit_log::AuditLog;
 use crate::audit_retention::AuditRetention;
 use crate::cache::CacheStore;
@@ -20,6 +21,7 @@ use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
 use crate::personal_channels::PersonalChannels;
 use crate::platform_admin_read::PlatformAdminRead;
+use crate::server_registry::ServerRegistry;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -63,6 +65,11 @@ pub struct Ports {
     /// The database side of the verification-mail limits: the global day ceiling and the per-address and per-user send logs (Postgres,
     /// VEZHA-29 S-RAW-12). A failed call REFUSES the mail (fail closed).
     pub mail_guard: Arc<dyn MailGuard>,
+    /// The servers of the clusters, as the administration of a cluster reads and writes them (Postgres, VEZHA-29 S-RAW-7).
+    pub server_registry: Arc<dyn ServerRegistry>,
+    /// What the agent side reads and writes in the business database: the policy of a stream, the hello, the HOT `last_seen_at`, the
+    /// bootstrap tokens, the certificate authority, the revoked certificates (Postgres, VEZHA-29 S-RAW-7).
+    pub agent_runtime: Arc<dyn AgentRuntime>,
     /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
     /// S-RAW-13).
     pub audit_log: Arc<dyn AuditLog>,
@@ -99,6 +106,8 @@ impl Ports {
             mcp_store: unwired.clone(),
             personal_channels: unwired.clone(),
             mail_guard: unwired.clone(),
+            server_registry: unwired.clone(),
+            agent_runtime: unwired.clone(),
             audit_log: unwired.clone(),
             audit_retention: unwired.clone(),
             platform_admin_read: unwired,

@@ -16,6 +16,7 @@
 
 pub mod access;
 pub mod activity;
+pub mod agent_runtime;
 pub mod audit_log;
 pub mod audit_retention;
 pub mod bounds;
@@ -44,11 +45,13 @@ pub mod pool;
 pub mod repositories;
 pub mod schema;
 pub mod schema_partitioned;
+pub mod server_registry;
 pub mod tx;
 pub mod views;
 
 pub use access::PgClusterAccess;
 pub use activity::{ActivityCounts, PoolActivity};
+pub use agent_runtime::{PgAgentRuntime, policy_row_statement, take_statement, touch_statement};
 pub use audit_log::{DEFAULT_PAGE_CONCURRENCY, PgAuditLog};
 pub use audit_retention::PgAuditRetention;
 pub use bounds::{BoundCause, BoundSide, DisabledBound, disabled_bounds, disabled_bounds_for_pool};
@@ -81,6 +84,8 @@ pub use platform_admin_read::{
 pub use policy::PgNotificationPolicy;
 pub use pool::{Conn, GatedManager, Health, PgPool, PoolStats, PooledConn};
 pub use repositories::{
-    NOTIFICATION_POOL_MAX_SIZE, PgAuditRepositories, PgNotificationRepositories, PgRepositories,
+    AGENT_POOL_MAX_SIZE, NOTIFICATION_POOL_MAX_SIZE, PgAgentRepositories, PgAuditRepositories,
+    PgNotificationRepositories, PgRepositories,
 };
+pub use server_registry::PgServerRegistry;
 pub use tx::{TxOptions, set_config, set_local_timeouts};

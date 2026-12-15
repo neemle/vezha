@@ -313,6 +313,12 @@ pub struct PgConfig {
     /// that builds the pool through another constructor (a repository set) and wants to read its counters hands them in
     /// ([`with_activity`](Self::with_activity)).
     pub activity: Option<std::sync::Arc<crate::activity::PoolActivity>>,
+    /// Whether a connection of the pool judges a calendar day by the DATABASE's time zone (`false`, the bare default: the zone diesel-async
+    /// gives every session, UTC). diesel-async runs `SET TIME ZONE 'UTC'` on every connection it opens; a statement that reads `CURRENT_DATE`
+    /// (the licence facts: the date a licence is judged by, VEZHA-180) then disagrees with the database's own calendar in a database whose
+    /// zone is not UTC. With `true` the pool resets the session's zone to the database's (the typed `set_config('TimeZone', NULL, false)`, a
+    /// RESET to the default the session started with) right after the connect. VEZHA-29 S-RAW-7: the agent runtime's pool sets it.
+    pub database_time_zone: bool,
 }
 
 impl fmt::Debug for PgConfig {
@@ -331,6 +337,7 @@ impl fmt::Debug for PgConfig {
             .field("reconnect_backoff", &self.reconnect_backoff)
             .field("socket_guard", &self.socket_guard)
             .field("plan_cache_mode", &self.plan_cache_mode)
+            .field("database_time_zone", &self.database_time_zone)
             .finish()
     }
 }
@@ -354,7 +361,15 @@ impl PgConfig {
             socket_guard: None,
             plan_cache_mode: None,
             activity: None,
+            database_time_zone: false,
         })
+    }
+
+    /// The same with the session's time zone reset to the database's after every connect (see [`PgConfig::database_time_zone`]).
+    #[must_use]
+    pub fn with_database_time_zone(mut self) -> Self {
+        self.database_time_zone = true;
+        self
     }
 
     /// The same with a connection verified by a round trip only when it was last handed out more than `after` ago (see

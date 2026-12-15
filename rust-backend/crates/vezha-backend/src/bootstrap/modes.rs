@@ -130,6 +130,12 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode, start_up_read: StartUpR
             business_db.incident_reads().context(
                 "AlertEvaluator: the incident reads cannot be configured from the business DB connection string",
             )?;
+            // VEZHA-29 S-RAW-7b (QF-7 of the S-RAW-7 QA): the licence of a server is read through the agent runtime on a lazy pool of the
+            // adapter's own (`PgPool::agent_runtime`), built from the same string; a string the adapter cannot configure ENDS THE START
+            // here too, where it used to make the licence metric -1 for every server without a word at the start
+            business_db.agent_runtime().context(
+                "AlertEvaluator: the agent runtime cannot be configured from the business DB connection string",
+            )?;
             tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));
             info!("AlertEvaluator worker spawned");
         }

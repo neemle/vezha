@@ -37,14 +37,20 @@ const PERSIST_FAILED: &str = "[0x000C0012] persist identity secret";
 const REFUSED: &str = "[0x000C0004] Invalid bootstrap token";
 
 fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
+    let runtime = crate::bootstrap::config::open_agent_runtime(&pool.conn_str, 4)
+        .expect("the agent runtime over the pool's database");
     EnrollmentGrpcService {
-        state: Arc::new(GrpcRuntimeState::new(
-            pool,
-            app.state.agent_hub.clone(),
-            None,
-            crate::redis_stub::disabled_cache(),
-            None,
-        )),
+        state: Arc::new(
+            GrpcRuntimeState::new(
+                pool,
+                app.state.agent_hub.clone(),
+                None,
+                crate::redis_stub::disabled_cache(),
+                None,
+            )
+            // (VEZHA-29 S-RAW-7: the bootstrap tokens and the CA are the agent runtime's, over the SAME database as the pool of the test)
+            .with_agent_runtime(runtime),
+        ),
     }
 }
 
@@ -111,7 +117,23 @@ async fn a_mint_whose_take_statement_fails_answers_the_fixed_failure_text() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha252").await.unwrap();
     let app = TestApp::unconnected().await;
-    let service = service_over(&app, pool);
+    // (VEZHA-29 S-RAW-7: the take is the agent runtime's statement; a live connection whose statements all fail is a runtime whose calls
+    // all fail with a statement error: the adapter's own connect would not survive an endpoint that answers every statement with an error)
+    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
+    failing.fail_with(Some(vezha_application::RepoError::Internal(
+        "SQLSTATE 22012".to_string(),
+    )));
+    let service = EnrollmentGrpcService {
+        state: Arc::new(
+            (*service_over(&app, pool).state)
+                .clone()
+                .with_agent_runtime(failing),
+        ),
+    };
     let token = unissued_bootstrap_token();
 
     for attempt in 1..=2 {
@@ -219,9 +241,9 @@ async fn qa_g1k_a_token_with_whitespace_around_its_server_id_is_refused_without_
     assert_answer(&status, Code::Internal, DOWN, "the well-formed token");
 }
 
-/// The statements, in the production source: ONE statement takes (`DELETE ... RETURNING`, keyed
-/// by the hash and the server, on the database clock), ONE issues (and cleans), the row carries
-/// the hash and never the token, and the in-process map is gone (VEZHA-168).
+/// The statements, in the production source (VEZHA-29 S-RAW-7: they are the `AgentRuntime` port's): ONE statement takes (`DELETE ...
+/// RETURNING`, keyed by the hash and the server, on the database clock), the issue is ONE unit (the cleanup of the server's expired rows and
+/// the insert), the row carries the hash and never the token, and the in-process map is gone (VEZHA-168).
 #[test]
 fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
     let source = crate::source_corpus::GRPC_MODES;
@@ -236,33 +258,48 @@ fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
     );
     assert!(issue.contains("bootstrap_token_hash(&token)"), "hashes");
     assert!(
-        issue.contains("&[&hash, &server_id, &BOOTSTRAP_TOKEN_TTL_MINUTES]"),
-        "binds the hash, never the token"
+        issue.contains(".issue_bootstrap_token(hash, server_id, BOOTSTRAP_TOKEN_TTL_MINUTES)"),
+        "hands the hash, never the token, to the port"
     );
-    assert!(
-        issue.contains("expires_at <= now()"),
-        "cleans the server's expired rows"
-    );
-    assert!(
-        issue.contains("now() + make_interval"),
-        "the database clock"
-    );
-    assert_eq!(issue.matches(".execute(").count(), 1, "one statement");
+    assert!(!issue.contains(".execute("), "no statement of its own");
     let take = body(
         "async fn consume_bootstrap_token(",
         "async fn restore_bootstrap_token(",
     );
-    assert!(take.contains("DELETE FROM bootstrap_tokens"));
-    assert!(take.contains("token_hash = $1 AND server_id = $2 AND expires_at > now()"));
-    assert!(take.contains("RETURNING"));
-    assert_eq!(take.matches("query_opt(").count(), 1, "one statement");
-    assert!(
-        !take.contains("BEGIN"),
-        "no transaction on the shared connection"
-    );
+    assert!(take.contains(".take_bootstrap_token(hash, server_id)"));
+    assert!(!take.contains("query_opt(") && !take.contains("DELETE FROM"));
     assert!(
         !source.contains("bootstrap_tokens: Arc<RwLock<HashMap"),
         "the in-memory map is not a second source of truth"
+    );
+    // the statements, in the adapter: the take is ONE `DELETE .. RETURNING` keyed by the hash and the server on the database clock; the issue
+    // is one transaction (the cleanup, then the insert) with the interval a bound parameter
+    let adapter = include_str!("../../../vezha-adapter-postgres/src/agent_runtime.rs");
+    let take_statement = &adapter[adapter.find("macro_rules! take_query").expect("the take")..];
+    let take_statement = &take_statement[..take_statement.find("\n}\n").expect("its end")];
+    assert!(take_statement.contains("bootstrap_tokens::token_hash.eq($hash)"));
+    assert!(take_statement.contains("bootstrap_tokens::server_id.eq($server)"));
+    assert!(take_statement.contains("bootstrap_tokens::expires_at.gt(clock!())"));
+    assert!(take_statement.contains(".returning("));
+    let issue_unit = &adapter[adapter.find("async fn issue(").expect("the issue")..];
+    let issue_unit = &issue_unit[..issue_unit.find("\n}\n").expect("its end")];
+    assert_eq!(
+        issue_unit.matches("conn.transaction").count(),
+        1,
+        "one unit"
+    );
+    assert!(
+        issue_unit
+            .find("expires_at.le(clock!())")
+            .expect("the cleanup")
+            < issue_unit
+                .find("insert_into(bootstrap_tokens::table)")
+                .expect("the insert"),
+        "the cleanup of the expired rows first, then the insert"
+    );
+    assert!(
+        issue_unit.contains("clock!() + minutes(ttl)"),
+        "the database clock"
     );
 }
 

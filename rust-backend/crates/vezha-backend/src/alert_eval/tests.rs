@@ -2899,7 +2899,7 @@ async fn the_license_metric_is_days_to_the_nearest_active_end_date_or_minus_one(
     let days_to = |end: Day| datetime::days_between(end, today) as f64;
     async fn probe(w: &World, server: &str) -> TelemetryAccepted {
         let mut telemetry = w.telemetry(server, 1, &[("cpu.total", &[], 1.0)]);
-        inject_license_metric(&w.biz, &mut telemetry).await;
+        inject_license_metric(w.biz_pool.agent_runtime().as_deref(), &mut telemetry).await;
         telemetry
     }
     // web has a Total licence ending 2099-12-31; the injected point is appended
@@ -3003,6 +3003,22 @@ async fn the_license_metric_counts_whole_days_on_the_database_calendar_in_every_
             .batch_execute(&format!("SET TIME ZONE '{zone}'"))
             .await
             .unwrap();
+        // VEZHA-29 S-RAW-7: the licence is read by the agent runtime's own pool (a session of its own: the zone of the DATABASE, which
+        // is set here for the sessions that open from now on, and a runtime built after it)
+        let database: String = w
+            .biz
+            .query_one("SELECT current_database()", &[])
+            .await
+            .unwrap()
+            .get(0);
+        w.biz
+            .batch_execute(&format!(
+                "ALTER DATABASE \"{database}\" SET timezone TO '{zone}'"
+            ))
+            .await
+            .unwrap();
+        let runtime = crate::bootstrap::config::open_agent_runtime(&w.biz_pool.conn_str, 4)
+            .expect("the agent runtime");
         let (db_today, utc_today): (Day, Day) = {
             let row = w
                 .biz
@@ -3023,7 +3039,7 @@ async fn the_license_metric_counts_whole_days_on_the_database_calendar_in_every_
                 .await
                 .unwrap();
             let mut telemetry = w.telemetry("server_id", 1, &[]);
-            inject_license_metric(&w.biz, &mut telemetry).await;
+            inject_license_metric(Some(&*runtime), &mut telemetry).await;
             // the server's own Total licence ends in 2099: the nearer licence wins
             assert_eq!(
                 telemetry.metrics.last().unwrap().value,
@@ -3040,7 +3056,7 @@ async fn the_license_metric_counts_whole_days_on_the_database_calendar_in_every_
             .await
             .unwrap();
         let mut telemetry = w.telemetry("server_id", 1, &[]);
-        inject_license_metric(&w.biz, &mut telemetry).await;
+        inject_license_metric(Some(&*runtime), &mut telemetry).await;
         assert_eq!(
             telemetry.metrics.last().unwrap().value,
             datetime::days_between(ymd(2099, 12, 31), db_today) as f64,

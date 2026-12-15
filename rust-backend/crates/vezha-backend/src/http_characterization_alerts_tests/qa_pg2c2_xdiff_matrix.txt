@@ -5486,20 +5486,20 @@ servers-paused-column-missing | rest issue-licence-unknown-server | outsider | 4
 servers-paused-column-missing | rest issue-licence-unknown-server | blocked | 403 0x00010017 "account has been blocked" retry-after=-
 servers-paused-column-missing | rest issue-licence-unknown-server | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 servers-paused-column-missing | rest servers | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
-servers-paused-column-missing | rest servers | platform-admin | 200 ok
-servers-paused-column-missing | rest servers | owner | 200 ok
-servers-paused-column-missing | rest servers | cluster-admin | 200 ok
-servers-paused-column-missing | rest servers | manager | 200 ok
-servers-paused-column-missing | rest servers | viewer | 200 ok
+servers-paused-column-missing | rest servers | platform-admin | 500 0x00FF0002 "failed to list servers" retry-after=-
+servers-paused-column-missing | rest servers | owner | 500 0x00FF0002 "failed to list servers" retry-after=-
+servers-paused-column-missing | rest servers | cluster-admin | 500 0x00FF0002 "failed to list servers" retry-after=-
+servers-paused-column-missing | rest servers | manager | 500 0x00FF0002 "failed to list servers" retry-after=-
+servers-paused-column-missing | rest servers | viewer | 500 0x00FF0002 "failed to list servers" retry-after=-
 servers-paused-column-missing | rest servers | outsider | 403 0x00030002 "cluster access denied" retry-after=-
 servers-paused-column-missing | rest servers | blocked | 403 0x00010017 "account has been blocked" retry-after=-
 servers-paused-column-missing | rest servers | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 servers-paused-column-missing | rest server | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
-servers-paused-column-missing | rest server | platform-admin | 200 ok
-servers-paused-column-missing | rest server | owner | 200 ok
-servers-paused-column-missing | rest server | cluster-admin | 200 ok
-servers-paused-column-missing | rest server | manager | 200 ok
-servers-paused-column-missing | rest server | viewer | 200 ok
+servers-paused-column-missing | rest server | platform-admin | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest server | owner | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest server | cluster-admin | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest server | manager | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest server | viewer | 500 0x00FF0002 "failed to load server" retry-after=-
 servers-paused-column-missing | rest server | outsider | 403 0x00030007 "server access denied" retry-after=-
 servers-paused-column-missing | rest server | blocked | 403 0x00010017 "account has been blocked" retry-after=-
 servers-paused-column-missing | rest server | deleted | 403 0x00010016 "account has been deleted" retry-after=-
@@ -5522,9 +5522,9 @@ servers-paused-column-missing | rest server-pause | outsider | 403 0x00FF0004 "s
 servers-paused-column-missing | rest server-pause | blocked | 403 0x00010017 "account has been blocked" retry-after=-
 servers-paused-column-missing | rest server-pause | deleted | 403 0x00010016 "account has been deleted" retry-after=-
 servers-paused-column-missing | rest upgrade | anonymous | 401 0x00010023 "missing bearer token" retry-after=-
-servers-paused-column-missing | rest upgrade | platform-admin | 503 0x000D0017 "agent binary vezha-agent-linux-musl-x86_64 is not installed on the server" retry-after=-
-servers-paused-column-missing | rest upgrade | owner | 503 0x000D0017 "agent binary vezha-agent-linux-musl-x86_64 is not installed on the server" retry-after=-
-servers-paused-column-missing | rest upgrade | cluster-admin | 503 0x000D0017 "agent binary vezha-agent-linux-musl-x86_64 is not installed on the server" retry-after=-
+servers-paused-column-missing | rest upgrade | platform-admin | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest upgrade | owner | 500 0x00FF0002 "failed to load server" retry-after=-
+servers-paused-column-missing | rest upgrade | cluster-admin | 500 0x00FF0002 "failed to load server" retry-after=-
 servers-paused-column-missing | rest upgrade | manager | 403 0x00FF0005 "server access denied" retry-after=-
 servers-paused-column-missing | rest upgrade | viewer | 403 0x00FF0005 "server access denied" retry-after=-
 servers-paused-column-missing | rest upgrade | outsider | 403 0x00FF0004 "server access denied" retry-after=-

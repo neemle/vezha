@@ -54,6 +54,8 @@ mod agent_gateway_differential_tests;
 mod agent_gateway_golden_tests;
 #[cfg(test)]
 mod agent_hub_tests;
+#[cfg(test)]
+mod agent_pool_budget_tests;
 mod agent_relay;
 #[cfg(test)]
 mod agent_send_qa_tests;
@@ -261,6 +263,18 @@ mod mcp_routes_tests;
 mod mcp_sraw3_xdiff_tests;
 #[cfg(test)]
 mod mcp_store_tests;
+#[cfg(test)]
+mod qa_sraw7_pool_tests;
+#[cfg(test)]
+mod server_delete_fixtures_tests;
+#[cfg(test)]
+mod sraw7_lab_tests;
+#[cfg(test)]
+mod sraw7b_zone_tests;
+#[cfg(test)]
+pub(crate) use server_delete_fixtures_tests::{
+    DELETE_SERVER_SQL, LEGACY_ENROLLMENT_OTPS_PROBE_SQL,
+};
 #[cfg(test)]
 mod mcp_tl_tests;
 #[cfg(test)]

@@ -737,25 +737,41 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
         + ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + AUDIT_POOL_MAX_SIZE;
+        + AUDIT_POOL_MAX_SIZE
+        + vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
+    // VEZHA-29 S-RAW-7b (QF-7 of the S-RAW-7 QA): the other processes that build pools of the adapter. The standalone ingress and enrolment
+    // processes hold the MCP store's favourites pool and an agent pool (`min(the mode's in-tree pool, AGENT_POOL_MAX_SIZE)`), the alert
+    // evaluator the incident reads' pool and a lazy agent pool of its own. (The favourites and incident-read pools were not counted before.)
+    let agent_of = |m| in_tree(m).min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE);
+    let other_processes = (FAVORITES_POOL_MAX_SIZE + agent_of(Ingress))
+        + (FAVORITES_POOL_MAX_SIZE + agent_of(Enrollment))
+        + (crate::bootstrap::config::INCIDENT_READS_POOL_MAX_SIZE + agent_of(AlertEvaluator));
     let per_extra_replica = in_tree(BusinessApi) + adapter_pools;
-    let fixed = one_per_mode_in_tree + adapter_pools;
+    let fixed = one_per_mode_in_tree + adapter_pools + other_processes;
     assert_eq!(
         one_per_mode_in_tree, 31,
         "the in-tree pools of the eight modes"
     );
-    assert_eq!(adapter_pools, 20, "the business API's adapter pools");
     assert_eq!(
-        per_extra_replica, 30,
-        "what one more business-api replica adds"
+        adapter_pools, 26,
+        "the business API's adapter pools (20 before the agent pool, 24 with the pool of four of S-RAW-7)"
+    );
+    assert_eq!(
+        other_processes, 18,
+        "ingress 8, enrolment 6, alert evaluator 4"
+    );
+    assert_eq!(
+        per_extra_replica, 36,
+        "what one more business-api replica adds (30 before the agent pool)"
     );
     let reserved_and_headroom = 3; // superuser_reserved_connections
     let extra_replicas = (100 - reserved_and_headroom - fixed) / per_extra_replica;
-    assert_eq!(fixed, 51, "one container per mode, every pool full");
+    assert_eq!(fixed, 75, "one container per mode, every pool full");
     assert_eq!(
-        extra_replicas, 1,
-        "a default server (max_connections 100) carries the business API twice with every pool full; a third replica needs a larger \
-         max_connections or a lower DB_POOL_MAX_SIZE (it was two extra replicas before the audit class: (100 - 3 - 41) / 20)"
+        extra_replicas, 0,
+        "a default server (max_connections 100) carries the stack ONCE with every pool full; a second business-api replica needs \
+         max_connections of at least 114 or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
+         pools were counted: (100 - 3 - 51) / 30)"
     );
 }
 

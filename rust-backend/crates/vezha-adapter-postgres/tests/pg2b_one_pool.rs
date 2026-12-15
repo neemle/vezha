@@ -55,24 +55,25 @@ fn no_repository_builds_a_pool_of_its_own() {
     }
 }
 
-/// The one place that builds the repositories' pools is `repositories.rs`, and it builds them per constructor of each of its two
+/// The one place that builds the repositories' pools is `repositories.rs`, and it builds them per constructor of each of its four
 /// holders: `PgRepositories` builds THREE (PG2c-1, the bulkhead: the directory pool and the favourites pool; PG2c-4: the account pool) and, since VEZHA-208 S7b-1,
 /// `PgNotificationRepositories` builds ONE (the channel repository and the delivery log, a pool of their own: the bulkhead rule of
 /// PG2b QA F-1, the accounting in TESTING.md) and, since VEZHA-29 S-RAW-13b (QF-2 of the S-RAW-13 QA), `PgAuditRepositories` builds ONE
-/// (the audit log, a class of its own: the hottest write of the platform). A sixth pool, a fourth holder, or a constructor that builds a
-/// second pool, is a change of the design that this test asks the author to make on purpose.
+/// (the audit log, a class of its own: the hottest write of the platform) and, since VEZHA-29 S-RAW-7, `PgAgentRepositories` builds ONE
+/// (the agent runtime, a class of its own: the hello and the policy refresh of every stream). A seventh pool, a fifth holder, or a
+/// constructor that builds a second pool, is a change of the design that this test asks the author to make on purpose.
 #[test]
-fn the_repositories_pools_are_built_in_one_file_five_in_all() {
+fn the_repositories_pools_are_built_in_one_file_six_in_all() {
     let source = production_source("repositories.rs");
     assert_eq!(
         source.matches("PgPool::connect(").count(),
-        5,
-        "connect: the directory pool, the favourites pool, the account pool, the notification pool and the audit pool"
+        6,
+        "connect: the directory pool, the favourites pool, the account pool, the notification pool, the audit pool and the agent pool"
     );
     assert_eq!(
         source.matches("PgPool::build(").count(),
-        5,
-        "lazy: the directory pool, the favourites pool, the account pool, the notification pool and the audit pool"
+        6,
+        "lazy: the directory pool, the favourites pool, the account pool, the notification pool, the audit pool and the agent pool"
     );
     for file in ["lib.rs", "call.rs", "schema.rs", "tx.rs"] {
         let other = production_source(file);

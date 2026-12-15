@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_directory;
+pub mod agent_runtime;
 pub mod audit_log;
 pub mod audit_retention;
 pub mod cache;
@@ -49,10 +50,12 @@ pub mod ports;
 pub mod repo;
 pub mod sealer;
 pub mod secret_cipher;
+pub mod server_registry;
 pub mod subjects;
 mod unwired;
 
 pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
+pub use agent_runtime::{AgentRuntime, BootstrapGrant, CaRow, HelloRecord, PolicyRow};
 pub use audit_log::{
     AuditEntry, AuditLog, AuditPage, AuditRecord, AuditWindow, PageError, PageStep,
 };
@@ -116,6 +119,7 @@ pub use ports::Ports;
 pub use repo::RepoError;
 pub use sealer::Sealer;
 pub use secret_cipher::{DisabledSecretCipher, SecretCipher, SecretError};
+pub use server_registry::{AliasChange, ServerRegistry, ServerUpdate};
 pub use subjects::{
     Seal, Subject, SubjectError, SubjectKind, SubjectPattern, Subjects, TunnelOutSubject,
     TunnelToAgentSubject,
@@ -127,6 +131,8 @@ pub mod testing;
 
 #[cfg(test)]
 mod agent_directory_tests;
+#[cfg(test)]
+mod agent_runtime_tests;
 #[cfg(test)]
 mod audit_log_tests;
 #[cfg(test)]
@@ -203,6 +209,9 @@ mod qa_o4_mailer_tests;
 mod qa_o5a_mutants_tests;
 #[cfg(test)]
 mod qa_o5a_tl_tests;
+#[cfg(test)]
+#[cfg(test)]
+mod server_registry_tests;
 #[cfg(test)]
 mod subjects_registry_qa_tests;
 #[cfg(test)]

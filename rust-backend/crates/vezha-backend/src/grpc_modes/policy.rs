@@ -1,11 +1,10 @@
-use vezha_domain::licence_resolver::Assignment;
+use vezha_application::AgentRuntime;
 use vezha_domain::policy::{
     GeoDecision, GeoLookup, GeoPlace, GeoRule, GeoRuleSet, GeoUndecided, LicenceFacts,
     LicenceOfServer, PolicyFacts, decide_licence, decide_policy,
 };
 
 use super::*;
-use crate::datetime::Day;
 
 pub(crate) struct ServerPolicy {
     pub(crate) ingest_mode: i32,
@@ -32,12 +31,12 @@ pub(crate) struct ServerPolicy {
 /// The policy of a HELLO: the policy of `resolve_server_policy`, or the fixed refusal when the
 /// geo check cannot be made (fail closed, VEZHA-161).
 pub(crate) async fn resolve_hello_policy(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<ServerPolicy, Status> {
-    let policy = resolve_server_policy(db, server_id, client_ip, geoip).await?;
+    let policy = resolve_server_policy(runtime, server_id, client_ip, geoip).await?;
     if let Some(undecided) = policy.geo_undecided {
         if let Some(held_back) = GEO_UNDECIDED_LOG.due(std::time::Instant::now()) {
             warn!(
@@ -56,12 +55,12 @@ pub(crate) async fn resolve_hello_policy(
 /// (VEZHA-34 D2). A geo check that cannot be made does NOT fail this function: it is reported in
 /// `ServerPolicy::geo_undecided` and the rest of the policy is complete.
 pub(super) async fn resolve_server_policy(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<ServerPolicy, Status> {
-    let read = load_policy_facts(db, server_id, client_ip, geoip).await?;
+    let read = load_policy_facts(runtime, server_id, client_ip, geoip).await?;
     let decision = decide_policy(&read.facts);
 
     if decision.unknown_licence_levels > 0 && first_unknown_level_warning(read.owner_id) {
@@ -137,43 +136,31 @@ struct PolicyRead {
 }
 
 /// The loader half of `resolve_server_policy` (VEZHA-34 D2): SQL and the GeoIP lookup, no rule. It
-/// reads in this order, as the function did before the split: the server row with the owner's standing,
-/// the licence (only for an owner who may run agents), the geo rules and, when rules apply, the lookup of
-/// the address, the owner's IP mismatch policy. The only choice it makes is WHAT TO READ.
+/// reads in this order, as the function did before the split: the server row with the owner's standing
+/// and IP mismatch policy (S-RAW-7b: one statement), the licence (only for an owner who may run agents),
+/// the geo rules and, when rules apply, the lookup of the address. The only choice it makes is WHAT TO READ.
 async fn load_policy_facts(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> Result<PolicyRead, Status> {
-    let row = db
-        .query_opt(
-            &format!(
-                "SELECT s.cluster_id, s.platform_paused, \
-                        COALESCE(s.pinned_ip, '') AS pinned_ip, s.ip_stick_mode, \
-                        s.ingest_mode, c.owner_id, \
-                        c.enabled_collectors_json, {} \
-                 FROM servers s \
-                 JOIN clusters c ON c.id = s.cluster_id \
-                 LEFT JOIN app_users u ON u.id = c.owner_id \
-                 WHERE s.id = $1",
-                crate::owner_standing::COLUMNS
-            ),
-            &[&server_id],
-        )
+    // FAIL CLOSED: a read that fails is the fixed database failure (the hello is refused, a refresh keeps its stream), never a policy
+    let row = runtime
+        .policy_row(server_id)
         .await
-        .map_err(db_status)?
+        .map_err(port_status)?
         .ok_or_else(|| fixed(Code::NotFound, "[0x000C0009] Server not found"))?;
-    let owner = crate::owner_standing::standing_of(&row);
+    let owner = row.owner;
+    let row_ip_mismatch_policy: Option<String> = row.ip_mismatch_policy;
 
-    let owner_id: Uuid = row.get("owner_id");
-    let platform_paused: bool = row.get("platform_paused");
-    let pinned_ip: String = row.get("pinned_ip");
-    let ip_stick_mode: bool = row.get("ip_stick_mode");
-    let db_ingest: String = row.get("ingest_mode");
-    let enabled_collectors_raw: Option<String> =
-        row.try_get("enabled_collectors_json").ok().flatten();
-    let enabled_collectors: Vec<String> = enabled_collectors_raw
+    let owner_id: Uuid = row.owner_id;
+    let platform_paused: bool = row.platform_paused;
+    let pinned_ip: String = row.pinned_ip;
+    let ip_stick_mode: bool = row.ip_stick_mode;
+    let db_ingest: String = row.ingest_mode;
+    let enabled_collectors: Vec<String> = row
+        .enabled_collectors_json
         .and_then(|s| serde_json::from_str(&s).ok())
         .unwrap_or_default();
 
@@ -182,21 +169,29 @@ async fn load_policy_facts(
     // stream for one right after this call, sending and caching nothing; so for an owner who is
     // out the licence is not read at all (no query, no unknown-level warning for that owner).
     let licence = if owner.state.may_run_agents() {
-        load_licence_facts(db, server_id).await.map_err(db_status)?
+        load_licence_facts(runtime, server_id)
+            .await
+            .map_err(port_status)?
     } else {
         None
     };
 
     let effective_ip = client_ip.map(|ip| ip.to_string()).unwrap_or_default();
 
-    let geo = load_geo_facts(db, geoip, client_ip, owner_id).await;
+    let geo = load_geo_facts(runtime, geoip, client_ip, owner_id).await;
 
     // VEZHA-1: whether a server that must stick to its address (`ip_stick_mode` off) is now reached
     // from another one (the rule is `ip_stick::is_mismatch`; what it means for the policy is decided
     // by `decide_policy`).
     let ip_mismatch = vezha_domain::ip_stick::is_mismatch(ip_stick_mode, &pinned_ip, client_ip);
 
-    let ip_mismatch_policy = load_ip_mismatch_policy(db, owner_id).await;
+    // FAIL CLOSED (VEZHA-29 S-RAW-7): the owner's mismatch policy is a gate (it decides whether an agent that comes from another address is
+    // admitted, ignored or rejected); a read that FAILED used to be read as "no policy", which `decide_ip_mismatch_policy` reads as Allow.
+    // A failed read is the fixed database failure now: the hello is refused, a refresh of a live stream keeps the stream as it keeps it for
+    // every failed refresh. Since S-RAW-7b the policy is a column of the policy row (read above, in the statement that reads the owner's
+    // standing): it is told to the agent in every Welcome and PolicyUpdate, so it is read every time, at no statement of its own; `None`
+    // is an owner with no account row (the port's error is the policy row's, handled at its read).
+    let ip_mismatch_policy = row_ip_mismatch_policy;
 
     Ok(PolicyRead {
         facts: PolicyFacts {
@@ -240,55 +235,23 @@ fn first_unknown_level_warning(owner_id: Uuid) -> bool {
 /// gate). The statement (`load_licence_facts`) and the judgement (`vezha_domain::policy::decide_licence`,
 /// VEZHA-34 D2) are the two halves.
 pub(crate) async fn load_licence_of_server(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
-) -> Result<LicenceOfServer, tokio_postgres::Error> {
+) -> Result<LicenceOfServer, vezha_application::RepoError> {
     Ok(decide_licence(
-        load_licence_facts(db, server_id).await?.as_ref(),
+        load_licence_facts(runtime, server_id).await?.as_ref(),
     ))
 }
 
-/// The loader of the licence of a server: ALL the assignments of the server in one statement, in a
+/// The loader of the licence of a server: ALL the assignments of the server in one statement (`AgentRuntime::licence_facts`), in a
 /// deterministic order, together with the database's own `CURRENT_DATE` (VEZHA-180: the date the
 /// licence is judged by is the database's, so the count cannot disagree with the licence check by a
 /// day when the database's time zone is not UTC); `None` when the server has no assignment at all.
 async fn load_licence_facts(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
-) -> Result<Option<LicenceFacts>, tokio_postgres::Error> {
-    let rows = db
-        .query(
-            "SELECT CURRENT_DATE AS db_date, l.level, l.start_date, l.end_date, l.is_active, \
-                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
-                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = $1 \
-             ORDER BY sla.activates_at DESC, sla.created_at DESC, sla.id",
-            &[&server_id],
-        )
-        .await?;
-    let Some(first) = rows.first() else {
-        return Ok(None);
-    };
-    let db_date: Day = first.get("db_date");
-    let assignments: Vec<Assignment> = rows
-        .iter()
-        .map(|r| Assignment {
-            level: r.get("level"),
-            start_date: r.get("start_date"),
-            end_date: r.get("end_date"),
-            is_active: r.get("is_active"),
-            paused: r.get("paused"),
-            deleted: r.get("deleted"),
-            activates_at: r.get("activates_at"),
-            deactivated: r.get("deactivated"),
-        })
-        .collect();
-    Ok(Some(LicenceFacts {
-        judged_on: db_date,
-        assignments,
-    }))
+) -> Result<Option<LicenceFacts>, vezha_application::RepoError> {
+    runtime.licence_facts(server_id).await
 }
 
 /// The text of the refusal of a hello whose geo check could not be made (VEZHA-161): blocks are
@@ -359,33 +322,9 @@ static GEO_REFRESH_UNDECIDED_LOG: crate::log_gate::IntervalGate =
 /// The geo and IP rules that apply to an owner's hello: the owner's own blocks and the global
 /// blocks of the types the ingress enforces (`Ingress`, `Total`); `None` when a block table cannot
 /// be read (`GeoRuleSet::Unreadable`: it is not known whether any rule applies).
-async fn load_geo_rules(db: &Client, owner_id: Uuid) -> Option<Vec<GeoRule>> {
-    let owner_rows = db
-        .query(
-            "SELECT level, code FROM geo_blocks \
-             WHERE customer_id = $1",
-            &[&owner_id],
-        )
-        .await
-        .ok()?;
-    let global_rows = db
-        .query(
-            "SELECT level, code FROM global_geo_blocks \
-             WHERE block_type IN ('Ingress', 'Total')",
-            &[],
-        )
-        .await
-        .ok()?;
-    Some(
-        owner_rows
-            .iter()
-            .chain(global_rows.iter())
-            .map(|row| GeoRule {
-                level: row.get("level"),
-                code: row.get("code"),
-            })
-            .collect(),
-    )
+async fn load_geo_rules(runtime: &dyn AgentRuntime, owner_id: Uuid) -> Option<Vec<GeoRule>> {
+    // (a read that fails is `None`: `GeoRuleSet::Unreadable`, which is fail CLOSED where rules may apply: see `load_geo_facts`)
+    runtime.geo_rules(owner_id).await.ok()
 }
 
 /// The loader half of the geo check of a hello (VEZHA-161, FAIL CLOSED; the decision is
@@ -403,12 +342,12 @@ async fn load_geo_rules(db: &Client, owner_id: Uuid) -> Option<Vec<GeoRule>> {
 /// * A blocked address is not refused: the server is told to ignore the stream
 ///   (ingest mode 2, reason GeoBlocked).
 pub(super) async fn load_geo_facts(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     client_ip: Option<IpAddr>,
     owner_id: Uuid,
 ) -> GeoRuleSet {
-    let Some(rules) = load_geo_rules(db, owner_id).await else {
+    let Some(rules) = load_geo_rules(runtime, owner_id).await else {
         return GeoRuleSet::Unreadable;
     };
     if rules.is_empty() {
@@ -458,24 +397,9 @@ pub(super) fn lookup_geo_place(
     })
 }
 
-/// The owner's IP mismatch policy as stored (`app_users.ip_mismatch_policy`); `None` when the
-/// statement fails or the owner has no row (`decide_ip_mismatch_policy` reads that as Allow).
-async fn load_ip_mismatch_policy(db: &Client, owner_id: Uuid) -> Option<String> {
-    let row = db
-        .query_opt(
-            "SELECT ip_mismatch_policy FROM app_users \
-             WHERE id = $1",
-            &[&owner_id],
-        )
-        .await
-        .ok()
-        .flatten();
-    row.map(|r| r.get("ip_mismatch_policy"))
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) async fn run_policy_loop(
-    pool: &crate::PgPool,
+    runtime: &dyn AgentRuntime,
     hub: &AgentHub,
     server_id: Uuid,
     generation: StreamGeneration,
@@ -499,20 +423,13 @@ pub(super) async fn run_policy_loop(
         // cleanup (`policy_task.await`: the agent stayed registered after it had left), waiting
         // for ever. Out of time the TICK ends (the connection is condemned, the fixed `Internal`
         // is logged once per connection by the helper), the stream and the loop go on.
-        let stepped = within_db_bound_on(pool, db_call_limit, async {
-            let db = match pool.get().await {
-                Ok(g) => g,
-                Err(e) => {
-                    warn!(%server_id, ?e, "policy loop: db unavailable");
-                    return Err(fixed(Code::Internal, "[0x000C0001] database unavailable"));
-                }
-            };
+        let stepped = within_bound(db_call_limit, async {
             // (the policy statement also reads the owner's standing: no second query per stream)
             // A geo check that cannot be made is NOT a failure of this step (VEZHA-161 TL
             // review): it comes back in `policy.geo_undecided` and the rest of the policy (the
             // owner gate, the licence, the collectors) is used as always.
-            match resolve_server_policy(&db, server_id, client_ip, geoip).await {
-                Ok(p) => Ok((db, p)),
+            match resolve_server_policy(runtime, server_id, client_ip, geoip).await {
+                Ok(p) => Ok(p),
                 Err(e) => {
                     warn!(%server_id, ?e, "policy refresh failed");
                     Err(e)
@@ -520,7 +437,7 @@ pub(super) async fn run_policy_loop(
             }
         })
         .await;
-        let Ok((db, mut policy)) = stepped else {
+        let Ok(mut policy) = stepped else {
             continue;
         };
         // The owner gate (VEZHA-163) on a live stream: an owner who was blocked, deleted or
@@ -588,11 +505,11 @@ pub(super) async fn run_policy_loop(
                 &policy.ignore_reasons,
             )
         });
-        let Ok(days) = within_db_bound_on(pool, db_call_limit, async {
-            let days = compute_license_days(&db, server_id).await;
+        let Ok(days) = within_bound(db_call_limit, async {
+            let days = compute_license_days(runtime, server_id).await;
             if let Some(ip) = pin_ip {
                 let bound = PIN_REFRESH_BOUND.min(db_call_limit / 2);
-                if tokio::time::timeout(bound, write_pin(&db, server_id, ip))
+                if tokio::time::timeout(bound, write_pin(runtime, server_id, ip))
                     .await
                     .is_err()
                     && let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now())
@@ -657,8 +574,8 @@ pub(crate) async fn send_policy_update(
 /// expiry is the winner's, not the nearest of all. The date is the database's `CURRENT_DATE`
 /// of the same statement (VEZHA-180), so the count cannot disagree with the licence check by a
 /// day when the database's time zone is not UTC.
-pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
-    match load_licence_of_server(db, server_id).await {
+pub(crate) async fn compute_license_days(runtime: &dyn AgentRuntime, server_id: Uuid) -> f64 {
+    match load_licence_of_server(runtime, server_id).await {
         Ok(held) => held.days_for_metric(),
         Err(_) => -1.0,
     }
@@ -672,31 +589,16 @@ pub(crate) async fn compute_license_days(db: &Client, server_id: Uuid) -> f64 {
 /// first, the mode changed since the policy was read), a fresh read of the row. Best effort: a
 /// failed statement is logged (bounded) and the next hello or refresh tries again (`None`).
 async fn write_pin(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
     ip: IpAddr,
 ) -> Option<vezha_domain::ip_stick::PinState> {
     #[cfg(test)]
     note_pin_write_tried(server_id);
     let text = vezha_domain::ip_stick::pinned_text(ip);
-    let outcome = async {
-        let written = db
-            .query_opt(crate::ip_stick::PIN_SQL, &[&server_id, &text])
-            .await?;
-        match written {
-            Some(row) => Ok(Some(row)),
-            None => {
-                db.query_opt(crate::ip_stick::READ_PIN_SQL, &[&server_id])
-                    .await
-            }
-        }
-    }
-    .await;
-    match outcome {
-        Ok(row) => row.map(|row| vezha_domain::ip_stick::PinState {
-            pinned_ip: row.get("pinned_ip"),
-            ip_stick_mode: row.get("ip_stick_mode"),
-        }),
+    // (`AgentRuntime::pin_address`: the pin statement and, when it wrote nothing, the read of what stands, on one connection)
+    match runtime.pin_address(server_id, &text).await {
+        Ok(state) => state,
         Err(e) => {
             if let Some(held_back) = PIN_FAILED_LOG.due(std::time::Instant::now()) {
                 warn!(%server_id, ?e, held_back, "the effective address of a server could not be pinned. Logged at most once every 30 seconds");
@@ -739,7 +641,7 @@ pub(crate) fn pin_writes_tried(server_id: Uuid) -> u32 {
 /// pin that stands (F7, [`redecide_after_pin`]). Split from `resolve_admission` so that a test
 /// can run the two halves of a race in a fixed order.
 pub(crate) async fn settle_hello_pin(
-    db: &Client,
+    runtime: &dyn AgentRuntime,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     policy: &mut ServerPolicy,
@@ -751,7 +653,7 @@ pub(crate) async fn settle_hello_pin(
             ip,
             &policy.ignore_reasons,
         )
-        && let Some(state) = write_pin(db, server_id, ip).await
+        && let Some(state) = write_pin(runtime, server_id, ip).await
     {
         redecide_after_pin(policy, &state, client_ip, server_id);
     }

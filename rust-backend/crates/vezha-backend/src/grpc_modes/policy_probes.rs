@@ -26,12 +26,12 @@ impl ServerPolicy {
 
 /// `resolve_server_policy` as one line of text (`ServerPolicy::probe`), or the status.
 pub(crate) async fn resolve_server_policy_probe(
-    db: &Client,
+    runtime: &dyn vezha_application::AgentRuntime,
     server_id: Uuid,
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
 ) -> String {
-    match resolve_server_policy(db, server_id, client_ip, geoip).await {
+    match resolve_server_policy(runtime, server_id, client_ip, geoip).await {
         Ok(policy) => policy.probe(),
         Err(status) => format!("status {:?} {}", status.code(), status.message()),
     }
@@ -49,12 +49,12 @@ pub(crate) fn lookup_geo_place_probe(
 /// The geo check of a hello (the facts of `load_geo_facts` judged by `decide_geo`) as what it does to a fresh
 /// `(mode, reasons)` = `(1, [])`, as one line of text.
 pub(crate) async fn check_geo_blocks_probe(
-    db: &Client,
+    runtime: &dyn vezha_application::AgentRuntime,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     client_ip: Option<IpAddr>,
     owner_id: Uuid,
 ) -> String {
-    let facts = load_geo_facts(db, geoip, client_ip, owner_id).await;
+    let facts = load_geo_facts(runtime, geoip, client_ip, owner_id).await;
     let (mode, reasons, undecided) = match vezha_domain::policy::decide_geo(&facts) {
         GeoDecision::Blocked => (
             wire_ingest_mode(IngestMode::Ignore),

@@ -4454,12 +4454,6 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         fixture.id("license_id").to_string(),
         fixture.id("spare_license_id").to_string(),
     );
-    let probe = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "vezha76-boundary",
-    )
-    .await
-    .expect("connect the probe");
     // How many assignments of web are in force on the database's day `CURRENT_DATE + n`, and
     // which licences: begun (`activates_at <= day`) and not deactivated.
     let in_force_on = |n: i32| {
@@ -4470,9 +4464,12 @@ async fn a_reassignment_leaves_exactly_one_licence_in_force_today_and_tomorrow()
         )
     };
     let licence_now = || async {
-        let held = crate::grpc_modes::load_licence_of_server(&probe, server)
-            .await
-            .expect("load the licence of the server");
+        let held = crate::grpc_modes::load_licence_of_server(
+            &*built.app.state.ports.agent_runtime,
+            server,
+        )
+        .await
+        .expect("load the licence of the server");
         (held.judged_on, held.licence)
     };
 
@@ -4550,14 +4547,8 @@ async fn a_first_assignment_and_the_same_licence_again_leave_one_licence_in_forc
         "DELETE FROM server_license_assignments WHERE server_id = '{db_server_id}'",
     )
     .await;
-    let probe = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "vezha76-first",
-    )
-    .await
-    .expect("connect the probe");
     let level_of_db_server = || async {
-        crate::grpc_modes::load_licence_of_server(&probe, db_server)
+        crate::grpc_modes::load_licence_of_server(&*built.app.state.ports.agent_runtime, db_server)
             .await
             .expect("load the licence of the server")
             .licence
@@ -5946,113 +5937,94 @@ fn handler_source(name: &str) -> &'static str {
     &body[..body.find("\n}\n").unwrap()]
 }
 
-/// The plain tier, no database: each delete is ONE `WITH ... DELETE` statement (no `BEGIN`, no
-/// second statement) whose main statement is the row itself, and each handler runs it once and
-/// has no other write on the database path.
+/// The plain tier, no database: the CLUSTER delete is ONE `WITH ... DELETE` statement (no `BEGIN`, no second statement) whose main
+/// statement is the row itself and its handler runs it once with no other write; the SERVER delete (VEZHA-29 S-RAW-7) is ONE UNIT of the
+/// `ServerRegistry` port: the handler makes one call and holds no statement, and the adapter's unit takes the legacy cleanup, the row
+/// lock and the four deletes in the order the handler always used, in one transaction.
 #[test]
-fn server_and_cluster_delete_are_one_statement_each_and_the_handlers_have_no_second_write() {
-    for (sql, row) in [
-        (
-            crate::DELETE_SERVER_SQL,
-            "DELETE FROM servers WHERE id = $1",
-        ),
-        (
-            crate::DELETE_CLUSTER_SQL,
-            "DELETE FROM clusters WHERE id = $1",
-        ),
-    ] {
-        assert!(sql.starts_with("WITH "), "{sql}");
-        assert!(!sql.contains(';'), "one statement only: {sql}");
-        assert!(!sql.to_uppercase().contains("BEGIN"), "{sql}");
-        assert!(sql.ends_with(row), "the row is the main statement: {sql}");
-        assert_eq!(sql.matches("DELETE FROM otps").count(), 1, "{sql}");
-    }
-    let server = crate::DELETE_SERVER_SQL;
-    assert!(server.contains("otp_type = 'server_reconnect' AND subject_id = $1"));
-    assert!(server.contains("DELETE FROM incident_events"));
-    assert!(server.contains("DELETE FROM incidents WHERE server_id = $1"));
-    let position = |text: &str| server.find(text).unwrap();
+fn the_cluster_delete_is_one_statement_and_the_server_delete_is_one_unit_of_the_registry_port() {
+    let cluster = crate::DELETE_CLUSTER_SQL;
+    assert!(cluster.starts_with("WITH "), "{cluster}");
+    assert!(!cluster.contains(';'), "one statement only: {cluster}");
+    assert!(!cluster.to_uppercase().contains("BEGIN"), "{cluster}");
     assert!(
-        position("DELETE FROM incident_events") < position("DELETE FROM incidents")
-            && position("DELETE FROM incidents") < position("DELETE FROM otps")
-            && position("DELETE FROM otps") < position("DELETE FROM servers"),
-        "events, incidents, otps, the server: the order the handler always used"
+        cluster.ends_with("DELETE FROM clusters WHERE id = $1"),
+        "the row is the main statement: {cluster}"
     );
-    assert!(crate::DELETE_CLUSTER_SQL.contains("otp_type = 'cluster_join' AND subject_id = $1"));
-    // the legacy `enrollment_otps` table of a database built by the .NET migrations (VEZHA-68
-    // TL): never inside either one statement (a missing table would fail it); the server
-    // delete runs a probe and, only when the table is there, one best-effort delete BEFORE it
-    for sql in [crate::DELETE_SERVER_SQL, crate::DELETE_CLUSTER_SQL] {
-        assert!(!sql.contains("enrollment_otps") && !sql.contains("server_certificates"));
-    }
-    assert!(crate::LEGACY_ENROLLMENT_OTPS_PROBE_SQL.contains("to_regclass('enrollment_otps')"));
+    assert_eq!(cluster.matches("DELETE FROM otps").count(), 1, "{cluster}");
+    assert!(cluster.contains("otp_type = 'cluster_join' AND subject_id = $1"));
+    assert!(!cluster.contains("enrollment_otps") && !cluster.contains("server_certificates"));
+    let body = handler_source("delete_cluster");
     assert_eq!(
-        crate::LEGACY_ENROLLMENT_OTPS_DELETE_SQL,
-        "DELETE FROM enrollment_otps WHERE server_id = $1"
+        body.matches(".execute(DELETE_CLUSTER_SQL").count(),
+        1,
+        "the handler runs its statement once"
     );
-    let helper = handler_source("delete_legacy_enrollment_otps");
-    assert!(
-        helper.find("LEGACY_ENROLLMENT_OTPS_PROBE_SQL").unwrap()
-            < helper.find("LEGACY_ENROLLMENT_OTPS_DELETE_SQL").unwrap()
-            && helper.contains("if !present"),
-        "the legacy delete runs only after the probe found the table"
-    );
+    assert_eq!(body.matches(".execute(").count(), 1, "no second write");
+    assert_eq!(body.matches("DELETE FROM").count(), 0);
+    assert!(!body.contains(".begin()") && !body.contains("BEGIN"));
+    assert_eq!(body.matches("enrollment_otps").count(), 0);
+    for guard in ["0x0002000B", "0x0002000C", "0x0002000D"] {
+        assert!(
+            body.contains(guard),
+            "delete_cluster: the guard {guard} is gone"
+        );
+    }
+
+    // the server delete: the handler holds no statement, no connection and no transaction
     let handler = handler_source("delete_server");
     assert!(
-        handler.find("delete_legacy_enrollment_otps(").unwrap()
-            < handler.find(".execute(DELETE_SERVER_SQL").unwrap(),
-        "the legacy cleanup comes before the one statement, as the old best-effort deletes did"
+        handler.contains("require_server_cluster_admin_db"),
+        "the gate is first"
     );
-
-    for (name, constant, guards) in [
-        (
-            "delete_server",
-            "DELETE_SERVER_SQL",
-            &["require_server_cluster_admin_db"][..],
-        ),
-        (
-            "delete_cluster",
-            "DELETE_CLUSTER_SQL",
-            &["0x0002000B", "0x0002000C", "0x0002000D"][..],
-        ),
+    assert_eq!(
+        handler.matches(".server_registry").count(),
+        1,
+        "one call of the registry port"
+    );
+    assert!(handler.contains(".delete(server_id)"));
+    for forbidden in [
+        ".execute(",
+        ".query",
+        "DELETE FROM",
+        "enrollment_otps",
+        ".begin()",
+        ".commit()",
+        "business_db",
+        "_SQL",
     ] {
-        let body = handler_source(name);
-        assert_eq!(
-            body.matches(&format!(".execute({constant}")).count(),
-            1,
-            "{name}: the handler runs its statement once"
+        assert!(
+            !handler.contains(forbidden),
+            "delete_server holds `{forbidden}`: the statements are the adapter's"
         );
-        assert_eq!(
-            body.matches(".execute(").count(),
-            1,
-            "{name}: no second write"
-        );
-        assert_eq!(body.matches("DELETE FROM").count(), 0, "{name}");
-        // VEZHA-33 D2: the server delete runs its best-effort legacy cleanup and the statement in one
-        // transaction (the cleanup is given back by a failing statement); the cluster delete has
-        // nothing besides its one statement and needs none
-        if name == "delete_server" {
-            assert!(
-                body.contains(".begin()") && body.contains(".commit()"),
-                "{name}: the legacy cleanup and the statement are one transaction"
-            );
-        } else {
-            assert!(
-                !body.contains(".begin()") && !body.contains("BEGIN"),
-                "{name}"
-            );
-        }
-        // the legacy table is named by the handler ONLY through the one best-effort call of the
-        // server delete (VEZHA-68 TL), never by the cluster delete and never by a statement
-        assert_eq!(
-            body.matches("enrollment_otps").count(),
-            usize::from(name == "delete_server"),
-            "{name}"
-        );
-        for guard in guards {
-            assert!(body.contains(guard), "{name}: the guard {guard} is gone");
-        }
     }
+    // the unit, in the adapter: one transaction, the legacy cleanup first, the row lock before any delete, then events, incidents, the
+    // code and the row, in the order the handler always used
+    let adapter = include_str!("../../vezha-adapter-postgres/src/server_registry.rs");
+    let unit = &adapter[adapter.find("async fn remove(").expect("the unit")..];
+    let unit = &unit[..unit.find("\n}\n").expect("the end of the unit")];
+    assert_eq!(
+        unit.matches("conn.transaction").count(),
+        1,
+        "one transaction"
+    );
+    let at = |text: &str| {
+        unit.find(text)
+            .unwrap_or_else(|| panic!("`{text}` is gone from the unit"))
+    };
+    assert!(
+        at("clear_legacy_rows(tx") < at(".for_update()")
+            && at(".for_update()") < at("incident_events::table")
+            && at("incident_events::table") < at("diesel::delete(incidents::table")
+            && at("diesel::delete(incidents::table")
+                < at("otps::otp_type.eq(\"server_reconnect\")")
+            && at("otps::otp_type.eq(\"server_reconnect\")") < at("diesel::delete(servers::table"),
+        "legacy cleanup, the row lock, events, incidents, the reconnect code, the server: the order the handler always used"
+    );
+    assert!(
+        adapter.contains("to_regclass(\"enrollment_otps\")"),
+        "the legacy table is probed before it is named"
+    );
 }
 
 /// Extra `otps` rows that must survive a delete: the same subject under another type, other

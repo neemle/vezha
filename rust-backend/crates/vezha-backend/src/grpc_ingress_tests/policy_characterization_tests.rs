@@ -151,7 +151,7 @@ async fn check_policy_rows(
         apply(world, r.server, r.tweak).await;
         let ip: Option<std::net::IpAddr> = r.ip.map(|ip| ip.parse().expect("an address"));
         let got = crate::grpc_modes::resolve_server_policy_probe(
-            &world.db,
+            world.runtime(),
             world.id(r.server),
             ip,
             geoip,
@@ -436,7 +436,7 @@ async fn resolve_server_policy_is_pinned_without_geo_rules() {
 
     // a server that does not exist is the fixed NotFound, with no row to read
     let missing = crate::grpc_modes::resolve_server_policy_probe(
-        &world.db,
+        world.runtime(),
         Uuid::new_v4(),
         Some("198.51.100.7".parse().unwrap()),
         None,
@@ -660,7 +660,7 @@ async fn check_geo_blocks_is_pinned() {
         let reader = &reader;
         async move {
             crate::grpc_modes::check_geo_blocks_probe(
-                &world.db,
+                world.runtime(),
                 with_db.then_some(reader),
                 ip.map(|ip| ip.parse().expect("an address")),
                 world.id(owner),
@@ -825,11 +825,11 @@ async fn compute_license_days_and_the_licence_loader_are_pinned() {
     let mut differ: Vec<String> = Vec::new();
     for LicRow(server, days, unknown, nearest, winner) in table {
         let id = world.id(server);
-        let got_days = crate::grpc_modes::compute_license_days(&world.db, id).await;
+        let got_days = crate::grpc_modes::compute_license_days(world.runtime(), id).await;
         if got_days.to_string() != *days {
             differ.push(format!("{server}: days got {got_days}, want {days}"));
         }
-        let held = crate::grpc_modes::load_licence_of_server(&world.db, id)
+        let held = crate::grpc_modes::load_licence_of_server(world.runtime(), id)
             .await
             .expect("the loader reads");
         let got_unknown = held.unknown_levels;
@@ -860,18 +860,18 @@ async fn compute_license_days_and_the_licence_loader_are_pinned() {
     }
     // a server that does not exist holds nothing
     let nobody = Uuid::new_v4();
-    if crate::grpc_modes::compute_license_days(&world.db, nobody).await != -1.0 {
+    if crate::grpc_modes::compute_license_days(world.runtime(), nobody).await != -1.0 {
         differ.push("an unknown server: days is not -1".to_string());
     }
     // the licence tables cannot be read: the metric says -1, the loader's error stays an error
     world
         .exec("DROP TABLE server_license_assignments CASCADE")
         .await;
-    if crate::grpc_modes::compute_license_days(&world.db, world.id("s_total")).await != -1.0 {
+    if crate::grpc_modes::compute_license_days(world.runtime(), world.id("s_total")).await != -1.0 {
         differ.push("an unreadable assignment table: days is not -1".to_string());
     }
     assert!(
-        crate::grpc_modes::load_licence_of_server(&world.db, world.id("s_total"))
+        crate::grpc_modes::load_licence_of_server(world.runtime(), world.id("s_total"))
             .await
             .is_err(),
         "the loader reports the failed statement"
@@ -908,11 +908,11 @@ async fn the_metric_counts_to_the_nearest_end_while_the_agent_is_told_the_winner
         .await;
     let id = world.id("s_nolic");
     assert_eq!(
-        crate::grpc_modes::compute_license_days(&world.db, id).await,
+        crate::grpc_modes::compute_license_days(world.runtime(), id).await,
         10.0,
         "the metric counts to the nearest last day"
     );
-    let held = crate::grpc_modes::load_licence_of_server(&world.db, id)
+    let held = crate::grpc_modes::load_licence_of_server(world.runtime(), id)
         .await
         .expect("the loader reads");
     assert_eq!(
@@ -926,7 +926,7 @@ async fn the_metric_counts_to_the_nearest_end_while_the_agent_is_told_the_winner
         "the winner is the higher level with its own last day"
     );
     let line = crate::grpc_modes::resolve_server_policy_probe(
-        &world.db,
+        world.runtime(),
         id,
         Some("198.51.100.7".parse().unwrap()),
         None,

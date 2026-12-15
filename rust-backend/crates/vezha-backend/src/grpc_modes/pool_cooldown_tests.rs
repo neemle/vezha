@@ -120,14 +120,20 @@ async fn hung(fake: &FaultyPostgres, pool: &PgPool) {
 }
 
 fn service_over(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
+    let runtime = crate::bootstrap::config::open_agent_runtime(&pool.conn_str, 4)
+        .expect("the agent runtime over the pool's database");
     EnrollmentGrpcService {
-        state: Arc::new(GrpcRuntimeState::new(
-            pool,
-            app.state.agent_hub.clone(),
-            None,
-            crate::redis_stub::disabled_cache(),
-            None,
-        )),
+        state: Arc::new(
+            GrpcRuntimeState::new(
+                pool,
+                app.state.agent_hub.clone(),
+                None,
+                crate::redis_stub::disabled_cache(),
+                None,
+            )
+            // (VEZHA-29 S-RAW-7: the bootstrap tokens and the CA are the agent runtime's, over the SAME database as the pool of the test)
+            .with_agent_runtime(runtime),
+        ),
     }
 }
 
@@ -1030,6 +1036,8 @@ const CALL_BOUND: StdDuration = StdDuration::from_millis(400);
 
 /// An enrolment service over `pool` whose database part is bounded by `CALL_BOUND`.
 fn service_with_call_bound(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService {
+    let runtime = crate::bootstrap::config::open_agent_runtime(&pool.conn_str, 4)
+        .expect("the agent runtime over the pool database");
     EnrollmentGrpcService {
         state: Arc::new(
             GrpcRuntimeState::new(
@@ -1039,6 +1047,7 @@ fn service_with_call_bound(app: &TestApp, pool: PgPool) -> EnrollmentGrpcService
                 crate::redis_stub::disabled_cache(),
                 None,
             )
+            .with_agent_runtime(runtime)
             .with_db_call_limit(CALL_BOUND),
         ),
     }
@@ -1228,8 +1237,15 @@ fn the_production_call_bound_is_fifteen_seconds_and_bounds_the_three_enrolment_c
     );
     assert_eq!(
         grpc.matches(".within_db_bound(").count(),
-        9,
-        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret, and (VEZHA-168) the take and the give-back of the bootstrap token, and (VEZHA-178 / 181) the renewal mint and the acknowledgement"
+        7,
+        "join, reconnect, the owner gate and server lookup of mint, the CA, the identity secret, and (VEZHA-178 / 181) the renewal mint and the acknowledgement"
+    );
+    // (VEZHA-29 S-RAW-7: the take and the give-back of the bootstrap token (VEZHA-168) are the agent runtime port's calls, bounded by
+    // `within_bound`, which drops the call and with it the connection it holds)
+    assert_eq!(
+        grpc.matches("within_bound(self.db_call_limit").count(),
+        2,
+        "the take and the give-back of the bootstrap token"
     );
     assert_eq!(
         grpc.matches("db_call_limit: ENROLMENT_DB_CALL_TIMEOUT")
@@ -1256,6 +1272,10 @@ async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_stat
         crate::redis_stub::disabled_cache(),
         None,
     )
+    // (VEZHA-29 S-RAW-7: the take is the agent runtime's statement, on the SAME stalled database)
+    .with_agent_runtime(
+        crate::bootstrap::config::open_agent_runtime(&pool.conn_str, 4).expect("the agent runtime"),
+    )
     .with_db_call_limit(StdDuration::from_millis(437));
     let Err(status) = state
         .consume_bootstrap_token(&unissued_bootstrap_token())
@@ -1268,7 +1288,7 @@ async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_stat
         .text()
         .lines()
         .filter(|line| {
-            line.contains("did not answer a bounded statement") && line.contains("bound=437ms")
+            line.contains("did not answer a bounded step") && line.contains("bound=437ms")
         })
         .map(str::to_string)
         .collect();
@@ -1279,7 +1299,7 @@ async fn qa_g1k_a_stalled_bounded_step_logs_its_error_line_with_the_runtime_stat
     );
     assert_eq!(
         lines[0].trim_start(),
-        "ERROR vezha_backend::grpc_modes::runtime_state: grpc: the database did not answer a bounded statement (an enrolment call or a policy refresh) within its bound; the connection is replaced bound=437ms",
+        "ERROR vezha_backend::grpc_modes::runtime_state: grpc: the agent runtime did not answer a bounded step (an enrolment call or a policy refresh) within its bound; its connection is closed. Logged at most once every 10 seconds bound=437ms held_back=0",
         "the whole line of the moved event: the level, the target, the message to its last character and the field"
     );
 }

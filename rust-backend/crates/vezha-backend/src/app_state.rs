@@ -123,6 +123,10 @@ pub(crate) struct BusinessAdapters {
     pub(crate) personal_channels: Arc<dyn vezha_application::PersonalChannels>,
     /// The database side of the verification-mail limits over the Postgres adapter (VEZHA-29 S-RAW-12), on the favourites pool.
     pub(crate) mail_guard: Arc<dyn vezha_application::MailGuard>,
+    /// The servers of the clusters over the Postgres adapter (VEZHA-29 S-RAW-7): the reads on the directory pool, the writes on the favourites pool.
+    pub(crate) server_registry: Arc<dyn vezha_application::ServerRegistry>,
+    /// The agent runtime over the Postgres adapter (VEZHA-29 S-RAW-7), on the agent pool of its own.
+    pub(crate) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
     /// The audit log over the Postgres adapter (VEZHA-29 S-RAW-13), on the favourites pool.
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
     /// The store side of the audit retention worker over the Postgres adapter (VEZHA-29 S-RAW-13): a connection of its own per run.
@@ -164,6 +168,8 @@ impl BusinessAdapters {
             mcp_store: unwired.mcp_store.clone(),
             personal_channels: unwired.personal_channels.clone(),
             mail_guard: unwired.mail_guard.clone(),
+            server_registry: unwired.server_registry.clone(),
+            agent_runtime: unwired.agent_runtime.clone(),
             audit_log: unwired.audit_log.clone(),
             audit_retention: unwired.audit_retention.clone(),
             platform_admin_read: unwired.platform_admin_read.clone(),
@@ -199,6 +205,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         mcp_store,
         personal_channels,
         mail_guard,
+        server_registry,
+        agent_runtime,
         audit_log,
         audit_retention,
         platform_admin_read,
@@ -231,6 +239,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         mcp_store,
         personal_channels,
         mail_guard,
+        server_registry,
+        agent_runtime,
         audit_log,
         audit_retention,
         platform_admin_read,

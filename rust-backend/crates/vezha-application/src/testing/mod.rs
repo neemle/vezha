@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod agent_runtime;
 pub mod audit_log;
 pub mod audit_retention;
 pub mod backoff;
@@ -17,6 +18,7 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_agent_runtime;
 pub mod contract_audit_log;
 pub mod contract_audit_retention;
 pub mod contract_channel_repo;
@@ -36,6 +38,7 @@ pub mod contract_policy_repo;
 mod contract_policy_scenarios;
 pub mod contract_qa;
 pub mod contract_scenarios;
+pub mod contract_server_registry;
 pub mod directory;
 pub mod exec;
 pub mod favorites;
@@ -50,7 +53,9 @@ pub mod platform_admin_read;
 pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
+pub mod server_registry;
 
+pub use agent_runtime::InMemoryAgentRuntime;
 pub use audit_log::InMemoryAuditLog;
 pub use audit_retention::InMemoryAuditRetention;
 pub use backoff::{RecordingPause, ScriptedJitter};
@@ -65,6 +70,7 @@ pub use contract::{
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
 };
+pub use contract_agent_runtime::{AccountMark, AgentFixture, Marks, port_contract_agent_runtime};
 pub use contract_audit_log::{AuditFixture, StoredAudit, compact, port_contract_audit_log};
 pub use contract_audit_retention::{
     RetentionFixture, contract_bounds, port_contract_audit_retention,
@@ -122,6 +128,9 @@ pub use contract_scenarios::{
     port_contract_mailer_delivery, port_contract_mailer_disabled,
     port_contract_mailer_hostile_input, port_contract_token_lifetime,
 };
+pub use contract_server_registry::{
+    DeleteStep, Held, RegistryFixture, port_contract_server_registry,
+};
 pub use directory::InMemoryAgentDirectory;
 pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
@@ -135,6 +144,7 @@ pub use personal_channels::{InMemoryPersonalChannels, PersonalFlaw};
 pub use platform_admin_read::InMemoryPlatformAdminRead;
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
+pub use server_registry::InMemoryServerRegistry;
 
 /// The concrete doubles behind a [`Ports`], for the test to script and inspect.
 pub struct Doubles {
@@ -162,6 +172,10 @@ pub struct Doubles {
     pub personal_channels: Arc<InMemoryPersonalChannels>,
     /// The database side of the verification-mail limits (Persistence).
     pub mail_guard: Arc<InMemoryMailGuard>,
+    /// The server registry (Persistence): the servers of the clusters, their incidents and codes, its own small database.
+    pub server_registry: Arc<InMemoryServerRegistry>,
+    /// The agent runtime (Persistence): policy rows, licences, geo blocks, bootstrap tokens, the CA, revoked serials.
+    pub agent_runtime: Arc<InMemoryAgentRuntime>,
     /// The audit log (Persistence): its own small database.
     pub audit_log: Arc<InMemoryAuditLog>,
     /// The audit retention store (Persistence): its own list of rows.
@@ -186,6 +200,8 @@ impl Doubles {
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
             personal_channels: Arc::new(InMemoryPersonalChannels::new(clock.clone())),
             mail_guard: Arc::new(InMemoryMailGuard::new()),
+            server_registry: Arc::new(InMemoryServerRegistry::new(clock.clone())),
+            agent_runtime: Arc::new(InMemoryAgentRuntime::new(clock.clone())),
             audit_log: Arc::new(InMemoryAuditLog::new(clock.clone())),
             audit_retention: Arc::new(InMemoryAuditRetention::new(clock.clone())),
             platform_admin_read: Arc::new(InMemoryPlatformAdminRead::new(clock.clone())),
@@ -212,6 +228,8 @@ impl Doubles {
             mcp_store: self.mcp_store.clone(),
             personal_channels: self.personal_channels.clone(),
             mail_guard: self.mail_guard.clone(),
+            server_registry: self.server_registry.clone(),
+            agent_runtime: self.agent_runtime.clone(),
             audit_log: self.audit_log.clone(),
             audit_retention: self.audit_retention.clone(),
             platform_admin_read: self.platform_admin_read.clone(),

@@ -298,15 +298,19 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
 /// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8
-/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) = **30** connections (it was 22 before the audit class). **The server's side of that
-/// number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; pinned by `qab_the_replicas_a_default_postgres_carries_are_pinned`):
-/// no code reads the rule "the sum over all replicas stays at 70 or below", the only hard limit is the server's `max_connections`
-/// (PostgreSQL's 100 unless the deployment sets another, keeping 3 for superusers). One container of every mode holds 31 + 20 = 51 at
-/// most, every further business-api replica adds 30, so on a default server TWO business-api replicas fit (51 + 30 = 81) and THREE come to
-/// 111 and fail with `too many clients` under load (the pools are lazy: a quiet replica holds one or two audit connections, the full 30
-/// is the worst case, and the audit pool never shrinks once a burst has grown it). The owner checks the real replica count and
-/// `max_connections` of the stack before this is deployed, then raises `max_connections` (three replicas need 114 and headroom) or
-/// lowers `DB_POOL_MAX_SIZE`, which caps every class.**
+/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) + 6 (the agent runtime, VEZHA-29 S-RAW-7b: [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`],
+/// 4 in S-RAW-7) = **36** connections (22 before the audit class, 30 with it, 34 with the agent pool of S-RAW-7 as built). **The server's side
+/// of that number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; S-RAW-7b, QF-7 of the S-RAW-7 QA; pinned by
+/// `qab_the_replicas_a_default_postgres_carries_are_pinned` and `agent_pool_budget_tests`): no code reads the rule "the sum over all replicas
+/// stays at 70 or below", the only hard limit is the server's `max_connections` (PostgreSQL's 100 unless the deployment sets another, keeping
+/// 3 for superusers). One container of every mode holds, every pool full, 31 (the in-tree pools of the eight modes) + 26 (the business API's
+/// adapter pools: 6 + 2 + 2 + 2 + 8 + 6) + 8 (the standalone ingress: the MCP store's favourites pool 2 + its agent pool of min(6, 6)) + 6
+/// (the standalone enrolment: 2 + min(4, 6)) + 4 (the alert evaluator: the incident reads 2 + the lazy agent pool of its own, min(2, 6), that
+/// reads the licence of every server it evaluates) = 75 at most; every further business-api replica adds 36, so on a default server the stack
+/// fits ONCE with every pool full and a second business-api replica comes to 111 and fails with `too many clients` under load (the pools are
+/// lazy: a quiet replica holds a connection or two per class, the full 36 is the worst case, and the audit and agent pools never shrink once a
+/// burst has grown them). The owner checks the real replica count and `max_connections` of the stack before this is deployed, then raises
+/// `max_connections` (two replicas need 111 + 3 = 114 and headroom, three 147 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
 /// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
@@ -498,6 +502,60 @@ pub(crate) fn notification_pool_config_with(
     )
 }
 
+/// The server-side `lock_timeout` of the AGENT pool (VEZHA-29 S-RAW-7b, QF-1 of the S-RAW-7 QA): **1 s**. The agent side's writes
+/// (`record_hello`, `pin_address`, `touch_last_seen`) are best-effort and wait for a row lock of `servers` (an admin's open transaction, a
+/// DDL step, a delete); with no bound four hellos that waited for four locked rows held all four connections of the pool for the hello's
+/// 10 s deadline and every OTHER agent's refresh (bound 1 s) and hello was cut or queued behind them (measured: over 25 s with four rows
+/// locked, 136 of 482 refreshes and 36 of 60 hellos served, the old pool of ten 482 and 60; `lock_timeout` 1 s restored 482 and 60). A write
+/// that cannot take its lock in a second ends with SQLSTATE 55P03, the connection goes back to the pool healthy (a dropped call would
+/// have closed it), and the caller treats it as it treats any failed best-effort write. No statement of the class waits longer on purpose:
+/// the server delete, which holds the row lock, is on the FAVOURITES pool, and the bootstrap token's take and issue touch rows no other
+/// statement holds for more than the length of one statement. Below the statement bound ([`REPOSITORY_STATEMENT_TIMEOUT`]), so the lock
+/// bound is the one that answers; a string that sets `options` itself loses it, and the one start-up WARN names it
+/// ([`warn_repositories_disabled_bounds`]: the lock bound is in the set that the line reports, the agent pool is one of the pools it speaks of).
+pub(crate) const AGENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a call of the AGENT pool waits for a connection (VEZHA-29 S-RAW-7b, QF-2 of the S-RAW-7 QA): **9 s**, where the other classes use
+/// the in-tree pool's 5 s (the directory pool's is 3 s, shorter on purpose: it SHEDS a crowd of routes). The agent pool's crowd is a fleet
+/// that restarts, 5,000 hellos at the same instant, and the calls of a hello are bounded by the hello's own deadline (10 s, and the policy
+/// refresh by its step bound, the `last_seen_at` refresh by its 1 s): a call that waits 5 s in a queue the pool will drain in 7 s is refused
+/// while its caller would still have waited, the agent retries and the work that was queued ahead of it is done twice. Measured
+/// (`## VEZHA-29 S-RAW-7b`): a restart of 5,000 agents on a pool of six, 9 rounds, same-process alternating arms: the whole crowd served in
+/// every round with either bound on a quiet host; on a loaded one (a first series, where the whole crowd drained in 6.3 to 8.1 s) the 5 s
+/// bound refused 5 to 47 % of the hellos in 5 of 9 rounds, a drain that a 9 s bound holds. Nothing waits longer than the caller's own bound
+/// allows, so this is not a longer hang, it is a queue that is not cut before its caller is; in a database that does not answer, the pool's
+/// connect gate (hold-off after a failed connect), the statement bound and the callers' bounds end the calls as before.
+pub(crate) const AGENT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
+
+/// The configuration of the AGENT pool (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded `last_seen_at`
+/// refresh of the agent side, on a pool of their own (`PgAgentRepositories`) of at most [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`]
+/// connections and at most the in-tree pool's size. The same string and bounds as [`repository_pool_config`] (the statement bound of the
+/// repositories), the lock bound [`AGENT_LOCK_TIMEOUT`] (S-RAW-7b: a write that waits for a row lock must not hold the pool), the acquire
+/// bound [`AGENT_ACQUIRE_TIMEOUT`] and, like every class, the DATABASE's time zone ([`pool_config_with`]).
+pub(crate) fn agent_pool_config(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    agent_pool_config_with(connection, business_pool_size, REPOSITORY_STATEMENT_TIMEOUT)
+}
+
+/// [`agent_pool_config`] with the statement bound given (the seam of the tests).
+pub(crate) fn agent_pool_config_with(
+    connection: &str,
+    business_pool_size: usize,
+    statement_timeout: std::time::Duration,
+) -> Result<vezha_adapter_postgres::PgConfig> {
+    let mut config = pool_config_with(
+        connection,
+        business_pool_size.min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE),
+        statement_timeout,
+        Some(AGENT_LOCK_TIMEOUT),
+        "agent",
+    )?;
+    config.acquire_timeout = AGENT_ACQUIRE_TIMEOUT;
+    Ok(config)
+}
+
 /// The most connections the INCIDENT READS pool may open (VEZHA-208 E-INC-8): the pool of the alert evaluator's reads that are not in its
 /// transaction (the lookup of an incident the release before the keys stored without a key, and the database's clock of the offline
 /// pass). Two: the reads are rare (one lookup per condition that has no incident yet, one clock reading per 15 s tick) and short, the
@@ -606,7 +664,13 @@ fn pool_config_with(
     // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
     let config = adapter_config(connection, size)?
         // (VEZHA-29 S-RAW-2c: no verifying round trip for a connection handed out within the last 5 s, the in-tree pool's own rule)
-        .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER);
+        .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER)
+        // VEZHA-29 S-RAW-7b (QF-3 / QF-6 of the S-RAW-7 QA): EVERY class judges a calendar day by the DATABASE's time zone. diesel-async
+        // sets every session it opens to UTC, so a typed `CURRENT_DATE` (the licence facts of the access reads and of the agent runtime,
+        // the platform administrator's licence labels) was the UTC day in a database whose zone is not UTC, a day away from the licence
+        // check the in-tree connection made (VEZHA-180). The reset is one round trip per NEW connection, none per call, and it is
+        // independent of `options` (a string that sets its own keeps it).
+        .with_database_time_zone();
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
     if let Some(lock_timeout) = lock_timeout {
         bounded = bounded.with_lock_timeout(lock_timeout);
@@ -710,6 +774,10 @@ pub(crate) struct PgPorts {
     pub(crate) personal_channels: Arc<dyn vezha_application::PersonalChannels>,
     /// The database side of the verification-mail limits (VEZHA-29 S-RAW-12), on the FAVOURITES pool.
     pub(crate) mail_guard: Arc<dyn vezha_application::MailGuard>,
+    /// The servers of the clusters (VEZHA-29 S-RAW-7): the reads on the directory pool, the writes on the favourites pool.
+    pub(crate) server_registry: Arc<dyn vezha_application::ServerRegistry>,
+    /// The agent runtime (VEZHA-29 S-RAW-7), on the agent pool of its own (`PgAgentRepositories`).
+    pub(crate) agent_runtime: Arc<dyn vezha_application::AgentRuntime>,
     /// The audit log (VEZHA-29 S-RAW-13), on the AUDIT pool, a class of its own since S-RAW-13b (it writes the hottest rows of the platform:
     /// see [`AUDIT_POOL_MAX_SIZE`] and `PgAuditRepositories`).
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
@@ -798,6 +866,33 @@ fn lazy_repositories(
         .map_err(|e| anyhow!("the repository pools cannot be built: {e}"))
 }
 
+/// The ONE place of the production source that builds the agent runtime's pool (VEZHA-29 S-RAW-7): [`open_pg_adapters_on`] for the business
+/// API and [`open_agent_runtime`] for the standalone ingress and enrolment processes both go through it. Lazy: nothing dials until the
+/// first hello.
+fn lazy_agent_repositories(
+    agent: &vezha_adapter_postgres::PgConfig,
+) -> Result<vezha_adapter_postgres::PgAgentRepositories> {
+    vezha_adapter_postgres::PgAgentRepositories::lazy(agent)
+        .map_err(|e| anyhow!("the agent runtime's pool cannot be built: {e}"))
+}
+
+/// The agent runtime of a process that has no repositories of its own (the standalone `MODE=ingress` and `MODE=enrollment`, whose hello,
+/// policy, bootstrap tokens and certificate authority are the port's): the runtime on its lazy pool (VEZHA-29 S-RAW-7), at most
+/// [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`] connections. The same start-up WARN for the bounds an operator's connection string
+/// disables as [`open_pg_adapters`] writes, through the process's own gate.
+pub(crate) fn open_agent_runtime(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<Arc<dyn vezha_application::AgentRuntime>> {
+    let config = agent_pool_config(connection, business_pool_size)?;
+    warn_repositories_disabled_bounds(
+        connection,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
+    Ok(Arc::new(lazy_agent_repositories(&config)?.runtime))
+}
+
 /// The Postgres repositories on TWO pools (PG2c-1, the bulkhead of the PG2b QA's F-1: `PgRepositories` builds both and gives every
 /// repository a clone of its own pool: the favourites a pool of [`FAVORITES_POOL_MAX_SIZE`], the cluster directory and the access port
 /// one of [`REPOSITORY_POOL_MAX_SIZE`]), held as the application's ports. The pools are LAZY (PG1 QA F-2, closed at the PG1
@@ -827,10 +922,11 @@ pub(crate) fn open_pg_adapters_warning_to(
         notification_pool_config(connection, business_pool_size)?,
         audit_pool_config(connection, business_pool_size)?,
         audit_retention_config(connection)?,
+        agent_pool_config(connection, business_pool_size)?,
     );
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
     open_pg_adapters_on(
-        configs.0, configs.1, configs.2, configs.3, configs.4, configs.5,
+        configs.0, configs.1, configs.2, configs.3, configs.4, configs.5, configs.6,
     )
 }
 
@@ -861,6 +957,7 @@ pub(crate) fn open_pg_adapters_with(
         notification_pool_config_with(connection, business_pool_size, statement_timeout)?,
         audit_pool_config_with(connection, business_pool_size, statement_timeout)?,
         audit_retention_config(connection)?,
+        agent_pool_config_with(connection, business_pool_size, statement_timeout)?,
     )
 }
 
@@ -879,6 +976,7 @@ pub(crate) fn open_pg_adapters_for_each_pool(
         notification_pool_config(directory_connection, business_pool_size)?,
         audit_pool_config(directory_connection, business_pool_size)?,
         audit_retention_config(directory_connection)?,
+        agent_pool_config(directory_connection, business_pool_size)?,
     )
 }
 
@@ -901,8 +999,10 @@ fn open_pg_adapters_on(
     notification: vezha_adapter_postgres::PgConfig,
     audit: vezha_adapter_postgres::PgConfig,
     retention: vezha_adapter_postgres::PgConfig,
+    agent: vezha_adapter_postgres::PgConfig,
 ) -> Result<PgPorts> {
     let repositories = lazy_repositories(&directory, &favorites, &account)?;
+    let agent = lazy_agent_repositories(&agent)?;
     // VEZHA-29 S-RAW-13b (QF-2): the audit log on a pool of its own (see `AUDIT_POOL_MAX_SIZE`)
     let audit_repositories = vezha_adapter_postgres::PgAuditRepositories::lazy(&audit)
         .map_err(|e| anyhow!("the audit pool cannot be built: {e}"))?;
@@ -942,6 +1042,8 @@ fn open_pg_adapters_on(
         mcp_store: Arc::new(repositories.mcp),
         personal_channels: Arc::new(repositories.personal_channels),
         mail_guard: Arc::new(repositories.mail_guard),
+        server_registry: Arc::new(repositories.servers),
+        agent_runtime: Arc::new(agent.runtime),
         // VEZHA-29 S-RAW-13c (QF-5): the pages of the audit read take at most `AUDIT_PAGE_CONCURRENCY` of the class's connections
         audit_log: Arc::new(
             audit_repositories
@@ -1139,6 +1241,8 @@ pub(crate) async fn assemble_app_state_with(
         mcp_store,
         personal_channels,
         mail_guard,
+        server_registry,
+        agent_runtime,
         audit_log,
         audit_retention,
         admin_read,
@@ -1156,6 +1260,8 @@ pub(crate) async fn assemble_app_state_with(
         mcp_store,
         personal_channels,
         mail_guard,
+        server_registry,
+        agent_runtime,
         audit_log,
         audit_retention,
         platform_admin_read,

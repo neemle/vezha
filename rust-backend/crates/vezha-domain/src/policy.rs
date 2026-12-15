@@ -244,8 +244,9 @@ pub enum IpMismatchPolicy {
     Allow,
 }
 
-/// The owner's policy from `app_users.ip_mismatch_policy` as read (`None`: no row, or the statement failed):
-/// `Allow` unless the text says `Reject` or `Ignore`.
+/// The owner's policy from `app_users.ip_mismatch_policy` as read (`None`: the owner has no account row; a read that FAILED never reaches
+/// this function, since VEZHA-29 S-RAW-7 it is the hello's fixed database failure, not "no policy"): `Allow` unless the text says
+/// `Reject` or `Ignore`.
 pub fn decide_ip_mismatch_policy(stored: Option<&str>) -> IpMismatchPolicy {
     let Some(policy) = stored else {
         return IpMismatchPolicy::Allow;
