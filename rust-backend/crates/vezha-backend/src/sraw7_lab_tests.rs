@@ -30,6 +30,9 @@ fn env_number(name: &str, default: u64) -> u64 {
         .unwrap_or(default)
 }
 
+/// One line of the report: the arm, the per-round p50, p95 and p99, and how many calls were put off.
+type LabRow = (String, Vec<f64>, Vec<f64>, Vec<f64>, usize);
+
 #[derive(Default)]
 struct Samples(Vec<f64>);
 
@@ -213,7 +216,7 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
         let _ = runtime.touch_last_seen(*server).await;
     }
 
-    let mut rows: Vec<(String, Vec<f64>, Vec<f64>, Vec<f64>, usize)> = Vec::new();
+    let mut rows: Vec<LabRow> = Vec::new();
     let (mut old_p50, mut old_p95, mut old_p99, mut new_p50, mut new_p95, mut new_p99) =
         (vec![], vec![], vec![], vec![], vec![], vec![]);
     let (mut old_off, mut new_off) = (0usize, 0usize);

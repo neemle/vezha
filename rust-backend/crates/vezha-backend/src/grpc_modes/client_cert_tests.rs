@@ -128,8 +128,7 @@ async fn admit(
         None,
         None,
         &state.hello_replay,
-        state.mcp_store(),
-        &*rig.runtime,
+        (state.mcp_store(), &*rig.runtime),
         cert_headers.as_ref().map(|h| (&**state, h)),
     )
     .await

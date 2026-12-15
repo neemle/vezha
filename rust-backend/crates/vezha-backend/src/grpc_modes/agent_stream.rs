@@ -79,8 +79,11 @@ pub(super) async fn resolve_admission(
     client_ip: Option<IpAddr>,
     geoip: Option<&maxminddb::Reader<Vec<u8>>>,
     replay: &crate::nonce_cache::ReplayGuard,
-    mcp_store: &dyn vezha_application::McpStore,
-    runtime: &dyn vezha_application::AgentRuntime,
+    // the two ports of the hello: the MCP store (the capabilities) and the agent runtime (the policy, the licence, the pin, the hello)
+    (mcp_store, runtime): (
+        &dyn vezha_application::McpStore,
+        &dyn vezha_application::AgentRuntime,
+    ),
     client_cert: Option<(&GrpcRuntimeState, &axum::http::HeaderMap)>,
 ) -> Result<(Option<Uuid>, grpc::Welcome), Status> {
     let Some(server_id) = Uuid::parse_str(&hello.server_id).ok() else {

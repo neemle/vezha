@@ -692,8 +692,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 client_ip,
                 self.state.geoip_reader.as_deref(),
                 &self.state.hello_replay,
-                self.state.mcp_store(),
-                &**self.state.agent_runtime(),
+                (self.state.mcp_store(), &**self.state.agent_runtime()),
                 cert_headers.as_ref().map(|headers| (&*self.state, headers)),
             )
             .await

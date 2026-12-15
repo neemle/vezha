@@ -95,7 +95,7 @@ fn an_unwired_port_names_itself_and_the_operation() {
             nw("set_platform_paused")
         );
         assert_eq!(
-            registry.delete(Uuid::nil()).await.err().expect("an error"),
+            registry.delete(Uuid::nil()).await.expect_err("an error"),
             nw("delete")
         );
     });
@@ -121,7 +121,7 @@ fn a_scripted_failure_fails_every_method_and_changes_nothing() {
             RepoError::ConnectionLost
         );
         assert_eq!(
-            registry.delete(server).await.err().expect("an error"),
+            registry.delete(server).await.expect_err("an error"),
             RepoError::ConnectionLost
         );
         assert_eq!(
