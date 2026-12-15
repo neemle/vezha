@@ -528,12 +528,27 @@ async fn qae_db_dropped_callers_have_their_valid_rows_written_and_their_failures
 async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_acquire_bound() {
     let lock = number("QAE_LOCK_SECONDS", 8);
     let rate = number("QAE_RATE", 200);
+    // the fault that does not end: `lock` (a SHARE lock on audit_log, the default), `blackhole` (the user-space endpoint swallows every
+    // byte) or `iptables` (a real DROP of the packets, `QAE_IPTABLES=1` and CAP_NET_ADMIN)
+    let fault = std::env::var("QAE_FAULT").unwrap_or_else(|_| "lock".into());
+    if fault == "iptables" && std::env::var("QAE_IPTABLES").ok().as_deref() != Some("1") {
+        eprintln!("QAE-LAB: the iptables fault is skipped (QAE_IPTABLES is not 1)");
+        return;
+    }
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
     let locker = crate::connect_postgres(db.url(), "qae-locker")
         .await
         .expect("locker");
-    let config = audit_pool_config(db.url(), 10).expect("class");
+    let faulty = if fault == "blackhole" {
+        Some(FaultyPostgres::forwarding(db.url()).await)
+    } else {
+        None
+    };
+    let url = faulty
+        .as_ref()
+        .map_or_else(|| db.url().to_string(), |f| f.url().to_string());
+    let config = audit_pool_config(&url, 10).expect("class");
     let pool = PgPool::build(&config).expect("pool");
     let port = audit_log_policy(PgAuditLog::new(pool.clone()));
     warm(&port, cluster, owner, "Qae3warm").await;
@@ -573,10 +588,14 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
     };
     tokio::time::sleep(Duration::from_secs(5)).await;
     let rss0 = rss_bytes();
-    locker
-        .batch_execute("BEGIN; LOCK TABLE audit_log IN SHARE MODE")
-        .await
-        .expect("lock");
+    match fault.as_str() {
+        "blackhole" => faulty.as_ref().expect("the endpoint").blackhole(),
+        "iptables" => iptables_drop(&database_address(db.url()), true),
+        _ => locker
+            .batch_execute("BEGIN; LOCK TABLE audit_log IN SHARE MODE")
+            .await
+            .expect("lock"),
+    }
     let held_from = Instant::now();
     let mut peak_rss = rss0;
     let mut peak_tasks = 0usize;
@@ -610,7 +629,11 @@ async fn qae_lab_a_lock_that_does_not_end_holds_no_more_than_the_pool_and_the_ac
             );
         }
     }
-    locker.batch_execute("ROLLBACK").await.expect("unlock");
+    match fault.as_str() {
+        "blackhole" => faulty.as_ref().expect("the endpoint").restore(),
+        "iptables" => iptables_drop(&database_address(db.url()), false),
+        _ => locker.batch_execute("ROLLBACK").await.expect("unlock"),
+    }
     // the herd: sample what the server and the pool do right after the heal
     let healed = Instant::now();
     let mut herd_sessions = 0i64;
@@ -833,6 +856,21 @@ async fn qae_lab_a_storm_of_faults_keeps_the_books_straight_and_the_pool_whole()
     port.append(&entry(cluster, owner, "Qae4-after"))
         .await
         .expect("the pool serves the next write");
+}
+
+/// A real drop of the packets between this host and the database (`on`), or the removal of the rules.
+fn iptables_drop(host: &str, on: bool) {
+    let flag = if on { "-I" } else { "-D" };
+    for rule in [
+        format!("OUTPUT -d {host} -p tcp --dport 5432 -j DROP"),
+        format!("INPUT -s {host} -p tcp --sport 5432 -j DROP"),
+    ] {
+        let status = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(format!("iptables {flag} {rule}"))
+            .status();
+        assert!(status.is_ok_and(|s| s.success()), "iptables {flag} {rule}");
+    }
 }
 
 fn database_address(url: &str) -> String {
