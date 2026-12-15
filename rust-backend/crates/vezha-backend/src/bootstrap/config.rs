@@ -706,6 +706,10 @@ pub(crate) struct PgPorts {
     pub(crate) cluster_access: Arc<dyn vezha_application::ClusterAccess>,
     /// The MCP module's store (VEZHA-29 S-RAW-3), on the FAVOURITES pool (it writes: see `PgRepositories::mcp`).
     pub(crate) mcp_store: Arc<dyn vezha_application::McpStore>,
+    /// The legacy per-user Email / Telegram channels (VEZHA-29 S-RAW-12), on the FAVOURITES pool (see `PgRepositories::personal_channels`).
+    pub(crate) personal_channels: Arc<dyn vezha_application::PersonalChannels>,
+    /// The database side of the verification-mail limits (VEZHA-29 S-RAW-12), on the FAVOURITES pool.
+    pub(crate) mail_guard: Arc<dyn vezha_application::MailGuard>,
     /// The audit log (VEZHA-29 S-RAW-13), on the AUDIT pool, a class of its own since S-RAW-13b (it writes the hottest rows of the platform:
     /// see [`AUDIT_POOL_MAX_SIZE`] and `PgAuditRepositories`).
     pub(crate) audit_log: Arc<dyn vezha_application::AuditLog>,
@@ -758,6 +762,29 @@ pub(crate) fn open_mcp_store_warning_to(
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
     let repositories = lazy_repositories(&configs.0, &configs.1, &configs.2)?;
     Ok(Arc::new(repositories.mcp))
+}
+
+/// The personal-channel store of a process that has no repositories of its own (the notification worker, `MODE=notifications`, which
+/// records the dead letters of the deliveries it gave up on and redeems the Telegram `/link` tokens): the store of the repositories of
+/// [`open_pg_adapters`] on their lazy pools, on the FAVOURITES class (at most [`FAVORITES_POOL_MAX_SIZE`] connections; the pools are
+/// built by `PgRepositories` and nowhere else, none dials until it is used). The WARN for the bounds an operator's connection string
+/// disables is written first, through the process's gate, as [`open_mcp_store`] does (S-RAW-3 QA, QF-6).
+pub(crate) fn open_personal_channels(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<Arc<dyn vezha_application::PersonalChannels>> {
+    let configs = (
+        repository_pool_config(connection, business_pool_size)?,
+        favorites_pool_config(connection, business_pool_size)?,
+        account_pool_config(connection, business_pool_size)?,
+    );
+    warn_repositories_disabled_bounds(
+        connection,
+        &crate::pg_bounds_warning::PROCESS_GATE,
+        std::time::Instant::now(),
+    );
+    let repositories = lazy_repositories(&configs.0, &configs.1, &configs.2)?;
+    Ok(Arc::new(repositories.personal_channels))
 }
 
 /// The ONE place of the production source that builds `PgRepositories` (a source scan pins it: `qa_pg2a`): [`open_pg_adapters_on`] for the
@@ -913,6 +940,8 @@ fn open_pg_adapters_on(
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
+        personal_channels: Arc::new(repositories.personal_channels),
+        mail_guard: Arc::new(repositories.mail_guard),
         // VEZHA-29 S-RAW-13c (QF-5): the pages of the audit read take at most `AUDIT_PAGE_CONCURRENCY` of the class's connections
         audit_log: Arc::new(
             audit_repositories
@@ -1108,6 +1137,8 @@ pub(crate) async fn assemble_app_state_with(
         clusters,
         cluster_access,
         mcp_store,
+        personal_channels,
+        mail_guard,
         audit_log,
         audit_retention,
         admin_read,
@@ -1123,6 +1154,8 @@ pub(crate) async fn assemble_app_state_with(
         clusters,
         cluster_access,
         mcp_store,
+        personal_channels,
+        mail_guard,
         audit_log,
         audit_retention,
         platform_admin_read,

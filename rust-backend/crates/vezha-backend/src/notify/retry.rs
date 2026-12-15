@@ -44,7 +44,8 @@ use std::time::Duration;
 use tracing::warn;
 use uuid::Uuid;
 
-use crate::PgPool;
+use vezha_application::PersonalChannels;
+use vezha_application::personal_channels::DeadLetterRecord;
 
 /// Attempts in all: the first and two retries.
 pub(crate) const MAX_ATTEMPTS: u32 = 3;
@@ -262,47 +263,23 @@ pub(crate) fn kind_of(subject: &str) -> &'static str {
 /// carry it): `NULL` when the channel has been deleted since, the oldest of identical channels
 /// otherwise. The configuration is used for the lookup only; it is never stored or logged.
 pub(crate) async fn record_dead_letter(
-    pool: &PgPool,
+    store: &dyn PersonalChannels,
     user_id: Uuid,
     config_json: &str,
     letter: &DeadLetter,
 ) -> Result<(), String> {
-    let client = pool.get().await.map_err(|_| "no database connection")?;
-    let channel_id: Option<Uuid> = client
-        .query_opt(
-            "SELECT id FROM notification_channels \
-             WHERE user_id = $1 AND type = $2 AND config_json = $3 \
-             ORDER BY created_at, id LIMIT 1",
-            &[&user_id, &letter.channel_type, &config_json],
-        )
+    let record = DeadLetterRecord {
+        incident_id: letter.incident_id,
+        kind: letter.kind.to_string(),
+        channel_type: letter.channel_type.to_string(),
+        attempts: letter.attempts as i32,
+        error_class: letter.error_class.to_string(),
+    };
+    // the lookup, the insert and the prune are the port's three statements (three autocommits, as before the move)
+    let channel_id = store
+        .record_dead_letter(user_id, config_json, &record, DEAD_LETTER_MAX_ROWS)
         .await
-        .map_err(|e| format!("channel lookup failed: {e}"))?
-        .map(|row| row.get(0));
-    let attempts = letter.attempts as i32;
-    client
-        .execute(
-            "INSERT INTO notification_dead_letters \
-             (channel_id, incident_id, kind, channel_type, attempts, error_class) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
-            &[
-                &channel_id,
-                &letter.incident_id,
-                &letter.kind,
-                &letter.channel_type,
-                &attempts,
-                &letter.error_class,
-            ],
-        )
-        .await
-        .map_err(|e| format!("insert failed: {e}"))?;
-    client
-        .execute(
-            "DELETE FROM notification_dead_letters WHERE id <= \
-             (SELECT id FROM notification_dead_letters ORDER BY id DESC OFFSET $1 LIMIT 1)",
-            &[&DEAD_LETTER_MAX_ROWS],
-        )
-        .await
-        .map_err(|e| format!("prune failed: {e}"))?;
+        .map_err(|e| format!("dead letter store failed: {e}"))?;
     warn!(
         channel_id = ?channel_id,
         incident_id = ?letter.incident_id,

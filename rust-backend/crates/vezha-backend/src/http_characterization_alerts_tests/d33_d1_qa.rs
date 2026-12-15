@@ -177,7 +177,11 @@ async fn qa_a_create_cancelled_while_it_waits_for_the_user_lock_leaves_nothing()
         .expect("a holder");
     holder.batch_execute("BEGIN").await.unwrap();
     holder
-        .query(crate::CHANNEL_USER_LOCK_SQL, &[&a])
+        .query(
+            // (the lock of the OLD create statement, written out: the adapter's create must wait behind it, S-RAW-12)
+            "SELECT pg_advisory_xact_lock(hashtextextended('vezha:notification-channels:' || $1::uuid::text, 0))",
+            &[&a],
+        )
         .await
         .expect("the holder takes the lock");
 
@@ -1001,42 +1005,45 @@ fn qa_the_group_delete_commits_then_gives_the_connection_back_then_announces() {
 /// the guarded insert.
 #[test]
 fn qa_the_channel_pairs_run_inside_one_transaction_each() {
-    let source = crate::source_corpus::MAIN;
+    // VEZHA-29 S-RAW-12: the statements moved to the adapter's units (`personal_channels.rs`); the property is the same and is read where
+    // the code is now: each unit is ONE `transaction` (diesel-async's, begin and commit are its own) and its statements run inside it in
+    // the order below. (The behaviour is run, not only read, by `personal_channels_contract.rs` of the adapter: a planted trigger that
+    // refuses the second statement leaves the first rolled back.)
+    let source = include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs");
     for (name, first, second) in [
+        ("verify_unit", "nc::verified.eq(true)", "diesel::delete("),
+        ("delete_unit", "diesel::delete(nc::table", "diesel::delete("),
         (
-            "verify_channel_otp",
-            "UPDATE notification_channels SET verified = true",
-            "DELETE FROM otps",
-        ),
-        (
-            "delete_notification_channel",
-            "DELETE FROM notification_channels WHERE id = $1",
-            "DELETE FROM otps",
-        ),
-        (
-            "insert_notification_channel",
-            "CHANNEL_USER_LOCK_SQL",
-            ".execute(&sql, &params)",
+            "create",
+            "pg_advisory_xact_lock(",
+            "diesel::insert_into(nc::table)",
         ),
     ] {
         let body = function_body(source, name);
         let begin = body
-            .find(".begin()")
+            .find(".transaction::<")
             .unwrap_or_else(|| panic!("{name}: no transaction"));
-        let commit = body
-            .find("tx.commit()")
-            .unwrap_or_else(|| panic!("{name}: no commit"));
         let one = body
             .find(first)
             .unwrap_or_else(|| panic!("{name}: no `{first}`"));
-        let two = body[one..]
+        let two = body[one + first.len()..]
             .find(second)
-            .map(|n| n + one)
+            .map(|n| n + one + first.len())
             .unwrap_or_else(|| panic!("{name}: no `{second}` after the first statement"));
         assert!(
-            begin < one && one < two && two < commit,
-            "{name}: begin {begin}, {first} {one}, {second} {two}, commit {commit}"
+            begin < one && one < two,
+            "{name}: transaction {begin}, {first} {one}, {second} {two}"
         );
-        assert_eq!(body.matches("tx.commit()").count(), 1, "{name}: one commit");
+        assert_eq!(
+            body.matches(".transaction::<").count(),
+            1,
+            "{name}: one transaction"
+        );
+        // the units hold their connection through the transaction only: nothing runs on `conn` outside it
+        assert!(
+            !body[..begin].contains(".execute(conn")
+                && !body[..begin].contains(".execute(&mut conn"),
+            "{name}: a statement before the transaction"
+        );
     }
 }

@@ -36,12 +36,17 @@ use crate::identity::{
     IdentityStep, IdentityUserId, NewIdentityUser, TokenGrant, TokenSet, TokenVerifier,
     UserProfile,
 };
+use crate::mail_guard::{MailGuard, SendDecision, SendKey};
 use crate::mailer::{Mail, MailError, MailLimits, Mailer};
 use crate::mcp_store::{
     AuditRow as McpAuditRow, CallFacts as McpCallFacts, Grant as McpGrant, GrantRow as McpGrantRow,
     McpStore, MintOutcome, MintToken, RevokeAllAudit, RevokeAudit, RevokeOutcome,
     ServerMcp as McpServer, SettingsDecide, SettingsOutcome, Step, StepError,
     TokenListItem as McpTokenListItem, TokenRow as McpTokenRow,
+};
+use crate::personal_channels::{
+    ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
+    PersonalChannel, PersonalChannels, StepError as UnitError, VerifyAttempt, VerifyStep,
 };
 use crate::platform_admin_read::{
     AdminAccount, AdminCluster, AdminGeoBlock, AdminGlobalGeoBlock, AdminServerFilter,
@@ -52,6 +57,7 @@ use crate::platform_admin_read::{
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
 use vezha_domain::access::OwnerStanding;
+use vezha_domain::datetime::Timestamp;
 use vezha_domain::policy::LicenceFacts;
 
 /// Implements every port by failing it as "not wired".
@@ -656,5 +662,189 @@ impl McpStore for Unwired {
             step: Step::Begin,
             error: RepoError::NotWired(nw("mcp_store", "change_server_settings")),
         })
+    }
+}
+
+#[async_trait]
+impl PersonalChannels for Unwired {
+    async fn create_channel(
+        &self,
+        _channel: &NewPersonalChannel,
+        _unverified_email_cap: i64,
+    ) -> Result<ChannelInsert, UnitError<CreateStep>> {
+        Err(UnitError::new(
+            CreateStep::Probe,
+            RepoError::NotWired(nw("personal_channels", "create_channel")),
+        ))
+    }
+
+    async fn list_channels(&self, _user: Uuid) -> Result<Vec<PersonalChannel>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "list_channels",
+        )))
+    }
+
+    async fn find_channel(&self, _id: Uuid) -> Result<Option<PersonalChannel>, RepoError> {
+        Err(RepoError::NotWired(nw("personal_channels", "find_channel")))
+    }
+
+    async fn channel_owner(&self, _id: Uuid) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "channel_owner",
+        )))
+    }
+
+    async fn rename_channel(
+        &self,
+        _id: Uuid,
+        _user: Uuid,
+        _display_name: Option<&str>,
+    ) -> Result<Option<PersonalChannel>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "rename_channel",
+        )))
+    }
+
+    async fn delete_channel(&self, _id: Uuid) -> Result<(), UnitError<DeleteStep>> {
+        Err(UnitError::new(
+            DeleteStep::Begin,
+            RepoError::NotWired(nw("personal_channels", "delete_channel")),
+        ))
+    }
+
+    async fn resend_guard_expiry(&self, _channel: Uuid) -> Result<Option<Timestamp>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "resend_guard_expiry",
+        )))
+    }
+
+    async fn store_verification_code(
+        &self,
+        _channel: Uuid,
+        _code: &str,
+        _expires_at: Timestamp,
+    ) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "store_verification_code",
+        )))
+    }
+
+    async fn take_verify_attempt(
+        &self,
+        _channel: Uuid,
+        _now: Timestamp,
+        _max_attempts: i32,
+    ) -> Result<VerifyAttempt, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "take_verify_attempt",
+        )))
+    }
+
+    async fn take_lifetime_attempt(
+        &self,
+        _channel: Uuid,
+        _now: Timestamp,
+        _locked_until: Timestamp,
+        _failure_cap: i32,
+    ) -> Result<LifetimeAttempt, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "take_lifetime_attempt",
+        )))
+    }
+
+    async fn verify_channel(&self, _channel: Uuid) -> Result<(), UnitError<VerifyStep>> {
+        Err(UnitError::new(
+            VerifyStep::Begin,
+            RepoError::NotWired(nw("personal_channels", "verify_channel")),
+        ))
+    }
+
+    async fn sweep_expired_telegram_links(
+        &self,
+        _older_than_secs: i64,
+        _limit: i64,
+    ) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "sweep_expired_telegram_links",
+        )))
+    }
+
+    async fn store_telegram_link(
+        &self,
+        _id: Uuid,
+        _user: Uuid,
+        _token_hash: &str,
+        _expires_at: Timestamp,
+    ) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "store_telegram_link",
+        )))
+    }
+
+    async fn redeem_telegram_link(
+        &self,
+        _spellings: &[String],
+        _channel_id: Uuid,
+        _config_json: &str,
+    ) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "redeem_telegram_link",
+        )))
+    }
+
+    async fn record_dead_letter(
+        &self,
+        _user: Uuid,
+        _config_json: &str,
+        _letter: &DeadLetterRecord,
+        _keep: i64,
+    ) -> Result<Option<Uuid>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "personal_channels",
+            "record_dead_letter",
+        )))
+    }
+}
+
+#[async_trait]
+impl MailGuard for Unwired {
+    async fn take_day_slot(&self, _day_start: Timestamp, _ceiling: i64) -> Result<bool, RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "take_day_slot")))
+    }
+
+    async fn purge_day_slots(&self, _before: Timestamp) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "purge_day_slots")))
+    }
+
+    async fn release_day_slot(&self, _day_start: Timestamp) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "release_day_slot")))
+    }
+
+    async fn reserve_send(
+        &self,
+        _key: &SendKey,
+        _now: Timestamp,
+        _per_hour: i64,
+        _per_day: i64,
+    ) -> Result<SendDecision, RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "reserve_send")))
+    }
+
+    async fn purge_sends(&self, _key: &SendKey, _before: Timestamp) -> Result<u64, RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "purge_sends")))
+    }
+
+    async fn refund_user_send(&self, _user: Uuid, _at: Timestamp) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("mail_guard", "refund_user_send")))
     }
 }

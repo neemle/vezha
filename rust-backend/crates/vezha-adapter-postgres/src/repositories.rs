@@ -32,7 +32,9 @@ use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
+use crate::mail_guard::PgMailGuard;
 use crate::mcp_store::PgMcpStore;
+use crate::personal_channels::PgPersonalChannels;
 use crate::platform_admin_read::PgPlatformAdminRead;
 use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
@@ -164,6 +166,16 @@ pub struct PgRepositories {
     /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
     /// writes may wait for a lock. No connection is added to a process.
     pub mcp: PgMcpStore,
+    /// The legacy per-user Email / Telegram channels (VEZHA-29 S-RAW-12): the channel writes, the verification codes and their counters, the
+    /// Telegram link tokens, the dead letters. On the FAVOURITES pool: every call WRITES, and a write can wait for a lock (the create unit
+    /// waits for the user's advisory lock, a counter row is locked by the senders of one address); the notification pool is the alert
+    /// DELIVERY path's (a flood of verification requests must not hold its two connections) and it is built by the business API alone,
+    /// while the notification worker, which records the dead letters and redeems the link tokens, builds only the favourites class. No
+    /// connection is added to a process.
+    pub personal_channels: PgPersonalChannels,
+    /// The database side of the verification-mail limits (VEZHA-29 S-RAW-12), on the favourites pool for the same reason: its writes are
+    /// locks on a counter row (the global day total is ONE row every send takes).
+    pub mail_guard: PgMailGuard,
     /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
     /// reconciliation read (VEZHA-29 S-RAW-9), on the DIRECTORY pool: it only READS (no writer holds a connection of this pool, and the
     /// pool's `lock_timeout` ends a read that waits for a migration's lock), and it is the existing class of the reads the routes make. The
@@ -189,6 +201,8 @@ impl PgRepositories {
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
             mcp: PgMcpStore::new(favorites_pool.clone()),
+            personal_channels: PgPersonalChannels::new(favorites_pool.clone()),
+            mail_guard: PgMailGuard::new(favorites_pool.clone()),
             admin_read: PgPlatformAdminRead::new(directory_pool.clone()),
             directory_pool,
             favorites_pool,

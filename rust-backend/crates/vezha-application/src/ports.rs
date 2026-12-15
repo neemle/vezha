@@ -15,8 +15,10 @@ use crate::event_bus::EventBus;
 use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
+use crate::mail_guard::MailGuard;
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
+use crate::personal_channels::PersonalChannels;
 use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
@@ -55,6 +57,12 @@ pub struct Ports {
     /// What the MCP module reads and writes: the access tokens of a cluster, their grants, the per-server MCP settings and the audit
     /// rows of the calls and of the administration (Postgres, VEZHA-29 S-RAW-3).
     pub mcp_store: Arc<dyn McpStore>,
+    /// The legacy per-user Email / Telegram channel path: the channels, their verification codes and attempt counters, the Telegram link
+    /// tokens and the dead letters of the notification worker (Postgres, VEZHA-29 S-RAW-12).
+    pub personal_channels: Arc<dyn PersonalChannels>,
+    /// The database side of the verification-mail limits: the global day ceiling and the per-address and per-user send logs (Postgres,
+    /// VEZHA-29 S-RAW-12). A failed call REFUSES the mail (fail closed).
+    pub mail_guard: Arc<dyn MailGuard>,
     /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
     /// S-RAW-13).
     pub audit_log: Arc<dyn AuditLog>,
@@ -89,6 +97,8 @@ impl Ports {
             clusters: unwired.clone(),
             cluster_access: unwired.clone(),
             mcp_store: unwired.clone(),
+            personal_channels: unwired.clone(),
+            mail_guard: unwired.clone(),
             audit_log: unwired.clone(),
             audit_retention: unwired.clone(),
             platform_admin_read: unwired,

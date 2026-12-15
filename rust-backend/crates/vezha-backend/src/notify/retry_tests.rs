@@ -15,13 +15,13 @@ use uuid::Uuid;
 use super::incident_link::{self, DEFAULT_INCIDENT_LINK_BASE, incident_url_on};
 use super::retry::{self, DeadLetter, FailureClass, RetryPolicy, Sleeper};
 use super::{DeliveryLimits, DeliveryStats, run_with_deps};
-use crate::PgPool;
 use crate::alert_pipeline::wait_until;
 use crate::mail_stub::SmtpConfig;
 use crate::mail_stub::{MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 use crate::pg_test_harness::TestDb;
 use crate::telegram_stub::{TelegramMode, TelegramStub};
+use vezha_application::PersonalChannels;
 
 const SUBJECT: &str = "vezha.notification.request";
 
@@ -84,7 +84,7 @@ impl Drop for Run {
 async fn start(
     limits: DeliveryLimits,
     sleeper: Sleeper,
-    dead_letters: Option<PgPool>,
+    dead_letters: Option<Arc<dyn PersonalChannels>>,
     smtp: Option<SmtpConfig>,
     bot_token: Option<String>,
 ) -> Run {
@@ -741,16 +741,15 @@ fn the_evaluator_builds_no_link_of_its_own() {
 
 struct World {
     _db: TestDb,
-    pool: PgPool,
+    pool: Arc<dyn PersonalChannels>,
     client: tokio_postgres::Client,
     user: Uuid,
 }
 
 async fn world() -> World {
     let db = TestDb::create().await.expect("create the database");
-    let pool = PgPool::new(db.url(), "notify-retry-tests")
-        .await
-        .expect("pool");
+    // (S-RAW-12: the dead letters go through the port over the real adapter)
+    let pool: Arc<dyn PersonalChannels> = crate::sraw12_test_store_tests::adapters(db.url(), 2).0;
     let client = crate::connect_postgres(db.url(), "notify-retry-tests-reader")
         .await
         .expect("reader");
@@ -981,7 +980,7 @@ async fn a_channel_that_is_gone_leaves_a_dead_letter_with_no_channel_id() {
         attempts: 3,
         error_class: "timeout",
     };
-    retry::record_dead_letter(&w.pool, w.user, r#"{"chat_id":1}"#, &letter)
+    retry::record_dead_letter(w.pool.as_ref(), w.user, r#"{"chat_id":1}"#, &letter)
         .await
         .unwrap();
     assert_eq!(w.letters().await, ["||other|Telegram|3|timeout|true"]);
@@ -1006,7 +1005,7 @@ async fn the_table_keeps_the_newest_thousand_dead_letters() {
         attempts: 1,
         error_class: "smtp_permanent",
     };
-    retry::record_dead_letter(&w.pool, w.user, "{}", &letter)
+    retry::record_dead_letter(w.pool.as_ref(), w.user, "{}", &letter)
         .await
         .unwrap();
     let rows = w.letters().await;

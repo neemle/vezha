@@ -258,22 +258,3 @@ pub(crate) async fn table_exists(
         .map_err(|err| db_error("failed to inspect database schema", err))?;
     Ok(row.get::<_, bool>(0))
 }
-
-pub(crate) async fn column_exists(
-    client: &tokio_postgres::Client,
-    table_name: &str,
-    column_name: &str,
-) -> Result<bool, ApiError> {
-    let row = client
-        .query_one(
-            "SELECT EXISTS (
-                SELECT 1
-                FROM information_schema.columns
-                WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2
-            )",
-            &[&table_name, &column_name],
-        )
-        .await
-        .map_err(|err| db_error("failed to inspect table columns", err))?;
-    Ok(row.get::<_, bool>(0))
-}
