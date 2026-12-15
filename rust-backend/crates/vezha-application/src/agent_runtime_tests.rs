@@ -151,7 +151,7 @@ fn an_owner_without_an_account_reads_no_policy_and_a_missing_standing() {
     use vezha_domain::access::OwnerState;
     let runtime = double();
     block_on(async {
-        let cluster = runtime.cluster(Uuid::new_v4(), None).await;
+        let cluster = runtime.cluster(Uuid::from_u128(0x7b), None).await;
         let server = runtime.server(cluster).await;
         let row = runtime
             .policy_row(server)

@@ -790,7 +790,10 @@ async fn every_other_write_of_the_two_ports_is_an_error_when_its_commit_fails_to
         runtime.record_hello(server, hello()).await.is_err(),
         "record_hello"
     );
-    assert!(runtime.touch_last_seen(server).await.is_err(), "touch_last_seen");
+    assert!(
+        runtime.touch_last_seen(server).await.is_err(),
+        "touch_last_seen"
+    );
     accept_again(&mut conn, "servers").await;
 
     // issue: an explicit transaction (the cleanup and the insert)
