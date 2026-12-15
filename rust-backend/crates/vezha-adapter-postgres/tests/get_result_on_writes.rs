@@ -1203,6 +1203,7 @@ fn qa_the_stronger_rule_sees_what_the_scan_is_blind_to() {
 #[test]
 fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
     let mut named: Vec<String> = Vec::new();
+    let mut by_name: Vec<String> = Vec::new();
     for (file, text) in crate_texts() {
         for (line, function) in strong_sites(&text) {
             let allowed = ALLOWED
@@ -1210,6 +1211,7 @@ fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
                 .any(|(f, n, _, _)| *f == file && *n == function);
             if !allowed {
                 named.push(format!("{file}:{line} fn {function}"));
+                by_name.push(format!("{file} fn {function}"));
             }
         }
     }
@@ -1217,8 +1219,22 @@ fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
         "the stronger rule names {} site(s) the scan does not: {named:#?}",
         named.len()
     );
-    // the count is the finding: zero means the stronger rule is a free tightening of the guard on today's tree
-    assert!(named.is_empty(), "{named:#?}");
+    // the count is the finding. It was zero on the S-RAW-12b tree (the stronger rule a free tightening of the guard). The integration of
+    // S-RAW-7b (batch 18) adds exactly TWO named sites, both READS: a `SELECT` read with `get_result` (a read has no COMMIT to hide, so it is
+    // not the defect this file guards) inside a function that also holds a write or a savepoint, which the function-level rule cannot tell
+    // apart. They are pinned by (file, function), one site each: a THIRD site, a second `get_result` in either function, or a new function
+    // fails here, and either of the two turning into a write is named by the real scan above (no allow-list entry is made for them).
+    by_name.sort();
+    assert_eq!(
+        by_name,
+        vec![
+            // `diesel::select(clock!().lt(at)).get_result(conn)`: the "is this token still good" read before the insert of the restore
+            "agent_runtime.rs fn restore".to_string(),
+            // `diesel::select(to_regclass(..).is_not_null()).get_result::<bool>(tx)`: the probe before the savepoint of the legacy cleanup
+            "server_registry.rs fn clear_legacy_rows".to_string(),
+        ],
+        "{named:#?}"
+    );
 }
 
 #[test]
