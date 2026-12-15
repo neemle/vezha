@@ -1310,7 +1310,7 @@ impl World {
 }
 
 /// One line per row of the answer: the status (and the `Retry-After` of a 503), then the rows of an array, each compact.
-fn render(label: &str, status: u16, retry_after: Option<&str>, body: &str) -> String {
+fn render(label: &str, status: u16, retry_after: Option<&str>, body: &str, seen: &str) -> String {
     let mut out = String::new();
     let head = match retry_after {
         Some(secs) => format!("{label} | {status} (retry-after {secs})"),
@@ -1322,18 +1322,35 @@ fn render(label: &str, status: u16, retry_after: Option<&str>, body: &str) -> St
             // heap decides), so the transcript puts them in a total one of its own; the order the statement does promise (the day, newest
             // first) is kept.
             if items.iter().all(|item| item.get("activatesAt").is_some()) {
+                // (no id the handlers made is part of the key: it is random, and the order would follow it)
                 let rest = |v: &Value| {
-                    ["licenseId", "deactivatedAt", "isPending", "serverId", "level", "endDate"]
+                    ["deactivatedAt", "isPending", "serverId", "level", "endDate", "durationMonths"]
                         .iter()
                         .map(|key| v[*key].to_string())
+                        .chain(std::iter::once(
+                            v["licenseId"]
+                                .as_str()
+                                .filter(|id| id.get(1..23) == Some("0000000-0000-4000-8000"))
+                                .unwrap_or("")
+                                .to_string(),
+                        ))
                         .collect::<Vec<_>>()
                         .join("|")
+                };
+                // rows that tie on everything else (the same licence attached twice, both released the same day) are put in the order
+                // their ids first appeared in this transcript (the handlers' answers before this one), which is the order they were made in
+                let born = |v: &Value| {
+                    v["id"]
+                        .as_str()
+                        .and_then(|id| seen.find(id))
+                        .unwrap_or(usize::MAX)
                 };
                 items.sort_by(|a, b| {
                     b["activatesAt"]
                         .as_str()
                         .cmp(&a["activatesAt"].as_str())
                         .then_with(|| rest(a).cmp(&rest(b)))
+                        .then_with(|| born(a).cmp(&born(b)))
                 });
             }
             let _ = writeln!(out, "{head} | array of {}", items.len());
@@ -1512,7 +1529,8 @@ async fn licence_story(situation: &Situation) -> (String, usize) {
         requests += 1;
         let (status, retry_after, body) = world.run(step).await;
         let line = format!("{label} | {} | {}", step.who.label(), step.label);
-        out.push_str(&render(&line, status, retry_after.as_deref(), &body));
+        let shown = render(&line, status, retry_after.as_deref(), &body, &out);
+        out.push_str(&shown);
         if step.write {
             out.push_str(&snapshot(&world, &format!("{line} | after"), &LICENCE_TABLES).await);
         }
@@ -1578,12 +1596,14 @@ async fn accounts_story(situation: &Situation) -> (String, usize) {
             }
             _ => response.text(),
         };
-        out.push_str(&render(
+        let shown = render(
             &line,
             response.status.as_u16(),
             response.header("retry-after"),
             &text,
-        ));
+            &out,
+        );
+        out.push_str(&shown);
         out.push_str(&snapshot(&world, &format!("{line} | after"), &ACCOUNT_TABLES).await);
     }
     (scrub(&out, &world.days), requests)
