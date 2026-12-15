@@ -232,6 +232,8 @@ mod ip_stick_qa_tests;
 #[cfg(test)]
 mod licence_resolver_tests;
 #[cfg(test)]
+mod licences_accounts_sraw11_xdiff_tests;
+#[cfg(test)]
 mod live_session_count_tests;
 mod log_filter;
 #[cfg(test)]
