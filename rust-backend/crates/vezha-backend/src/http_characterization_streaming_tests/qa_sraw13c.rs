@@ -107,6 +107,22 @@ async fn qac_the_unauthorised_never_reach_the_gate_and_a_second_reader_gets_a_re
             second.header("retry-after").is_some(),
             "a retryable refusal says when to retry"
         );
+        // FLIPPED by S-RAW-13d (QC-F5: the refusal was the pool's `0x00090001` "database temporarily unavailable", the code and the words of
+        // a database outage): a code and a message of its own, the same status and the same hint
+        assert_eq!(second.header("retry-after"), Some("5"));
+        assert!(
+            second.text().contains("\"code\":\"0x00090002\"")
+                && second
+                    .text()
+                    .contains("\"error\":\"audit log busy, retry\""),
+            "{}",
+            second.text()
+        );
+        assert!(
+            !second.text().contains("0x00090001") && !second.text().contains("database"),
+            "not the database's outage answer: {}",
+            second.text()
+        );
         let body = second.text().to_lowercase();
         for word in [
             "gate",

@@ -196,6 +196,13 @@ async fn qac_lab_pages_abandoned_by_their_readers_against_the_gate_of_one_place(
                 }
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
+            // FLIPPED by S-RAW-13d (QC-F1: the `cancel` arm used to peak at 7 to 11 page statements behind a gate of ONE): whatever the readers
+            // do, the server never runs more page statements than the gate has places (sampled every 50 ms; no clock is asserted)
+            assert!(
+                peak_pages <= crate::bootstrap::config::AUDIT_PAGE_CONCURRENCY as i64,
+                "arm {arm}, round {round}: the server ran {peak_pages} page statements at once behind a gate of {}",
+                crate::bootstrap::config::AUDIT_PAGE_CONCURRENCY
+            );
             if round == 0 {
                 continue; // warm-up round
             }

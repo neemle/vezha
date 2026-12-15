@@ -288,9 +288,20 @@ fn the_pages_of_the_audit_read_take_a_pinned_part_of_the_class_and_the_writes_ke
         .nth(1)
         .and_then(|rest| rest.split("\n}\n").next())
         .expect("open_pg_adapters_on");
+    // S-RAW-13d: the policy (the page gate and the write bound) is ONE function, `audit_log_policy`, which the wiring and the tests call
     assert!(
-        composed.contains(".with_page_concurrency(AUDIT_PAGE_CONCURRENCY)"),
-        "open_pg_adapters_on must pass the page gate of the audit log"
+        composed.contains("audit_log_policy(audit_repositories.audit)"),
+        "open_pg_adapters_on must put the audit log through the policy (the page gate, the write bound)"
+    );
+    let policy = config
+        .split("pub(crate) fn audit_log_policy(")
+        .nth(1)
+        .and_then(|rest| rest.split("\n}\n").next())
+        .expect("audit_log_policy");
+    assert!(
+        policy.contains(".with_page_concurrency(AUDIT_PAGE_CONCURRENCY)")
+            && policy.contains(".with_write_bound(AUDIT_WRITE_BOUND)"),
+        "the policy must pass the page gate and the write bound of the audit log"
     );
 }
 
@@ -509,51 +520,12 @@ fn the_lines_of_the_production_path_go_through_the_one_gate_of_a_pinned_window()
 // ---------------------------------------------------------------------------------------------------------------------------------
 
 /// The doc of `REPOSITORY_POOL_MAX_SIZE` states the per-replica total and what it means for the server's `max_connections` (QF-1 of the
-/// S-RAW-13b QA: it still said 22 after the audit class made it 30). The numbers are computed from the constants, so a class that is
-/// added or grown makes the doc wrong and this test red.
+/// S-RAW-13b QA: it still said 22 after the audit class made it 30). S-RAW-13d (QC-F4 of the S-RAW-13c QA): every figure is DERIVED from the
+/// constants and the list of the modes (`sraw13d_tests::connection_budget`), none is typed here (the first pin typed `31 + 20` and 51, so a
+/// mode whose default grew left it green with the doc wrong, and the standalone containers' MCP stores were missing: 55, not 51).
 #[test]
 fn the_doc_of_the_pool_budget_states_the_budget_the_constants_make() {
-    use crate::bootstrap::config::{
-        ACCOUNT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
-    };
-    let in_tree = crate::pg_pool::PoolConfig::default_max_size(crate::ServiceMode::BusinessApi);
-    let replica = in_tree
-        + REPOSITORY_POOL_MAX_SIZE
-        + ACCOUNT_POOL_MAX_SIZE
-        + FAVORITES_POOL_MAX_SIZE
-        + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + AUDIT_POOL_MAX_SIZE;
-    assert_eq!(replica, 30);
-    // one container of every mode (the in-tree defaults: 31 with the business API's adapter pools, 20 for the other seven modes)
-    let one_per_mode = 31 + 20;
-    let fits = (100 - 3 - one_per_mode) / replica;
-    assert_eq!(
-        fits, 1,
-        "one EXTRA business-api replica fits a default server"
-    );
-    let three_replicas = one_per_mode + 2 * replica;
-    assert_eq!(three_replicas, 111);
-    let config = include_str!("bootstrap/config.rs");
-    let doc_start = config
-        .find("pub(crate) const REPOSITORY_POOL_MAX_SIZE")
-        .expect("the constant");
-    let doc = &config[..doc_start];
-    let doc = &doc[doc
-        .rfind("/// The most connections the DIRECTORY pool")
-        .unwrap()..];
-    let flat = doc.replace("\n/// ", " ");
-    for expected in [
-        format!("= **{replica}** connections"),
-        format!(
-            "TWO business-api replicas fit ({one_per_mode} + {replica} = {})",
-            one_per_mode + replica
-        ),
-        format!("THREE come to {three_replicas}"),
-        "max_connections".to_string(),
-        "The owner checks the real replica count".to_string(),
-    ] {
-        assert!(flat.contains(&expected), "the doc must say `{expected}`");
-    }
+    crate::sraw13d_tests::the_budget_doc_states_what_the_constants_make();
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -633,23 +605,43 @@ fn the_audit_port_bounds_its_insert_and_gates_its_pages_before_the_connection() 
         .nth(1)
         .and_then(|rest| rest.split("async fn page(").next())
         .expect("append");
+    // S-RAW-13d (QC-F3): the insert is awaited through the WRITE bound, which is the pool's statement bound unless the composition root
+    // tightened it (`PgAuditLog::write_bound`: never above the pool's); the pin is the same fact in the new shape
     assert!(
-        append.contains("within_statement_bound(&self.pool,"),
-        "the insert is awaited through the pool's statement bound"
+        append.contains("within(self.write_bound(),"),
+        "the insert is awaited through the write bound of the port"
     );
     assert!(
         append.find("checkout(").unwrap_or(usize::MAX)
-            < append.find("within_statement_bound(").unwrap_or(0),
-        "the checkout has its own bound; the statement bound starts after it"
+            < append.find("within(self.write_bound(),").unwrap_or(0),
+        "the checkout has its own bound; the write bound starts after it"
     );
     assert!(
         !append.contains("retry") && append.matches(".execute(").count() == 1,
         "one attempt: a retry after a lost answer would be a second row"
     );
-    let page = code.split("async fn page(").nth(1).expect("page");
+    // S-RAW-13d (QC-F1): the connection is taken by `run_page`, in the TASK that owns the place; the pin is the same fact in the new shape:
+    // `page` takes the place, hands it to the task (`owned_by_a_task(place, ..`) and takes no connection itself, and the task is the only
+    // place that checks one out for a page
+    let page = code
+        .split("async fn page(")
+        .nth(1)
+        .and_then(|rest| rest.split("#[cfg(test)]").next())
+        .expect("page");
     assert!(
-        page.find(".admit(").unwrap_or(usize::MAX) < page.find("checkout(").unwrap_or(0),
-        "a page has its place before it takes a connection"
+        page.find(".admit(").unwrap_or(usize::MAX)
+            < page.find("owned_by_a_task(place,").unwrap_or(0)
+            && !page.contains("checkout("),
+        "a page has its place before it takes a connection, and hands it to the task that takes the connection"
+    );
+    let run_page = code
+        .split("async fn run_page(")
+        .nth(1)
+        .and_then(|rest| rest.split("#[async_trait]").next())
+        .expect("run_page");
+    assert!(
+        run_page.contains("checkout(&pool)") && !run_page.contains(".admit("),
+        "the task takes the connection; the place came with it"
     );
     let (_, call) = sources
         .iter()

@@ -739,7 +739,10 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
         + AUDIT_POOL_MAX_SIZE;
     let per_extra_replica = in_tree(BusinessApi) + adapter_pools;
-    let fixed = one_per_mode_in_tree + adapter_pools;
+    // FLIPPED by S-RAW-13d (QC-F4 of the S-RAW-13c QA): the standalone ingress and enrolment containers also hold the MCP store, on the
+    // favourites class, so one container of every mode is up to 55, not 51
+    let standalone_stores = [Ingress, Enrollment].len() * FAVORITES_POOL_MAX_SIZE;
+    let fixed = one_per_mode_in_tree + adapter_pools + standalone_stores;
     assert_eq!(
         one_per_mode_in_tree, 31,
         "the in-tree pools of the eight modes"
@@ -751,7 +754,7 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
     );
     let reserved_and_headroom = 3; // superuser_reserved_connections
     let extra_replicas = (100 - reserved_and_headroom - fixed) / per_extra_replica;
-    assert_eq!(fixed, 51, "one container per mode, every pool full");
+    assert_eq!(fixed, 55, "one container per mode, every pool full");
     assert_eq!(
         extra_replicas, 1,
         "a default server (max_connections 100) carries the business API twice with every pool full; a third replica needs a larger \

@@ -50,6 +50,60 @@ pub(crate) async fn within_statement_bound<T>(
     within(pool.statement_bound(), statement).await
 }
 
+/// The side of a call that is run by [`owned_by_a_task`] which tells the task whether anybody still waits for its answer.
+pub(crate) struct Caller {
+    watch: tokio::sync::watch::Receiver<()>,
+}
+
+impl Caller {
+    /// Has the caller gone away (its future was dropped: the HTTP client disconnected, a proxy gave up)? A page that finds this
+    /// between two statements does not start the next one.
+    pub(crate) fn is_gone(&self) -> bool {
+        self.watch.has_changed().is_err()
+    }
+
+    /// Completes when the caller has gone away (never, while it waits).
+    pub(crate) async fn gone(&mut self) {
+        // nothing is ever sent on the channel: `changed` ends when the caller's end is dropped
+        let _ = self.watch.changed().await;
+    }
+}
+
+/// The task of [`owned_by_a_task`] ended without an answer: it panicked.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct TaskEnded;
+
+/// Runs `work` in a task of its own that OWNS `place` (a permit of a gate) and everything `work` holds (the connection), and waits for its
+/// answer (VEZHA-29 S-RAW-13d, QC-F1 of the S-RAW-13c QA). A gate whose permit travels with the CALLER's future gives the place back when the
+/// caller goes away (the HTTP client disconnected), and the statement the caller had started goes on running on the SERVER: the database
+/// then runs more statements than the gate has places (eight abandoned pages behind a gate of one were eight page statements at once, the
+/// write p95 of the lab went from 3.5 to 5.9 ms to 60 to 80 ms). Here the place is released when the TASK ends, which is when the statement
+/// it was running has ended (answered, failed, or cut at its client bound by [`within_statement_bound`]) and its connection is back in
+/// the pool or closed: whoever waits for the answer may go away, the task finishes what it started (and `work` may ask the [`Caller`]
+/// whether to start the next statement at all). The place is released BEFORE the answer is sent, so a caller that is answered finds the
+/// place free. A panic of `work` drops the place and the connection with the task and is [`TaskEnded`].
+pub(crate) async fn owned_by_a_task<T, F, Fut>(
+    place: tokio::sync::OwnedSemaphorePermit,
+    work: F,
+) -> Result<T, TaskEnded>
+where
+    T: Send + 'static,
+    F: FnOnce(Caller) -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    // `waiting` lives as long as this future: dropping the future (or ending it) is what `Caller::gone` reports
+    let (waiting, watch) = tokio::sync::watch::channel(());
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let outcome = work(Caller { watch }).await;
+        drop(place);
+        let _ = answer.send(outcome);
+    });
+    let outcome = answered.await.map_err(|_| TaskEnded);
+    drop(waiting);
+    outcome
+}
+
 /// Ends a call: a connection that the error says is unusable (closed, an aborted transaction) is thrown away, not given back
 /// to the pool; any other connection is given back (its transaction, if there was one, ended with the call); the error leaves as
 /// the port's.
@@ -170,6 +224,128 @@ mod tests {
             pool_with(None).acquire_bound(),
             crate::config::DEFAULT_ACQUIRE_TIMEOUT
         );
+    }
+
+    fn one_place() -> (
+        std::sync::Arc<tokio::sync::Semaphore>,
+        tokio::sync::OwnedSemaphorePermit,
+    ) {
+        let places = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+        let place = places
+            .clone()
+            .try_acquire_owned()
+            .expect("the only place is free");
+        (places, place)
+    }
+
+    /// VEZHA-29 S-RAW-13d (QC-F1 of the S-RAW-13c QA), plain tier, paused clock: the place travels with the TASK, not with the caller's
+    /// future. The caller goes away (its future is dropped) while the statement runs; the place is still taken, at every instant, until
+    /// the statement has ended, and is free the moment it has. (The tree before the fix held the permit in the caller's future: it was
+    /// back the instant the caller was dropped, and the server went on running the statement beside the next page.)
+    #[tokio::test(start_paused = true)]
+    async fn a_place_stays_owned_until_the_statement_has_ended_when_the_caller_goes_away() {
+        let (places, place) = one_place();
+        let statement = Duration::from_secs(10);
+        let caller = tokio::spawn(owned_by_a_task(place, move |_caller| async move {
+            tokio::time::sleep(statement).await;
+            7u8
+        }));
+        tokio::task::yield_now().await;
+        caller.abort();
+        let _ = caller.await;
+        assert_eq!(
+            places.available_permits(),
+            0,
+            "the caller left: the statement runs on"
+        );
+        tokio::time::sleep(statement - Duration::from_millis(1)).await;
+        assert_eq!(
+            places.available_permits(),
+            0,
+            "one millisecond before the statement ends the place is still taken"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert_eq!(
+            places.available_permits(),
+            1,
+            "the statement ended: the place is back"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_task_answers_a_caller_that_waits_and_has_given_the_place_back_before_it() {
+        let (places, place) = one_place();
+        let for_task = places.clone();
+        let answer = owned_by_a_task(place, move |caller| async move {
+            assert!(!caller.is_gone(), "a caller that waits is not gone");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            // the place is released after the work and BEFORE the answer: seen from inside, still taken
+            assert_eq!(for_task.available_permits(), 0);
+            "answer"
+        })
+        .await;
+        assert_eq!(answer, Ok("answer"));
+        assert_eq!(
+            places.available_permits(),
+            1,
+            "a caller that has its answer finds the place free"
+        );
+    }
+
+    /// On several threads, where the answer can be read the instant it is sent: the place is released BEFORE the answer, never after it (a
+    /// caller that is answered and asks again at once must find the place free, not queue behind a task that has not yet let go).
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_caller_that_is_answered_finds_the_place_free_on_every_thread() {
+        for round in 0..3000 {
+            let (places, place) = one_place();
+            let answer = owned_by_a_task(place, |_caller| async { 1u8 }).await;
+            assert_eq!(answer, Ok(1));
+            assert_eq!(
+                places.available_permits(),
+                1,
+                "round {round}: the place must be free when the answer is"
+            );
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_task_is_told_when_its_caller_has_gone_and_may_leave_the_next_statement_unstarted()
+    {
+        let (_places, place) = one_place();
+        let (seen_tx, seen_rx) = tokio::sync::oneshot::channel();
+        let (go_tx, go_rx) = tokio::sync::oneshot::channel::<()>();
+        let caller = tokio::spawn(owned_by_a_task(place, move |mut caller| async move {
+            assert!(!caller.is_gone());
+            // the first statement: the caller is dropped while it runs
+            let _ = go_rx.await;
+            let flagged = caller.is_gone();
+            // `gone` completes at once for a caller that has gone
+            caller.gone().await;
+            let _ = seen_tx.send(flagged);
+        }));
+        tokio::task::yield_now().await;
+        caller.abort();
+        let _ = caller.await;
+        let _ = go_tx.send(());
+        assert_eq!(
+            seen_rx.await,
+            Ok(true),
+            "the task sees that nobody waits for its answer"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_task_that_panics_gives_its_place_back_and_is_task_ended() {
+        let (places, place) = one_place();
+        let outcome = owned_by_a_task(place, |_caller| async {
+            if true {
+                panic!("the page task panicked (the test's own)");
+            }
+            0u8
+        })
+        .await;
+        assert_eq!(outcome, Err(TaskEnded));
+        assert_eq!(places.available_permits(), 1, "a panic leaks no place");
     }
 
     fn pool_of_one() -> PgPool {

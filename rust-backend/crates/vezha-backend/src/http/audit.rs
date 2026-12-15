@@ -69,8 +69,16 @@ pub(crate) async fn get_audit_by_cluster(
         )
         .await
         .map_err(|failure| {
+            // VEZHA-29 S-RAW-13d (QC-F5 of the S-RAW-13c QA): a reader that found the audit read busy is told so, not that the database
+            // is down: the pages of the audit read run one at a time (`AUDIT_PAGE_CONCURRENCY`) and this one waited for its place in vain
+            if failure.step == PageStep::Busy {
+                tracing::debug!(error = %failure, "the audit read is busy, the answer is a 503 to retry");
+                return ApiError::audit_read_busy();
+            }
             let message = match failure.step {
-                PageStep::Connect | PageStep::Rows => "failed to list audit entries",
+                PageStep::Busy | PageStep::Connect | PageStep::Rows => {
+                    "failed to list audit entries"
+                }
                 PageStep::Exists => "failed to inspect database schema",
                 PageStep::Count => "failed to count audit entries",
             };
@@ -154,9 +162,10 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
 /// **The wait for the answer is bounded (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA).** The session paths write the `TerminalClose` row
 /// BEFORE they release the socket, so a write that is never answered would hold a user's session: a write issued into a network black
 /// hole within the verify window of its connection waited for the kernel's `tcp_user_timeout` (30 s; the kernel's 15 minutes where an
-/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the pool's
-/// statement bound plus a grace (15.1 s on the audit pool: `PgPool::statement_bound`, one rung of the pool ladder between the
-/// repositories' `statement_timeout` and `tcp_user_timeout`), throws that connection away (it is never handed out again) and answers
+/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the write bound
+/// (S-RAW-13d, QC-F3 of the S-RAW-13c QA: `AUDIT_WRITE_BOUND`, 3 s, measured; it was the pool's statement bound plus a grace, 15.1 s on the
+/// audit pool, which held a session end 15 s and 20 s with typed lines queued behind it, and the pool's bound is still the cap of the
+/// write bound), throws that connection away (it is never handed out again) and answers
 /// `ConnectionLost`; this function counts it like every other lost row (`record_audit_write_failure`: the count, one ERROR line, the
 /// action still done). There is NO retry-once instead: where the answer is what was lost the statement had run, and the S-RAW-13b QA
 /// measured a DUPLICATE row at 27 of 27 server-to-client cut positions with one; a bounded loss that is counted is the policy, a second

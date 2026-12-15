@@ -378,6 +378,12 @@ mod sraw13c_lab_tests;
 #[cfg(test)]
 mod sraw13c_tests;
 #[cfg(test)]
+mod sraw13d_db_tests;
+#[cfg(test)]
+mod sraw13d_lab_tests;
+#[cfg(test)]
+mod sraw13d_tests;
+#[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
 pub(crate) use pg_pool::{BackoffClock, ReconnectBackoff};

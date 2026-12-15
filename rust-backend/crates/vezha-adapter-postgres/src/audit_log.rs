@@ -20,6 +20,15 @@
 //! connection thrown away, and the caller counts the row as lost like any other fail-open loss, where it used to wait for the kernel's 30 s
 //! with a user's session behind it. (2) The pages of the cluster read pass a gate of [`DEFAULT_PAGE_CONCURRENCY`] places before they take a
 //! connection, so slow pages cannot hold the connections the audit writes need.
+//!
+//! VEZHA-29 S-RAW-13d, the findings of the S-RAW-13c QA. (QC-F1) The place of the gate is owned by the TASK that runs the page
+//! (`call::owned_by_a_task`), not by the caller's future: a reader that goes away leaves the statement it started running on the
+//! SERVER, and a place given back at the drop let the next page start beside it (eight abandoned pages behind a gate of one were eight page
+//! statements at once). Now the place is released when the statement has ended, so the server never runs more page statements than the
+//! gate has places, and a page whose reader has gone does not start its next statement. (QC-F2) Each statement of a page is held to the
+//! pool's client bound ([`crate::PgPool::statement_bound`]) like the write: a page in a network black hole ends at the bound, its
+//! connection thrown away, the place released, the statement counted ([`PgAuditLog::unanswered_page_statements`]). (QC-F5) A page that
+//! finds no place within the acquire bound is [`PageStep::Busy`], not a refusal of the pool.
 
 use async_trait::async_trait;
 use diesel::dsl::{count_star, now};
@@ -35,8 +44,10 @@ use vezha_application::audit_log::{
 };
 use vezha_domain::datetime::{self, Timestamp};
 
-use crate::call::{checkout, finish, within_statement_bound};
-use crate::error::RepoError;
+use crate::call::{
+    Caller, TaskEnded, checkout, finish, owned_by_a_task, within, within_statement_bound,
+};
+use crate::error::{RepoError, Unavailable};
 use crate::favorites::to_timestamp;
 use crate::functions::{TextToJsonbMethods, coalesce, to_regclass};
 use crate::pool::{Conn, PgPool};
@@ -96,6 +107,11 @@ pub struct PgAuditLog {
     pool: PgPool,
     read_pool: Option<PgPool>,
     pages: PageGate,
+    /// The composition root's bound on the wait for the answer of an audit INSERT, if it set one ([`PgAuditLog::with_write_bound`]).
+    write_bound: Option<std::time::Duration>,
+    /// Statements of a page that were not answered within the client's bound (S-RAW-13d, QC-F2): counted once each, see
+    /// [`PgAuditLog::unanswered_page_statements`].
+    unanswered_page_statements: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PgAuditLog {
@@ -106,7 +122,36 @@ impl PgAuditLog {
             pool,
             read_pool: None,
             pages: PageGate::new(DEFAULT_PAGE_CONCURRENCY),
+            write_bound: None,
+            unanswered_page_statements: std::sync::Arc::default(),
         }
+    }
+
+    /// The write waits for the answer of its insert for at most `bound` (VEZHA-29 S-RAW-13d, QC-F3 of the S-RAW-13c QA), or for the
+    /// pool's statement bound if that is shorter: the pool's bound is the server's own `statement_timeout` plus a grace and is what the
+    /// PAGES are held to, so a write bound can only tighten it. Without this the write waits for the pool's statement bound (15.1 s on
+    /// the audit class), which held a session end 15 s in a network black hole, and 20 s with typed lines queued behind it.
+    #[must_use]
+    pub fn with_write_bound(mut self, bound: std::time::Duration) -> Self {
+        self.write_bound = Some(bound);
+        self
+    }
+
+    /// How long [`AuditLog::append`] waits for the answer of its insert: the bound the composition root gave it, never more than the
+    /// pool's statement bound ([`PgPool::statement_bound`]), which is also the bound without one.
+    pub fn write_bound(&self) -> std::time::Duration {
+        self.write_bound
+            .map_or(self.pool.statement_bound(), |bound| {
+                bound.min(self.pool.statement_bound())
+            })
+    }
+
+    /// How many statements of a page this repository gave up on because no answer came within the client's statement bound (VEZHA-29
+    /// S-RAW-13d, QC-F2 of the S-RAW-13c QA): each is a connection thrown away and a reader answered `ConnectionLost` (a 503 to retry), and
+    /// is counted once. It only grows. The audit WRITE has its own count, made by its caller (`write_audit_log`).
+    pub fn unanswered_page_statements(&self) -> u64 {
+        self.unanswered_page_statements
+            .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// At most `places` pages of the cluster audit read at once (at least one): the composition root's policy
@@ -289,21 +334,55 @@ fn into_record(row: RowTuple) -> Result<AuditRecord, PortError> {
     })
 }
 
-async fn page_on(
-    conn: &mut Conn,
+/// What one page asks for (the parts of [`AuditLog::page`]'s arguments the task that runs it owns).
+#[derive(Clone, Copy)]
+struct PageQuery {
     cluster_id: Uuid,
     from: Option<OffsetDateTime>,
     to: Option<OffsetDateTime>,
     limit: i64,
     offset: i64,
-) -> Result<AuditPage, (PageStep, RepoError)> {
+}
+
+/// What a statement of a page ends with when it is not answered: the call was cut at the client bound ([`within_statement_bound`]), the
+/// connection is thrown away by `finish` (the statement may still be in flight on its socket) and the call is counted once, on the
+/// repository's [`PgAuditLog::unanswered_page_statements`].
+fn counted(unanswered: &std::sync::atomic::AtomicU64, error: &RepoError) {
+    if matches!(error, RepoError::Unavailable(Unavailable::Unanswered)) {
+        unanswered.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+/// The three statements of a page, on a connection the caller of this function owns, each held to the CLIENT's statement bound of the pool
+/// the page reads on (VEZHA-29 S-RAW-13d, QC-F2 of the S-RAW-13c QA: the bound the audit write got in S-RAW-13c; a page in a network
+/// black hole held the only place of the gate for the kernel's 30 s). `Ok(None)` is a page whose reader went away before a statement
+/// that was still to be started: the statement that was running was waited for, the next one is not started, nothing is answered.
+async fn page_on(
+    conn: &mut Conn,
+    pool: &PgPool,
+    caller: &Caller,
+    unanswered: &std::sync::atomic::AtomicU64,
+    query: PageQuery,
+) -> Result<Option<AuditPage>, (PageStep, RepoError)> {
+    let PageQuery {
+        cluster_id,
+        from,
+        to,
+        limit,
+        offset,
+    } = query;
     // a database that has no audit table answers an empty page, as the route always did
-    let exists = diesel::select(to_regclass("public.audit_log").is_not_null())
-        .get_result::<bool>(conn)
-        .await
-        .map_err(|e| (PageStep::Exists, RepoError::from(e)))?;
+    let exists = within_statement_bound(pool, async {
+        diesel::select(to_regclass("public.audit_log").is_not_null())
+            .get_result::<bool>(&mut *conn)
+            .await
+            .map_err(RepoError::from)
+    })
+    .await
+    .inspect_err(|e| counted(unanswered, e))
+    .map_err(|e| (PageStep::Exists, e))?;
     if !exists {
-        return Ok(AuditPage::default());
+        return Ok(Some(AuditPage::default()));
     }
     let count = windowed!(
         audit_log::table
@@ -313,21 +392,74 @@ async fn page_on(
         from,
         to
     );
-    let total = count
-        .get_result::<i64>(conn)
-        .await
-        .map_err(|e| (PageStep::Count, RepoError::from(e)))?;
-    let rows = rows_query!(cluster_id, from, to, limit, offset)
-        .load::<RowTuple>(conn)
-        .await
-        .map_err(|e| (PageStep::Rows, RepoError::from(e)))?;
+    let total = within_statement_bound(pool, async {
+        count
+            .get_result::<i64>(&mut *conn)
+            .await
+            .map_err(RepoError::from)
+    })
+    .await
+    .inspect_err(|e| counted(unanswered, e))
+    .map_err(|e| (PageStep::Count, e))?;
+    if caller.is_gone() {
+        return Ok(None);
+    }
+    let rows = within_statement_bound(pool, async {
+        rows_query!(cluster_id, from, to, limit, offset)
+            .load::<RowTuple>(&mut *conn)
+            .await
+            .map_err(RepoError::from)
+    })
+    .await
+    .inspect_err(|e| counted(unanswered, e))
+    .map_err(|e| (PageStep::Rows, e))?;
     let mut items = Vec::with_capacity(rows.len());
     for row in rows {
         items.push(
             into_record(row).map_err(|e| (PageStep::Rows, RepoError::Internal(e.to_string())))?,
         );
     }
-    Ok(AuditPage { total, items })
+    Ok(Some(AuditPage { total, items }))
+}
+
+/// The page, in the task that owns its place ([`owned_by_a_task`]): take the connection (given up, with nothing started, if the reader
+/// goes away while it waits for one), run the statements ([`page_on`]), end the call like every call of this crate ([`finish`]: a
+/// connection the error condemns, including a statement cut at the bound, is closed), and answer. The place is released when this function
+/// returns, after the connection is back in the pool or closed.
+async fn run_page(
+    pool: PgPool,
+    mut caller: Caller,
+    unanswered: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    query: PageQuery,
+) -> Result<AuditPage, PageError> {
+    let at_connect = |error: PortError| PageError {
+        step: PageStep::Connect,
+        error,
+    };
+    let abandoned = || {
+        // never read: nobody waits for it (the caller's future was dropped)
+        PageError {
+            step: PageStep::Connect,
+            error: PortError::Internal("the reader of the page went away".into()),
+        }
+    };
+    let mut conn = tokio::select! {
+        taken = checkout(&pool) => taken.map_err(at_connect)?,
+        () = caller.gone() => return Err(abandoned()),
+    };
+    match page_on(&mut conn, &pool, &caller, &unanswered, query).await {
+        Ok(Some(page)) => finish(conn, Ok(page)).map_err(at_connect),
+        Ok(None) => {
+            let _ = finish(conn, Ok(()));
+            Err(abandoned())
+        }
+        Err((step, error)) => Err(PageError {
+            step,
+            error: finish::<AuditPage>(conn, Err(error))
+                .err()
+                .unwrap_or(PortError::Internal("unreachable".into())),
+        }),
+    }
 }
 
 #[async_trait]
@@ -341,7 +473,12 @@ impl AuditLog for PgAuditLog {
         // `finish` answers by throwing the connection away (it may still hold the statement in flight), and the caller counts the row as
         // lost like every other fail-open loss. NEVER retried here: the answer may be what was lost, and a second attempt would be a second
         // row (the S-RAW-13b QA measured a duplicate at 27 of 27 answer-lost cuts).
-        let result = within_statement_bound(&self.pool, async {
+        //
+        // VEZHA-29 S-RAW-13d (QC-F3 of the S-RAW-13c QA): the bound is [`PgAuditLog::write_bound`], the composition root's
+        // `AUDIT_WRITE_BOUND` (3 s, measured: the worst healthy whole call of the 32-writer lab was 0.92 s, the worst p99.9 0.2 s) and never
+        // more than the pool's statement bound, which it replaces only downwards: a session end that waits for this row in a black hole was
+        // held 15 s, and 20 s with typed lines queued behind it.
+        let result = within(self.write_bound(), async {
             insert_row!(entry)
                 .execute(&mut *conn)
                 .await
@@ -365,25 +502,43 @@ impl AuditLog for PgAuditLog {
         };
         let from = window.from.map(instant).transpose().map_err(at_connect)?;
         let to = window.to.map(instant).transpose().map_err(at_connect)?;
-        // VEZHA-29 S-RAW-13c (QF-5 of the S-RAW-13b QA): a place of the page gate BEFORE a connection, held to the end of the page (a page
-        // that is dropped gives its place back), so a crowd of slow pages holds at most the gate's places of the pool and never the whole
-        // class the audit writes need. A page that finds no place within the acquire bound is refused as a pool that gave no connection.
-        let read_pool = self.read_pool();
-        let _place = self
+        // VEZHA-29 S-RAW-13c (QF-5 of the S-RAW-13b QA): a place of the page gate BEFORE a connection, so a crowd of slow pages holds at
+        // most the gate's places of the pool and never the whole class the audit writes need. A page that finds no place within the
+        // acquire bound is refused (`PageStep::Busy`, a 503 to retry: S-RAW-13d, QC-F5 of the S-RAW-13c QA).
+        let read_pool = self.read_pool().clone();
+        let place = self
             .pages
             .admit(read_pool.acquire_bound())
             .await
-            .map_err(at_connect)?;
-        let mut conn = checkout(read_pool).await.map_err(at_connect)?;
-        match page_on(&mut conn, cluster_id, from, to, limit, offset).await {
-            Ok(page) => finish(conn, Ok(page)).map_err(at_connect),
-            Err((step, error)) => Err(PageError {
-                step,
-                error: finish::<AuditPage>(conn, Err(error))
-                    .err()
-                    .unwrap_or(PortError::Internal("unreachable".into())),
-            }),
-        }
+            .map_err(|error| PageError {
+                step: PageStep::Busy,
+                error,
+            })?;
+        // VEZHA-29 S-RAW-13d (QC-F1 of the S-RAW-13c QA): the place is owned by the TASK that runs the page, not by this future. A reader
+        // that goes away (the HTTP client disconnects) drops this future; the statement it had started goes on running on the SERVER
+        // (`client_connection_check_interval` is off, a lock wait does not notice either), so a place given back at the drop let the next
+        // page start beside it: eight abandoned pages behind a gate of one were eight page statements at once and the audit write p95
+        // of the 1.2 million row lab went from 3.5 to 5.9 ms to 60 to 80 ms. Now the place is released when the statement has ended
+        // (answered, failed, or cut at its client bound, see `page_on`), so the server never runs more page statements than the gate has
+        // places, whatever the readers do.
+        let query = PageQuery {
+            cluster_id,
+            from,
+            to,
+            limit,
+            offset,
+        };
+        let unanswered = self.unanswered_page_statements.clone();
+        owned_by_a_task(place, move |caller| {
+            run_page(read_pool, caller, unanswered, query)
+        })
+        .await
+        .unwrap_or_else(|TaskEnded| {
+            Err(PageError {
+                step: PageStep::Connect,
+                error: PortError::Internal("the task of the page ended without an answer".into()),
+            })
+        })
     }
 }
 
@@ -431,6 +586,69 @@ mod tests {
         let only = gate.admit(wait).await.expect("the one place");
         assert!(gate.admit(Duration::from_millis(1)).await.is_err());
         drop(only);
+    }
+
+    /// VEZHA-29 S-RAW-13d (QC-F3 of the S-RAW-13c QA), plain tier: the write bound of the port is the pool's statement bound until the
+    /// composition root gives it one, a given one is used as it is, and one above the pool's statement bound is the pool's (the pages are
+    /// held to that: a write bound only tightens it, so it can never be what lets a statement outlive the server's own cancellation).
+    #[tokio::test]
+    async fn the_write_bound_is_the_pools_until_given_one_and_never_above_it() {
+        let mut config = crate::config::PgConfig::new("postgres://u@127.0.0.1:1/db", 1)
+            .expect("a usable connection string");
+        config.statement_timeout = Some(Duration::from_secs(15));
+        let pool = PgPool::build(&config).expect("a lazy pool dials nothing");
+        assert_eq!(pool.statement_bound(), Duration::from_millis(15_100));
+        let log = PgAuditLog::new(pool);
+        assert_eq!(
+            log.write_bound(),
+            Duration::from_millis(15_100),
+            "none given: the pool's"
+        );
+        let log = log.with_write_bound(Duration::from_secs(3));
+        assert_eq!(log.write_bound(), Duration::from_secs(3));
+        let log = log.with_write_bound(Duration::from_secs(60));
+        assert_eq!(
+            log.write_bound(),
+            Duration::from_millis(15_100),
+            "never above the pool's statement bound"
+        );
+    }
+
+    /// VEZHA-29 S-RAW-13d (QC-F5 of the S-RAW-13c QA), plain tier, paused clock: a page that finds every place taken is refused as BUSY
+    /// (`PageStep::Busy`), after exactly the pool's acquire bound, and it never reaches the pool (no connection was dialled, none taken).
+    /// A refusal of the POOL stays `Connect` (the pool is a lazy one that dials nothing: its connect attempts are 0 throughout).
+    #[tokio::test(start_paused = true)]
+    async fn a_page_that_finds_no_place_is_busy_after_the_acquire_bound_and_never_touches_the_pool()
+    {
+        let config = crate::config::PgConfig::new("postgres://u@127.0.0.1:1/db", 1)
+            .expect("a usable connection string");
+        let pool = PgPool::build(&config).expect("a lazy pool dials nothing");
+        let log = PgAuditLog::new(pool.clone());
+        let held = log
+            .pages
+            .admit(Duration::from_secs(1))
+            .await
+            .expect("the only place");
+        let window = AuditWindow {
+            from: None,
+            to: None,
+        };
+        let asked = Instant::now();
+        let refused = log
+            .page(Uuid::nil(), &window, 50, 0)
+            .await
+            .expect_err("no place is free");
+        assert_eq!(refused.step, PageStep::Busy);
+        assert!(refused.error.is_unavailable(), "{:?}", refused.error);
+        assert_eq!(
+            asked.elapsed(),
+            pool.acquire_bound(),
+            "refused at the wait, not before"
+        );
+        assert_eq!(pool.connect_attempts(), 0, "the pool was never asked");
+        assert_eq!(pool.stats().size, 0);
+        assert_eq!(log.unanswered_page_statements(), 0);
+        drop(held);
     }
 }
 
