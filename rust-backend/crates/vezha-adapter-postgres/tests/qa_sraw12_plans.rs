@@ -33,6 +33,10 @@ use vezha_application::mail_guard::{MailGuard, SendKey};
 use vezha_application::personal_channels::PersonalChannels;
 use vezha_domain::datetime;
 
+/// The three tests seed 100,000 rows and time statements; the tier runs the tests of a binary eight at a time: one at a time here, so that
+/// the numbers are not each other's load (and the others' tests are not theirs).
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 #[derive(QueryableByName)]
 struct One {
     #[diesel(sql_type = Text)]
@@ -156,6 +160,7 @@ fn pct(sorted: &[f64], p: f64) -> f64 {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_unexplained_statements_read_the_same_indexes_as_the_old_ones() {
+    let _one = ONE_AT_A_TIME.lock().await;
     use diesel::dsl::case_when;
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;
@@ -367,6 +372,7 @@ fn now_ts() -> datetime::Timestamp {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_reservation_three_ways() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;
     seed(&mut conn).await;
@@ -428,6 +434,7 @@ async fn the_reservation_three_ways() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_hot_address_under_a_flood() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let mut conn = db.connection().await;
     seed(&mut conn).await;

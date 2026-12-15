@@ -38,6 +38,11 @@ fn email(id: Uuid, user: Uuid) -> NewPersonalChannel {
     }
 }
 
+/// The tests of this file each open a pool of up to 64 connections and run 200 tasks on it, and the tier runs the tests of a binary eight at a
+/// time on a server with 300 connections: the first run of the tier put four of them out of connections (32 errors among 200 answers; the
+/// exact counts held, the "no errors" assertion did not). One at a time.
+static ONE_AT_A_TIME: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn race<T, F, Fut>(count: usize, make: F) -> Vec<T>
 where
     T: Send + 'static,
@@ -96,6 +101,7 @@ async fn under_killer<T>(
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_hundred_guesses_at_one_code_compare_exactly_five() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(64)));
     let fixture = RealPersonalFixture::connect(db.url()).await;
@@ -142,6 +148,7 @@ async fn two_hundred_guesses_at_one_code_compare_exactly_five() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_hundred_lifetime_attempts_take_exactly_25() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(64)));
     let fixture = RealPersonalFixture::connect(db.url()).await;
@@ -187,6 +194,7 @@ async fn two_hundred_lifetime_attempts_take_exactly_25() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_hundred_creates_under_a_cap_of_ten_store_ten_per_user() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(64)));
     let fixture = RealPersonalFixture::connect(db.url()).await;
@@ -219,6 +227,7 @@ async fn two_hundred_creates_under_a_cap_of_ten_store_ten_per_user() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_hundred_redemptions_of_one_token_have_one_winner_and_fifty_tokens_have_fifty() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(64)));
     let fixture = RealPersonalFixture::connect(db.url()).await;
@@ -289,6 +298,7 @@ async fn two_hundred_redemptions_of_one_token_have_one_winner_and_fifty_tokens_h
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn the_routes_order_of_calls_keeps_both_logs_consistent_under_contention() {
+    let _one = ONE_AT_A_TIME.lock().await;
     for same_instant in [false, true] {
         let db = FavoritesDb::create().await;
         let store = Arc::new(PgMailGuard::new(db.pool(64)));
@@ -370,6 +380,7 @@ async fn the_routes_order_of_calls_keeps_both_logs_consistent_under_contention()
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn two_hundred_senders_two_hundred_slots_and_releases_balance() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgMailGuard::new(db.pool(64)));
     let fixture = RealMailFixture::connect(db.url()).await;
@@ -434,6 +445,7 @@ async fn two_hundred_senders_two_hundred_slots_and_releases_balance() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn twelve_sweepers_over_two_thousand_rows_take_each_row_once_even_when_sessions_die() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(24)));
     let fixture = RealPersonalFixture::connect(db.url()).await;
@@ -510,6 +522,7 @@ async fn twelve_sweepers_over_two_thousand_rows_take_each_row_once_even_when_ses
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn no_limit_deciding_write_answers_granted_for_a_write_that_is_not_stored_under_a_killer() {
+    let _one = ONE_AT_A_TIME.lock().await;
     let db = FavoritesDb::create().await;
     let store = Arc::new(PgPersonalChannels::new(db.pool(16)));
     let mail = Arc::new(PgMailGuard::new(db.pool(16)));
