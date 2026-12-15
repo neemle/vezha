@@ -18,6 +18,8 @@
 #![forbid(unsafe_code)]
 
 pub mod agent_directory;
+pub mod audit_log;
+pub mod audit_retention;
 pub mod cache;
 pub mod channel_catalog;
 pub mod channel_repo;
@@ -37,6 +39,7 @@ pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
 pub mod personal_channels;
+pub mod platform_admin_read;
 pub mod policy_backoff;
 pub mod policy_eval;
 pub mod policy_message;
@@ -50,6 +53,10 @@ pub mod subjects;
 mod unwired;
 
 pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
+pub use audit_log::{
+    AuditEntry, AuditLog, AuditPage, AuditRecord, AuditWindow, PageError, PageStep,
+};
+pub use audit_retention::{AuditRetention, RetentionRun, RowClass, RunBounds};
 pub use cache::{CacheError, CacheStore, NonceClaim};
 pub use channel_catalog::{
     Bounds, CHANNEL_CATALOG_VERSION, CatalogLimits, ChannelCatalog, FieldInput, FieldSpec, KindSpec,
@@ -92,6 +99,7 @@ pub use notification::{
     MessageLink, NotificationChannel, NotificationMessage, SendLimits, Severity,
 };
 pub use personal_channels::PersonalChannels;
+pub use platform_admin_read::PlatformAdminRead;
 pub use policy_backoff::{Backoff, Jitter, Pause};
 pub use policy_eval::{
     DECISION_RETENTION_SECS, Evaluated, MAX_ERROR_TEXT_CHARS, MAX_REPORTED_FAILURES, PolicyError,
@@ -119,6 +127,10 @@ pub mod testing;
 
 #[cfg(test)]
 mod agent_directory_tests;
+#[cfg(test)]
+mod audit_log_tests;
+#[cfg(test)]
+mod audit_retention_tests;
 #[cfg(test)]
 mod cache_tests;
 #[cfg(test)]
@@ -159,6 +171,10 @@ mod notification_tests;
 mod personal_channels_tests;
 #[cfg(test)]
 mod pg2c2_mutants_tests;
+#[cfg(test)]
+mod platform_admin_read_qa_tests;
+#[cfg(test)]
+mod platform_admin_read_tests;
 #[cfg(test)]
 mod policy_eval_tests;
 #[cfg(test)]

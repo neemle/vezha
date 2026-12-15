@@ -93,6 +93,17 @@ pub const DEFAULT_RECYCLE_TIMEOUT: Duration = Duration::from_secs(1);
 /// connection (`is_broken`: the driver's task has ended, a transaction left in a failed state) is made on EVERY checkout whatever this is.
 pub const DEFAULT_VERIFY_IDLE_AFTER: Duration = Duration::from_secs(5);
 
+/// The statement bound the CLIENT holds a call to when its pool has no `statement_timeout` of its own (VEZHA-29 S-RAW-13c, QF-2 of the
+/// S-RAW-13b QA): **15 s**, the repositories' server-side `statement_timeout` of the backend (`REPOSITORY_STATEMENT_TIMEOUT`, which the
+/// ladder test of the backend pins to this number). A pool that has one is held to ITS bound ([`STATEMENT_GRACE`] later): see
+/// `PgPool::statement_bound`.
+pub const DEFAULT_STATEMENT_BOUND: Duration = Duration::from_secs(15);
+/// How much later than the server's own `statement_timeout` the client gives up on a statement that nobody has answered (S-RAW-13c): on a
+/// healthy network the SERVER's cancellation (SQLSTATE 57014, a precise error) arrives first and is what the caller sees, the client's
+/// bound exists only for the packets that never arrive. The same margin, for the same reason, as the pool's `ACQUIRE_GRACE` is for the
+/// acquire bound.
+pub const STATEMENT_GRACE: Duration = Duration::from_millis(100);
+
 /// How long a connection may stay without ANY answer from the database while something is waiting for one, before the kernel closes it
 /// (`TCP_USER_TIMEOUT`, the connection string's `tcp_user_timeout`): **30 s** (VEZHA-35 PG2c-6, F-2 of the PG2c-5 QA; it was 10 s in
 /// PG2c-5, and the kernel's own bound is `tcp_retries2`, about 15 minutes). A network that has been silent for that long is a black

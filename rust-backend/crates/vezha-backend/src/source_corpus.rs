@@ -146,10 +146,11 @@ mod corpus_guard_tests {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("src")
     }
 
-    /// How many lines of `main.rs` the module-list scan of `a_new_production_module_is_a_decision_about_the_corpus` reads (S-RAW-1c QA:
-    /// named, and pinned by `the_module_list_scan_window_covers_every_module_declaration`, so that a list that grows past it is a red
-    /// test and not a module the scan silently never sees).
-    const MODULE_LIST_LINES: usize = 540;
+    /// The line of `main.rs` that ends the module declarations, where the module-list scan of
+    /// `a_new_production_module_is_a_decision_about_the_corpus` stops (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: it replaces the
+    /// fixed window `MODULE_LIST_LINES` of the S-RAW-1c QA, 500 then 540 lines, which every slice that registers a test module moved;
+    /// `the_module_list_scan_covers_every_module_declaration` pins that EVERY declaration is before it).
+    const END_OF_THE_DECLARATIONS: &str = "use compat::*;";
 
     /// The directories and files `build.rs` (`source_corpus`) reads, mirrored here on purpose: a change to one
     /// list without the other is what the first test below catches.
@@ -315,9 +316,17 @@ mod corpus_guard_tests {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let mut production: Vec<String> = Vec::new();
         let mut previous = "";
-        // the module list of main.rs: it ended at line 494 on main and at 519 on the tree that holds the S-RAW-1/1b test modules too
-        // (S-RAW-1c: the merge pushed `verification_mail_guard` past the old limit of 500 lines); `mod tests {` is at 558
-        for line in main_rs.lines().take(MODULE_LIST_LINES) {
+        // (VEZHA-29 S-RAW-13c, QF-8c of the S-RAW-13b QA: the scan read a fixed number of lines (500, 560, then the named 540 of the S-RAW-1c
+        // QA), a window that every slice that registers a test module moves. It reads up to the line that ends the declarations instead:
+        // `use compat::*;`, the first item after the last `mod` of `main.rs`, which the file itself needs to stay where it is.)
+        assert!(
+            main_rs.lines().any(|line| line == END_OF_THE_DECLARATIONS),
+            "main.rs must keep `{END_OF_THE_DECLARATIONS}` after its last `mod` (the scan stops there)"
+        );
+        for line in main_rs
+            .lines()
+            .take_while(|line| *line != END_OF_THE_DECLARATIONS)
+        {
             if let Some(name) = line
                 .strip_prefix("mod ")
                 .and_then(|rest| rest.strip_suffix(';'))
@@ -356,11 +365,12 @@ mod corpus_guard_tests {
         }
     }
 
-    /// S-RAW-1c QA: the module-list scan reads the first `MODULE_LIST_LINES` lines of `main.rs`; a `mod name;` declared on a later line is a
-    /// module the scan never sees (a new production module there would pass the corpus guard unchecked). The window was raised from 500
-    /// to 540 by the merge of S-RAW-1/1b (the list ends at 519): this pins that EVERY module declaration of `main.rs` is inside it.
+    /// S-RAW-1c QA: the module-list scan reads `main.rs` up to a line; a `mod name;` declared after it is a module the scan never sees (a
+    /// new production module there would pass the corpus guard unchecked). The window was 500 lines, then 540 (the merge of S-RAW-1/1b),
+    /// and since S-RAW-13c (QF-8c) it is the line that ends the declarations, `use compat::*;`: this pins that EVERY module declaration of
+    /// `main.rs` is before it, and that the line is there once.
     #[test]
-    fn the_module_list_scan_window_covers_every_module_declaration() {
+    fn the_module_list_scan_covers_every_module_declaration() {
         let main_rs = std::fs::read_to_string(src_dir().join("main.rs")).expect("read main.rs");
         let last = main_rs
             .lines()
@@ -374,11 +384,23 @@ mod corpus_guard_tests {
             .map(|(index, line)| (index + 1, line.to_string()))
             .last()
             .expect("main.rs declares modules");
+        let ends = main_rs
+            .lines()
+            .enumerate()
+            .filter(|(_, line)| *line == END_OF_THE_DECLARATIONS)
+            .map(|(index, _)| index + 1)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            ends.len(),
+            1,
+            "`{END_OF_THE_DECLARATIONS}` must be in main.rs exactly once: {ends:?}"
+        );
         assert!(
-            last.0 <= MODULE_LIST_LINES,
-            "main.rs declares `{}` on line {}, past the {MODULE_LIST_LINES} lines the corpus guard scans: raise MODULE_LIST_LINES (and read why the list grew)",
+            last.0 < ends[0],
+            "main.rs declares `{}` on line {}, after `{END_OF_THE_DECLARATIONS}` (line {}), where the corpus guard stops scanning: keep every `mod` above it",
             last.1,
-            last.0
+            last.0,
+            ends[0]
         );
     }
 

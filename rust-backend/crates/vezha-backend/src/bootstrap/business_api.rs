@@ -27,7 +27,7 @@ pub(crate) async fn run_business_api() -> Result<()> {
     if state.mcp.enabled() {
         crate::metrics::install_mcp_retention_sink(state.metrics.mcp.clone());
     }
-    audit_retention::spawn_from_lookup(state.business_db.clone(), &env_lookup);
+    audit_retention::spawn_from_lookup(state.ports.audit_retention.clone(), &env_lookup);
     let expose_swagger = should_expose_swagger_ui();
     let trusted_proxy_count = state.client_ip.trusted_proxy_count();
     // PRODUCTION unset exposes the swagger UI, so `!expose_swagger` is "PRODUCTION is set".

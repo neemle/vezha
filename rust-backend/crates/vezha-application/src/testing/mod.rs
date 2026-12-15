@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod audit_log;
+pub mod audit_retention;
 pub mod backoff;
 pub mod bus;
 pub mod cache;
@@ -15,6 +17,8 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_audit_log;
+pub mod contract_audit_retention;
 pub mod contract_channel_repo;
 pub mod contract_cluster_access;
 pub mod contract_clusters;
@@ -27,6 +31,7 @@ pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
 pub mod contract_notification;
 pub mod contract_personal_channels;
+pub mod contract_platform_admin_read;
 pub mod contract_policy_repo;
 mod contract_policy_scenarios;
 pub mod contract_qa;
@@ -41,10 +46,13 @@ pub mod mailer;
 pub mod mcp_store;
 pub mod notification;
 pub mod personal_channels;
+pub mod platform_admin_read;
 pub mod policy_repo;
 pub mod queue;
 pub mod secret_cipher;
 
+pub use audit_log::InMemoryAuditLog;
+pub use audit_retention::InMemoryAuditRetention;
 pub use backoff::{RecordingPause, ScriptedJitter};
 pub use bus::InMemoryBus;
 pub use cache::InMemoryCache;
@@ -56,6 +64,10 @@ pub use contract::{
     port_contract_agent_gateway_tunnel_count, port_contract_cache, port_contract_clock,
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
+};
+pub use contract_audit_log::{AuditFixture, StoredAudit, compact, port_contract_audit_log};
+pub use contract_audit_retention::{
+    RetentionFixture, contract_bounds, port_contract_audit_retention,
 };
 pub use contract_channel_repo::{
     CANARY_TOKEN, CANARY_TOKEN_2, CANARY_URL, ChannelAuditEntry, ChannelFixture, KIND_OPEN,
@@ -95,6 +107,11 @@ pub use contract_personal_channels::{
     contract_a_failing_store_is_an_error as contract_personal_channels_failing_store_is_an_error,
     port_contract_personal_channels,
 };
+pub use contract_platform_admin_read::{
+    AccountSpec as AdminAccountSpec, AdminLicenceSpec, AdminReadFixture,
+    ClusterSpec as AdminClusterSpec, ServerSpec as AdminServerSpec, at_minutes, day_after, day_of,
+    port_contract_platform_admin_read,
+};
 pub use contract_policy_repo::{
     PolicyFixture, T0 as POLICY_T0, change_of, port_contract_notification_policy_repo, rich_policy,
     rich_state,
@@ -115,6 +132,7 @@ pub use mailer::RecordingMailer;
 pub use mcp_store::InMemoryMcpStore;
 pub use notification::{RecordingChannel, unavailable_error};
 pub use personal_channels::{InMemoryPersonalChannels, PersonalFlaw};
+pub use platform_admin_read::InMemoryPlatformAdminRead;
 pub use policy_repo::InMemoryPolicyStore;
 pub use secret_cipher::{IdentityCipher, TestCipher, port_contract_secret_cipher};
 
@@ -144,6 +162,12 @@ pub struct Doubles {
     pub personal_channels: Arc<InMemoryPersonalChannels>,
     /// The database side of the verification-mail limits (Persistence).
     pub mail_guard: Arc<InMemoryMailGuard>,
+    /// The audit log (Persistence): its own small database.
+    pub audit_log: Arc<InMemoryAuditLog>,
+    /// The audit retention store (Persistence): its own list of rows.
+    pub audit_retention: Arc<InMemoryAuditRetention>,
+    /// What the platform administrator's lists read (Persistence), its own small database.
+    pub platform_admin_read: Arc<InMemoryPlatformAdminRead>,
 }
 
 impl Doubles {
@@ -162,6 +186,9 @@ impl Doubles {
             mcp_store: Arc::new(InMemoryMcpStore::new(clock.clone())),
             personal_channels: Arc::new(InMemoryPersonalChannels::new(clock.clone())),
             mail_guard: Arc::new(InMemoryMailGuard::new()),
+            audit_log: Arc::new(InMemoryAuditLog::new(clock.clone())),
+            audit_retention: Arc::new(InMemoryAuditRetention::new(clock.clone())),
+            platform_admin_read: Arc::new(InMemoryPlatformAdminRead::new(clock.clone())),
             clusters,
             clock,
         }
@@ -185,6 +212,9 @@ impl Doubles {
             mcp_store: self.mcp_store.clone(),
             personal_channels: self.personal_channels.clone(),
             mail_guard: self.mail_guard.clone(),
+            audit_log: self.audit_log.clone(),
+            audit_retention: self.audit_retention.clone(),
+            platform_admin_read: self.platform_admin_read.clone(),
         }
     }
 }

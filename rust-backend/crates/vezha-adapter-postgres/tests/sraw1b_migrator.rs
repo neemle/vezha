@@ -99,7 +99,7 @@ async fn the_migrated_fixture_is_what_a_start_builds_and_the_baseline_fixture_is
         "true",
         "the migrated fixture has every migration"
     );
-    assert_eq!(recorded_versions(&mut m).await.len(), 9);
+    assert_eq!(recorded_versions(&mut m).await.len(), 14);
     assert_eq!(
         text(
             &mut b,

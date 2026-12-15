@@ -1,12 +1,14 @@
 //! The sort of `GET /api/platform-admin/servers` (VEZHA-1): `sort=customer|cluster|name` and
 //! `order=asc|desc`.
 //!
-//! The two query values are never spliced into SQL. [`AdminServerSort::parse`] turns them into a
+//! The two query values reach no statement. [`AdminServerSort::parse`] turns them into a
 //! pair of enums (anything else is the 400 `codes::ERR_ADMIN_SERVER_SORT_INVALID`, whose text
-//! names the parameter and never echoes the value), and [`AdminServerSort::order_by_sql`] maps
-//! the pair to one of six fixed `ORDER BY` clauses. The tests check them against
-//! [`AdminServerSort::compare`] (test-only since VEZHA-33 D3 removed the in-memory store that
-//! sorted with it), which is the same order: the same primary key, then the same tie breakers.
+//! names the parameter and never echoes the value), and `server_sort_port` of
+//! `http/platform_admin_lists.rs` hands the pair to the `PlatformAdminRead` port, whose adapter builds
+//! one of six typed orders (VEZHA-29 S-RAW-9: they were six constant `ORDER BY` texts here). The contract suite of the port checks the six
+//! against the same rules as [`AdminServerSort::compare`] (test-only since VEZHA-33 D3 removed the
+//! in-memory store that sorted with it), which is the same order: the same primary key, then the
+//! same tie breakers.
 //!
 //! * `customer` is the owner of the server's cluster, by e-mail (the only name of a customer the
 //!   row carries, `ownerEmail`); `cluster` is the cluster's name; `name` is the name the table
@@ -80,32 +82,6 @@ impl AdminServerSort {
             }
         };
         Ok(Self { key, order })
-    }
-
-    /// The `ORDER BY` clause (without the keyword's own whitespace handling: it starts with
-    /// `ORDER BY`) of this sort, for a statement that selects `servers s`, `clusters c` and the
-    /// owner `app_users u`. One of six constants: nothing the caller sent is part of it.
-    pub(crate) fn order_by_sql(self) -> &'static str {
-        match (self.key, self.order) {
-            (SortKey::Name, SortOrder::Asc) => {
-                "ORDER BY COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-            }
-            (SortKey::Name, SortOrder::Desc) => {
-                "ORDER BY COALESCE(s.alias, s.name) DESC, s.name ASC, s.id ASC"
-            }
-            (SortKey::Customer, SortOrder::Asc) => {
-                "ORDER BY u.email ASC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-            }
-            (SortKey::Customer, SortOrder::Desc) => {
-                "ORDER BY u.email DESC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-            }
-            (SortKey::Cluster, SortOrder::Asc) => {
-                "ORDER BY c.name ASC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-            }
-            (SortKey::Cluster, SortOrder::Desc) => {
-                "ORDER BY c.name DESC, COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-            }
-        }
     }
 
     /// The same order as a comparator. The in-memory store that used it is gone (VEZHA-33 D3); the
@@ -197,10 +173,6 @@ mod tests {
         assert_eq!(default, parsed(None, None));
         assert_eq!(default, parsed(Some("name"), Some("asc")));
         assert_eq!(sorted(default, &sample()), ["1", "0", "2", "3", "4"]);
-        assert_eq!(
-            default.order_by_sql(),
-            "ORDER BY COALESCE(s.alias, s.name) ASC, s.name ASC, s.id ASC"
-        );
     }
 
     fn aliased(id: &str, name: &str, alias: Option<&str>) -> AdminServerRow {
@@ -252,16 +224,26 @@ mod tests {
 
     /// The SQL constants name the displayed name wherever the comparator does.
     #[test]
-    fn the_sql_orders_by_the_displayed_name_too() {
-        for key in ["name", "customer", "cluster"] {
-            for order in ["asc", "desc"] {
-                let sql = parsed(Some(key), Some(order)).order_by_sql();
-                assert!(sql.contains("COALESCE(s.alias, s.name)"), "{sql}");
+    fn the_port_sort_is_the_same_key_and_direction() {
+        use vezha_application::platform_admin_read::{ServerSortKey, SortDirection};
+        for (key, want) in [
+            ("name", ServerSortKey::Name),
+            ("customer", ServerSortKey::Customer),
+            ("cluster", ServerSortKey::Cluster),
+        ] {
+            for (order, direction) in [("asc", SortDirection::Asc), ("desc", SortDirection::Desc)] {
+                let port = crate::server_sort_port(parsed(Some(key), Some(order)));
+                assert_eq!(
+                    (port.key, port.direction),
+                    (want, direction),
+                    "{key} {order}"
+                );
             }
         }
+        // the default of the route and the default of the port are the same sort
         assert_eq!(
-            parsed(Some("name"), Some("desc")).order_by_sql(),
-            "ORDER BY COALESCE(s.alias, s.name) DESC, s.name ASC, s.id ASC"
+            crate::server_sort_port(AdminServerSort::default()),
+            vezha_application::platform_admin_read::ServerSort::default()
         );
     }
 
@@ -338,30 +320,17 @@ mod tests {
     }
 
     #[test]
-    fn the_sql_is_one_of_six_constants_and_agrees_with_the_enums() {
+    fn the_port_sort_is_one_of_six_and_agrees_with_the_enums() {
+        // (VEZHA-29 S-RAW-9, 701.1: this was `the_sql_is_one_of_six_constants_and_agrees_with_the_enums`, six `ORDER BY` texts; the
+        // property that survives is that the six sorts are six different values the port can tell apart, and that the contract suite of
+        // the port gives each of them the order `compare` gives)
         let mut seen = Vec::new();
         for key in [SortKey::Customer, SortKey::Cluster, SortKey::Name] {
             for order in [SortOrder::Asc, SortOrder::Desc] {
-                let sql = AdminServerSort { key, order }.order_by_sql();
-                assert!(sql.starts_with("ORDER BY "), "{sql}");
-                assert!(
-                    sql.ends_with(", s.id ASC"),
-                    "the id is the last tie breaker: {sql}"
-                );
-                let primary = match key {
-                    SortKey::Customer => "u.email",
-                    SortKey::Cluster => "c.name",
-                    SortKey::Name => "COALESCE(s.alias, s.name)",
-                };
-                let dir = match order {
-                    SortOrder::Asc => "ASC",
-                    SortOrder::Desc => "DESC",
-                };
-                assert!(
-                    sql.starts_with(&format!("ORDER BY {primary} {dir}")),
-                    "{sql}"
-                );
-                seen.push(sql);
+                seen.push(format!(
+                    "{:?}",
+                    crate::server_sort_port(AdminServerSort { key, order })
+                ));
             }
         }
         seen.sort_unstable();

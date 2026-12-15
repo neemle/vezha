@@ -5,6 +5,8 @@
 use std::sync::Arc;
 
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
+use crate::audit_log::AuditLog;
+use crate::audit_retention::AuditRetention;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -17,6 +19,7 @@ use crate::mail_guard::MailGuard;
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
 use crate::personal_channels::PersonalChannels;
+use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -60,6 +63,14 @@ pub struct Ports {
     /// The database side of the verification-mail limits: the global day ceiling and the per-address and per-user send logs (Postgres,
     /// VEZHA-29 S-RAW-12). A failed call REFUSES the mail (fail closed).
     pub mail_guard: Arc<dyn MailGuard>,
+    /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
+    /// S-RAW-13).
+    pub audit_log: Arc<dyn AuditLog>,
+    /// The store side of the audit retention worker (Postgres, VEZHA-29 S-RAW-13): a session of its own per run.
+    pub audit_retention: Arc<dyn AuditRetention>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
+    pub platform_admin_read: Arc<dyn PlatformAdminRead>,
 }
 
 impl Ports {
@@ -87,7 +98,10 @@ impl Ports {
             cluster_access: unwired.clone(),
             mcp_store: unwired.clone(),
             personal_channels: unwired.clone(),
-            mail_guard: unwired,
+            mail_guard: unwired.clone(),
+            audit_log: unwired.clone(),
+            audit_retention: unwired.clone(),
+            platform_admin_read: unwired,
         }
     }
 }

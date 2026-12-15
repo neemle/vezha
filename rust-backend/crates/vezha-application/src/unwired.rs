@@ -9,6 +9,7 @@
 //! (VEZHA-36 O6) are infallible too, and they are LOUD instead (O6b): every call panics with the port and the operation named, because
 //! "no agent connected" is a true answer of a node that has none and must not be what a forgotten port says.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -16,6 +17,8 @@ use bytes::Bytes;
 use uuid::Uuid;
 
 use crate::agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
+use crate::audit_log::{AuditEntry, AuditLog, AuditPage, AuditWindow, PageError, PageStep};
+use crate::audit_retention::{AuditRetention, RetentionRun, RunBounds};
 use crate::cache::{CacheError, CacheStore, NonceClaim};
 use crate::cluster_access::{ClusterAccess, ClusterOwner};
 use crate::clusters::{ClusterDirectory, ServerOwner};
@@ -44,6 +47,12 @@ use crate::mcp_store::{
 use crate::personal_channels::{
     ChannelInsert, CreateStep, DeadLetterRecord, DeleteStep, LifetimeAttempt, NewPersonalChannel,
     PersonalChannel, PersonalChannels, StepError as UnitError, VerifyAttempt, VerifyStep,
+};
+use crate::platform_admin_read::{
+    AdminAccount, AdminCluster, AdminGeoBlock, AdminGlobalGeoBlock, AdminServerFilter,
+    AdminServerList, ClusterServers, CustomerFilter, CustomerLicence, CustomerPageQuery,
+    CustomerRow, EntityCounts, LatestIncident, LiveAccount, PlatformAdminRead, PlatformTotals,
+    ServerAssignment, ServerScope, ServerSort,
 };
 use crate::repo::RepoError;
 use crate::subjects::{Subject, SubjectPattern};
@@ -295,6 +304,135 @@ impl ClusterAccess for Unwired {
 }
 
 #[async_trait]
+impl PlatformAdminRead for Unwired {
+    async fn ping(&self) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("platform_admin_read", "ping")))
+    }
+
+    async fn platform_totals(&self) -> Result<PlatformTotals, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "platform_totals",
+        )))
+    }
+
+    async fn entity_counts(&self) -> Result<EntityCounts, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "entity_counts",
+        )))
+    }
+
+    async fn servers_by_license(&self) -> Result<Vec<(String, i64)>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "servers_by_license",
+        )))
+    }
+
+    async fn online_servers(&self, _within_secs: u32) -> Result<i64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "online_servers",
+        )))
+    }
+
+    async fn list_accounts(&self) -> Result<Vec<AdminAccount>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_accounts",
+        )))
+    }
+
+    async fn live_accounts(&self) -> Result<Vec<LiveAccount>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "live_accounts",
+        )))
+    }
+
+    async fn list_clusters(&self, _owner: Option<Uuid>) -> Result<Vec<AdminCluster>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_clusters",
+        )))
+    }
+
+    async fn latest_incidents(
+        &self,
+        _clusters: &[Uuid],
+    ) -> Result<HashMap<Uuid, LatestIncident>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "latest_incidents",
+        )))
+    }
+
+    async fn cluster_servers(&self, _scope: ServerScope) -> Result<ClusterServers, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "cluster_servers",
+        )))
+    }
+
+    async fn list_servers(
+        &self,
+        _filter: AdminServerFilter,
+        _sort: ServerSort,
+    ) -> Result<AdminServerList, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_servers",
+        )))
+    }
+
+    async fn server_assignments(&self, _server: Uuid) -> Result<Vec<ServerAssignment>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "server_assignments",
+        )))
+    }
+
+    async fn count_customers(&self, _filter: &CustomerFilter) -> Result<i64, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "count_customers",
+        )))
+    }
+
+    async fn list_customers(
+        &self,
+        _query: &CustomerPageQuery,
+    ) -> Result<Vec<CustomerRow>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "list_customers",
+        )))
+    }
+
+    async fn customer_licences(&self, _customer: Uuid) -> Result<Vec<CustomerLicence>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "customer_licences",
+        )))
+    }
+
+    async fn geo_blocks_of(&self, _customer: Uuid) -> Result<Vec<AdminGeoBlock>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "geo_blocks_of",
+        )))
+    }
+
+    async fn global_geo_blocks(&self) -> Result<Vec<AdminGlobalGeoBlock>, RepoError> {
+        Err(RepoError::NotWired(nw(
+            "platform_admin_read",
+            "global_geo_blocks",
+        )))
+    }
+}
+
+#[async_trait]
 impl ProcessFavorites for Unwired {
     async fn list(&self, _cluster: Uuid) -> Result<Vec<ProcessFavorite>, RepoError> {
         Err(RepoError::NotWired(nw("process_favorites", "list")))
@@ -360,6 +498,34 @@ impl TelemetryViewers for Unwired {
     }
 }
 
+// The audit log and its retention (VEZHA-29 S-RAW-13): a write that reached the placeholder is an error the caller COUNTS and logs
+// (`record_audit_write_failure`), never a silent success.
+#[async_trait]
+impl AuditLog for Unwired {
+    async fn append(&self, _entry: &AuditEntry) -> Result<(), RepoError> {
+        Err(RepoError::NotWired(nw("audit_log", "append")))
+    }
+
+    async fn page(
+        &self,
+        _cluster_id: Uuid,
+        _window: &AuditWindow,
+        _limit: i64,
+        _offset: i64,
+    ) -> Result<AuditPage, PageError> {
+        Err(PageError {
+            step: PageStep::Connect,
+            error: RepoError::NotWired(nw("audit_log", "page")),
+        })
+    }
+}
+
+#[async_trait]
+impl AuditRetention for Unwired {
+    async fn open_run(&self, _bounds: RunBounds) -> Result<Box<dyn RetentionRun>, String> {
+        Err(nw("audit_retention", "open_run").to_string())
+    }
+}
 #[async_trait]
 impl McpStore for Unwired {
     async fn find_token_by_hash(&self, _hash: &[u8]) -> Result<Option<McpTokenRow>, RepoError> {

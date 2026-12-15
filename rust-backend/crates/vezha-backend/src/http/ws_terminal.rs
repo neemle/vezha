@@ -6,7 +6,9 @@ use crate::*;
 // ───── Terminal command audit ─────
 
 pub(crate) struct TerminalAuditCtx {
-    pub(crate) pool: Option<PgPool>,
+    /// The audit port the rows of the session are written through (VEZHA-29 S-RAW-13; it was the in-tree pool, and the name is kept so
+    /// that the constructions of this struct in the tests do not change: the closing slice of the program renames it with the pool).
+    pub(crate) pool: Option<Arc<dyn vezha_application::AuditLog>>,
     pub(crate) cluster_id: Uuid,
     pub(crate) user_id: Uuid,
     pub(crate) server_id: Uuid,
@@ -148,7 +150,7 @@ impl TerminalAuditCtx {
                         // cannot connect, or a failed insert, is counted and logged for
                         // every row, never a silent skip of the whole batch
                         write_audit_log_on_pool(
-                            &pool,
+                            &*pool,
                             cluster_id,
                             user_id,
                             "TerminalCommand",

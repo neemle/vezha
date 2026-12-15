@@ -608,6 +608,11 @@ layer = "adapters"
 note = "PgMailGuard: the application's MailGuard port on diesel (VEZHA-29 S-RAW-12): the global day ceiling of the verification mail (one upsert with a WHERE) and the per-address and per-user send logs (a row-locked unit instead of the old unnest pipeline), in the typed DSL; no raw SQL, no migration-defined function"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/platform_admin_read.rs"
+layer = "adapters"
+note = "PgPlatformAdminRead: the application's PlatformAdminRead port on diesel (VEZHA-29 S-RAW-9): the 22 statements of the backend's platform_admin_lists.rs, health_docs.rs and integration/keycloak.rs (the admin lists with their filters and six sorts, the customers page, the counts, the geo blocks, the licence labels on the database's CURRENT_DATE) in the typed DSL, boxed queries for the two dynamic ones, the online count on a pool of the metrics database; read-only; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/channels.rs"
 layer = "adapters"
 note = "PgChannels: the application's ChannelRepo port on diesel (VEZHA-208 S7b-1): the channels of a cluster with their secrets sealed through the SecretCipher port, the legacy personal rows read and never written, optimistic concurrency, the limit per cluster, a write and its audit row in one transaction; no raw SQL"
@@ -653,6 +658,11 @@ layer = "adapters"
 note = "PgRepositories: every repository of the crate on ONE pool, the only place a process builds the repositories' pool (VEZHA-35 PG2a); since VEZHA-208 S7b-1 also PgNotificationRepositories, the channel repository and the delivery log on a pool of their own (the bulkhead rule)"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/views.rs"
+layer = "adapters"
+note = "the three migration-defined views of the customers list's counts (vezha_cluster_counts, vezha_server_counts, vezha_license_counts, created by business migration 00000000000010) declared as read-only tables: the typed form of the old statement's derived tables, which diesel cannot write in a FROM (VEZHA-29 S-RAW-9b, F-2 of the S-RAW-9 QA); declarations only, no SQL text"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs"
 layer = "adapters"
 note = "the nine-column form of metric_samples_1m (the partitioned plain form of VEZHA-31, with the generated labels_key): kept apart from the eight-column read table because the live TimescaleDB aggregate has no ninth column; only the rollup of S-RAW-16 imports it (VEZHA-29 S-RAW-2b, QA finding QF-2)"
@@ -676,6 +686,16 @@ note = "the typed function library: define_sql_function! bindings of the Postgre
 glob = "rust-backend/crates/vezha-adapter-postgres/src/gate.rs"
 layer = "adapters"
 note = "the single-flight reconnect: one attempt at a time, the shared failure answer, the hold-off, the caller-class bounds (VEZHA-214 / 251)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/audit_log.rs"
+layer = "adapters"
+note = "PgAuditLog: the audit INSERT of every remote action, OTP mint and terminal row, and the cluster audit read, in the typed DSL (VEZHA-29 S-RAW-13)"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/audit_retention.rs"
+layer = "adapters"
+note = "PgAuditRetention: the retention worker's batched deletes (SELECT .. FOR UPDATE SKIP LOCKED then DELETE by id in one transaction), the bounded count and the run's own session, in the typed DSL (VEZHA-29 S-RAW-13)"
 
 [[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/pool.rs"
