@@ -112,6 +112,8 @@ async fn qad_db_five_thousand_cancelled_pages_leave_no_task_no_connection_and_no
     let baseline_tasks = tokio::runtime::Handle::current()
         .metrics()
         .num_alive_tasks();
+    let activity = pool.activity();
+    let at = activity.counts();
     let storm_done = Arc::new(AtomicBool::new(false));
     let peak_page_statements = Arc::new(AtomicU64::new(0));
     let peak_sessions = Arc::new(AtomicU64::new(0));
@@ -147,7 +149,8 @@ async fn qad_db_five_thousand_cancelled_pages_leave_no_task_no_connection_and_no
                     state ^= state << 13;
                     state ^= state >> 7;
                     state ^= state << 17;
-                    let micros = state % 6000;
+                    // 0 to 40 ms: some readers go before the place is theirs, some after the first statement, some after the last
+                    let micros = state % 40_000;
                     let page = {
                         let log = log.clone();
                         tokio::spawn(async move { log.page(cluster, &all_rows(), 50, 0).await })
@@ -190,8 +193,9 @@ async fn qad_db_five_thousand_cancelled_pages_leave_no_task_no_connection_and_no
     let stats = pool.stats();
     let sessions = pool_sessions(&probe).await;
     eprintln!(
-        "QAD-LAB storm: asked {}, served {}, peak page statements on the server {}, peak sessions {}, after: tasks {} (baseline {baseline_tasks}), pool size {} idle {} waiters {}, sessions {sessions}",
+        "QAD-LAB storm: asked {}, statements started on the pool {} (3 per page that ran whole), served {}, peak page statements on the server {}, peak sessions {}, after: tasks {} (baseline {baseline_tasks}), pool size {} idle {} waiters {}, sessions {sessions}",
         asked.load(Ordering::SeqCst),
+        activity.counts().since(at).statements,
         served.load(Ordering::SeqCst),
         peak_page_statements.load(Ordering::SeqCst),
         peak_sessions.load(Ordering::SeqCst),
@@ -293,8 +297,12 @@ enum Arm {
     Old10,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum Stall {
+    /// every insert takes `latency` seconds for the duration (a `BEFORE INSERT` trigger that sleeps): what a commit that waits for a
+    /// synchronous standby, a checkpoint on a slow disk or a starved host does to a HEALTHY write; the write is neither refused nor lost
+    /// by the server, it is slow
+    Slow(f64),
     /// `LOCK TABLE audit_log IN SHARE MODE` for the duration: what a `CREATE INDEX`, a `VACUUM FULL` (ACCESS EXCLUSIVE) or an
     /// `ACCESS EXCLUSIVE` request queued behind a long reader does to the inserts
     Lock,
@@ -314,6 +322,12 @@ struct Outcome {
     silent: u64,
     duplicate: u64,
     peak_sessions: u64,
+    /// counted lost because the write was SENT and not answered within the write bound (`ConnectionLost`), and how many of those are stored
+    cut: u64,
+    stored_of_cut: u64,
+    /// counted lost because no connection could be had within the acquire bound (`Unavailable`): never sent
+    refused: u64,
+    stored_of_refused: u64,
 }
 
 async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &str) -> Outcome {
@@ -353,6 +367,15 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
     let locker = crate::connect_postgres(db.url(), "qad-locker")
         .await
         .expect("locker");
+    if matches!(stall, Stall::Slow(_)) {
+        locker
+            .batch_execute(
+                "CREATE FUNCTION qad_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep(0); RETURN NEW; END $$; \
+                 CREATE TRIGGER qad_slow BEFORE INSERT ON audit_log FOR EACH ROW EXECUTE FUNCTION qad_slow()",
+            )
+            .await
+            .expect("the trigger of the slow stall");
+    }
     let address = database_address(db.url());
     let stop = Arc::new(AtomicBool::new(false));
     let peak_sessions = Arc::new(AtomicU64::new(0));
@@ -374,7 +397,7 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
         })
     };
     // the arrivals: open loop, `rate` a second, for 5 s before the stall, the stall, and 12 s after it
-    let calls: Arc<tokio::sync::Mutex<Vec<(String, bool)>>> = Arc::default();
+    let calls: Arc<tokio::sync::Mutex<Vec<(String, bool, &'static str)>>> = Arc::default();
     let before = Duration::from_secs(5);
     let after = Duration::from_secs(12);
     let total = before + duration + after;
@@ -391,8 +414,14 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
                 let action = format!("Qad{tag}-{seq}");
                 let (port, calls) = (port.clone(), calls.clone());
                 inflight.push(tokio::spawn(async move {
-                    let ok = port.append(&entry(cluster, owner, &action)).await.is_ok();
-                    calls.lock().await.push((action, ok));
+                    let outcome = port.append(&entry(cluster, owner, &action)).await;
+                    let kind = match &outcome {
+                        Ok(()) => "ok",
+                        Err(vezha_application::RepoError::ConnectionLost) => "cut",
+                        Err(vezha_application::RepoError::Unavailable(_)) => "refused",
+                        Err(_) => "other",
+                    };
+                    calls.lock().await.push((action, outcome.is_ok(), kind));
                 }));
                 seq += 1;
             }
@@ -415,6 +444,16 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
             let filter = PacketFilter::drop_all_to(&address);
             tokio::time::sleep(duration).await;
             drop(filter);
+        }
+        Stall::Slow(latency) => {
+            let set = |seconds: f64| {
+                format!(
+                    "CREATE OR REPLACE FUNCTION qad_slow() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN PERFORM pg_sleep({seconds}); RETURN NEW; END $$"
+                )
+            };
+            locker.batch_execute(&set(latency)).await.expect("slow on");
+            tokio::time::sleep(duration).await;
+            locker.batch_execute(&set(0.0)).await.expect("slow off");
         }
         Stall::Away => {
             let faulty = faulty.as_ref().expect("the fault endpoint");
@@ -465,9 +504,52 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
         silent: 0,
         duplicate: 0,
         peak_sessions: peak_sessions.load(Ordering::SeqCst),
+        cut: 0,
+        stored_of_cut: 0,
+        refused: 0,
+        stored_of_refused: 0,
     };
-    for (action, ok) in &calls {
+    if std::env::var("QAD_TIMELINE").is_ok() {
+        // the outcomes of the calls by the second they ARRIVED (the action carries the arrival index; the arrivals are `rate` a second)
+        let mut seconds: std::collections::BTreeMap<u64, [u64; 4]> =
+            std::collections::BTreeMap::new();
+        for (action, _, kind) in &calls {
+            let seq: u64 = action
+                .rsplit('-')
+                .next()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            let slot = match *kind {
+                "ok" => 0,
+                "cut" => 1,
+                "refused" => 2,
+                _ => 3,
+            };
+            seconds.entry(seq / rate).or_default()[slot] += 1;
+        }
+        let line: Vec<String> = seconds
+            .iter()
+            .map(|(s, c)| format!("{s}:{}/{}/{}", c[0], c[1], c[2]))
+            .collect();
+        eprintln!(
+            "QAD-LAB timeline {arm:?} {stall:?} {duration:?} (second:ok/cut/refused by ARRIVAL second; the stall is seconds 5 to {}): {}",
+            5 + duration.as_secs(),
+            line.join(" ")
+        );
+    }
+    for (action, ok, kind) in &calls {
         let n = stored.get(action).copied().unwrap_or(0);
+        match *kind {
+            "cut" => {
+                out.cut += 1;
+                out.stored_of_cut += u64::from(n >= 1);
+            }
+            "refused" => {
+                out.refused += 1;
+                out.stored_of_refused += u64::from(n >= 1);
+            }
+            _ => {}
+        }
         if n > 1 {
             out.duplicate += 1;
         }
@@ -506,6 +588,7 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
     for group in stalls_text.split(';') {
         let (kind, list) = group.split_once(':').expect("kind:seconds,seconds");
         let stall = match kind {
+            "slow" => Stall::Slow(0.0),
             "lock" => Stall::Lock,
             "net" => {
                 if std::env::var("QAD_IPTABLES").ok().as_deref() != Some("1") {
@@ -517,7 +600,13 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
             "away" => Stall::Away,
             other => panic!("unknown stall {other}"),
         };
-        for seconds in list.split(',') {
+        for item in list.split(',') {
+            // `slow` items are `duration/latency` (both seconds), the others a duration
+            let (seconds, stall) = match (stall, item.split_once('/')) {
+                (Stall::Slow(_), Some((d, l))) => (d, Stall::Slow(l.parse().expect("latency"))),
+                (other, None) => (item, other),
+                (_, Some(_)) => panic!("only the slow stall takes duration/latency"),
+            };
             let duration = Duration::from_secs_f64(seconds.parse::<f64>().expect("seconds"));
             for arm_name in arms_text.split(',') {
                 let arm = match arm_name {
@@ -529,7 +618,7 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
                 n += 1;
                 let out = one_run(arm, stall, duration, rate, &format!("{n}")).await;
                 eprintln!(
-                    "QAD-LAB stall={kind} D={seconds}s arm={arm:?} rate={rate}/s: calls {} told-stored {} counted-lost {} | rows in table {} (of the counted-lost {} are there, {} NEVER stored) | silent {} duplicate {} | peak sessions {}",
+                    "QAD-LAB stall={kind} D={item}s arm={arm:?} rate={rate}/s: calls {} told-stored {} counted-lost {} | rows in table {} (of the counted-lost {} are there, {} NEVER stored) | silent {} duplicate {} | peak sessions {} | cut-after-sent {} (stored {}), refused-unsent {} (stored {})",
                     out.calls,
                     out.ok,
                     out.lost,
@@ -538,7 +627,11 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
                     out.never_stored,
                     out.silent,
                     out.duplicate,
-                    out.peak_sessions
+                    out.peak_sessions,
+                    out.cut,
+                    out.stored_of_cut,
+                    out.refused,
+                    out.stored_of_refused
                 );
                 assert_eq!(out.silent, 0, "told stored, absent: a silent loss");
                 assert_eq!(out.duplicate, 0, "a row stored twice");
@@ -593,9 +686,15 @@ async fn qad_db_a_page_of_two_slow_statements_owns_the_place_for_their_sum() {
     let second = log.page(cluster, &all_rows(), 50, 0).await;
     let second_at = begun.elapsed();
     tokio::time::sleep(Duration::from_secs(6)).await;
-    locker_a.batch_execute("ROLLBACK").await.expect("unlock audit");
+    locker_a
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("unlock audit");
     tokio::time::sleep(Duration::from_secs(13)).await;
-    locker_u.batch_execute("ROLLBACK").await.expect("unlock users");
+    locker_u
+        .batch_execute("ROLLBACK")
+        .await
+        .expect("unlock users");
     let (served, took) = page.await.expect("the page task");
     eprintln!(
         "QAD-LAB two slow statements: first page served={served} after {:.1} s; the reader that asked at 2 s was {:?} at {:.1} s; statements cut: {}",
