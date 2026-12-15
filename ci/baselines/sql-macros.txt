@@ -10,3 +10,4 @@
 40 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema.rs
 1 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/schema_partitioned.rs
 1 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/server_registry.rs
+3 diesel_derives::table_proc rust-backend/crates/vezha-adapter-postgres/src/views.rs

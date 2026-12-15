@@ -467,7 +467,8 @@ fn the_dashboard_reads_the_registry_and_both_nats_relays_record_their_session() 
         .find("async fn build_admin_dashboard_snapshot(")
         .expect("the snapshot builder")..];
     let builder = &builder[..builder
-        .find("async fn query_count(")
+        // (VEZHA-29 S-RAW-9: `query_count` is gone with the statements; the builders end where the geo-block routes begin)
+        .find("async fn get_geo_blocks_by_user(")
         .expect("the end of the builders")];
     assert!(
         !builder.contains("audit_log") && !builder.contains("TerminalOpen"),

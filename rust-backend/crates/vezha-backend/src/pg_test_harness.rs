@@ -148,9 +148,22 @@ pub(crate) fn template_name_for(schema_sql: &str) -> String {
     format!("{TEMPLATE_PREFIX}{:016x}", fnv1a_64(schema_sql.as_bytes()))
 }
 
-/// Template database name of the production business schema.
+/// The text the business template is NAMED by: the baseline script and the names of every migration of the business set (VEZHA-29 S-RAW-9b).
+/// A service that starts runs the baseline AND every later migration (the views and the indexes the platform administrator's lists read are
+/// migrations 10 to 14), so the template a test clones is built the same way, and a new migration is a new template name: a template of an
+/// older checkout (the baseline alone) is never reused for a tree that needs the views.
+fn business_template_key() -> String {
+    format!(
+        "{BUSINESS_SCHEMA_SQL}\n-- migrations: {}",
+        vezha_adapter_postgres::MigrationSet::Business
+            .names()
+            .join(",")
+    )
+}
+
+/// Template database name of the production business schema: the baseline and the migrations after it (see [`business_template_key`]).
 pub(crate) fn business_template_name() -> String {
-    template_name_for(BUSINESS_SCHEMA_SQL)
+    template_name_for(&business_template_key())
 }
 
 /// Environment variable that lets the harness use a server that is not on the loopback interface
@@ -789,6 +802,23 @@ async fn ensure_template(
             "test-template",
         )
         .await?;
+        // The business template is what a START builds: the baseline above is recorded and idempotent, and the migrator then applies every
+        // migration after it (the views and the indexes of VEZHA-29 S-RAW-9b, the helper function of S-RAW-1), as a service does.
+        if template == business_template_name() {
+            vezha_adapter_postgres::migrate_up(
+                &url_for_database(admin_url, template)?,
+                vezha_adapter_postgres::MigrationSet::Business,
+                &vezha_adapter_postgres::MigrationLimits {
+                    connect: StdDuration::from_secs(10),
+                    phase: StdDuration::from_secs(300),
+                    lock_timeout: StdDuration::from_secs(60),
+                    statement_timeout: StdDuration::from_secs(120),
+                    idle_in_transaction_timeout: StdDuration::from_secs(120),
+                },
+            )
+            .await
+            .map_err(|e| anyhow!("the migrations of the business test template: {e}"))?;
+        }
         wait_until_unused(admin, template).await?;
         admin
             .batch_execute(&format!("ALTER DATABASE {template} IS_TEMPLATE true"))

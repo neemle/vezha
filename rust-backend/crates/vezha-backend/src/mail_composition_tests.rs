@@ -347,9 +347,14 @@ async fn business_ports_carries_the_composed_mailer_not_the_placeholder() {
         favorites: crate::app_state::unwired_ports().favorites.clone(),
         clusters: crate::app_state::unwired_ports().clusters.clone(),
         cluster_access: crate::app_state::unwired_ports().cluster_access.clone(),
+        audit_log: crate::app_state::unwired_ports().audit_log.clone(),
+        audit_retention: crate::app_state::unwired_ports().audit_retention.clone(),
         mcp_store: crate::app_state::unwired_ports().mcp_store.clone(),
         server_registry: crate::app_state::unwired_ports().server_registry.clone(),
         agent_runtime: crate::app_state::unwired_ports().agent_runtime.clone(),
+        platform_admin_read: crate::app_state::unwired_ports()
+            .platform_admin_read
+            .clone(),
         identity,
         cache: crate::redis_stub::disabled_cache(),
         mailer: mailer.clone(),

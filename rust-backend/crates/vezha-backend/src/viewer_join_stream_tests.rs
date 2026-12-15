@@ -596,9 +596,10 @@ fn the_composition_scan_finds_a_forgotten_port_a_tail_and_the_placeholder() {
     let text = business_ports_text();
     assert!(composition_problems(&text, &fields).is_empty());
     // a tail
+    // (VEZHA-29 S-RAW-9: the LAST field of the composition is `platform_admin_read` now, the one the tail is planted after)
     let tail = text.replace(
-        "        agent_runtime,\n    })",
-        "        agent_runtime,\n        ..vezha_application::Ports::unwired(clock)\n    })",
+        "        platform_admin_read,\n    })",
+        "        platform_admin_read,\n        ..vezha_application::Ports::unwired(clock)\n    })",
     );
     assert_ne!(tail, text, "the plant changed the text");
     let problems = composition_problems(&tail, &fields);

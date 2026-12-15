@@ -12,8 +12,7 @@
 1 clippy::while_let_loop crates/vezha-backend/src/grpc_modes/agent_stream.rs
 5 clippy::collapsible_if crates/vezha-backend/src/http/alerts.rs
 13 clippy::explicit_auto_deref crates/vezha-backend/src/http/alerts.rs
-1 clippy::explicit_auto_deref crates/vezha-backend/src/http/audit.rs
-3 clippy::too_many_arguments crates/vezha-backend/src/http/audit.rs
+2 clippy::too_many_arguments crates/vezha-backend/src/http/audit.rs
 10 clippy::doc_overindented_list_items crates/vezha-backend/src/http/auth_support.rs
 14 clippy::explicit_auto_deref crates/vezha-backend/src/http/clusters.rs
 3 clippy::explicit_auto_deref crates/vezha-backend/src/http/licences.rs
@@ -21,7 +20,6 @@
 4 clippy::explicit_auto_deref crates/vezha-backend/src/http/metrics_routes.rs
 1 clippy::collapsible_if crates/vezha-backend/src/http/middleware.rs
 6 clippy::explicit_auto_deref crates/vezha-backend/src/http/notifications.rs
-9 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_lists.rs
 11 clippy::explicit_auto_deref crates/vezha-backend/src/http/platform_admin_ops.rs
 1 clippy::redundant_locals crates/vezha-backend/src/http/server_ops.rs
 1 clippy::collapsible_if crates/vezha-backend/src/http/servers.rs

@@ -47,19 +47,52 @@ async fn cut_pool(fake: &FaultyPostgres) -> PgPool {
     pool
 }
 
+/// The audit port over a pool of the Postgres adapter that dials `fake` (VEZHA-29 S-RAW-13: the rows go through the port now; the
+/// fault stays the fake database's).
+fn connected_port(fake: &FaultyPostgres) -> Arc<dyn vezha_application::AuditLog> {
+    let mut config =
+        vezha_adapter_postgres::PgConfig::new(fake.url(), 1).expect("a usable connection string");
+    config.acquire_timeout = StdDuration::from_secs(3);
+    config.connect_timeout = StdDuration::from_secs(3);
+    config.reconnect_backoff = StdDuration::ZERO;
+    Arc::new(vezha_adapter_postgres::PgAuditLog::new(
+        vezha_adapter_postgres::PgPool::build(&config).expect("a lazy pool"),
+    ))
+}
+
+/// The same port when the database no longer takes connections: the premise is asserted (the port itself refuses a write).
+async fn refused_port(fake: &FaultyPostgres) -> Arc<dyn vezha_application::AuditLog> {
+    fake.refuse_new_connections();
+    let port = connected_port(fake);
+    let probe = vezha_application::AuditEntry {
+        cluster_id: Uuid::new_v4(),
+        actor_id: Uuid::new_v4(),
+        action: "Probe".to_string(),
+        resource_type: "Server".to_string(),
+        resource_id: None,
+        metadata_json: None,
+        ip: None,
+    };
+    assert!(
+        port.append(&probe).await.is_err(),
+        "premise: the port cannot get a connection"
+    );
+    port
+}
+
 /// The terminal rows used to vanish when the pool had no connection. Now each is counted and
 /// logged at ERROR with the action, the cause and the running total, and the caller just
 /// returns (the session goes on); the metadata (the typed line) is nowhere in the log.
 #[tokio::test]
 async fn a_terminal_row_that_cannot_get_a_connection_is_counted_and_logged_without_content() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = cut_pool(&fake).await;
+    let pool = refused_port(&fake).await;
     let (log, _guard) = capture_warnings();
     let before = failures();
     for action in ["TerminalOpen", "TerminalCommand", "TerminalClose"] {
         let metadata = serde_json::json!({"command": SECRET, "user_email": "op@vezha.test"});
         write_audit_log_on_pool(
-            &pool,
+            &*pool,
             Uuid::new_v4(),
             Uuid::new_v4(),
             action,
@@ -93,17 +126,24 @@ async fn a_terminal_row_that_cannot_get_a_connection_is_counted_and_logged_witho
     );
 }
 
-/// A connected pool whose INSERT fails (the fake database fails every statement): counted and
-/// logged at ERROR as well, no content, nothing raised.
+/// A connected pool whose INSERT fails: counted and logged at ERROR as well, no content, nothing raised.
+/// (VEZHA-29 S-RAW-13: the failing statement is the port's own failing statement, a store with a planted failure of the insert, the
+/// double of the application crate: the adapter's connections run setup statements, so the fake database that answers every query with an
+/// error cannot be CONNECTED through it any more, which is the test above; the real database's failing insert, a planted trigger, is the
+/// database tier's, `http_characterization_streaming_tests`.)
 #[tokio::test]
 async fn a_terminal_row_whose_insert_fails_is_counted_and_logged_without_content() {
-    let fake = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = PgPool::new(fake.url(), "fail-silent-test").await.unwrap();
+    use vezha_application::testing::{AuditFixture, InMemoryAuditLog, ManualClock};
+    let store = Arc::new(InMemoryAuditLog::new(Arc::new(ManualClock::at_unix(
+        1_798_761_600,
+    ))));
+    store.set_inserts_fail(true).await;
+    let pool: Arc<dyn vezha_application::AuditLog> = store;
     let (log, _guard) = capture_warnings();
     let before = failures();
     let metadata = serde_json::json!({"command": SECRET}).to_string();
     write_audit_log_on_pool(
-        &pool,
+        &*pool,
         Uuid::new_v4(),
         Uuid::new_v4(),
         "TerminalCommand",
@@ -130,7 +170,7 @@ async fn a_terminal_row_whose_insert_fails_is_counted_and_logged_without_content
 #[tokio::test]
 async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
-    let pool = cut_pool(&fake).await;
+    let pool = refused_port(&fake).await;
     let (log, _guard) = capture_warnings();
     let before = failures();
     let mut audit = TerminalAuditCtx {
@@ -185,7 +225,7 @@ async fn a_typed_line_that_cannot_be_audited_does_not_touch_the_session() {
 #[tokio::test]
 async fn the_end_of_a_session_does_not_wait_for_ever_for_a_stalled_audit_writer() {
     let fake = FaultyPostgres::never_answering_a_query().await;
-    let pool = PgPool::new(fake.url(), "fail-silent-test").await.unwrap();
+    let pool = connected_port(&fake);
     let (log, _guard) = capture_warnings();
     let before = failures();
     let mut audit = TerminalAuditCtx {

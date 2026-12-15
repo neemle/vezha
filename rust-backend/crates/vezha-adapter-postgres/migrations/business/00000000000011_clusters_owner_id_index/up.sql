@@ -1,0 +1,35 @@
+-- VEZHA-29 S-RAW-9b (F-2 and F-4 of the S-RAW-9 QA): the first of four indexes the baseline never had, on the columns the foreign keys of
+-- `clusters`, `servers`, `licenses` and `alert_rules` name. A foreign key is not an index in PostgreSQL: with none, every read "the rows of
+-- this owner / this cluster" is a sequential scan of the child table, per row of whatever drives the read. They are the reads of the
+-- platform administrator's lists, and of every statement that counts or lists a cluster's servers, an owner's clusters or licences:
+--
+--   * `clusters(owner_id)` (this migration): the clusters of an owner (the admin list filtered by owner, the per-page account counts of
+--     the customers list: `vezha_cluster_counts`, `vezha_server_counts`).
+--   * `servers(cluster_id)` (00000000000012): the servers of a cluster (the correlated `server_count` of every cluster of the admin list).
+--   * `licenses(customer_id)` (00000000000013): the licences of an account (`active_license_count` of every cluster of the list, the
+--     customer's licence list, `vezha_license_counts`).
+--   * `alert_rules(cluster_id)` (00000000000014): the alert rules of a cluster (`alert_count` of every cluster of the list).
+--
+-- Measured on the S-RAW-9 QA's lab (150,000 accounts, 20,000 clusters, 60,000 servers, 100,000 licences): the whale owner's 1,538 clusters
+-- took 26 s and now take 1.1 s; the unfiltered list of all 20,000 clusters took more than 150 s and now takes 1.3 s; an ordinary owner's
+-- list took 20 ms and now takes 1 ms (`## VEZHA-29 S-RAW-9b` in rust-backend/TESTING.md).
+--
+-- WHEN IT RUNS. Like every migration of the facility, at the start of a release, under the start-up lock, ONE index per migration (a
+-- `CREATE INDEX CONCURRENTLY` is one statement and cannot run in a transaction block: see metadata.toml). The build takes no lock that
+-- stops a writer; it waits for the transactions that are older than its own start, each wait ended by the 120 s `lock_timeout` of the
+-- start-up, and the statement as a whole by its 300 s `statement_timeout`. Measured solo on an idle server, 2.06 million rows of `servers`
+-- (the other three tables the same size): 1.1 to 1.3 s per index; the table with 20,000 rows: 22 ms. A database whose tables are several
+-- times larger, or that is busy, takes longer, and a report or an idle-in-transaction session older than 120 s stops the start (each
+-- restart retries) until it ends: the same bound as every CONCURRENTLY migration before it. If you would rather build them yourself
+-- first, outside any release, the statement below can be run by hand, outside any transaction
+-- (`psql -v ON_ERROR_STOP=1 -f <this file> "$BUSINESS_DB_URL"`, never with `-1`): the facility's `IF NOT EXISTS` then finds the name
+-- and builds nothing, and records the migration.
+--
+-- A build that was interrupted leaves an INVALID index under the same name, which `IF NOT EXISTS` takes for present and the planner
+-- ignores; the facility itself drops such a leftover of its own name before it builds again. By hand: look for one, drop it and run the
+-- statement again:
+--
+--     SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid AND indrelid = 'clusters'::regclass;
+--     DROP INDEX CONCURRENTLY idx_clusters_owner_id;
+CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_clusters_owner_id
+    ON clusters (owner_id);

@@ -1,6 +1,9 @@
-// VEZHA-37: the audit read (slice H6).
+// VEZHA-37: the audit read (slice H6). VEZHA-29 S-RAW-13: the statements of this file moved behind the `AuditLog` port of the application
+// crate (`PgAuditLog` of the Postgres adapter); what stays here is what the routes DECIDE: the gates, the paging window, the way an MCP
+// row is shown, and what a lost audit row costs (a count and an ERROR line, never a failed request).
 
 use crate::*;
+use vezha_application::audit_log::{AuditEntry, AuditLog, AuditWindow, PageStep};
 use vezha_domain::access::cluster_role_rank;
 
 /// The cluster audit log: Owner and Admin only (VEZHA-138). Its rows carry what
@@ -53,82 +56,57 @@ pub(crate) async fn get_audit_by_cluster(
     let from = parse_optional_datetime(query.from.as_deref())?;
     let to = parse_optional_datetime(query.to.as_deref())?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    if !table_exists(client, "audit_log").await? {
-        let response = AuditResponse {
-            total: 0,
-            page,
-            page_size,
-            items: Vec::new(),
-        };
-        return Ok(Json(response));
-    }
-
-    let total_row = client
-        .query_one(
-            "SELECT COUNT(*)::BIGINT AS total \
-             FROM audit_log \
-             WHERE cluster_id = $1 \
-             AND ($2::TIMESTAMPTZ IS NULL OR created_at >= $2) \
-             AND ($3::TIMESTAMPTZ IS NULL OR created_at <= $3)",
-            &[&cluster_id, &from, &to],
+    // the count and the page, on the audit port (a store that has no audit table answers an empty page, as the route always did); the
+    // text of a failed step is the one the route always had for that step
+    let read = state
+        .ports
+        .audit_log
+        .page(
+            cluster_id,
+            &AuditWindow { from, to },
+            window.page_size,
+            window.offset,
         )
         .await
-        .map_err(|err| db_error("failed to count audit entries", err))?;
-    let total_count = total_row.get::<_, i64>("total");
-    let total = total_count.clamp(0, i64::from(u32::MAX)) as u32;
-    let (limit, offset) = (window.page_size, window.offset);
+        .map_err(|failure| {
+            let message = match failure.step {
+                PageStep::Connect | PageStep::Rows => "failed to list audit entries",
+                PageStep::Exists => "failed to inspect database schema",
+                PageStep::Count => "failed to count audit entries",
+            };
+            repo_read_api_error(message, failure.error)
+        })?;
+    let total = read.total.clamp(0, i64::from(u32::MAX)) as u32;
 
-    let rows = client
-        .query(
-            "SELECT a.id::TEXT AS id, a.actor_type, a.actor_id::TEXT AS actor_id, \
-             a.action, a.resource_type, a.resource_id::TEXT AS resource_id, \
-             COALESCE(a.metadata::TEXT, '{}') AS metadata, a.ip, a.created_at, \
-             EXTRACT(EPOCH FROM (now() - a.created_at))::BIGINT AS age_secs, \
-             u.email AS actor_email \
-             FROM audit_log a \
-             LEFT JOIN app_users u ON u.id = a.actor_id \
-             WHERE a.cluster_id = $1 \
-             AND ($2::TIMESTAMPTZ IS NULL OR a.created_at >= $2) \
-             AND ($3::TIMESTAMPTZ IS NULL OR a.created_at <= $3) \
-             ORDER BY a.created_at DESC \
-             LIMIT $4 OFFSET $5",
-            &[&cluster_id, &from, &to, &limit, &offset],
-        )
-        .await
-        .map_err(|err| db_error("failed to list audit entries", err))?;
-
-    let items = rows
+    let items = read
+        .items
         .iter()
         .map(|row| {
-            let metadata_raw: String = row.get("metadata");
-            let mut metadata = serde_json::from_str::<serde_json::Value>(&metadata_raw)
+            let mut metadata = serde_json::from_str::<serde_json::Value>(&row.metadata_text)
                 .unwrap_or(serde_json::Value::Null);
-            let actor_type = row.get::<_, Option<String>>("actor_type");
+            let actor_type = Some(row.actor_type.clone());
             // VEZHA-25 A3 (QA-A3-14): the intent row of an MCP call is `started` until its outcome is
             // recorded; one that nobody finished within the bound is shown as `unknown` (the stored row
             // is not changed)
             if actor_type.as_deref() == Some("McpToken") {
-                show_unfinished_call_as_unknown(&mut metadata, row.get::<_, i64>("age_secs"));
+                show_unfinished_call_as_unknown(&mut metadata, row.age_secs);
             }
             // VEZHA-25 A3 (decision Q8): a row of an MCP token shows the TOKEN's name as its actor, never
             // the e-mail of the human the token acts as (its `actor_id` is that human's id)
             let token_actor = (actor_type.as_deref() == Some("McpToken"))
                 .then(|| mcp_token_actor_label(&metadata));
-            let actor_email: Option<String> = row.try_get("actor_email").ok().flatten();
+            let actor_id = row.actor_id.to_string();
             serde_json::json!({
-                "id": row.get::<_, String>("id"),
+                "id": row.id.to_string(),
                 "actorType": actor_type,
-                "actorId": token_actor.as_deref().or(actor_email.as_deref())
-                    .unwrap_or_else(|| row.get::<_, Option<&str>>("actor_id").unwrap_or("—")),
-                "action": row.get::<_, String>("action"),
-                "resourceType": row.get::<_, Option<String>>("resource_type"),
-                "resourceId": row.get::<_, Option<String>>("resource_id"),
+                "actorId": token_actor.as_deref().or(row.actor_email.as_deref())
+                    .unwrap_or(actor_id.as_str()),
+                "action": row.action,
+                "resourceType": Some(row.resource_type.as_str()),
+                "resourceId": row.resource_id.map(|id| id.to_string()),
                 "metadata": metadata,
-                "ip": row.get::<_, Option<String>>("ip"),
-                "createdAt": to_rfc3339(row.get::<_, Timestamp>("created_at")),
+                "ip": row.ip,
+                "createdAt": to_rfc3339(row.created_at),
             })
         })
         .collect();
@@ -167,8 +145,35 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
     }
 }
 
+/// Writes one audit row through the audit port. The write is FAIL-OPEN for the caller and never silent: a row that could not be written
+/// is counted and logged ([`record_audit_write_failure`]) and the action the user asked for is not failed by it (the policy of every
+/// caller since VEZHA-142 / VEZHA-214: the typed lines and the sessions of the platform are evidence of a past action, and losing the
+/// row must not undo or block it). The row is written ONCE: there is no retry here (a retry after an answer lost on the way back would
+/// be a second row).
+///
+/// **The wait for the answer is bounded (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA).** The session paths write the `TerminalClose` row
+/// BEFORE they release the socket, so a write that is never answered would hold a user's session: a write issued into a network black
+/// hole within the verify window of its connection waited for the kernel's `tcp_user_timeout` (30 s; the kernel's 15 minutes where an
+/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the pool's
+/// statement bound plus a grace (15.1 s on the audit pool: `PgPool::statement_bound`, one rung of the pool ladder between the
+/// repositories' `statement_timeout` and `tcp_user_timeout`), throws that connection away (it is never handed out again) and answers
+/// `ConnectionLost`; this function counts it like every other lost row (`record_audit_write_failure`: the count, one ERROR line, the
+/// action still done). There is NO retry-once instead: where the answer is what was lost the statement had run, and the S-RAW-13b QA
+/// measured a DUPLICATE row at 27 of 27 server-to-client cut positions with one; a bounded loss that is counted is the policy, a second
+/// row in an audit log is not.
+///
+/// **Known limit, judged and kept (VEZHA-29 S-RAW-13b, QF-7 of the S-RAW-13 QA; the same on the tree before the move):** the write runs in
+/// the future of the caller. A request that is DROPPED (the client went away) while its row is being written leaves the row absent and
+/// nothing counted, because a dropped future runs no more code. The window is the checkout of a connection and the one statement: the
+/// sweep of `qa_sraw13_cancel_sweep` (the future dropped after its n-th poll) finds the row absent for polls 1 to 3 and the call complete
+/// at poll 4 on a pool whose connection is still to be opened, never a row twice, the pool serving the next call (the tree before the
+/// move: absent at poll 1, PRESENT at poll 2 because the statement had been sent, complete at poll 3; S-RAW-2c's window removes the
+/// verifying round trip of a hot connection, which is the one await the QA counted that the old path never had). Detaching the write (a
+/// spawned task) would close the window, at a price this move does not make: a stalled database would then hold the audit pool's
+/// connection to the statement bound (15 s) for every dropped request instead of releasing it at the drop. Recorded as a hardening for
+/// the owner.
 pub(crate) async fn write_audit_log(
-    db: &tokio_postgres::Client,
+    audit: &dyn AuditLog,
     cluster_id: Uuid,
     actor_id: Uuid,
     action: &str,
@@ -177,20 +182,74 @@ pub(crate) async fn write_audit_log(
     metadata_json: Option<&str>,
     ip: Option<&str>,
 ) {
-    let result = exec_audit_insert(
-        db,
+    let entry = AuditEntry {
         cluster_id,
         actor_id,
-        action,
-        resource_type,
+        action: action.to_string(),
+        resource_type: resource_type.to_string(),
         resource_id,
-        metadata_json,
-        ip,
-    )
-    .await;
+        metadata_json: metadata_json.map(str::to_string),
+        ip: ip.map(str::to_string),
+    };
+    if let Err(e) = audit.append(&entry).await {
+        // a refusal to give a connection is told apart from a statement that failed (the two causes an operator reads differently), and
+        // keeps the words and the code the logs and the alerts already name (the platform's one "no connection" code, 0x00090001);
+        // `RepoError`'s text holds the SQLSTATE and the driver's error kind, never a bound value
+        if e.is_unavailable() {
+            let cause = format!(
+                "no database connection (code 0x{:08X})",
+                crate::http::api_error::ERR_POOL_UNAVAILABLE
+            );
+            record_audit_write_unavailable(action, &cause);
+        } else {
+            record_audit_write_failure(action, &format!("insert failed: {e}"));
+        }
+    }
+}
 
-    if let Err(e) = result {
-        record_audit_write_failure(action, &format!("insert failed: {e}"));
+/// [`record_audit_write_failure`] for a row lost because the audit pool gave no connection (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA):
+/// the same count and the same ERROR line (same words, same fields, still one line per row), with the running count of THIS cause
+/// (`unavailable_total`) and `metrics::audit_write_pool_unavailable` beside it, so that a pool that is too small for its load shows as a rate
+/// of its own and not as a statement that failed. Content-free like its sibling.
+pub(crate) fn record_audit_write_unavailable(action: &str, cause: &str) {
+    record_audit_write_unavailable_gated(&AUDIT_LOSS_LOG_GATE, Instant::now(), action, cause);
+}
+
+/// At most one ERROR line per KIND of lost audit row in this long (VEZHA-29 S-RAW-13c, QF-6 of the S-RAW-13b QA): a pool-exhaustion storm
+/// of 1,000 rows a second was 1,000 lines a second. The counters stay EXACT (every lost row is counted, see
+/// [`record_audit_write_failure`]); the line that gets through carries `held_back`, the rows of its kind whose lines were swallowed since
+/// the previous one, and the running totals, so the volume is still known and a rate is the difference of two lines. 10 s, the interval of
+/// the platform's other warnings about a database that fails its callers (`BUSY_LOG_INTERVAL`: "the other warnings of the platform's gates
+/// are 10 s to 10 min"). In this crate's tests the interval is zero (the tests that read the log capture assert their line, and the gate
+/// of a process is shared by all of them): the limit itself is tested through the seam, with a gate and a clock of the test's own.
+pub(crate) const AUDIT_LOSS_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// The kinds of lost row that have a line of their own per interval: a statement that failed, and a pool that gave no connection (the two
+/// causes an operator reads differently, QF-2 of the S-RAW-13 QA).
+pub(crate) const AUDIT_LOSS_KINDS: usize = 2;
+
+/// The gate of those lines: one window per kind, per process.
+pub(crate) static AUDIT_LOSS_LOG_GATE: crate::log_gate::KeyedGate<&'static str> =
+    crate::log_gate::KeyedGate::new(
+        if cfg!(test) {
+            std::time::Duration::ZERO
+        } else {
+            AUDIT_LOSS_LOG_INTERVAL
+        },
+        AUDIT_LOSS_KINDS,
+    );
+
+/// [`record_audit_write_unavailable`] with the gate and the clock given (the seam of the tests). The count is made BEFORE the gate is asked.
+pub(crate) fn record_audit_write_unavailable_gated(
+    gate: &crate::log_gate::KeyedGate<&'static str>,
+    now: Instant,
+    action: &str,
+    cause: &str,
+) {
+    let unavailable = metrics::audit_write_pool_unavailable().inc() + 1;
+    let total = metrics::audit_write_failures().inc() + 1;
+    if let Some(held_back) = gate.due("unavailable", now) {
+        error!(%action, %cause, failures_total = total, unavailable_total = unavailable, held_back, "audit row NOT written");
     }
 }
 
@@ -200,17 +259,32 @@ pub(crate) async fn write_audit_log(
 /// for the row, and never carries the row's content (the metadata of a terminal row is the
 /// typed command line): only the action, the cause and the count. `cause` must not hold
 /// content either: it is the pool's message or the database's own error text.
+///
+/// The ERROR line is rate limited per kind ([`AUDIT_LOSS_LOG_INTERVAL`]); the COUNT never is.
 pub(crate) fn record_audit_write_failure(action: &str, cause: &str) {
-    let total = metrics::audit_write_failures().inc() + 1;
-    error!(%action, %cause, failures_total = total, "audit row NOT written");
+    record_audit_write_failure_gated(&AUDIT_LOSS_LOG_GATE, Instant::now(), action, cause);
 }
 
-/// `write_audit_log` on a connection of `pool`: the three terminal rows (open, close, typed
-/// command) used to be written only `if let Ok(db) = pool.get().await`, so a pool that could
-/// not connect dropped them without a trace. Now that failure is recorded like a failed
-/// insert (see [`record_audit_write_failure`]); the session is never failed by either.
+/// [`record_audit_write_failure`] with the gate and the clock given (the seam of the tests).
+pub(crate) fn record_audit_write_failure_gated(
+    gate: &crate::log_gate::KeyedGate<&'static str>,
+    now: Instant,
+    action: &str,
+    cause: &str,
+) {
+    let total = metrics::audit_write_failures().inc() + 1;
+    if let Some(held_back) = gate.due("failed", now) {
+        error!(%action, %cause, failures_total = total, held_back, "audit row NOT written");
+    }
+}
+
+/// [`write_audit_log`] under the name the callers of the pool-holding spelling have (the three terminal rows: open, close, typed
+/// command; the rows of the remote actions): they used to be written only `if let Ok(db) = pool.get().await`, so a pool that could not
+/// connect dropped them without a trace. A connection that cannot be had is recorded like a failed insert (see
+/// [`record_audit_write_failure`]); the session is never failed by either. The pool is the port's now; the name stays because the
+/// source-pin tests of VEZHA-138 / VEZHA-214 read the call sites by it.
 pub(crate) async fn write_audit_log_on_pool(
-    pool: &PgPool,
+    audit: &dyn AuditLog,
     cluster_id: Uuid,
     actor_id: Uuid,
     action: &str,
@@ -219,55 +293,15 @@ pub(crate) async fn write_audit_log_on_pool(
     metadata_json: Option<&str>,
     ip: Option<&str>,
 ) {
-    match pool.get().await {
-        Ok(db) => {
-            write_audit_log(
-                &db,
-                cluster_id,
-                actor_id,
-                action,
-                resource_type,
-                resource_id,
-                metadata_json,
-                ip,
-            )
-            .await;
-        }
-        Err(e) => record_audit_write_failure(
-            action,
-            &format!("no database connection (code 0x{:08X})", e.code),
-        ),
-    }
-}
-
-pub(crate) async fn exec_audit_insert(
-    db: &tokio_postgres::Client,
-    cluster_id: Uuid,
-    actor_id: Uuid,
-    action: &str,
-    resource_type: &str,
-    resource_id: Option<Uuid>,
-    metadata_json: Option<&str>,
-    ip: Option<&str>,
-) -> Result<u64, tokio_postgres::Error> {
-    // Convert metadata_json string to Option<String> to avoid JSONB cast issues with NULL &str
-    let metadata_str: Option<String> = metadata_json.map(|s| s.to_string());
-    let ip_str: Option<String> = ip.map(|s| s.to_string());
-    db.execute(
-        "INSERT INTO audit_log \
-             (id, cluster_id, actor_id, action, resource_type, \
-              resource_id, metadata, ip) \
-         VALUES (gen_random_uuid(), $1, $2, $3, $4, $5, \
-                 CASE WHEN $6::TEXT IS NOT NULL THEN $6::TEXT::JSONB ELSE NULL END, $7)",
-        &[
-            &cluster_id,
-            &actor_id,
-            &(action.to_string()),
-            &(resource_type.to_string()),
-            &resource_id,
-            &metadata_str,
-            &ip_str,
-        ],
+    write_audit_log(
+        audit,
+        cluster_id,
+        actor_id,
+        action,
+        resource_type,
+        resource_id,
+        metadata_json,
+        ip,
     )
-    .await
+    .await;
 }

@@ -1,0 +1,281 @@
+## H1 failing-agent
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as Manager -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as Viewer -> 403 {"code":"0x0003002A","error":"Admin role or higher required to generate a server join OTP"}
+  POST join-otp as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  POST join-otp as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Manager -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST service-restart as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  POST service-restart as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  POST container-restart as owner -> 200 {"error":"agent refused command 14","success":false}
+  POST container-restart as Admin -> 200 {"error":"agent refused command 14","success":false}
+  POST container-restart as Manager -> 200 {"error":"agent refused command 14","success":false}
+  POST container-restart as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST container-restart as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  POST container-restart as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  GET container-logs as owner -> 200 {"error":"agent refused command 15","success":false}
+  GET container-logs as Admin -> 200 {"error":"agent refused command 15","success":false}
+  GET container-logs as Manager -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as Viewer -> 403 {"code":"0x000B000C","error":"Admin or Owner role required to read container logs on a server"}
+  GET container-logs as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  GET container-logs as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  POST images-prune as owner -> 200 {"error":"agent refused command 18","success":false}
+  POST images-prune as Admin -> 200 {"error":"agent refused command 18","success":false}
+  POST images-prune as Manager -> 200 {"error":"agent refused command 18","success":false}
+  POST images-prune as Viewer -> 403 {"code":"0x000B000A","error":"Manager, Admin or Owner role required to control services and docker on a server"}
+  POST images-prune as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  POST images-prune as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+## H2 secret-in-the-agent-log
+  POST join-otp as owner -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST join-otp as Admin -> 200 {"expiresAt":"<ts>","otp":"<otp>","previousExpiresAt":"<ts>","replacedPrevious":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=JoinOtpGenerate resource=Cluster:<cluster-a> meta=null ip="<ip>"
+  POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  POST container-restart as owner -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  POST container-restart as Admin -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+  GET container-logs as owner -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerLogsRead resource=Server:<server-web> meta={"container_id":"c0ffee0123","tail":1000} ip="<ip>"
+  GET container-logs as Admin -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerLogsRead resource=Server:<server-web> meta={"container_id":"c0ffee0123","tail":1000} ip="<ip>"
+  POST images-prune as owner -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  POST images-prune as Admin -> 200 {"output":"<ts> app login password=hunter2-CANARY217 token=sk_live_CANARY217","success":true}
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=DockerImagesPrune resource=Server:<server-web> meta={} ip="<ip>"
+  rows holding the secret line: 0
+## H3 concurrent-mutations
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 200 {"output":"agent output for command 14","success":true}
+  answer 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  answer 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  answer 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  answer 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  rows written: 8
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+## H4 subjects-that-are-gone
+  restart as manager (before) -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+  manager account removed: ok
+    POST service-restart as Admin -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+    POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+    POST service-restart as Manager -> 403 {"code":"0x00030022","error":"No access to this server"}
+    POST container-restart as Admin -> 200 {"output":"agent output for command 14","success":true}
+      row: cluster=<cluster-a> actor_type=User actor=<cluster-admin> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+      row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    POST container-restart as Manager -> 403 {"code":"0x00030022","error":"No access to this server"}
+  member removed: ok
+    POST service-restart as Admin -> 403 {"code":"0x00030022","error":"No access to this server"}
+    POST service-restart as owner -> 501 {"code":"0x00030030","error":"service control is not implemented by the agent"}
+    POST service-restart as Manager -> 403 {"code":"0x00030022","error":"No access to this server"}
+    POST container-restart as Admin -> 403 {"code":"0x00030022","error":"No access to this server"}
+    POST container-restart as owner -> 200 {"output":"agent output for command 14","success":true}
+      row: cluster=<cluster-a> actor_type=User actor=<owner> action=ContainerRestart resource=Server:<server-web> meta={"container_id":"c0ffee0123"} ip="<ip>"
+    POST container-restart as Manager -> 403 {"code":"0x00030022","error":"No access to this server"}
+  server removed: ok
+    POST service-restart as Admin -> 404 {"code":"0x00030024","error":"Server not found"}
+    POST service-restart as owner -> 404 {"code":"0x00030024","error":"Server not found"}
+    POST service-restart as Manager -> 404 {"code":"0x00030024","error":"Server not found"}
+    POST container-restart as Admin -> 404 {"code":"0x00030024","error":"Server not found"}
+    POST container-restart as owner -> 404 {"code":"0x00030024","error":"Server not found"}
+    POST container-restart as Manager -> 404 {"code":"0x00030024","error":"Server not found"}
+  audit read as owner -> 200 total=5 ["ContainerRestart/User/owner@vezha.test", "ContainerRestart/User/owner@vezha.test", "ContainerRestart/User/cluster-admin@vezha.test", "AcknowledgeIncident/User/cluster-admin@vezha.test", "CreateAlertRule/User/owner@vezha.test"]
+## H5 terminal-lines
+  terminal ended true
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalOpen resource=Server:<server-web> meta={"user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.. ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx.. ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"echo    rtl","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"echo \"a\\\"b\" 'c' \\\\ \\n \\u0041","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"echo </script><b onload=x>","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"echo beforeafter","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"echo ab red","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalCommand resource=Server:<server-web> meta={"command":"marker","user_email":"owner@vezha.test"} ip="<ip>"
+    row: cluster=<cluster-a> actor_type=User actor=<owner> action=TerminalClose resource=Server:<server-web> meta={"user_email":"owner@vezha.test"} ip="<ip>"
+  command row: len=55 md5=fc2a3ec4528a2935faf37700028e3f10 head="{\"command\": \"marker\", \"user_email\": \"owner@vezha.test\"}" tail="rker\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=60 md5=27f5053fefb66c4dd1ec0dd268f85997 head="{\"command\": \"echo    rtl\", \"user_email\": \"owner@vezha.test\"}" tail=" rtl\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=60 md5=54a655b2d0b43e2307142d7d080b141b head="{\"command\": \"echo ab red\", \"user_email\": \"owner@vezha.test\"}" tail=" red\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=65 md5=2662eb34c0044a070e3cafb811e5352d head="{\"command\": \"echo beforeafter\", \"user_email\": \"owner@vezha.test\"}" tail="fter\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=75 md5=277b7ff6f7cc86b73a243c2b36e27c98 head="{\"command\": \"echo </script><b onload=x>\", \"user_email\": \"owner@vezha.t" tail="d=x>\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=85 md5=ae48505f32f1f0abb9ba8a70ebcb9b18 head="{\"command\": \"echo \\\"a\\\\\\\"b\\\" 'c' \\\\\\\\ \\\\n \\\\u0041\", \"user_email\": \"own" tail="0041\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=1953 md5=35a90d43df7ad98ef81f5d0644763244 head="{\"command\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" tail="xxxx\", \"user_email\": \"owner@vezha.test\"}"
+  command row: len=4200 md5=e2d46a95dacc1ea07e70b94b2e16ea7c head="{\"command\": \"xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx" tail="row]\", \"user_email\": \"owner@vezha.test\"}"
+## H6 odd-rows-read
+  GET audit?pageSize=100 as owner -> 200 total=21 page=1 pageSize=100 [FarFuture|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":"started"}|null|"<ts>" ;; SystemSweep|"System"|"owner@vezha.test"|"Cluster"|null|{"by":"system"}|null|"<ts>" ;; AgentReport|"Agent"|"owner@vezha.test"|"Server"|"<server-web>"|{}|"::1"|"<ts>" ;; EmptyActorType|""|"owner@vezha.test"|"Server"|null|{}|""|"<ts>" ;; NilActor|"User"|"<uuid>"|"Server"|null|{}|null|"<ts>" ;; LongAddress|"User"|"owner@vezha.test"|"Server"|null|{}|"123456789012345678901234567890123456789..|"<ts>" ;; UnicodeResource|"User"|"owner@vezha.test"|"é☃日本"|null|{"k":"é"}|"2001:db8::1"|"<ts>" ;; AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|null|null|"<ts>" ;; McpCall|"McpToken"|"MCP token: é☃ bot"|"McpToken"|null|{"status":"unknown","tokenName":"é☃ bot"}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":5}|null|"<ts>" ;; MicroB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=100 as Admin -> 200 total=21 page=1 pageSize=100 [FarFuture|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":"started"}|null|"<ts>" ;; SystemSweep|"System"|"owner@vezha.test"|"Cluster"|null|{"by":"system"}|null|"<ts>" ;; AgentReport|"Agent"|"owner@vezha.test"|"Server"|"<server-web>"|{}|"::1"|"<ts>" ;; EmptyActorType|""|"owner@vezha.test"|"Server"|null|{}|""|"<ts>" ;; NilActor|"User"|"<uuid>"|"Server"|null|{}|null|"<ts>" ;; LongAddress|"User"|"owner@vezha.test"|"Server"|null|{}|"123456789012345678901234567890123456789..|"<ts>" ;; UnicodeResource|"User"|"owner@vezha.test"|"é☃日本"|null|{"k":"é"}|"2001:db8::1"|"<ts>" ;; AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|null|null|"<ts>" ;; McpCall|"McpToken"|"MCP token: é☃ bot"|"McpToken"|null|{"status":"unknown","tokenName":"é☃ bot"}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":5}|null|"<ts>" ;; MicroB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=100 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=100 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=100 as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  GET audit?pageSize=100 as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  GET audit?pageSize=100 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=4&page=3 as owner -> 200 total=21 page=3 pageSize=4 [AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>"]
+  GET audit?pageSize=4&page=3 as Admin -> 200 total=21 page=3 pageSize=4 [AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>"]
+  GET audit?pageSize=4&page=3 as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=4&page=3 as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=4&page=3 as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  GET audit?pageSize=4&page=3 as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  GET audit?pageSize=4&page=3 as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=3&from=<ts>&to=<ts> as owner -> 200 total=3 page=1 pageSize=3 [TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=3&from=<ts>&to=<ts> as Admin -> 200 total=3 page=1 pageSize=3 [TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=3&from=<ts>&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=3&from=<ts>&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=3&from=<ts>&to=<ts> as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  GET audit?pageSize=3&from=<ts>&to=<ts> as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  GET audit?pageSize=3&from=<ts>&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+  GET audit?pageSize=100&to=<ts> as owner -> 200 total=2 page=1 pageSize=100 [MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=100&to=<ts> as Admin -> 200 total=2 page=1 pageSize=100 [MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?pageSize=100&to=<ts> as Manager -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=100&to=<ts> as Viewer -> 403 {"code":"0x00070005","error":"Admin or Owner role required to read the audit log"}
+  GET audit?pageSize=100&to=<ts> as blocked -> 403 {"code":"0x00010017","error":"account has been blocked"}
+  GET audit?pageSize=100&to=<ts> as deleted -> 403 {"code":"0x00010016","error":"account has been deleted"}
+  GET audit?pageSize=100&to=<ts> as anonymous -> 401 {"code":"0x00010023","error":"missing bearer token"}
+## H7 infinite-instants
+  row infinity, GET audit -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row infinity, GET audit?pageSize=1 -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row infinity, GET audit?page=2&pageSize=1 -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row infinity, GET audit?from=<ts> -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row -infinity, GET audit -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row -infinity, GET audit?pageSize=1 -> 200 total=4 page=1 pageSize=1 [Finite|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  row -infinity, GET audit?page=2&pageSize=1 -> 500 {"code":"0x00FF0002","error":"failed to list audit entries"}
+  row -infinity, GET audit?from=<ts> -> 200 total=3 page=1 pageSize=50 [Finite|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>"]
+## H8 window-edges
+  GET audit?from=<ts>%2B02:00&to=<ts> -> 200 total=3 page=1 pageSize=50 [TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?from=<ts>&to=<ts> -> 200 total=0 page=1 pageSize=50 []
+  GET audit?page=4294967295&pageSize=1000 -> 200 total=21 page=4294967295 pageSize=200 []
+  GET audit?page=99999999999 -> 400 {"code":"0x00FF0011","error":"the request could not be read"}
+  GET audit?pageSize=-1 -> 400 {"code":"0x00FF0011","error":"the request could not be read"}
+  GET audit?pageSize=1&page=-1 -> 400 {"code":"0x00FF0011","error":"the request could not be read"}
+  GET audit?from=<ts> -> 200 total=16 page=1 pageSize=50 [FarFuture|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":"started"}|null|"<ts>" ;; SystemSweep|"System"|"owner@vezha.test"|"Cluster"|null|{"by":"system"}|null|"<ts>" ;; AgentReport|"Agent"|"owner@vezha.test"|"Server"|"<server-web>"|{}|"::1"|"<ts>" ;; EmptyActorType|""|"owner@vezha.test"|"Server"|null|{}|""|"<ts>" ;; NilActor|"User"|"<uuid>"|"Server"|null|{}|null|"<ts>" ;; LongAddress|"User"|"owner@vezha.test"|"Server"|null|{}|"123456789012345678901234567890123456789..|"<ts>" ;; UnicodeResource|"User"|"owner@vezha.test"|"é☃日本"|null|{"k":"é"}|"2001:db8::1"|"<ts>" ;; AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|null|null|"<ts>" ;; McpCall|"McpToken"|"MCP token: é☃ bot"|"McpToken"|null|{"status":"unknown","tokenName":"é☃ bot"}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":5}|null|"<ts>" ;; MicroB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?to=<ts>&pageSize=100 -> 200 total=2 page=1 pageSize=100 [MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+  GET audit?from=2026-06-01&to=2026-06-02 -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?from= -> 400 {"code":"0x00FF0007","error":"invalid RFC3339 datetime"}
+  GET audit?pageSize=2147483648 -> 200 total=21 page=1 pageSize=200 [FarFuture|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":"started"}|null|"<ts>" ;; SystemSweep|"System"|"owner@vezha.test"|"Cluster"|null|{"by":"system"}|null|"<ts>" ;; AgentReport|"Agent"|"owner@vezha.test"|"Server"|"<server-web>"|{}|"::1"|"<ts>" ;; EmptyActorType|""|"owner@vezha.test"|"Server"|null|{}|""|"<ts>" ;; NilActor|"User"|"<uuid>"|"Server"|null|{}|null|"<ts>" ;; LongAddress|"User"|"owner@vezha.test"|"Server"|null|{}|"123456789012345678901234567890123456789..|"<ts>" ;; UnicodeResource|"User"|"owner@vezha.test"|"é☃日本"|null|{"k":"é"}|"2001:db8::1"|"<ts>" ;; AcknowledgeIncident|"User"|"cluster-admin@vezha.test"|"Incident"|"<incident-web>"|{}|null|"<ts>" ;; CreateAlertRule|"User"|"owner@vezha.test"|"AlertRule"|null|{"rule":"cpu"}|"203.0.113.7"|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|"just a string"|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|[1,2,3]|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|null|null|"<ts>" ;; McpCall|"McpToken"|"MCP token: é☃ bot"|"McpToken"|null|{"status":"unknown","tokenName":"é☃ bot"}|null|"<ts>" ;; McpCall|"McpToken"|"MCP token"|"McpToken"|null|{"status":5}|null|"<ts>" ;; MicroB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieC|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; TieB|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; MicroA|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>" ;; FarPast|"User"|"owner@vezha.test"|"Server"|null|{}|null|"<ts>"]
+## retention cutoffs-pm1s-pm5s
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 4 groups
+  left: "McpCall" McpCall@-15 x1
+  left: "McpCall" McpCall@-3 x1
+  left: "Ordinary" Ordinary@-15 x1
+  left: "Ordinary" Ordinary@-3 x1
+## retention cutoffs-first-run
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 4 groups
+  left: "McpCall" McpCall@-15 x1
+  left: "McpCall" McpCall@-3 x1
+  left: "Ordinary" Ordinary@-15 x1
+  left: "Ordinary" Ordinary@-3 x1
+## retention ties-31-rows-batch-7
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 1 groups
+  left: "Young" - x3
+## retention ties-31-rows-batch-7-capped-at-10
+  cycle: wait 60s reported true
+  second cycle: wait 60s reported true
+  left: 12 groups
+  left: "McpCall" 12 x1
+  left: "McpCall" 15 x1
+  left: "McpCall" 18 x1
+  left: "McpCall" 21 x1
+  left: "McpCall" 24 x1
+  left: "McpCall" 27 x1
+  left: "McpCall" 3 x1
+  left: "McpCall" 30 x1
+  left: "McpCall" 6 x1
+  left: "McpCall" 9 x1
+  left: "Tied" 31 x1
+  left: "Young" - x3
+## retention names-that-contain-mcp-30d
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 4 groups
+  left: "Mcp" Mcp@40 x1
+  left: "McpCall" McpCall@40 x1
+  left: "McpX" McpX@40 x1
+  left: "Mcpé" Mcpé@40 x1
+## retention names-that-contain-mcp-365d
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 20 groups
+  left: "" @200 x1
+  left: "" @40 x1
+  left: " Mcp"  Mcp@200 x1
+  left: " Mcp"  Mcp@40 x1
+  left: "MCP" MCP@200 x1
+  left: "MCP" MCP@40 x1
+  left: "Mc" Mc@200 x1
+  left: "Mc" Mc@40 x1
+  left: "Mcp" Mcp@200 x1
+  left: "Mcp" Mcp@40 x1
+  left: "McpCall" McpCall@200 x1
+  left: "McpCall" McpCall@40 x1
+  left: "McpX" McpX@200 x1
+  left: "McpX" McpX@40 x1
+  left: "Mcpé" Mcpé@200 x1
+  left: "Mcpé" Mcpé@40 x1
+  left: "mcp" mcp@200 x1
+  left: "mcp" mcp@40 x1
+  left: "xMcp" xMcp@200 x1
+  left: "xMcp" xMcp@40 x1
+## retention null-metadata-and-address
+  cycle: wait 3600s reported true
+  second cycle: wait 3600s reported true
+  left: 0 groups
+## retention a-delete-slower-than-the-statement-bound
+  cycle: wait 300s reported true
+  second cycle: wait 300s reported true
+  left: 32 groups
+  left: "McpCall" 12 x1
+  left: "McpCall" 15 x1
+  left: "McpCall" 18 x1
+  left: "McpCall" 21 x1
+  left: "McpCall" 24 x1
+  left: "McpCall" 27 x1
+  left: "McpCall" 3 x1
+  left: "McpCall" 30 x1
+  left: "McpCall" 6 x1
+  left: "McpCall" 9 x1
+  left: "Tied" 1 x1
+  left: "Tied" 10 x1
+  left: "Tied" 11 x1
+  left: "Tied" 13 x1
+  left: "Tied" 14 x1
+  left: "Tied" 16 x1
+  left: "Tied" 17 x1
+  left: "Tied" 19 x1
+  left: "Tied" 2 x1
+  left: "Tied" 20 x1
+  left: "Tied" 22 x1
+  left: "Tied" 23 x1
+  left: "Tied" 25 x1
+  left: "Tied" 26 x1
+  left: "Tied" 28 x1
+  left: "Tied" 29 x1
+  left: "Tied" 31 x1
+  left: "Tied" 4 x1
+  left: "Tied" 5 x1
+  left: "Tied" 7 x1
+  left: "Tied" 8 x1
+  left: "Young" - x3

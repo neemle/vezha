@@ -101,6 +101,7 @@ use super::http_harness::{TestApp, TestRequest, next_client_ip};
 use super::oidc_stub::{AdminHoldPoint, AdminMode, SeedUser, TokenSpec};
 use super::pg_test_harness::{TestDb, wait_for_a_queued_statement};
 
+mod qa_sraw9b;
 mod qa_vezha1;
 mod qa_vezha146;
 mod qa_vezha193;
@@ -6337,23 +6338,14 @@ async fn a_nul_byte_in_the_reason_or_comment_keeps_the_404_and_409_of_the_lookup
 #[test]
 fn the_admin_server_summary_carries_last_seen_at_when_the_server_has_one() {
     let at = crate::datetime::from_unix(1_700_000_000, 0).expect("a valid instant");
-    let server = |last_seen_at| crate::Server {
+    // (VEZHA-29 S-RAW-9: the summary is made from the port's row of the server, `AdminClusterServer`, not from the whole `servers` row)
+    let server = |last_seen_at| vezha_application::platform_admin_read::AdminClusterServer {
         id: Uuid::nil(),
         cluster_id: Uuid::nil(),
         name: "web-01".to_string(),
         hostname: None,
         os: None,
-        pinned_ip: None,
-        platform_paused: false,
-        ingest_mode: "Active".to_string(),
-        alias: None,
-        ip_stick_mode: true,
-        created_at: at,
-        agent_version: None,
-        arch: None,
-        last_ip: None,
         last_seen_at,
-        has_gui: None,
     };
     let seen = crate::admin_server_summary_to_response(&server(Some(at)));
     assert_eq!(

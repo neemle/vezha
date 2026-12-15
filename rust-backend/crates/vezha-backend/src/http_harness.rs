@@ -198,9 +198,26 @@ static NEXT_CLIENT_IP: AtomicU32 = AtomicU32::new(1);
 /// A client IP never handed out before in this process (`10.0.0.1`,
 /// `10.0.0.2`, ...). See the module comment for why requests need distinct IPs.
 pub(crate) fn next_client_ip() -> String {
-    let n = NEXT_CLIENT_IP.fetch_add(1, Ordering::SeqCst);
+    loop {
+        let n = NEXT_CLIENT_IP.fetch_add(1, Ordering::SeqCst);
+        let ip = client_ip_of(n);
+        if !PLANTED_ADDRESSES.contains(&ip.as_str()) {
+            return ip;
+        }
+    }
+}
+
+/// The address of the `n`-th request of the process.
+fn client_ip_of(n: u32) -> String {
     format!("10.{}.{}.{}", (n >> 16) & 0xff, (n >> 8) & 0xff, n & 0xff)
 }
+
+/// The addresses the audit differentials PLANT in their seeded rows (`10.1.1.1`, `10.1.1.2`, `10.2.2.2`, `sraw13_audit_xdiff` and
+/// `sraw13_qa_xdiff2`): the counter reaches them after 65,793, 65,794 and 131,586 requests of ONE process, and a request that was
+/// handed `10.1.1.2` wrote a row that the differential's scrub then read as the planted one (S-RAW-13c QA: the db tier's
+/// `qa_sraw13_the_extended_differential_is_byte_identical_...` failed once on exactly that line, `ip="10.1.1.2"` against `ip="<ip>"`,
+/// and passed alone). A client address is never one of them.
+const PLANTED_ADDRESSES: [&str; 3] = ["10.1.1.1", "10.1.1.2", "10.2.2.2"];
 
 #[derive(Debug, Clone)]
 enum ClientIp {
@@ -567,6 +584,11 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
     // pool after 3 s as an unanswered read, which is what regressed the first ordinary request after the heal, F-1, and no test saw it).
     // Every test that cuts or black-holes a database (the tick-bound tests included: they passed with the product's bounds) runs them; the
     // hold-off alone is removed here, for the reason above.
+    // (VEZHA-29 S-RAW-13b: the audit log's pool of its own, as the composition root builds it)
+    let mut audit = crate::bootstrap::config::audit_pool_config(url, size)
+        .expect("the audit pool's configuration");
+    audit.reconnect_backoff = std::time::Duration::ZERO;
+    let audit = vezha_adapter_postgres::PgAuditRepositories::lazy(&audit).expect("the audit pool");
     let repositories =
         vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
             .expect("the repositories");
@@ -581,6 +603,7 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         favorites: Arc::new(repositories.favorites),
         clusters: Arc::new(repositories.clusters),
         cluster_access: Arc::new(repositories.access),
+        audit_log: Arc::new(audit.audit),
         mcp_store: Arc::new(repositories.mcp),
         server_registry: Arc::new(repositories.servers),
         agent_runtime: Arc::new(agent.runtime),
@@ -730,6 +753,38 @@ mod tests {
         let b = next_client_ip();
         assert_ne!(a, b);
         assert!(a.starts_with("10.") && b.starts_with("10."));
+    }
+
+    /// S-RAW-13c QA: the planted addresses of the audit differentials sit at known positions of the counter; a client address is never one.
+    #[test]
+    fn a_client_address_is_never_one_the_differentials_plant() {
+        assert_eq!(client_ip_of(65_793), "10.1.1.1");
+        assert_eq!(client_ip_of(65_794), "10.1.1.2");
+        assert_eq!(client_ip_of(131_586), "10.2.2.2");
+        for planted in PLANTED_ADDRESSES {
+            let found = (1..200_000u32)
+                .filter(|n| client_ip_of(*n) == planted)
+                .count();
+            assert_eq!(
+                found, 1,
+                "{planted} is on the counter exactly once, which `next_client_ip` skips"
+            );
+        }
+        // 100,000 addresses are handed out on a private counter the way `next_client_ip` does: none is planted
+        let handed: Vec<String> = (1..200_000u32)
+            .map(client_ip_of)
+            .filter(|ip| !PLANTED_ADDRESSES.contains(&ip.as_str()))
+            .collect();
+        assert_eq!(handed.len(), 199_999 - 3);
+        // and `next_client_ip` is the function that skips them (a source pin: the counter is shared by every test of the process, so a test
+        // cannot move it back to the planted positions)
+        let source = include_str!("http_harness.rs");
+        let body = source
+            .split("pub(crate) fn next_client_ip() -> String {")
+            .nth(1)
+            .and_then(|rest| rest.split("\n}\n").next())
+            .expect("next_client_ip");
+        assert!(body.contains("!PLANTED_ADDRESSES.contains(&ip.as_str())"));
     }
 
     #[test]

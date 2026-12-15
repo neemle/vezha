@@ -1077,8 +1077,9 @@ fn qa_pg2c8_every_production_start_of_an_in_tree_pool_is_known_and_says_whether_
         "the pool's file dials in the one place that warns first (or defines the function)"
     );
     // the one-shot connections of a maintenance step are not pools (they hold no bound of a pool's, and are not started by a service)
+    // (VEZHA-29 S-RAW-13b: `audit_retention.rs` left this list: since S-RAW-13 the retention's connection of its own is dialled by the
+    // adapter (`PgAuditRetention`, `vezha-adapter-postgres`, behind the gate of `qa_pg2c8_ssl_tests`), no longer by the backend)
     let expected_one_shots: BTreeSet<String> = [
-        "audit_retention.rs",
         "bootstrap/utility.rs",
         "http/platform_admin_ops.rs",
         "metrics_retention.rs",

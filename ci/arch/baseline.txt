@@ -10,12 +10,6 @@
 20 raw-sql-literal rust-backend/crates/vezha-backend/src/alert_eval.rs
 1 sql-interpolated rust-backend/crates/vezha-backend/src/alert_eval.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/app_state.rs
-6 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/audit_retention.rs
-3 forbidden-crate-use rust-backend/crates/vezha-backend/src/audit_retention.rs
-5 layer-edge rust-backend/crates/vezha-backend/src/audit_retention.rs
-3 raw-sql-call rust-backend/crates/vezha-backend/src/audit_retention.rs
-4 raw-sql-literal rust-backend/crates/vezha-backend/src/audit_retention.rs
-1 sql-interpolated rust-backend/crates/vezha-backend/src/audit_retention.rs
 4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/config.rs
 1 infra-literal-url rust-backend/crates/vezha-backend/src/bootstrap/config.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/bootstrap/enrolment_ingress.rs
@@ -48,9 +42,6 @@
 35 raw-sql-call rust-backend/crates/vezha-backend/src/http/alerts.rs
 32 raw-sql-literal rust-backend/crates/vezha-backend/src/http/alerts.rs
 2 sql-interpolated rust-backend/crates/vezha-backend/src/http/alerts.rs
-4 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/audit.rs
-3 raw-sql-call rust-backend/crates/vezha-backend/src/http/audit.rs
-3 raw-sql-literal rust-backend/crates/vezha-backend/src/http/audit.rs
 8 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/auth_support.rs
 7 raw-sql-call rust-backend/crates/vezha-backend/src/http/auth_support.rs
 6 raw-sql-literal rust-backend/crates/vezha-backend/src/http/auth_support.rs
@@ -59,8 +50,6 @@
 25 raw-sql-literal rust-backend/crates/vezha-backend/src/http/clusters.rs
 4 sql-interpolated rust-backend/crates/vezha-backend/src/http/clusters.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/http/dto/convert.rs
-2 raw-sql-call rust-backend/crates/vezha-backend/src/http/health_docs.rs
-2 raw-sql-literal rust-backend/crates/vezha-backend/src/http/health_docs.rs
 3 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/licences.rs
 17 raw-sql-call rust-backend/crates/vezha-backend/src/http/licences.rs
 16 raw-sql-literal rust-backend/crates/vezha-backend/src/http/licences.rs
@@ -73,10 +62,6 @@
 21 raw-sql-call rust-backend/crates/vezha-backend/src/http/notifications.rs
 21 raw-sql-literal rust-backend/crates/vezha-backend/src/http/notifications.rs
 3 sql-interpolated rust-backend/crates/vezha-backend/src/http/notifications.rs
-16 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
-16 raw-sql-call rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
-19 raw-sql-literal rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
-5 sql-interpolated rust-backend/crates/vezha-backend/src/http/platform_admin_lists.rs
 13 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 23 raw-sql-call rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
 24 raw-sql-literal rust-backend/crates/vezha-backend/src/http/platform_admin_ops.rs
@@ -85,7 +70,6 @@
 2 infra-literal-url rust-backend/crates/vezha-backend/src/http/ws.rs
 1 raw-sql-call rust-backend/crates/vezha-backend/src/http/ws.rs
 1 raw-sql-literal rust-backend/crates/vezha-backend/src/http/ws.rs
-1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/http/ws_terminal.rs
 1 unmapped-file rust-backend/crates/vezha-backend/src/idp_standing.rs
 1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/incident_visibility.rs
 1 forbidden-crate-use rust-backend/crates/vezha-backend/src/incident_visibility.rs
@@ -96,9 +80,6 @@
 1 layer-edge rust-backend/crates/vezha-backend/src/ingest_gate.rs
 4 forbidden-crate-use rust-backend/crates/vezha-backend/src/ingress_guard.rs
 3 layer-edge rust-backend/crates/vezha-backend/src/ingress_guard.rs
-1 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/integration/keycloak.rs
-1 raw-sql-call rust-backend/crates/vezha-backend/src/integration/keycloak.rs
-1 raw-sql-literal rust-backend/crates/vezha-backend/src/integration/keycloak.rs
 1 layer-edge rust-backend/crates/vezha-backend/src/ip_stick.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/main.rs
 2 db-handle-outside-adapter rust-backend/crates/vezha-backend/src/metrics_maintenance.rs

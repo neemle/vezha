@@ -14,7 +14,8 @@ use std::time::{Duration, Instant};
 use common::NEEDS_DATABASE;
 use common::favorites_db::baseline_schema_sql;
 use common::migrator_db::{
-    EmptyDb, TestMigration, TestSource, exec, fingerprint, limits, recorded_versions, text,
+    EmptyDb, TestMigration, TestSource, added_by_a_migration, exec, fingerprint, limits,
+    recorded_versions, relations_named, text,
 };
 use vezha_adapter_postgres::{MigrateError, MigrationSet, migrate_up, migrate_up_with};
 
@@ -177,15 +178,19 @@ async fn the_database_the_migrator_builds_is_the_one_the_old_start_up_builds() {
         "the fingerprint reads the whole schema ({} lines)",
         old_fp.len()
     );
-    // the ONE difference: the helper function of the facility's own migration 9
+    // the ONLY differences: what the migrations after the baseline add: the helper function of the facility's own migration 9 (1 line), the
+    // three views of migration 10 (2 columns each) and the four indexes of 11 to 14 (S-RAW-9b)
     let only_new: Vec<&String> = new_fp.iter().filter(|l| !old_fp.contains(l)).collect();
     let only_old: Vec<&String> = old_fp.iter().filter(|l| !new_fp.contains(l)).collect();
     assert!(
         only_old.is_empty(),
         "the old start-up has what the migrator lacks: {only_old:?}"
     );
-    assert_eq!(only_new.len(), 1, "{only_new:?}");
-    assert!(only_new[0].contains("vezha_interval_secs"), "{only_new:?}");
+    assert_eq!(only_new.len(), 1 + 6 + 4, "{only_new:?}");
+    assert!(
+        only_new.iter().all(|l| added_by_a_migration(l)),
+        "{only_new:?}"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -208,8 +213,8 @@ async fn an_old_start_up_before_the_migrator_and_after_it_are_both_safe() {
     let after = fingerprint(&mut conn).await;
     let added: Vec<&String> = after.iter().filter(|l| !before.contains(l)).collect();
     assert!(
-        added.len() == 1 && added[0].contains("vezha_interval_secs"),
-        "the baseline changed nothing the old start-up had built: {added:?}"
+        added.len() == 1 + 6 + 4 && added.iter().all(|l| added_by_a_migration(l)),
+        "the baseline changed nothing the old start-up had built; the migrations after it add the function, the three views and the four indexes: {added:?}"
     );
     // migrator first, then the old script (an OLD replica starting next to a migrated one): nothing changes, nothing fails
     let b = EmptyDb::create().await;
@@ -673,8 +678,8 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
         let mut wrapper = AsyncConnectionWrapper::<diesel_async::AsyncPgConnection>::from(conn);
         let source = MigrationSet::Business.embedded();
         let mut names = Vec::new();
-        // the baseline (00000000000001) has no down: the eight after it revert, the ninth call refuses
-        for _ in 0..8 {
+        // the baseline (00000000000001) has no down: the thirteen after it revert, the fourteenth call refuses
+        for _ in 0..13 {
             let v = wrapper
                 .revert_last_migration(MigrationSet::Business.embedded())
                 .expect("a down migration reverts");
@@ -688,6 +693,11 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
     assert_eq!(
         reverted.0,
         [
+            "00000000000014",
+            "00000000000013",
+            "00000000000012",
+            "00000000000011",
+            "00000000000010",
             "00000000000009",
             "00000000000008",
             "00000000000007",
@@ -726,18 +736,34 @@ async fn every_down_migration_reverts_in_reverse_order_and_up_builds_the_indexes
         .await,
         "0"
     );
+    // S-RAW-9b: the three views and the four indexes of the customers list went with their downs
+    let count_objects = [
+        "vezha_cluster_counts",
+        "vezha_server_counts",
+        "vezha_license_counts",
+        "idx_clusters_owner_id",
+        "idx_servers_cluster_id",
+        "idx_licenses_customer_id",
+        "idx_alert_rules_cluster_id",
+    ];
+    assert_eq!(relations_named(&mut conn, &count_objects).await, 0);
     assert!(
         recorded_versions(&mut conn).await.is_empty(),
         "the downs of the blocks forgot the baseline's record too: the next up applies it again"
     );
-    // `up` again: the eight apply as no-ops or as real concurrent builds where their down dropped something
+    // `up` again: the thirteen apply as no-ops or as real concurrent builds where their down dropped something
     let again = migrate_up(db.url(), MigrationSet::Business, &limits())
         .await
         .expect("up again");
     assert_eq!(
         again.applied,
         business_names(),
-        "the baseline again, then the eight"
+        "the baseline again, then the thirteen"
+    );
+    assert_eq!(
+        relations_named(&mut conn, &count_objects).await,
+        7,
+        "three views and four indexes are built again"
     );
 }
 

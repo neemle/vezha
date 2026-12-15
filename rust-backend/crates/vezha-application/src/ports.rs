@@ -6,6 +6,8 @@ use std::sync::Arc;
 
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
 use crate::agent_runtime::AgentRuntime;
+use crate::audit_log::AuditLog;
+use crate::audit_retention::AuditRetention;
 use crate::cache::CacheStore;
 use crate::clock::Clock;
 use crate::cluster_access::ClusterAccess;
@@ -17,6 +19,7 @@ use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
 use crate::server_registry::ServerRegistry;
+use crate::platform_admin_read::PlatformAdminRead;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.
@@ -59,6 +62,14 @@ pub struct Ports {
     /// What the agent side reads and writes in the business database: the policy of a stream, the hello, the HOT `last_seen_at`, the
     /// bootstrap tokens, the certificate authority, the revoked certificates (Postgres, VEZHA-29 S-RAW-7).
     pub agent_runtime: Arc<dyn AgentRuntime>,
+    /// The audit log: the write path of the typed-line, remote-action and session rows and the cluster audit read (Postgres, VEZHA-29
+    /// S-RAW-13).
+    pub audit_log: Arc<dyn AuditLog>,
+    /// The store side of the audit retention worker (Postgres, VEZHA-29 S-RAW-13): a session of its own per run.
+    pub audit_retention: Arc<dyn AuditRetention>,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
+    pub platform_admin_read: Arc<dyn PlatformAdminRead>,
 }
 
 impl Ports {
@@ -86,7 +97,10 @@ impl Ports {
             cluster_access: unwired.clone(),
             mcp_store: unwired.clone(),
             server_registry: unwired.clone(),
-            agent_runtime: unwired,
+            agent_runtime: unwired.clone(),
+            audit_log: unwired.clone(),
+            audit_retention: unwired.clone(),
+            platform_admin_read: unwired,
         }
     }
 }

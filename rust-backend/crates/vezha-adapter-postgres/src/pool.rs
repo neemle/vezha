@@ -162,6 +162,8 @@ pub struct PgPool {
     gate: std::sync::Arc<ConnectGate>,
     limits: GateLimits,
     recycle: Duration,
+    /// How long a call may wait for the ANSWER of a statement it sent (see [`PgPool::statement_bound`]).
+    statement_bound: Duration,
     /// What this pool's connections were asked to do (VEZHA-35 PG2c-8): the pool's own counters, `PgConfig::activity` if the caller
     /// brought some.
     activity: std::sync::Arc<PoolActivity>,
@@ -250,8 +252,32 @@ impl PgPool {
             gate,
             limits,
             recycle: config.recycle_timeout,
+            // the pool's own server-side bound (or the default one) and the grace after it: the CLIENT's half of the bound, for the
+            // statement whose answer never comes (VEZHA-29 S-RAW-13c). Taken from the configuration, NOT from what the server was told: a
+            // connection string that sets `options` itself keeps the operator's bounds and the server then holds no bound of ours, but the
+            // client's stays.
+            statement_bound: config
+                .statement_timeout
+                .unwrap_or(crate::config::DEFAULT_STATEMENT_BOUND)
+                .saturating_add(crate::config::STATEMENT_GRACE),
             activity,
         })
+    }
+
+    /// How long a call on this pool may wait for the ANSWER of a statement it has sent (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA): the
+    /// pool's server-side `statement_timeout` (or [`DEFAULT_STATEMENT_BOUND`](crate::config::DEFAULT_STATEMENT_BOUND) when it has none)
+    /// plus [`STATEMENT_GRACE`](crate::config::STATEMENT_GRACE). It sits between the repositories' statement bound (15 s) and the kernel's
+    /// `tcp_user_timeout` (30 s) of the pool ladder: on a healthy network the server cancels a statement at ITS bound, before this one
+    /// ever fires, so no statement the server would have let finish is cut; it fires only where the packets never arrive (a black hole), and
+    /// there it ends the wait about half a kernel bound earlier, without depending on the kernel's guard at all (a connection string that
+    /// disables it leaves the kernel's own 15 minutes). The checkout has its own bound, [`PgPool::acquire_bound`].
+    pub fn statement_bound(&self) -> Duration {
+        self.statement_bound
+    }
+
+    /// How long a standard caller may wait for a connection (the pool's acquire bound; the checkout is cut at this plus a grace).
+    pub fn acquire_bound(&self) -> Duration {
+        self.limits.standard
     }
 
     /// The counters of this pool's connections (statements started, top-level transactions begun, committed, rolled back): the pool's

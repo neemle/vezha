@@ -27,12 +27,14 @@ use vezha_application::{ChannelRegistry, SecretCipher};
 
 use crate::access::PgClusterAccess;
 use crate::agent_runtime::PgAgentRuntime;
+use crate::audit_log::PgAuditLog;
 use crate::channels::PgChannels;
 use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
 use crate::mcp_store::PgMcpStore;
+use crate::platform_admin_read::PgPlatformAdminRead;
 use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
 use crate::server_registry::PgServerRegistry;
@@ -103,6 +105,52 @@ impl PgNotificationRepositories {
     }
 }
 
+/// The audit log (VEZHA-29 S-RAW-13b, QF-2 of the S-RAW-13 QA) on a pool of ITS OWN: the audit write is the hottest write of the platform
+/// (one row per mutating request and per typed line of a terminal session; the in-tree pool of ten carried 1,000 to 1,500 a second and
+/// the favourites class of two connections about 300) and it WRITES, so by the rule of the bulkhead above it gets a pool no read of
+/// another repository waits on; and the favourites pool, which it shared in S-RAW-13, carries the MCP store's writes, which a burst of
+/// audit rows would have queued. A type of its own, like [`PgNotificationRepositories`], so that the constructors of [`PgRepositories`]
+/// keep their signatures and a process that writes no audit row builds no pool for it. The size is the composition root's policy
+/// (`AUDIT_POOL_MAX_SIZE` of the backend, measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`).
+///
+/// **The cluster audit READ shares this pool, behind a gate (VEZHA-29 S-RAW-13c, QF-5 of the S-RAW-13b QA).** Eight slow pages held all
+/// eight connections and starved the writes; the pages now pass a gate of [`crate::DEFAULT_PAGE_CONCURRENCY`] places (the backend's
+/// `AUDIT_PAGE_CONCURRENCY`) before they take a connection, so a page crowd holds at most that many of them. The alternative, the pages on
+/// the DIRECTORY pool (`PgAuditLog::with_read_pool`), was measured and not taken: it moves the starvation to the access reads of every
+/// cluster route (`rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13c`).
+#[derive(Clone)]
+pub struct PgAuditRepositories {
+    /// The audit log: the write of every audit row and the cluster audit read.
+    pub audit: PgAuditLog,
+    pool: PgPool,
+}
+
+impl PgAuditRepositories {
+    /// The audit repositories over `pool` (the audit pool: not the directory pool, not the favourites pool).
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            audit: PgAuditLog::new(pool.clone()),
+            pool,
+        }
+    }
+
+    /// The audit repositories on a NEW pool built from `config`, with its first connection open.
+    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::connect(config).await?))
+    }
+
+    /// The audit repositories on a new pool built from `config` WITHOUT dialling: the first call connects and the pool grows on demand up
+    /// to its configuration's size.
+    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::build(config)?))
+    }
+
+    /// The audit pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 /// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded
 /// `last_seen_at` refresh. The sizes are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md`
 /// (`## VEZHA-29 S-RAW-7`) counts, measured at 1 000 and 5 000 connected agents.
@@ -162,6 +210,12 @@ pub struct PgRepositories {
     /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
     /// writes may wait for a lock. No connection is added to a process.
     pub mcp: PgMcpStore,
+    /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
+    /// reconciliation read (VEZHA-29 S-RAW-9), on the DIRECTORY pool: it only READS (no writer holds a connection of this pool, and the
+    /// pool's `lock_timeout` ends a read that waits for a migration's lock), and it is the existing class of the reads the routes make. The
+    /// online count is on the METRICS database: the composition root gives it a small pool of its own
+    /// ([`PgPlatformAdminRead::with_metrics_pool`]) when the process has one.
+    pub admin_read: PgPlatformAdminRead,
     /// The server registry (VEZHA-29 S-RAW-7): the servers of the clusters. Its READS are on the directory pool (the access reads every cluster route
     /// makes), its WRITES (update, pause, delete: a row lock a reconnect mint waits on) on the favourites pool.
     pub servers: PgServerRegistry,
@@ -184,6 +238,7 @@ impl PgRepositories {
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
             mcp: PgMcpStore::new(favorites_pool.clone()),
+            admin_read: PgPlatformAdminRead::new(directory_pool.clone()),
             servers: PgServerRegistry::new(directory_pool.clone(), favorites_pool.clone()),
             directory_pool,
             favorites_pool,

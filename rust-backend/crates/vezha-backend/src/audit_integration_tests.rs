@@ -15,9 +15,10 @@ use std::time::Duration;
 
 use uuid::Uuid;
 
-use super::audit_retention::{
-    DUE_COUNT_LIMIT, DUE_SQL, Due, RunLimits, Settings, count_due, first_after, run_cycle_reporting,
-};
+// VEZHA-29 S-RAW-13: `count_due` and `run_cycle_reporting` are the support module's spelling of the worker's (a client or a URL of the
+// database in, a session through the store port inside); the bounded count is the typed probe of the adapter
+use super::audit_retention::{DUE_COUNT_LIMIT, Due, RunLimits, Settings, first_after};
+use super::audit_retention_test_support::{count_due, run_cycle_reporting};
 use super::auth_db_outage_tests::LogBuffer;
 use super::connect_postgres;
 use super::pg_test_harness::TestDb;
@@ -40,8 +41,18 @@ fn the_first_cycle_stays_the_first_until_its_report_was_written() {
 #[test]
 fn the_count_of_rows_due_is_bounded_and_says_so_beyond_the_bound() {
     assert_eq!(DUE_COUNT_LIMIT, 1_000_000);
-    assert!(DUE_SQL.contains("LIMIT 1000001"), "{DUE_SQL}");
-    assert!(DUE_SQL.contains("ORDER BY created_at"), "{DUE_SQL}");
+    // (the old statement looked at the oldest 1,000,001 rows of each class; the typed count lists the same rows, one `bool` a row, and
+    // counts them)
+    let listing = vezha_adapter_postgres::audit_retention::listing_statement(
+        vezha_application::audit_retention::RowClass::Ordinary,
+        30,
+    );
+    assert!(listing.contains("LIMIT $"), "{listing}");
+    assert!(listing.contains("1000001"), "{listing}");
+    assert!(
+        listing.contains("ORDER BY \"audit_log\".\"created_at\""),
+        "{listing}"
+    );
     let due = |rows| Due { rows, oldest: None };
     assert_eq!(due(0).rows_text(), "0");
     assert_eq!(due(6).rows_text(), "6");

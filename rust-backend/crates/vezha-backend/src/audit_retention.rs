@@ -18,8 +18,8 @@
 //!
 //! The first run of every start also logs the rows due and the oldest `created_at` before it
 //! deletes (the first run of a table that never was pruned may delete a lot: the line is the
-//! record of what was about to go). The count is bounded (`DUE_SQL` looks at the oldest 1,000,001
-//! due rows: "over 1000000" beyond), and the line says that up to `max_rows_per_run` rows go per
+//! record of what was about to go). The count is bounded (the store looks at no more than the oldest
+//! 1,000,001 due rows of a class: "over 1000000" beyond), and the line says that up to `max_rows_per_run` rows go per
 //! run and the rest in the runs that follow. A first cycle that could not connect or count
 //! deletes nothing and is asked for again: the report is not lost. `run_once` and `count_due`
 //! REFUSE 0 days themselves (an ERROR line, a failed outcome, no statement sent), whoever calls.
@@ -61,11 +61,11 @@
 //! scrape registry: the pattern of `audit_write_failures`): rows deleted, failed runs, panics.
 
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{error, info, warn};
-
-use crate::PgPool;
+use vezha_application::audit_retention::{AuditRetention, RetentionRun, RowClass, RunBounds};
 
 pub(crate) const ENV_RETENTION_DAYS: &str = "AUDIT_DB_RETENTION_DAYS";
 pub(crate) const ENV_DRY_RUN: &str = "AUDIT_DB_RETENTION_DRY_RUN";
@@ -76,10 +76,9 @@ pub(crate) const MAX_RETENTION_DAYS: u32 = 36_500;
 /// from the global setting. The evidence of what an AI client read or did on a customer's host must
 /// outlive the 30 days of the other rows. A global setting LONGER than this keeps them as long as
 /// everything else (a row is deleted only when it is older than BOTH cutoffs); `AUDIT_DB_RETENTION_DAYS=0`
-/// (retention off) keeps everything. The number is also written in the two statements below (a constant
-/// cannot be spliced into a `const &str`); `the_mcp_retention_in_the_statements_is_the_constant` pins them
-/// together.
-pub(crate) const MCP_RETENTION_DAYS: u32 = 180;
+/// (retention off) keeps everything. The number is the port's (`vezha_application::audit_retention::MCP_RETENTION_DAYS`), which the
+/// store applies as `max(days, 180)` for the `Mcp` class: one constant, no copy of it in a statement text any more.
+pub(crate) const MCP_RETENTION_DAYS: u32 = vezha_application::audit_retention::MCP_RETENTION_DAYS;
 
 /// `days` as the statements take it: at most `MAX_RETENTION_DAYS`. `None` for 0: `retention_from_
 /// value` never yields 0 days (0 is OFF), and `run_once` / `count_due` refuse it themselves, send
@@ -216,93 +215,27 @@ pub(crate) fn wait_after(outcome: &RunOutcome) -> Duration {
     }
 }
 
-/// One batch of ORDINARY rows (every action that does not start with `Mcp`): the oldest due rows, taken
-/// `FOR UPDATE SKIP LOCKED`, deleted by id. `$1` the retention in days, `$2` the batch size.
-///
-/// The `Mcp` rows have their own statement ([`DELETE_MCP_BATCH_SQL`], TL-V25-01): the first version put
-/// the exception into this one `WHERE` as an `OR`, which no partial index can serve (measured with 1.5
-/// million retained `Mcp` rows: 4.7 s and 1.5 million heap rows read per batch, with or without the
-/// partial index). The predicate `left(action, 3) <> 'Mcp'` is the one the owner's OPTIONAL partial index
-/// carries (`CREATE INDEX CONCURRENTLY ... ON audit_log (created_at) WHERE left(action, 3) <> 'Mcp'`,
-/// TESTING.md, "VEZHA-25 wave A hardening batch"): it implies the index predicate, so the planner can use
-/// the index and skip the retained `Mcp` rows altogether. Without the index the statement is the plan of
-/// the old one (an index scan on `idx_audit_log_created_at` with a filter), no worse than before.
-pub(crate) const DELETE_BATCH_SQL: &str = "\
-WITH doomed AS ( \
-  SELECT id FROM audit_log \
-  WHERE created_at < NOW() - make_interval(days => $1::INT) \
-    AND left(action, 3) <> 'Mcp' \
-  ORDER BY created_at \
-  LIMIT $2 \
-  FOR UPDATE SKIP LOCKED \
-) \
-DELETE FROM audit_log a USING doomed d WHERE a.id = d.id";
-
-/// One batch of `Mcp` rows (decision Q8): the same shape, the cutoff the LONGER of the global setting and
-/// [`MCP_RETENTION_DAYS`] (`GREATEST`), so a global setting longer than 180 days keeps them as long as
-/// everything else. `$1` the global retention in days (the same parameter as above), `$2` the batch size.
-/// The scan of `idx_audit_log_created_at` stops at the first batch's worth of due rows: nothing older than
-/// 180 days is left in the table except `Mcp` rows that are due now, so no further index is needed.
-pub(crate) const DELETE_MCP_BATCH_SQL: &str = "\
-WITH doomed AS ( \
-  SELECT id FROM audit_log \
-  WHERE created_at < NOW() - make_interval(days => GREATEST($1::INT, 180)) \
-    AND left(action, 3) = 'Mcp' \
-  ORDER BY created_at \
-  LIMIT $2 \
-  FOR UPDATE SKIP LOCKED \
-) \
-DELETE FROM audit_log a USING doomed d WHERE a.id = d.id";
-
-/// The rows a cutoff makes due, and the oldest of them. `$1` the retention in days. Two bounded
-/// halves, the ordinary rows and the `Mcp` rows, each with the predicate of its delete statement.
-/// The count is BOUNDED: each half looks at the oldest `DUE_COUNT_LIMIT + 1` due rows only (an index
-/// scan that stops there, whatever the backlog), so the report of a table that never was pruned is
-/// cheap; `min` of the oldest rows is the oldest row. The sum of the halves can be twice the limit;
-/// anything over the limit is reported as "over".
-pub(crate) const DUE_SQL: &str = "\
-SELECT count(*)::BIGINT, min(created_at)::TEXT FROM ( \
-  (SELECT created_at FROM audit_log \
-   WHERE created_at < NOW() - make_interval(days => $1::INT) \
-     AND left(action, 3) <> 'Mcp' \
-   ORDER BY created_at \
-   LIMIT 1000001) \
-  UNION ALL \
-  (SELECT created_at FROM audit_log \
-   WHERE created_at < NOW() - make_interval(days => GREATEST($1::INT, 180)) \
-     AND left(action, 3) = 'Mcp' \
-   ORDER BY created_at \
-   LIMIT 1000001) \
-) due";
+// (The statements of the retention are the typed statements of `PgAuditRetention` since VEZHA-29 S-RAW-13: two batches, one per class of
+// rows, each a `SELECT .. FOR UPDATE SKIP LOCKED` of the oldest due ids and a `DELETE` of them in ONE transaction, and the bounded count
+// of what is due. Their text and plans are pinned by the adapter's `tests/audit_retention_plans.rs`.)
 
 /// How many due rows the report counts exactly; more is reported as "over" this.
-pub(crate) const DUE_COUNT_LIMIT: i64 = 1_000_000;
+pub(crate) const DUE_COUNT_LIMIT: i64 = vezha_application::audit_retention::DUE_COUNT_LIMIT;
 
-/// The connection of a run (see the module comment): a new one, with the bounds the DATABASE
-/// enforces, `statement_timeout` and `lock_timeout`, set before anything else is sent. `Err`
-/// carries the cause for the log. A timeout of 0 would mean "none" to the server: never sent.
+/// The session of a run (see the module comment): a connection of its own with the bounds the DATABASE enforces, `statement_timeout`
+/// and `lock_timeout`, set before anything else is sent. `Err` carries the cause for the log. A timeout of 0 would mean "none" to
+/// the server: the store never sends one.
 pub(crate) async fn connect_for_run(
-    conn_str: &str,
+    retention: &dyn AuditRetention,
     limits: &RunLimits,
-) -> Result<tokio_postgres::Client, String> {
-    let client = crate::connect_postgres_within(conn_str, "audit-retention", CONNECT_LIMIT)
+) -> Result<Box<dyn RetentionRun>, String> {
+    retention
+        .open_run(RunBounds {
+            statement_timeout: limits.statement_timeout,
+            lock_timeout: LOCK_TIMEOUT,
+            connect_limit: CONNECT_LIMIT,
+        })
         .await
-        .map_err(|e| format!("{e:#}"))?;
-    let ms = |d: Duration| d.as_millis().max(1);
-    client
-        .batch_execute(&format!(
-            "SET statement_timeout = {}; SET lock_timeout = {}",
-            ms(limits.statement_timeout),
-            ms(LOCK_TIMEOUT)
-        ))
-        .await
-        .map_err(|e| {
-            format!(
-                "could not set the run bounds: {}",
-                crate::vacuum_error_text(&e)
-            )
-        })?;
-    Ok(client)
 }
 
 /// The rows a retention of `days` makes due: how many, and the oldest `created_at`.
@@ -323,25 +256,22 @@ impl Due {
     }
 }
 
-pub(crate) async fn count_due(client: &tokio_postgres::Client, days: u32) -> Result<Due, String> {
+pub(crate) async fn count_due(run: &mut dyn RetentionRun, days: u32) -> Result<Due, String> {
     let Some(days_param) = cutoff_days(days) else {
         error!(days, "{ZERO_DAYS_REFUSED}");
         return Err(ZERO_DAYS_REFUSED.to_string());
     };
-    let row = client
-        .query_one(DUE_SQL, &[&days_param])
-        .await
-        .map_err(|e| crate::vacuum_error_text(&e))?;
+    let due = run.count_due(days_param).await?;
     Ok(Due {
-        rows: row.get(0),
-        oldest: row.get(1),
+        rows: due.rows,
+        oldest: due.oldest,
     })
 }
 
 /// One run: batches until none is full or the cap is reached. Writes the ONE log line of the run
 /// and counts the deleted rows (and the failure, if there was one).
 pub(crate) async fn run_once(
-    client: &tokio_postgres::Client,
+    run: &mut dyn RetentionRun,
     days: u32,
     limits: &RunLimits,
 ) -> RunOutcome {
@@ -360,10 +290,7 @@ pub(crate) async fn run_once(
     let mut failure: Option<String> = None;
     // two statements in a fixed order, the ordinary rows and then the `Mcp` rows (TL-V25-01), each
     // until a short batch; the cap and a failure end the whole run
-    'classes: for (index, sql) in [DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL]
-        .into_iter()
-        .enumerate()
-    {
+    'classes: for (index, class) in [RowClass::Ordinary, RowClass::Mcp].into_iter().enumerate() {
         let mcp = index == 1;
         let class_started = std::time::Instant::now();
         let deleted_before = outcome.deleted;
@@ -382,7 +309,7 @@ pub(crate) async fn run_once(
             let size = limits.batch_rows.min(room).max(1);
             let attempt = tokio::time::timeout(
                 limits.statement_timeout.saturating_add(BACKSTOP),
-                client.execute(sql, &[&days_param, &size]),
+                run.delete_batch(class, days_param, size),
             )
             .await;
             match attempt {
@@ -393,9 +320,9 @@ pub(crate) async fn run_once(
                         break; // a short batch: nothing (more) of this class is due
                     }
                 }
-                Ok(Err(err)) => {
+                Ok(Err(cause)) => {
                     outcome.failed = true;
-                    failure = Some(crate::error_chain(&err));
+                    failure = Some(cause);
                     stop = true;
                     break;
                 }
@@ -460,12 +387,12 @@ pub(crate) struct Settings {
 /// before the next cycle.
 #[cfg(test)]
 pub(crate) async fn run_cycle(
-    conn_str: &str,
+    retention: &dyn AuditRetention,
     settings: Settings,
     limits: &RunLimits,
     first: bool,
 ) -> Duration {
-    run_cycle_reporting(conn_str, settings, limits, first)
+    run_cycle_reporting(retention, settings, limits, first)
         .await
         .0
 }
@@ -476,12 +403,12 @@ pub(crate) async fn run_cycle(
 /// report is the record of what was about to go: no report, no delete), and the worker asks for
 /// the first cycle again (`run_loop`).
 pub(crate) async fn run_cycle_reporting(
-    conn_str: &str,
+    retention: &dyn AuditRetention,
     settings: Settings,
     limits: &RunLimits,
     first: bool,
 ) -> (Duration, bool) {
-    let client = match connect_for_run(conn_str, limits).await {
+    let mut client = match connect_for_run(retention, limits).await {
         Ok(client) => client,
         Err(cause) => {
             let failures = crate::metrics::audit_retention_failures().inc() + 1;
@@ -494,7 +421,7 @@ pub(crate) async fn run_cycle_reporting(
         }
     };
     if first || settings.dry_run {
-        match count_due(&client, settings.days).await {
+        match count_due(&mut *client, settings.days).await {
             Ok(due) if settings.dry_run => info!(
                 retention_days = settings.days,
                 rows_due = %due.rows_text(),
@@ -526,7 +453,7 @@ pub(crate) async fn run_cycle_reporting(
         return (RUN_INTERVAL, true);
     }
     (
-        wait_after(&run_once(&client, settings.days, limits).await),
+        wait_after(&run_once(&mut *client, settings.days, limits).await),
         true,
     )
 }
@@ -538,7 +465,7 @@ pub(crate) fn first_after(first: bool, reported: bool) -> bool {
 
 /// The worker: a cycle, a wait, a cycle. Never returns; a failed cycle is logged and tried again.
 pub(crate) async fn run_loop(
-    conn_str: String,
+    retention: Arc<dyn AuditRetention>,
     settings: Settings,
     limits: RunLimits,
     first_delay: Duration,
@@ -546,7 +473,7 @@ pub(crate) async fn run_loop(
     tokio::time::sleep(first_delay).await;
     let mut first = true;
     loop {
-        let (wait, reported) = run_cycle_reporting(&conn_str, settings, &limits, first).await;
+        let (wait, reported) = run_cycle_reporting(&*retention, settings, &limits, first).await;
         // `first` stays until the report of the rows due was written (a failed connect or count
         // does not use it up)
         first = first_after(first, reported);
@@ -612,16 +539,16 @@ where
 /// decided, once. (VEZHA-33 F2: a process always has a business database, so there is no
 /// "no pool" answer.)
 pub(crate) fn spawn_from_lookup(
-    pool: PgPool,
+    retention: Arc<dyn AuditRetention>,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Option<tokio::task::JoinHandle<()>> {
-    start(pool, lookup, RunLimits::default(), FIRST_RUN_DELAY)
+    start(retention, lookup, RunLimits::default(), FIRST_RUN_DELAY)
 }
 
 /// [`spawn_from_lookup`] with the bounds and the first delay as parameters (the tests use short
 /// ones). `None`: no worker was started (retention off, or the setting is invalid).
 pub(crate) fn start(
-    pool: PgPool,
+    retention: Arc<dyn AuditRetention>,
     lookup: &dyn Fn(&str) -> Option<String>,
     limits: RunLimits,
     first_delay: Duration,
@@ -648,9 +575,8 @@ pub(crate) fn start(
                 );
             }
             let settings = Settings { days, dry_run };
-            let conn_str = pool.conn_str.clone();
             Some(tokio::spawn(supervise(
-                move || run_loop(conn_str.clone(), settings, limits, first_delay),
+                move || run_loop(retention.clone(), settings, limits, first_delay),
                 RESTART_DELAY,
             )))
         }

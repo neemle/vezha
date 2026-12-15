@@ -107,6 +107,8 @@ pub(crate) async fn ws_terminal(
     let user_id = auth.user_id;
     let ip = extract_client_ip(&headers);
     let biz_pool: PgPool = state.business_db.clone();
+    // the audit rows of the session go through the audit port (VEZHA-29 S-RAW-13), on the pool of its own
+    let audit_port: Arc<dyn vezha_application::AuditLog> = state.ports.audit_log.clone();
     let recheck = SessionRecheck::RemoteControl { server_id, auth };
     // The watchdog wraps ONLY the relay: the audit rows around it must survive the watchdog
     // ending the session (a cancelled future never reaches its tail: a session ended by a
@@ -128,7 +130,7 @@ pub(crate) async fn ws_terminal(
             let mut audit_input = terminal_audit_mode::InputAudit::new(audit_input_policy);
             audit_input.bind_unknown_counter(unknown_mode_rows);
             let mut audit_ctx = TerminalAuditCtx {
-                pool: Some(biz_pool.clone()),
+                pool: Some(audit_port.clone()),
                 cluster_id: cluster_uuid,
                 user_id,
                 server_id,
@@ -142,7 +144,7 @@ pub(crate) async fn ws_terminal(
             };
             let open_meta = serde_json::json!({"user_email": &user_email}).to_string();
             write_audit_log_on_pool(
-                &biz_pool,
+                &*audit_port,
                 cluster_uuid,
                 user_id,
                 "TerminalOpen",
@@ -174,7 +176,7 @@ pub(crate) async fn ws_terminal(
             )
             .to_string();
             write_audit_log_on_pool(
-                &biz_pool,
+                &*audit_port,
                 cluster_uuid,
                 user_id,
                 "TerminalClose",

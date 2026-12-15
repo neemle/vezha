@@ -71,7 +71,8 @@ impl Qa {
     async fn public_tables(&self) -> String {
         self.scalar(
             // VEZHA-29 S-RAW-1: the facility's own bookkeeping table is created before the first migration runs and is kept when one fails
-            "SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public' \n             AND table_name <> '__diesel_schema_migrations'",
+            // (S-RAW-9b: base TABLES: the three views of migration 10 are listed by `information_schema.tables` too)
+            "SELECT count(*)::text FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' \n             AND table_name <> '__diesel_schema_migrations'",
         )
         .await
     }
@@ -274,7 +275,7 @@ async fn eight_starts_parked_on_the_lock_run_one_after_the_other_and_exactly_one
         .query_one(
             "SELECT (SELECT count(*) FROM qa.ddl_log), \
                     (SELECT count(DISTINCT identity) FROM qa.ddl_log), \
-                    (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public')",
+                    (SELECT count(*) FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE')",
             &[],
         )
         .await

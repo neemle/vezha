@@ -169,31 +169,41 @@ fn tl_every_client_framing_of_a_real_token_is_caught_and_the_one_residual_is_pin
 /// index; the split takes milliseconds with it).
 #[test]
 fn tl_the_retention_is_two_statements_one_for_the_ordinary_rows_and_one_for_the_mcp_rows() {
-    use crate::audit_retention::{DELETE_BATCH_SQL, DELETE_MCP_BATCH_SQL, DUE_SQL};
-    for (name, sql) in [
-        ("DELETE_BATCH_SQL", DELETE_BATCH_SQL),
-        ("DELETE_MCP_BATCH_SQL", DELETE_MCP_BATCH_SQL),
-        ("DUE_SQL", DUE_SQL),
-    ] {
+    // (VEZHA-29 S-RAW-13: the statements are the typed ones of the store: per class a selection of the oldest due ids and the listing the
+    // report counts; the 180 days are `max(days, 180)` of the class, the interval it binds)
+    use vezha_adapter_postgres::audit_retention::{doomed_statement, listing_statement};
+    use vezha_application::audit_retention::RowClass;
+    let ordinary = [
+        ("selection", doomed_statement(RowClass::Ordinary, 30, 10)),
+        ("listing", listing_statement(RowClass::Ordinary, 30)),
+    ];
+    let mcp = [
+        ("selection", doomed_statement(RowClass::Mcp, 30, 10)),
+        ("listing", listing_statement(RowClass::Mcp, 30)),
+    ];
+    for (name, sql) in ordinary.iter().chain(mcp.iter()) {
         assert!(!sql.contains(" OR "), "{name} holds an OR again: {sql}");
         assert!(
-            !sql.contains("interval '180 days'"),
-            "{name}: the 180 days are `GREATEST`, not a second cutoff: {sql}"
+            !sql.contains("180 days"),
+            "{name}: the 180 days are the class's interval, not a second cutoff: {sql}"
         );
     }
-    // the ordinary statement: the global days and the predicate of the partial index, nothing of the Mcp rule
-    assert!(DELETE_BATCH_SQL.contains("AND left(action, 3) <> 'Mcp'"));
-    assert!(DELETE_BATCH_SQL.contains("make_interval(days => $1::INT)"));
-    assert!(!DELETE_BATCH_SQL.contains("GREATEST"));
-    // the Mcp statement: only Mcp rows, never earlier than 180 days and never earlier than the global setting
-    assert!(DELETE_MCP_BATCH_SQL.contains("AND left(action, 3) = 'Mcp'"));
-    assert!(DELETE_MCP_BATCH_SQL.contains("make_interval(days => GREATEST($1::INT, 180))"));
-    assert!(!DELETE_MCP_BATCH_SQL.contains("<> 'Mcp'"));
-    // the report counts both halves, each with its own predicate
-    assert!(DUE_SQL.contains("UNION ALL"));
-    assert!(DUE_SQL.contains("AND left(action, 3) <> 'Mcp'"));
-    assert!(DUE_SQL.contains("make_interval(days => GREATEST($1::INT, 180))"));
-    assert_eq!(DUE_SQL.matches("LIMIT 1000001").count(), 2, "{DUE_SQL}");
+    // the ordinary statements: the global days and the predicate of the partial index, nothing of the Mcp rule
+    for (name, sql) in &ordinary {
+        assert!(sql.contains(") != $"), "{name}: {sql}");
+        assert!(sql.contains("days: 30"), "{name}: {sql}");
+        assert!(!sql.contains("days: 180"), "{name}: {sql}");
+    }
+    // the Mcp statements: only Mcp rows, never earlier than 180 days and never earlier than the global setting
+    for (name, sql) in &mcp {
+        assert!(sql.contains(") = $"), "{name}: {sql}");
+        assert!(sql.contains("days: 180"), "{name}: {sql}");
+        assert!(!sql.contains("!="), "{name}: {sql}");
+    }
+    assert!(doomed_statement(RowClass::Mcp, 365, 10).contains("days: 365"));
+    // the report counts both classes, each with its own predicate and the limit of one past the bound (1,000,001)
+    assert!(mcp[1].1.contains("LIMIT $") && ordinary[1].1.contains("LIMIT $"));
+    assert!(mcp[1].1.contains("1000001") && ordinary[1].1.contains("1000001"));
     assert_eq!(crate::audit_retention::MCP_RETENTION_DAYS, 180);
 }
 

@@ -411,12 +411,43 @@ async fn a_database_of_an_older_release_migrates_to_what_the_old_start_up_made_o
             "{release}: the helper function: {helper:?}"
         );
         got.retain(|l| !l.contains("vezha_interval_secs"));
+        // S-RAW-9b: and the three views of the customers list (two columns each) and the four indexes of the foreign keys
+        let views = [
+            "vezha_cluster_counts",
+            "vezha_server_counts",
+            "vezha_license_counts",
+        ];
+        let indexes = [
+            "idx_clusters_owner_id",
+            "idx_servers_cluster_id",
+            "idx_licenses_customer_id",
+            "idx_alert_rules_cluster_id",
+        ];
+        for view in views {
+            let columns = got
+                .iter()
+                .filter(|l| l.starts_with(&format!("column {view} ")))
+                .count();
+            assert_eq!(columns, 2, "{release}: the view {view}");
+        }
+        for index in indexes {
+            let built = got
+                .iter()
+                .filter(|l| l.starts_with("index ") && l.contains(&format!(" INDEX {index} ")))
+                .count();
+            assert_eq!(built, 1, "{release}: the index {index}");
+        }
+        got.retain(|l| {
+            !views.iter().any(|v| l.starts_with(&format!("column {v} ")))
+                && !(l.starts_with("index ")
+                    && indexes.iter().any(|i| l.contains(&format!(" INDEX {i} "))))
+        });
         assert_eq!(
             got,
             fingerprint(&mut o).await,
             "{release}: the migrated database is the old start-up's"
         );
-        assert_eq!(recorded_versions(&mut m).await.len(), 9, "{release}");
+        assert_eq!(recorded_versions(&mut m).await.len(), 14, "{release}");
         let second = migrate_up(migrated.url(), MigrationSet::Business, &limits())
             .await
             .expect("second");

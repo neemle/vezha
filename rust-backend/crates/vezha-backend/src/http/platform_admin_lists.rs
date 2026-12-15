@@ -1,6 +1,37 @@
 // VEZHA-37: the platform-admin lists (slice H7).
+//
+// VEZHA-29 S-RAW-9: this file holds NO SQL and no database handle. What the lists, the admin dashboard, the geo-block reads and the
+// licence reads of the platform administrator read is the `PlatformAdminRead` port (the application crate; the adapter is
+// `PgPlatformAdminRead`): the handlers ask it, and make the responses of what it answers. The answers' texts, codes and orders are the
+// ones the statements gave (`platform_admin_sraw9_xdiff_tests` records the whole matrix against the tree before the move).
 
 use crate::*;
+use vezha_application::PlatformAdminRead;
+use vezha_application::platform_admin_read::{
+    AdminAccount, AdminServerFilter, CustomerFilter, CustomerLicence, CustomerPageQuery,
+    CustomerSortField, ServerAssignment, ServerScope, SortDirection, listed_licences,
+};
+
+/// The window of the online-server count of the dashboard: a metric sample within this many seconds says the server is online.
+pub(crate) const ONLINE_SERVER_WINDOW_SECS: u32 = 120;
+
+/// The response row of an account of the admin's list of users.
+pub(crate) fn admin_account_to_response(account: &AdminAccount) -> UserLicenseResponse {
+    UserLicenseResponse {
+        id: account.id.to_string(),
+        email: account.email.clone(),
+        name: account.name.clone(),
+        is_platform_admin: account.is_admin,
+        license_level: account.license_level.clone(),
+        license_expires_at: account.license_expires_at.map(to_rfc3339),
+        platform_paused: account.platform_paused,
+        ip_mismatch_policy: account.ip_mismatch_policy.clone(),
+        created_at: to_rfc3339(account.created_at),
+        is_in_grace_period: false,
+        effective_license_level: account.license_level.clone(),
+        blocked_at: account.blocked_at.map(to_rfc3339),
+    }
+}
 
 pub(crate) async fn list_admin_users(
     State(state): State<Arc<AppState>>,
@@ -9,28 +40,15 @@ pub(crate) async fn list_admin_users(
     let _ = require_admin(&headers, &state).await?;
 
     // VEZHA-33 D3: the database is the only source; without one the pool's 503.
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let rows = client
-        .query(
-            "SELECT id, email, password, name, is_admin, created_at, license_level, \
-             license_expires_at, platform_paused, ip_mismatch_policy, \
-             blocked_at, deleted_at \
-             FROM app_users \
-             WHERE deleted_at IS NULL \
-             ORDER BY created_at ASC",
-            &[],
-        )
+    let accounts = state
+        .ports
+        .platform_admin_read
+        .list_accounts()
         .await
-        .map_err(|err| db_error("failed to list platform-admin users", err))?;
-
-    let users = rows
-        .iter()
-        .map(user_from_row)
-        .map(|user| user_license_to_response(&user))
-        .collect();
-    Ok(Json(users))
+        .map_err(|err| repo_read_api_error("failed to list platform-admin users", err))?;
+    Ok(Json(
+        accounts.iter().map(admin_account_to_response).collect(),
+    ))
 }
 
 pub(crate) async fn list_admin_clusters(
@@ -40,143 +58,95 @@ pub(crate) async fn list_admin_clusters(
 ) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    let owner_id = query.owner_id.as_deref();
-
     // VEZHA-33 D3: the database is the only source; without one the pool's 503.
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    list_admin_clusters_db(client, owner_id).await
-}
-
-pub(crate) async fn list_admin_clusters_db(
-    client: &tokio_postgres::Client,
-    owner_id: Option<&str>,
-) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
-    let owner_uuid = match owner_id {
+    let owner = match query.owner_id.as_deref() {
         Some(id) => Some(
             Uuid::parse_str(id)
                 .map_err(|_| ApiError::bad_request(0x00080001, "invalid ownerId"))?,
         ),
         None => None,
     };
+    admin_clusters(&*state.ports.platform_admin_read, owner).await
+}
 
-    let cluster_rows = if let Some(uid) = &owner_uuid {
-        client
-            .query(
-                "SELECT c.id, c.owner_id, c.name, \
-                 c.offline_threshold_seconds, c.created_at, \
-                 c.selected_charts_json, \
-                 u.email AS owner_email, \
-                 u.name AS customer_name, \
-                 (SELECT COUNT(*) FROM servers s \
-                  WHERE s.cluster_id = c.id) AS server_count, \
-                 (SELECT COUNT(*) FROM licenses l \
-                  WHERE l.customer_id = c.owner_id \
-                  AND l.is_active = true \
-                  AND l.paused_at IS NULL \
-                  AND l.cancelled_at IS NULL \
-                  AND l.deleted_at IS NULL) \
-                  AS active_license_count, \
-                 (SELECT COUNT(*) FROM alert_rules ar \
-                  WHERE ar.cluster_id = c.id) AS alert_count \
-                 FROM clusters c \
-                 JOIN app_users u ON u.id = c.owner_id \
-                 WHERE c.owner_id = $1 \
-                 ORDER BY c.name ASC",
-                &[uid],
-            )
-            .await
+/// The clusters of the admin's list (of `owner`, or all), each with its counts, its latest incident and its servers with the licence
+/// each holds: the four reads of the port, in the order of the four statements of before, each with the text of its own failure.
+pub(crate) async fn admin_clusters(
+    read: &dyn PlatformAdminRead,
+    owner: Option<Uuid>,
+) -> Result<Json<Vec<AdminClusterDetailResponse>>, ApiError> {
+    let rows = read
+        .list_clusters(owner)
+        .await
+        .map_err(|e| repo_read_api_error("failed to list admin clusters", e))?;
+
+    let cluster_ids: Vec<Uuid> = rows.iter().map(|c| c.id).collect();
+
+    let incident_map = if cluster_ids.is_empty() {
+        HashMap::new()
     } else {
-        client
-            .query(
-                "SELECT c.id, c.owner_id, c.name, \
-                 c.offline_threshold_seconds, c.created_at, \
-                 c.selected_charts_json, \
-                 u.email AS owner_email, \
-                 u.name AS customer_name, \
-                 (SELECT COUNT(*) FROM servers s \
-                  WHERE s.cluster_id = c.id) AS server_count, \
-                 (SELECT COUNT(*) FROM licenses l \
-                  WHERE l.customer_id = c.owner_id \
-                  AND l.is_active = true \
-                  AND l.paused_at IS NULL \
-                  AND l.cancelled_at IS NULL \
-                  AND l.deleted_at IS NULL) \
-                  AS active_license_count, \
-                 (SELECT COUNT(*) FROM alert_rules ar \
-                  WHERE ar.cluster_id = c.id) AS alert_count \
-                 FROM clusters c \
-                 JOIN app_users u ON u.id = c.owner_id \
-                 ORDER BY c.name ASC",
-                &[],
-            )
+        read.latest_incidents(&cluster_ids)
             .await
-    }
-    .map_err(|e| db_error("failed to list admin clusters", e))?;
+            .map_err(|e| repo_read_api_error("failed to load latest incidents", e))?
+    };
 
-    let cluster_ids: Vec<Uuid> = cluster_rows
-        .iter()
-        .map(|r| r.get::<_, Uuid>("id"))
-        .collect();
+    let mut clusters = Vec::with_capacity(rows.len());
+    let mut indices = HashMap::with_capacity(rows.len());
+    for row in &rows {
+        let charts =
+            deserialize_selected_charts(row.selected_charts_json.as_deref()).unwrap_or_default();
 
-    let incident_map = load_latest_incidents(client, &cluster_ids).await?;
-
-    let mut clusters = Vec::with_capacity(cluster_rows.len());
-    let mut indices = HashMap::with_capacity(cluster_rows.len());
-    for row in &cluster_rows {
-        let cid: Uuid = row.get("id");
-        let charts_json: Option<String> = row.try_get("selected_charts_json").ok().flatten();
-        let charts = deserialize_selected_charts(charts_json.as_deref()).unwrap_or_default();
-
-        let (inc_title, inc_started, inc_ended) = match incident_map.get(&cid) {
-            Some(inc) => (Some(inc.0.clone()), Some(inc.1.clone()), inc.2.clone()),
+        // (a started instant that is NULL is the empty text, as it always was; an ended one is absent)
+        let (inc_title, inc_started, inc_ended) = match incident_map.get(&row.id) {
+            Some(inc) => (
+                Some(inc.title.clone()),
+                Some(inc.started_at.map(to_rfc3339).unwrap_or_default()),
+                inc.ended_at.map(to_rfc3339),
+            ),
             None => (None, None, None),
         };
 
         let index = clusters.len();
-        indices.insert(cid, index);
+        indices.insert(row.id, index);
 
         clusters.push(AdminClusterDetailResponse {
-            id: cid.to_string(),
-            name: row.get::<_, String>("name"),
-            owner_id: row.get::<_, Uuid>("owner_id").to_string(),
-            owner_email: row.get::<_, String>("owner_email"),
-            customer_id: row.get::<_, Uuid>("owner_id").to_string(),
-            customer_name: row.get::<_, String>("customer_name"),
-            created_at: to_rfc3339(row.get("created_at")),
+            id: row.id.to_string(),
+            name: row.name.clone(),
+            owner_id: row.owner_id.to_string(),
+            owner_email: row.owner_email.clone(),
+            customer_id: row.owner_id.to_string(),
+            customer_name: row.owner_name.clone(),
+            created_at: to_rfc3339(row.created_at),
             servers: Vec::new(),
             selected_charts: charts,
-            server_count: row.get::<_, i64>("server_count"),
-            active_license_count: row.get::<_, i64>("active_license_count"),
-            alert_count: row.get::<_, i64>("alert_count"),
+            server_count: row.server_count,
+            active_license_count: row.active_license_count,
+            alert_count: row.alert_count,
             last_incident_title: inc_title,
             last_incident_started_at: inc_started,
             last_incident_ended_at: inc_ended,
         });
     }
 
-    let server_rows = client
-        .query("SELECT * FROM servers ORDER BY name ASC", &[])
+    // every server has its cluster: the list of ALL clusters reads every server, the list of one owner the servers of its clusters
+    let scope = if owner.is_some() {
+        ServerScope::Clusters(cluster_ids)
+    } else {
+        ServerScope::All
+    };
+    let inside = read
+        .cluster_servers(scope)
         .await
-        .map_err(|e| db_error("failed to list admin cluster servers", e))?;
+        .map_err(|e| repo_read_api_error("failed to list admin cluster servers", e))?;
 
     // The active licence of each listed server is the one the admin server list shows
-    // (VEZHA-100: `listed_licences_of_servers`, the entitlement check's predicate), in the same
+    // (VEZHA-100: `listed_licences`, the entitlement check's predicate), in the same
     // spelling; a server that holds none stays `null` (VEZHA-93).
-    let listed_server_ids: Vec<Uuid> = server_rows
-        .iter()
-        .filter(|row| indices.contains_key(&row.get::<_, Uuid>("cluster_id")))
-        .map(|row| row.get::<_, Uuid>("id"))
-        .collect();
-    let mut licences = listed_licences_of_servers(client, &listed_server_ids)
-        .await
-        .map_err(|e| db_error("failed to list admin cluster servers", e))?;
+    let mut licences = listed_licences(&inside.assignments);
 
-    for row in &server_rows {
-        let server = server_from_row(row);
+    for server in &inside.servers {
         if let Some(index) = indices.get(&server.cluster_id) {
-            let mut summary = admin_server_summary_to_response(&server);
+            let mut summary = admin_server_summary_to_response(server);
             if let Some(licence) = licences.remove(&server.id) {
                 summary.active_license_level = Some(licence.level);
                 summary.active_license_id = Some(licence.license_id.to_string());
@@ -186,43 +156,6 @@ pub(crate) async fn list_admin_clusters_db(
     }
 
     Ok(Json(clusters))
-}
-
-pub(crate) async fn load_latest_incidents(
-    client: &tokio_postgres::Client,
-    cluster_ids: &[Uuid],
-) -> Result<HashMap<Uuid, (String, String, Option<String>)>, ApiError> {
-    if cluster_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = client
-        .query(
-            "SELECT DISTINCT ON (cluster_id) \
-             cluster_id, title, started_at, ended_at \
-             FROM incidents \
-             WHERE cluster_id = ANY($1) \
-             ORDER BY cluster_id, created_at DESC",
-            &[&cluster_ids],
-        )
-        .await
-        .map_err(|e| db_error("failed to load latest incidents", e))?;
-
-    let mut map = HashMap::with_capacity(rows.len());
-    for row in &rows {
-        let cid: Uuid = row.get("cluster_id");
-        let title: String = row.get("title");
-        let started_at: Option<Timestamp> = row.try_get("started_at").ok().flatten();
-        let ended_at: Option<Timestamp> = row.try_get("ended_at").ok().flatten();
-        map.insert(
-            cid,
-            (
-                title,
-                started_at.map(to_rfc3339).unwrap_or_default(),
-                ended_at.map(to_rfc3339),
-            ),
-        );
-    }
-    Ok(map)
 }
 
 // ── Admin Servers List ───────────────────────────────────
@@ -241,12 +174,13 @@ pub(crate) async fn list_admin_servers(
         admin_server_sort::AdminServerSort::parse(query.sort.as_deref(), query.order.as_deref())?;
 
     // VEZHA-33 D3: the database is the only source; without one the pool's 503.
-    let pool = &state.business_db;
-    let Json(mut rows) = {
-        let _pool_guard = pool.get().await?;
-        let client: &tokio_postgres::Client = &*_pool_guard;
-        list_admin_servers_db(client, owner_id, cluster_id, sort).await?
-    };
+    let Json(mut rows) = admin_servers(
+        &*state.ports.platform_admin_read,
+        owner_id,
+        cluster_id,
+        sort,
+    )
+    .await?;
 
     // The live sessions come from the agent gateway of THIS node (VEZHA-93), after the connection is given back.
     mark_live_sessions(
@@ -286,161 +220,76 @@ pub(crate) async fn mark_live_sessions(
     }
 }
 
-pub(crate) async fn list_admin_servers_db(
-    client: &tokio_postgres::Client,
+/// The sort of the route as the `PlatformAdminRead` port takes it: the pair of enums, one of the six orders the adapter builds as typed
+/// `order` calls (it was six constant `ORDER BY` texts of `admin_server_sort.rs`). Nothing the caller sent is part of it.
+pub(crate) fn server_sort_port(
+    sort: admin_server_sort::AdminServerSort,
+) -> vezha_application::platform_admin_read::ServerSort {
+    use admin_server_sort::{SortKey, SortOrder};
+    use vezha_application::platform_admin_read::{ServerSort, ServerSortKey};
+    ServerSort {
+        key: match sort.key {
+            SortKey::Customer => ServerSortKey::Customer,
+            SortKey::Cluster => ServerSortKey::Cluster,
+            SortKey::Name => ServerSortKey::Name,
+        },
+        direction: match sort.order {
+            SortOrder::Asc => SortDirection::Asc,
+            SortOrder::Desc => SortDirection::Desc,
+        },
+    }
+}
+
+/// The servers of the admin's list that `filter` admits, in the order of `sort`, each with the licence it holds. The two ids are read
+/// FIRST (a bad one is the 400 `0x00FF0001`, whatever the database), then the one read of the port.
+pub(crate) async fn admin_servers(
+    read: &dyn PlatformAdminRead,
     owner_id: Option<&str>,
     cluster_id: Option<&str>,
     sort: admin_server_sort::AdminServerSort,
 ) -> Result<Json<Vec<AdminServerRow>>, ApiError> {
-    let owner_uuid = parse_optional_uuid(owner_id)?;
-    let cluster_uuid = parse_optional_uuid(cluster_id)?;
+    let owner = parse_optional_uuid(owner_id)?;
+    let cluster = parse_optional_uuid(cluster_id)?;
 
-    let (where_clause, params) = build_admin_server_where(&owner_uuid, &cluster_uuid);
-
-    let sql = format!(
-        "SELECT s.id, s.name, s.alias, s.hostname, s.os, \
-         s.cluster_id, s.platform_paused, s.ip_stick_mode, s.pinned_ip, \
-         s.ingest_mode, s.created_at, \
-         c.name AS cluster_name, \
-         c.owner_id, \
-         u.email AS owner_email \
-         FROM servers s \
-         JOIN clusters c ON c.id = s.cluster_id \
-         JOIN app_users u ON u.id = c.owner_id \
-         {} \
-         {}",
-        where_clause,
-        sort.order_by_sql()
-    );
-
-    let rows = client
-        .query(&sql, &params)
+    let list = read
+        .list_servers(AdminServerFilter { owner, cluster }, server_sort_port(sort))
         .await
-        .map_err(|e| db_error("failed to list admin servers", e))?;
+        .map_err(|e| repo_read_api_error("failed to list admin servers", e))?;
 
-    let server_ids: Vec<Uuid> = rows.iter().map(|row| row.get::<_, Uuid>("id")).collect();
-    let mut licences = listed_licences_of_servers(client, &server_ids)
-        .await
-        .map_err(|e| db_error("failed to list admin servers", e))?;
-
-    let results = rows
+    let mut licences = listed_licences(&list.assignments);
+    let results = list
+        .servers
         .iter()
-        .map(|row| {
-            let licence = licences.remove(&row.get::<_, Uuid>("id"));
-            admin_server_row_from_db(row, licence)
-        })
+        .map(|server| admin_server_row(server, licences.remove(&server.id)))
         .collect();
     Ok(Json(results))
 }
 
-/// The licence the admin server list shows as a server's active one (VEZHA-100).
-pub(crate) struct ListedLicence {
-    /// `licenses.level` as stored (`Level360` and `360` are both in the data).
-    pub(crate) level: String,
-    pub(crate) license_id: Uuid,
-    /// `licenses.end_date` minus the database's today.
-    pub(crate) days_remaining: i64,
-}
-
-/// The active licence of each of `server_ids` that holds one (the others are absent from the map).
-///
-/// The assignments of all the servers come in ONE statement, newest activation first, together
-/// with the database's own `CURRENT_DATE` (VEZHA-180: the day the agent handshake judges by), and
-/// the active one is the first that is in force by
-/// [`licence_resolver::first_in_force`], the predicate of the entitlement check: an assignment
-/// that has not begun (`activates_at` in the future) is not the active licence, nor is a licence
-/// that has not started or has ended, or one that is paused, cancelled, deleted or deactivated.
-pub(crate) async fn listed_licences_of_servers(
-    client: &tokio_postgres::Client,
-    server_ids: &[Uuid],
-) -> Result<HashMap<Uuid, ListedLicence>, tokio_postgres::Error> {
-    use licence_resolver::{Assignment, first_in_force};
-
-    if server_ids.is_empty() {
-        return Ok(HashMap::new());
-    }
-    let rows = client
-        .query(
-            "SELECT sla.server_id, sla.license_id, CURRENT_DATE AS db_date, l.level, \
-                    l.start_date, l.end_date, l.is_active, \
-                    (l.paused_at IS NOT NULL) AS paused, (l.deleted_at IS NOT NULL) AS deleted, \
-                    sla.activates_at, (sla.deactivated_at IS NOT NULL) AS deactivated \
-             FROM server_license_assignments sla \
-             JOIN licenses l ON l.id = sla.license_id \
-             WHERE sla.server_id = ANY($1) \
-             ORDER BY sla.server_id, sla.activates_at DESC, sla.created_at DESC, sla.id",
-            &[&server_ids],
-        )
-        .await?;
-
-    let mut by_server: HashMap<Uuid, (Vec<Assignment>, Vec<Uuid>)> = HashMap::new();
-    let mut db_date: Option<Day> = None;
-    for row in &rows {
-        db_date = Some(row.get("db_date"));
-        let (assignments, license_ids) = by_server.entry(row.get("server_id")).or_default();
-        assignments.push(Assignment {
-            level: row.get("level"),
-            start_date: row.get("start_date"),
-            end_date: row.get("end_date"),
-            is_active: row.get("is_active"),
-            paused: row.get("paused"),
-            deleted: row.get("deleted"),
-            activates_at: row.get("activates_at"),
-            deactivated: row.get("deactivated"),
-        });
-        license_ids.push(row.get("license_id"));
-    }
-    let Some(db_date) = db_date else {
-        return Ok(HashMap::new());
-    };
-    Ok(by_server
-        .into_iter()
-        .filter_map(|(server_id, (assignments, license_ids))| {
-            let at = first_in_force(&assignments, db_date)?;
-            let held = &assignments[at];
-            Some((
-                server_id,
-                ListedLicence {
-                    level: held.level.clone(),
-                    license_id: license_ids[at],
-                    days_remaining: datetime::days_between(held.end_date, db_date),
-                },
-            ))
-        })
-        .collect())
-}
-
-pub(crate) fn admin_server_row_from_db(
-    row: &tokio_postgres::Row,
-    licence: Option<ListedLicence>,
+pub(crate) fn admin_server_row(
+    server: &vezha_application::platform_admin_read::AdminServer,
+    licence: Option<vezha_application::platform_admin_read::ListedLicence>,
 ) -> AdminServerRow {
     AdminServerRow {
-        id: row.get::<_, Uuid>("id").to_string(),
-        name: row.get::<_, String>("name"),
-        alias: row.try_get::<_, String>("alias").ok(),
-        hostname: row.try_get::<_, String>("hostname").ok(),
-        os: row.try_get::<_, String>("os").ok(),
-        cluster_id: row.get::<_, Uuid>("cluster_id").to_string(),
-        cluster_name: row.get("cluster_name"),
-        owner_id: row.get::<_, Uuid>("owner_id").to_string(),
-        owner_email: row.get("owner_email"),
-        platform_paused: row.try_get("platform_paused").unwrap_or(false),
-        ip_stick_mode: row.try_get("ip_stick_mode").unwrap_or(true),
-        ingest_mode: row
-            .try_get("ingest_mode")
-            .unwrap_or_else(|_| "Active".to_string()),
+        id: server.id.to_string(),
+        name: server.name.clone(),
+        alias: server.alias.clone(),
+        hostname: server.hostname.clone(),
+        os: server.os.clone(),
+        cluster_id: server.cluster_id.to_string(),
+        cluster_name: server.cluster_name.clone(),
+        owner_id: server.owner_id.to_string(),
+        owner_email: server.owner_email.clone(),
+        platform_paused: server.platform_paused,
+        ip_stick_mode: server.ip_stick_mode,
+        ingest_mode: server.ingest_mode.clone(),
         active_license_level: licence.as_ref().map(|l| l.level.clone()),
         active_license_id: licence.as_ref().map(|l| l.license_id.to_string()),
         license_days_remaining: licence.as_ref().map(|l| l.days_remaining),
         active_ssh_session: false,
         active_vnc_session: false,
-        pinned_ip: row
-            .try_get::<_, Option<String>>("pinned_ip")
-            .ok()
-            .flatten()
-            .filter(|p| !p.is_empty()),
+        pinned_ip: server.pinned_ip.clone().filter(|p| !p.is_empty()),
         ip_mismatch_ignored: false,
-        created_at: to_rfc3339(row.get("created_at")),
+        created_at: to_rfc3339(server.created_at),
     }
 }
 
@@ -451,31 +300,6 @@ pub(crate) fn parse_optional_uuid(value: Option<&str>) -> Result<Option<Uuid>, A
         })?)),
         None => Ok(None),
     }
-}
-
-pub(crate) fn build_admin_server_where<'a>(
-    owner_uuid: &'a Option<Uuid>,
-    cluster_uuid: &'a Option<Uuid>,
-) -> (String, Vec<&'a (dyn tokio_postgres::types::ToSql + Sync)>) {
-    let mut clauses = Vec::new();
-    let mut params: Vec<&(dyn tokio_postgres::types::ToSql + Sync)> = Vec::new();
-
-    if let Some(uid) = owner_uuid {
-        params.push(uid);
-        clauses.push(format!("c.owner_id = ${}", params.len()));
-    }
-    if let Some(cid) = cluster_uuid {
-        params.push(cid);
-        clauses.push(format!("s.cluster_id = ${}", params.len()));
-    }
-
-    let where_clause = if clauses.is_empty() {
-        String::new()
-    } else {
-        format!("WHERE {}", clauses.join(" AND "))
-    };
-
-    (where_clause, params)
 }
 
 // The `is_active` / `is_pending` labels of the licence routes are decided by the DATABASE, from
@@ -534,6 +358,21 @@ macro_rules! assignment_is_pending_today {
 
 pub(crate) use assignment_is_pending_today;
 
+/// The response row of a licence assignment of a server.
+pub(crate) fn assignment_response(row: &ServerAssignment) -> ServerLicenseAssignmentResponse {
+    ServerLicenseAssignmentResponse {
+        id: row.id.to_string(),
+        server_id: row.server_id.to_string(),
+        license_id: row.license_id.to_string(),
+        activates_at: datetime::day_to_string(row.activates_at),
+        deactivated_at: row.deactivated_at.map(datetime::day_to_string),
+        is_pending: row.is_pending_today,
+        level: row.level.clone(),
+        duration_months: row.duration_months,
+        end_date: datetime::day_to_string(row.end_date),
+    }
+}
+
 pub(crate) async fn admin_list_server_license_assignments(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -543,49 +382,37 @@ pub(crate) async fn admin_list_server_license_assignments(
     let server_id = parse_uuid(&server_id)?;
 
     // VEZHA-33 D3: the pool's 503 without a business database (it was a 200 with an empty list)
-    let pool = &state.business_db;
-
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let rows = client
-        .query(
-            concat!(
-                "SELECT sla.id, sla.server_id, sla.license_id, \
-                        sla.activates_at, sla.deactivated_at, ",
-                assignment_is_pending_today!(),
-                ", l.level, l.duration_months, l.end_date \
-                 FROM server_license_assignments sla \
-                 JOIN licenses l ON l.id = sla.license_id \
-                 WHERE sla.server_id = $1 \
-                 ORDER BY sla.activates_at DESC"
-            ),
-            &[&server_id],
-        )
+    let rows = state
+        .ports
+        .platform_admin_read
+        .server_assignments(server_id)
         .await
-        .map_err(|e| db_error("failed to list license assignments", e))?;
+        .map_err(|e| repo_read_api_error("failed to list license assignments", e))?;
 
-    Ok(Json(
-        rows.iter().map(assignment_response_from_row).collect(),
-    ))
+    Ok(Json(rows.iter().map(assignment_response).collect()))
 }
 
-pub(crate) fn validate_customer_sort_col(field: &str) -> &'static str {
+/// The sort field of the customers list: a whitelist of the names the frontend sends (a camelCase and a snake_case spelling of each),
+/// anything else is the creation time. Nothing the caller sent reaches the store but through this enum.
+pub(crate) fn customer_sort_field(field: &str) -> CustomerSortField {
     match field {
-        "email" => "u.email",
-        "name" => "u.name",
-        "createdAt" | "created_at" => "u.created_at",
-        "clusterCount" | "cluster_count" => "cluster_count",
-        "serverCount" | "server_count" => "server_count",
-        "licenseCount" | "license_count" => "license_count",
-        _ => "u.created_at",
+        "email" => CustomerSortField::Email,
+        "name" => CustomerSortField::Name,
+        "createdAt" | "created_at" => CustomerSortField::CreatedAt,
+        "clusterCount" | "cluster_count" => CustomerSortField::ClusterCount,
+        "serverCount" | "server_count" => CustomerSortField::ServerCount,
+        "licenseCount" | "license_count" => CustomerSortField::LicenseCount,
+        _ => CustomerSortField::CreatedAt,
     }
 }
 
-pub(crate) fn validate_sort_dir(order: &str) -> &'static str {
+/// The direction of the customers list: `ASC` / `ASCEND` and `DESC` / `DESCEND` in any letter case, anything else (and an absent
+/// `sortOrder`) descending.
+pub(crate) fn sort_direction(order: &str) -> SortDirection {
     match order.to_uppercase().as_str() {
-        "ASC" | "ASCEND" => "ASC",
-        "DESC" | "DESCEND" => "DESC",
-        _ => "DESC",
+        "ASC" | "ASCEND" => SortDirection::Asc,
+        "DESC" | "DESCEND" => SortDirection::Desc,
+        _ => SortDirection::Desc,
     }
 }
 
@@ -601,14 +428,9 @@ pub(crate) async fn list_admin_customers(
     let to = parse_customer_list_bound(query.to.as_deref(), CUSTOMER_LIST_TO_INVALID)?;
 
     // VEZHA-33 D3: the database is the only source; without one the pool's 503.
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    list_admin_customers_db(client, &query, from, to).await
+    admin_customers(&*state.ports.platform_admin_read, &query, from, to).await
 }
 
-/// The fixed texts of the 400 for an unreadable `from` / `to` of the customer list: they name the
-/// parameter and the format that is accepted, never the reader or the value.
 pub(crate) const CUSTOMER_LIST_FROM_INVALID: &str = "invalid from: expected an RFC 3339 date-time";
 
 pub(crate) const CUSTOMER_LIST_TO_INVALID: &str = "invalid to: expected an RFC 3339 date-time";
@@ -639,8 +461,9 @@ pub(crate) fn parse_customer_list_bound(
     }
 }
 
-pub(crate) async fn list_admin_customers_db(
-    client: &tokio_postgres::Client,
+/// One page of the customers list: the total of what the filter admits, then the page (two reads, in that order, as before).
+pub(crate) async fn admin_customers(
+    read: &dyn PlatformAdminRead,
     query: &CustomerListQuery,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
@@ -652,116 +475,58 @@ pub(crate) async fn list_admin_customers_db(
         pagination::LIST_MAX_PAGE_SIZE,
     );
     let (page, page_size) = (window.page_u32(), window.page_size_u32());
-    let (limit, offset) = (window.page_size, window.offset);
-    let search: Option<String> = query
-        .search
-        .as_deref()
-        .filter(|s| !s.is_empty())
-        .map(escape_like);
-    let search = search.as_deref();
-
-    let col = query
-        .sort_field
-        .as_deref()
-        .map(validate_customer_sort_col)
-        .unwrap_or("u.created_at");
-    let dir = query
-        .sort_order
-        .as_deref()
-        .map(validate_sort_dir)
-        .unwrap_or("DESC");
-
-    let has_licenses = table_exists(client, "licenses").await?;
-    let license_join = if has_licenses {
-        "LEFT JOIN (\
-             SELECT customer_id, COUNT(*)::BIGINT AS cnt \
-             FROM licenses WHERE deleted_at IS NULL \
-             GROUP BY customer_id\
-         ) lc ON lc.customer_id = u.id"
-    } else {
-        ""
-    };
-    let license_col = if has_licenses {
-        "COALESCE(lc.cnt, 0)"
-    } else {
-        "0::BIGINT"
+    let filter = CustomerFilter {
+        search: query
+            .search
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string),
+        from,
+        to,
+        include_deleted: query.include_deleted,
     };
 
-    let deleted_clause = if query.include_deleted {
-        ""
-    } else {
-        " AND u.deleted_at IS NULL"
-    };
-
-    let count_sql = format!(
-        "SELECT COUNT(*)::BIGINT AS total FROM app_users u \
-         WHERE ($1::TEXT IS NULL \
-                OR u.email ILIKE '%' || $1 || '%' \
-                OR u.name ILIKE '%' || $1 || '%') \
-           AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
-           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)\
-           {deleted_clause}"
-    );
-    let total_row = client
-        .query_one(&count_sql, &[&search, &from, &to])
+    let total_i64 = read
+        .count_customers(&filter)
         .await
-        .map_err(|e| db_error("failed to count customers", e))?;
-    let total_i64: i64 = total_row.get("total");
+        .map_err(|e| repo_read_api_error("failed to count customers", e))?;
     let total = total_i64.clamp(0, i64::from(u32::MAX)) as u32;
 
-    let data_sql = format!(
-        "SELECT u.id, u.email, u.name, u.is_admin, u.created_at, \
-                u.blocked_at, u.deleted_at, \
-                COALESCE(cc.cnt, 0) AS cluster_count, \
-                COALESCE(sc.cnt, 0) AS server_count, \
-                {license_col} AS license_count, \
-                0::BIGINT AS active_ssh_sessions, \
-                0::BIGINT AS active_vnc_sessions \
-         FROM app_users u \
-         LEFT JOIN (\
-             SELECT owner_id, COUNT(*)::BIGINT AS cnt \
-             FROM clusters GROUP BY owner_id\
-         ) cc ON cc.owner_id = u.id \
-         LEFT JOIN (\
-             SELECT cl.owner_id, COUNT(*)::BIGINT AS cnt \
-             FROM servers sv \
-             JOIN clusters cl ON cl.id = sv.cluster_id \
-             GROUP BY cl.owner_id\
-         ) sc ON sc.owner_id = u.id \
-         {license_join} \
-         WHERE ($1::TEXT IS NULL \
-                OR u.email ILIKE '%' || $1 || '%' \
-                OR u.name ILIKE '%' || $1 || '%') \
-           AND ($2::TIMESTAMPTZ IS NULL OR u.created_at >= $2) \
-           AND ($3::TIMESTAMPTZ IS NULL OR u.created_at <= $3)\
-           {deleted_clause} \
-         ORDER BY {col} {dir} \
-         LIMIT $4 OFFSET $5"
-    );
-    let rows = client
-        .query(&data_sql, &[&search, &from, &to, &limit, &offset])
+    let rows = read
+        .list_customers(&CustomerPageQuery {
+            filter,
+            sort: query
+                .sort_field
+                .as_deref()
+                .map(customer_sort_field)
+                .unwrap_or_default(),
+            direction: query
+                .sort_order
+                .as_deref()
+                .map(sort_direction)
+                .unwrap_or(SortDirection::Desc),
+            limit: window.page_size,
+            offset: window.offset,
+        })
         .await
-        .map_err(|e| db_error("failed to list customers", e))?;
+        .map_err(|e| repo_read_api_error("failed to list customers", e))?;
 
     let items = rows
         .iter()
-        .map(|row| {
-            let blocked_at: Option<Timestamp> = row.get("blocked_at");
-            let deleted_at: Option<Timestamp> = row.get("deleted_at");
-            CustomerRowResponse {
-                id: row.get::<_, Uuid>("id").to_string(),
-                email: row.get("email"),
-                name: row.get("name"),
-                is_platform_admin: row.get("is_admin"),
-                created_at: to_rfc3339(row.get("created_at")),
-                cluster_count: row.get("cluster_count"),
-                server_count: row.get("server_count"),
-                license_count: row.get("license_count"),
-                active_ssh_sessions: row.get("active_ssh_sessions"),
-                active_vnc_sessions: row.get("active_vnc_sessions"),
-                blocked_at: blocked_at.map(to_rfc3339),
-                deleted_at: deleted_at.map(to_rfc3339),
-            }
+        .map(|row| CustomerRowResponse {
+            id: row.id.to_string(),
+            email: row.email.clone(),
+            name: row.name.clone(),
+            is_platform_admin: row.is_admin,
+            created_at: to_rfc3339(row.created_at),
+            cluster_count: row.cluster_count,
+            server_count: row.server_count,
+            license_count: row.license_count,
+            // the live sessions of a customer are not counted here (they never were: the columns have always been 0)
+            active_ssh_sessions: 0,
+            active_vnc_sessions: 0,
+            blocked_at: row.blocked_at.map(to_rfc3339),
+            deleted_at: row.deleted_at.map(to_rfc3339),
         })
         .collect();
 
@@ -773,6 +538,28 @@ pub(crate) async fn list_admin_customers_db(
     }))
 }
 
+/// The response row of a licence of a customer; `is_active` is the database's label (its `CURRENT_DATE`, VEZHA-180), not the
+/// application's UTC date.
+pub(crate) fn customer_licence_response(row: &CustomerLicence) -> LicenseResponse {
+    LicenseResponse {
+        id: row.id.to_string(),
+        customer_id: row.customer_id.to_string(),
+        level: row.level.clone(),
+        start_date: datetime::day_to_string(row.start_date),
+        duration_months: row.duration_months,
+        end_date: datetime::day_to_string(row.end_date),
+        paused_at: row.paused_at.map(to_rfc3339),
+        pause_reason: row.pause_reason.clone(),
+        created_by_user_id: row.created_by_user_id.to_string(),
+        created_at: to_rfc3339(row.created_at),
+        is_active: row.is_active_today,
+        cancelled_at: row.cancelled_at.map(to_rfc3339),
+        cancel_reason: row.cancel_reason.clone(),
+        cancel_comment: row.cancel_comment.clone(),
+        deleted_at: row.deleted_at.map(to_rfc3339),
+    }
+}
+
 pub(crate) async fn list_customer_licenses(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -782,32 +569,15 @@ pub(crate) async fn list_customer_licenses(
     let customer_id = parse_uuid(&customer_id)?;
 
     // VEZHA-33 D3: the database is the only source; without one the pool's 503 (it was a 200 with
-    // an empty list).
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    if !table_exists(client, "licenses").await? {
-        return Ok(Json(Vec::new()));
-    }
-
-    let rows = client
-        .query(
-            concat!(
-                "SELECT id, customer_id, level, start_date, duration_months, end_date, \
-                 paused_at, pause_reason, created_by_user_id, created_at, \
-                 cancelled_at, cancel_reason, cancel_comment, deleted_at, ",
-                license_is_active_today!(),
-                " FROM licenses \
-                 WHERE customer_id = $1 AND deleted_at IS NULL \
-                 ORDER BY created_at DESC"
-            ),
-            &[&customer_id],
-        )
+    // an empty list). A deployment without the `licenses` table lists none (the port says so).
+    let rows = state
+        .ports
+        .platform_admin_read
+        .customer_licences(customer_id)
         .await
-        .map_err(|err| db_error("failed to list customer licenses", err))?;
+        .map_err(|err| repo_read_api_error("failed to list customer licenses", err))?;
 
-    let licenses = rows.iter().map(license_response_from_row).collect();
-    Ok(Json(licenses))
+    Ok(Json(rows.iter().map(customer_licence_response).collect()))
 }
 
 pub(crate) async fn stream_admin_dashboard(
@@ -893,73 +663,42 @@ pub(crate) async fn build_admin_dashboard_snapshot(
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
     // VEZHA-33 D3: the database is the only source; without one the pool's 503 (the dashboard
     // socket then ends like it does on a failing snapshot).
-    let pool = &state.business_db;
     // VEZHA-33 D3 QA F4 (N2): the metrics count is taken BEFORE the business connection, so no
     // business connection is held while this tick waits for a metrics one (200 ticks beside the
-    // ordinary requests held the whole business pool of 10 behind the metrics pool of 4).
+    // ordinary requests held the whole business pool of 10 behind the metrics pool of 4). Since S-RAW-9
+    // every read of the port takes its connection and gives it back before it returns, so none is held across the two.
     let online_servers = count_online_servers(state).await;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    build_admin_dashboard_snapshot_db(client, state, online_servers).await
+    admin_dashboard_snapshot(&*state.ports.platform_admin_read, state, online_servers).await
 }
 
-/// Servers with a metric sample within 120 s, from the metrics database (0 without one, and when
-/// it cannot be reached or asked).
+/// Servers with a metric sample within [`ONLINE_SERVER_WINDOW_SECS`], from the metrics database (0 without one, and when it cannot be
+/// reached or asked).
 pub(crate) async fn count_online_servers(state: &AppState) -> i64 {
-    if let Some(ref met_pool) = state.metrics_db {
-        match met_pool.get().await {
-            Ok(mdb) => mdb
-                .query_one(
-                    "SELECT COUNT(DISTINCT server_id)::BIGINT AS cnt \
-                     FROM metric_samples \
-                     WHERE recorded_at > NOW() - INTERVAL '120 seconds'",
-                    &[],
-                )
-                .await
-                .map(|r| r.get::<_, i64>("cnt"))
-                .unwrap_or(0),
-            Err(_) => 0,
-        }
-    } else {
-        0
-    }
+    state
+        .ports
+        .platform_admin_read
+        .online_servers(ONLINE_SERVER_WINDOW_SECS)
+        .await
+        .unwrap_or(0)
 }
 
-pub(crate) async fn build_admin_dashboard_snapshot_db(
-    client: &tokio_postgres::Client,
+/// The snapshot of the admin dashboard: the counts, the servers by the licence level of their owner, and the live sessions of the gateway.
+pub(crate) async fn admin_dashboard_snapshot(
+    read: &dyn PlatformAdminRead,
     state: &AppState,
     online_servers: i64,
 ) -> Result<AdminDashboardSnapshotResponse, ApiError> {
-    let total_users = query_count(client, "SELECT COUNT(*)::BIGINT FROM app_users").await?;
-    let total_admins = query_count(
-        client,
-        "SELECT COUNT(*)::BIGINT FROM app_users WHERE is_admin = TRUE",
-    )
-    .await?;
-    let total_clusters = query_count(client, "SELECT COUNT(*)::BIGINT FROM clusters").await?;
-    let total_servers = query_count(client, "SELECT COUNT(*)::BIGINT FROM servers").await?;
-    let total_customers = total_users - total_admins;
-
-    let rows = client
-        .query(
-            "SELECT COALESCE(u.license_level, 'Free') AS license_level, \
-             COUNT(s.id)::BIGINT AS server_count \
-             FROM servers s \
-             JOIN clusters c ON c.id = s.cluster_id \
-             JOIN app_users u ON u.id = c.owner_id \
-             GROUP BY COALESCE(u.license_level, 'Free')",
-            &[],
-        )
+    let counts = read
+        .entity_counts()
         .await
-        .map_err(|err| db_error("failed to build servers-by-license snapshot", err))?;
+        .map_err(|e| repo_read_api_error("failed to query dashboard count", e))?;
+    let total_customers = counts.users - counts.admins;
 
-    let mut servers_by_license = HashMap::new();
-    for row in &rows {
-        servers_by_license.insert(
-            row.get::<_, String>("license_level"),
-            row.get::<_, i64>("server_count"),
-        );
-    }
+    let levels = read
+        .servers_by_license()
+        .await
+        .map_err(|e| repo_read_api_error("failed to build servers-by-license snapshot", e))?;
+    let servers_by_license: HashMap<String, i64> = levels.into_iter().collect();
 
     // The live terminal / VNC sessions are counted from the gateway's tunnels (the hub's registry plus the relay's own sessions), one
     // entry per session (VEZHA-149), not from the audit log: an open/close row pair cannot tell two
@@ -968,27 +707,16 @@ pub(crate) async fn build_admin_dashboard_snapshot_db(
     let live = state.ports.agents.live_session_counts(None).await;
 
     Ok(AdminDashboardSnapshotResponse {
-        total_users,
-        total_admins,
+        total_users: counts.users,
+        total_admins: counts.admins,
         total_customers,
-        total_clusters,
-        total_servers,
+        total_clusters: counts.clusters,
+        total_servers: counts.servers,
         online_servers,
         servers_by_license,
         active_terminal_sessions: live.terminals,
         active_vnc_sessions: live.vnc,
     })
-}
-
-pub(crate) async fn query_count(
-    client: &tokio_postgres::Client,
-    sql: &str,
-) -> Result<i64, ApiError> {
-    let row = client
-        .query_one(sql, &[])
-        .await
-        .map_err(|err| db_error("failed to query dashboard count", err))?;
-    Ok(row.get::<_, i64>(0))
 }
 
 // The geo block routes (VEZHA-33 D3): the database is the only source. A pool with no connection
@@ -1002,26 +730,25 @@ pub(crate) async fn get_geo_blocks_by_user(
     let _ = require_admin(&headers, &state).await?;
     let user_id = parse_uuid(&user_id)?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let rows = client
-        .query(
-            "SELECT id, customer_id, level, code, created_at \
-             FROM geo_blocks \
-             WHERE customer_id = $1 \
-             ORDER BY created_at ASC",
-            &[&user_id],
-        )
+    let blocks = state
+        .ports
+        .platform_admin_read
+        .geo_blocks_of(user_id)
         .await
-        .map_err(|err| db_error("failed to list geo blocks", err))?;
+        .map_err(|err| repo_read_api_error("failed to list geo blocks", err))?;
 
-    let geo_blocks = rows
-        .iter()
-        .map(geo_block_from_row)
-        .map(|block| geo_block_to_response(&block))
-        .collect();
-    Ok(Json(geo_blocks))
+    Ok(Json(
+        blocks
+            .iter()
+            .map(|block| GeoBlockResponse {
+                id: block.id.to_string(),
+                customer_id: block.customer_id.to_string(),
+                level: block.level.clone(),
+                code: block.code.clone(),
+                created_at: to_rfc3339(block.created_at),
+            })
+            .collect(),
+    ))
 }
 
 pub(crate) async fn list_global_geo_blocks(
@@ -1030,22 +757,23 @@ pub(crate) async fn list_global_geo_blocks(
 ) -> Result<Json<Vec<GlobalGeoBlockResponse>>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
 
-    let pool = &state.business_db;
-    let _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
-    let rows = client
-        .query(
-            "SELECT id, level, code, block_type, created_at \
-             FROM global_geo_blocks ORDER BY created_at ASC",
-            &[],
-        )
+    let blocks = state
+        .ports
+        .platform_admin_read
+        .global_geo_blocks()
         .await
-        .map_err(|e| db_error("failed to list global geo blocks", e))?;
+        .map_err(|e| repo_read_api_error("failed to list global geo blocks", e))?;
 
-    let items: Vec<GlobalGeoBlockResponse> = rows
-        .iter()
-        .map(global_geo_block_from_row)
-        .map(|b| global_geo_block_to_response(&b))
-        .collect();
-    Ok(Json(items))
+    Ok(Json(
+        blocks
+            .iter()
+            .map(|b| GlobalGeoBlockResponse {
+                id: b.id.to_string(),
+                level: b.level.clone(),
+                code: b.code.clone(),
+                block_type: b.block_type.clone(),
+                created_at: to_rfc3339(b.created_at),
+            })
+            .collect(),
+    ))
 }

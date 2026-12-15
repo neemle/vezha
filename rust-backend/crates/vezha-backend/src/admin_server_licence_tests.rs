@@ -22,6 +22,8 @@ type Shown = (Option<String>, Option<String>, Option<i64>);
 struct World {
     _db: TestDb,
     client: tokio_postgres::Client,
+    /// The platform-admin read port over the test database (VEZHA-29 S-RAW-9: the list is the port's, not a statement of the route).
+    read: vezha_adapter_postgres::PgPlatformAdminRead,
     cluster_id: Uuid,
     owner_id: Uuid,
     admin_id: Uuid,
@@ -35,9 +37,15 @@ impl World {
             .await
             .expect("connect to the test database");
         keep_clear_of_midnight(&client).await;
+        let config =
+            vezha_adapter_postgres::PgConfig::new(db.url(), 2).expect("a usable connection string");
+        let read = vezha_adapter_postgres::PgPlatformAdminRead::new(
+            vezha_adapter_postgres::PgPool::build(&config).expect("the pool"),
+        );
         World {
             _db: db,
             client,
+            read,
             cluster_id: fx.cluster_id,
             owner_id: fx.owner.id,
             admin_id: fx.platform_admin.id,
@@ -104,8 +112,8 @@ impl World {
     /// The licence fields of `server`'s row in the list the route builds (all servers, no filter
     /// but the cluster).
     async fn shown(&self, server: Uuid) -> Shown {
-        let Json(rows) = list_admin_servers_db(
-            &self.client,
+        let Json(rows) = admin_servers(
+            &self.read,
             None,
             Some(&self.cluster_id.to_string()),
             Default::default(),
@@ -385,8 +393,8 @@ async fn a_server_with_licences_in_force_is_listed_as_it_was_the_newest_assignme
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_server_without_any_assignment_and_the_empty_list_are_unchanged() {
     let w = World::new().await;
-    let Json(empty) = list_admin_servers_db(
-        &w.client,
+    let Json(empty) = admin_servers(
+        &w.read,
         None,
         Some(&w.cluster_id.to_string()),
         Default::default(),

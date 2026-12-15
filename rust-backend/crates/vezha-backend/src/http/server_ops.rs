@@ -1296,7 +1296,7 @@ pub(crate) async fn audit_server_write(
 ) {
     let ip = extract_client_ip(headers);
     write_audit_log_on_pool(
-        &state.business_db,
+        state.ports.audit_log.as_ref(),
         cluster_id,
         auth.user_id,
         action,
