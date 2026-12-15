@@ -598,11 +598,6 @@ layer = "adapters"
 note = "PgPersonalChannels: the application's PersonalChannels port on diesel (VEZHA-29 S-RAW-12, decision D8): the legacy per-user Email / Telegram channels, their verification codes and attempt counters, the Telegram link tokens and the dead letters of the notification worker in the typed DSL; the create, the delete, the verification and the link redemption are named units whose transaction is here; no raw SQL, no migration-defined function"
 
 [[module]]
-glob = "rust-backend/crates/vezha-adapter-postgres/src/legacy_channel_shapes.rs"
-layer = "adapters"
-note = "The table shapes the create of a personal channel has always accepted (config or config_json, with or without created_at, verified, display_name): one private table! declaration per legacy shape, read from the typed information_schema.columns, so the format!-built INSERT of before the move needs no string (VEZHA-29 S-RAW-12)"
-
-[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/mail_guard.rs"
 layer = "adapters"
 note = "PgMailGuard: the application's MailGuard port on diesel (VEZHA-29 S-RAW-12): the global day ceiling of the verification mail (one upsert with a WHERE) and the per-address and per-user send logs (a row-locked unit instead of the old unnest pipeline), in the typed DSL; no raw SQL, no migration-defined function"

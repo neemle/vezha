@@ -6143,8 +6143,6 @@ column-missing-channels-verify-failures | ladder guess 7 | 429 {"code":"0x000600
 column-missing-channels-verify-failures | ladder guess 7 | state + otp email_verify | <unv> | TEST-CODE | attempts 5 | expires in 10 min
 column-missing-channels-verify-failures | ladder guess 7 | state - otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
 column-missing-channels-verify-failures | ladder the right code after the lock-out | 429 {"code":"0x00060018","error":"too many attempts, request a new verification code"} retry-after=-
-column-missing-channels-display-name | setup | ok
-column-missing-channels-display-name | state after setup
 channels ERR
 otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
 address-sends -
@@ -6152,113 +6150,6 @@ user-sends -
 day-total -
 link-tokens -
 dead-letters -
-column-missing-channels-display-name | list | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | list | owner | 200 [{"configJson":"{\"email\":\"unv@vezha.test\"}","createdAt":"<ts>","displayName":null,"id":"<unv>","type":"Email","userId":"<owner>","verified":false},{"configJson":"{\"email\":\"ver@vezha.test\"}","createdAt":"<ts>","displayName":null,"id":"<ver>","type":"Email","userId":"<owner>","verified":true},{"configJson":"{\"chat_id\":4242}","createdAt":"<ts>","displayName":null,"id":"<tg>","type":"Telegram","userId":"<owner>","verified":true},{"configJson":"{\"email\":\"not an address\"}","createdAt":"< retry-after=-
-column-missing-channels-display-name | list | other | 200 [{"configJson":"{\"email\":\"foreign@vezha.test\"}","createdAt":"<ts>","displayName":null,"id":"<foreign>","type":"Email","userId":"<other>","verified":false}] retry-after=-
-column-missing-channels-display-name | list | admin | 200 [] retry-after=-
-column-missing-channels-display-name | create email | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | create email | owner | 200 {"configJson":"{\"email\":\"new-address@vezha.test\"}","createdAt":"<ts>","displayName":"Night shift","id":"<uuid>","type":"Email","userId":"<owner>","verified":false} retry-after=-
-column-missing-channels-display-name | create email | other | 200 {"configJson":"{\"email\":\"new-address@vezha.test\"}","createdAt":"<ts>","displayName":"Night shift","id":"<uuid>","type":"Email","userId":"<other>","verified":false} retry-after=-
-column-missing-channels-display-name | create email | admin | 200 {"configJson":"{\"email\":\"new-address@vezha.test\"}","createdAt":"<ts>","displayName":"Night shift","id":"<uuid>","type":"Email","userId":"<admin>","verified":false} retry-after=-
-column-missing-channels-display-name | create email twice | owner | 200 {"configJson":"{\"email\":\"second@vezha.test\"}","createdAt":"<ts>","displayName":null,"id":"<uuid>","type":"Email","userId":"<owner>","verified":false} retry-after=-
-column-missing-channels-display-name | create telegram | owner | 200 {"configJson":"{\"chat_id\":99}","createdAt":"<ts>","displayName":null,"id":"<uuid>","type":"Telegram","userId":"<owner>","verified":false} retry-after=-
-column-missing-channels-display-name | create refused type | owner | 400 {"code":"0x00060001","error":"invalid notification channel type"} retry-after=-
-column-missing-channels-display-name | create refused address | owner | 400 {"code":"0x00060002","error":"invalid email address"} retry-after=-
-column-missing-channels-display-name | display-name unverified | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | display-name unverified | owner | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name unverified | other | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name unverified | admin | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name cluster channel | owner | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name foreign | owner | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name unknown | owner | 500 {"code":"0x00FF0002","error":"failed to update channel"} retry-after=-
-column-missing-channels-display-name | display-name cleared | owner | 422 {"code":"0x00FF0013","error":"the request body does not fit the route"} retry-after=-
-column-missing-channels-display-name | delete unverified | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | delete unverified | owner | 204 text "" retry-after=-
-column-missing-channels-display-name | delete unverified | owner | state + otp -
-column-missing-channels-display-name | delete unverified | owner | state - otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
-column-missing-channels-display-name | delete unverified | other | 404 {"code":"0x00060005","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | delete unverified | admin | 204 text "" retry-after=-
-column-missing-channels-display-name | delete unverified | admin | state + otp -
-column-missing-channels-display-name | delete unverified | admin | state - otp email_verify | <unv> | TEST-CODE | attempts 0 | expires in 10 min
-column-missing-channels-display-name | delete verified | owner | 204 text "" retry-after=-
-column-missing-channels-display-name | delete foreign | owner | 404 {"code":"0x00060005","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | delete foreign | admin | 204 text "" retry-after=-
-column-missing-channels-display-name | delete cluster channel | owner | 404 {"code":"0x00060005","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | delete cluster channel | admin | 404 {"code":"0x00060005","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | delete unknown | owner | 404 {"code":"0x00060005","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | delete not a uuid | owner | 400 {"code":"0x00FF0006","error":"invalid uuid"} retry-after=-
-column-missing-channels-display-name | telegram link | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | telegram link | owner | 200 {"expiresAt":"<ts>","token":"<token>"} retry-after=-
-column-missing-channels-display-name | telegram link | owner | state + link-tokens <owner> | token of 64 chars | used false | expires in 0 h
-column-missing-channels-display-name | telegram link | owner | state - link-tokens -
-column-missing-channels-display-name | telegram link | other | 200 {"expiresAt":"<ts>","token":"<token>"} retry-after=-
-column-missing-channels-display-name | telegram link | other | state + link-tokens <other> | token of 64 chars | used false | expires in 0 h
-column-missing-channels-display-name | telegram link | other | state - link-tokens -
-column-missing-channels-display-name | send-otp unverified | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | send-otp unverified | owner | 400 {"code":"0x0006000F","error":"verification code already sent, please wait"} retry-after=-
-column-missing-channels-display-name | send-otp unverified | other | 404 {"code":"0x0006000B","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | send-otp unverified | admin | 404 {"code":"0x0006000B","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | send-otp unverified (again) | owner | 400 {"code":"0x0006000F","error":"verification code already sent, please wait"} retry-after=-
-column-missing-channels-display-name | send-otp verified | owner | 400 {"code":"0x0006000E","error":"channel already verified"} retry-after=-
-column-missing-channels-display-name | send-otp telegram | owner | 400 {"code":"0x0006000D","error":"OTP verification only for Email channels"} retry-after=-
-column-missing-channels-display-name | send-otp bad address | owner | 500 {"code":"0x00FF0009","error":"failed to send the verification email, try again later"} retry-after=-
-column-missing-channels-display-name | send-otp bad address | owner | state + address-sends <hash> | 1 sends | last 0 min ago
-column-missing-channels-display-name | send-otp bad address | owner | state + user-sends <owner> | 1 sends | last 0 min ago
-column-missing-channels-display-name | send-otp bad address | owner | state + day-total sent 1 | 0 days ago
-column-missing-channels-display-name | send-otp bad address | owner | state - address-sends -
-column-missing-channels-display-name | send-otp bad address | owner | state - user-sends -
-column-missing-channels-display-name | send-otp bad address | owner | state - day-total -
-column-missing-channels-display-name | send-otp no address | owner | 400 {"code":"0x00060010","error":"no email in channel config"} retry-after=-
-column-missing-channels-display-name | send-otp foreign | owner | 404 {"code":"0x0006000B","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | send-otp cluster channel | owner | 404 {"code":"0x0006000B","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | send-otp unknown | owner | 404 {"code":"0x0006000B","error":"channel not found"} retry-after=-
-column-missing-channels-display-name | verify-otp right | anonymous | 401 {"code":"0x00010023","error":"missing bearer token"} retry-after=-
-column-missing-channels-display-name | verify-otp right | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp right | other | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp right | admin | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp wrong | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp verified | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp telegram | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp no code | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp foreign | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | verify-otp cluster channel | owner | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | flow send | 200 {"message":"Verification code sent"} retry-after=-
-column-missing-channels-display-name | flow send | mail to ["unv@vezha.test"] subject "Vezha Email Verification" code-in-body true
-column-missing-channels-display-name | flow send | a code was mailed true
-column-missing-channels-display-name | flow send | state + otp email_verify | <unv> | <code> | attempts 0 | expires in 10 min
-column-missing-channels-display-name | flow send | state + address-sends h_unv | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow send | state + user-sends <owner> | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow send | state + day-total sent 1 | 0 days ago
-column-missing-channels-display-name | flow send | state - otp -
-column-missing-channels-display-name | flow send | state - address-sends -
-column-missing-channels-display-name | flow send | state - user-sends -
-column-missing-channels-display-name | flow send | state - day-total -
-column-missing-channels-display-name | flow verify right | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | flow verify right | state + otp email_verify | <unv> | <code> | attempts 0 | expires in 10 min
-column-missing-channels-display-name | flow verify right | state + address-sends h_unv | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow verify right | state + user-sends <owner> | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow verify right | state + day-total sent 1 | 0 days ago
-column-missing-channels-display-name | flow verify right | state - otp -
-column-missing-channels-display-name | flow verify right | state - address-sends -
-column-missing-channels-display-name | flow verify right | state - user-sends -
-column-missing-channels-display-name | flow verify right | state - day-total -
-column-missing-channels-display-name | flow verify again | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | flow verify again | state + otp email_verify | <unv> | <code> | attempts 0 | expires in 10 min
-column-missing-channels-display-name | flow verify again | state + address-sends h_unv | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow verify again | state + user-sends <owner> | 1 sends | last 0 min ago
-column-missing-channels-display-name | flow verify again | state + day-total sent 1 | 0 days ago
-column-missing-channels-display-name | flow verify again | state - otp -
-column-missing-channels-display-name | flow verify again | state - address-sends -
-column-missing-channels-display-name | flow verify again | state - user-sends -
-column-missing-channels-display-name | flow verify again | state - day-total -
-column-missing-channels-display-name | ladder guess 1 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 2 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 3 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 4 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 5 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 6 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder guess 7 | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
-column-missing-channels-display-name | ladder the right code after the lock-out | 500 {"code":"0x00FF0002","error":"failed to load channel"} retry-after=-
 column-missing-sends-last-sent-at | setup | ok
 column-missing-sends-last-sent-at | state after setup
 channels <bad> | <owner> | Email | {"email":"not an address"} | ~ | false | 0 | none | ~

@@ -32,7 +32,6 @@ pub mod favorites;
 pub mod functions;
 pub mod gate;
 pub mod incident_reads;
-mod legacy_channel_shapes;
 pub mod mail_guard;
 pub mod mcp_store;
 pub mod migrator;

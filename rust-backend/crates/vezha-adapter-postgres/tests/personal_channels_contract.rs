@@ -606,3 +606,103 @@ struct PidRow {
     #[diesel(sql_type = diesel::sql_types::Integer)]
     id: i32,
 }
+
+fn email_for(user: Uuid) -> NewPersonalChannel {
+    NewPersonalChannel {
+        id: Uuid::new_v4(),
+        user_id: user,
+        channel_type: "Email".into(),
+        config_json: r#"{"email":"shape@vezha.test"}"#.into(),
+        display_name: Some("name".into()),
+        created_at: now(),
+    }
+}
+
+/// VEZHA-29 S-RAW-12b (F-3, decision D8 consequence): the create serves ONE table shape, the baseline one (the typed `notification_channels`).
+/// The fifteen legacy shapes the old `format!`-built insert accepted (a `config` JSONB column, no `created_at`, no `verified`, no
+/// `display_name`, no `kind`) are not served: no start can reach them (the baseline migration adds `verified`, `display_name` and `kind` at
+/// every start, and the old list route PANICS on a table without `config_json` / `created_at`). What a table that is not the baseline
+/// shape does now: a table with no `config_json` column (a `config`-only legacy table or a missing one) is the old `ConfigColumn` answer,
+/// before any transaction; a table that has `config_json` and lacks another column the insert names is a FAILED insert (the step is
+/// `Insert`, never a panic and never a guess), and in every case NOTHING is stored.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_table_that_is_not_the_baseline_shape_is_refused_and_stores_nothing() {
+    use vezha_application::personal_channels::CreateStep;
+    let _ = NEEDS_DATABASE;
+    // the baseline shape: the create works (the control)
+    let db = FavoritesDb::create().await;
+    let (store, fixture) = world(&db, 4).await;
+    let user = fixture.user().await;
+    assert!(matches!(
+        store.create_channel(&email_for(user), 10).await,
+        Ok(ChannelInsert::Created)
+    ));
+
+    // (1) no `config_json`: the legacy `config` shape. Refused before the transaction, as a table with neither column always was
+    plant(
+        &db,
+        "ALTER TABLE notification_channels RENAME COLUMN config_json TO config",
+    )
+    .await;
+    let refused = store
+        .create_channel(&email_for(user), 10)
+        .await
+        .expect_err("a table with no config_json column took a channel");
+    assert_eq!(refused.step, CreateStep::ConfigColumn, "{refused:?}");
+    plant(
+        &db,
+        "ALTER TABLE notification_channels RENAME COLUMN config TO config_json",
+    )
+    .await;
+
+    // (2) a column the insert names is missing (each one in turn): a failed insert at `Insert`, nothing stored
+    for column in ["created_at", "verified", "display_name"] {
+        plant(
+            &db,
+            &format!("ALTER TABLE notification_channels RENAME COLUMN {column} TO s12b_gone"),
+        )
+        .await;
+        let refused = store
+            .create_channel(&email_for(user), 10)
+            .await
+            .expect_err("a table lacking a column took a channel");
+        assert!(
+            matches!(refused.step, CreateStep::Insert | CreateStep::Probe),
+            "{column}: {refused:?}"
+        );
+        plant(
+            &db,
+            &format!("ALTER TABLE notification_channels RENAME COLUMN s12b_gone TO {column}"),
+        )
+        .await;
+    }
+
+    // (3) the table is missing altogether: the same `ConfigColumn` answer
+    plant(
+        &db,
+        "ALTER TABLE notification_channels RENAME TO s12b_gone_channels",
+    )
+    .await;
+    let refused = store
+        .create_channel(&email_for(user), 10)
+        .await
+        .expect_err("a missing table took a channel");
+    assert_eq!(refused.step, CreateStep::ConfigColumn, "{refused:?}");
+    plant(
+        &db,
+        "ALTER TABLE s12b_gone_channels RENAME TO notification_channels",
+    )
+    .await;
+
+    // nothing but the control row was ever stored, and the baseline shape works again
+    assert_eq!(
+        store.list_channels(user).await.expect("list").len(),
+        1,
+        "a refused create stored a row"
+    );
+    assert!(matches!(
+        store.create_channel(&email_for(user), 10).await,
+        Ok(ChannelInsert::Created)
+    ));
+}

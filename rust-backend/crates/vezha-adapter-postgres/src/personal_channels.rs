@@ -4,7 +4,7 @@
 //!
 //! | method | before (one literal each unless noted) | here |
 //! |---|---|---|
-//! | `create_channel` | `SELECT pg_advisory_xact_lock(hashtextextended('vezha:notification-channels:' \|\| $1::uuid::text, 0))` and a `format!`-built `INSERT INTO notification_channels (<columns the table really has>) SELECT <values> WHERE $3 <> 'Email' OR (SELECT count(*) .. WHERE user_id = $2 AND type = 'Email' AND verified = false) < $n`, in one transaction (`begin`, lock, insert, `commit`) | ONE transaction of this method: the lock (the SAME key text), the count, the insert. The two statements run under the lock a second creator of the same user waits for, so the count a creator reads is the count after every creator before it committed: exactly the old guarantee (the old statement took its snapshot after the lock too). The column set: the old code asked `information_schema` which of `created_at`, `verified`, `display_name`, `config_json` / `config` the table has and built the `INSERT` from that; the typed form reads the same question once (`legacy_channel_shapes::read_shape`) and the baseline shape (all four, `config_json`) is the typed `notification_channels` declaration, the other fifteen shapes ONE private `table!` of every column a shape can have, each shape's statements naming only its own columns (`legacy_channel_shapes.rs`), so the two existing tests of the shapes run unchanged |
+//! | `create_channel` | `SELECT pg_advisory_xact_lock(hashtextextended('vezha:notification-channels:' \|\| $1::uuid::text, 0))` and a `format!`-built `INSERT INTO notification_channels (<columns the table really has>) SELECT <values> WHERE $3 <> 'Email' OR (SELECT count(*) .. WHERE user_id = $2 AND type = 'Email' AND verified = false) < $n`, in one transaction (`begin`, lock, insert, `commit`) | ONE transaction of this method: the lock (the SAME key text), the count, the insert. The two statements run under the lock a second creator of the same user waits for, so the count a creator reads is the count after every creator before it committed: exactly the old guarantee (the old statement took its snapshot after the lock too). The column set: the old code asked `information_schema` which of `created_at`, `verified`, `display_name`, `config_json` / `config` the table has and built the `INSERT` from that (sixteen table shapes); S-RAW-12b removed the fifteen shapes no start can reach (the migrator adds `verified`, `display_name` and `kind` before any route runs), so the insert is the typed `notification_channels` declaration only and the one question left is whether the table has `config_json` at all (a table without it answers the old 500, `0x00060004`) |
 //! | `list_channels` | `SELECT * FROM notification_channels WHERE user_id = $1 AND kind IS NULL ORDER BY created_at ASC` | the same, the id a second sort key (ties had no order) |
 //! | `find_channel`, `channel_owner` | `SELECT id, user_id, type, config_json, verified, verify_locked_until [, display_name, created_at] FROM notification_channels WHERE id = $1 AND kind IS NULL` (two texts), `SELECT user_id .. WHERE id = $1 AND kind IS NULL` | one typed read and one typed owner read |
 //! | `rename_channel` | `UPDATE notification_channels SET display_name = $3 WHERE id = $1 AND user_id = $2 AND kind IS NULL RETURNING ..` | the same |
@@ -39,10 +39,10 @@ use vezha_application::personal_channels::{
 use vezha_domain::datetime::{self, Timestamp};
 
 use crate::call::{checkout, finish};
+use crate::catalog::columns;
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::{hashtextextended, pg_advisory_xact_lock};
-use crate::legacy_channel_shapes::{create_legacy, read_shape};
 use crate::pool::{Conn, PgPool, PooledConn};
 use crate::schema::{
     notification_channels as nc, notification_dead_letters as dead, otps,
@@ -562,9 +562,23 @@ impl<S: Copy> Step<S> {
     }
 }
 
-/// The create unit: the user's lock (Email), the count, the insert. The shape of the table is read first (`legacy_channel_shapes`): the
-/// baseline shape is the typed `notification_channels`, every other shape its own private declaration. A failure names the step it was at
-/// (the route keeps the text it always had for each).
+/// Whether `notification_channels` has the `config_json` column the insert writes the configuration into (`public` schema, as the old probe
+/// asked). The old create accepted sixteen table shapes (a `config` JSONB column, no `verified`, ..) and built its `INSERT` from what
+/// `information_schema` said; S-RAW-12b removed the fifteen shapes no start can reach, so this is the one question left.
+async fn has_config_column(conn: &mut AsyncPgConnection) -> Result<bool, RepoError> {
+    let present: Vec<String> = columns::table
+        .filter(columns::table_schema.eq("public"))
+        .filter(columns::table_name.eq("notification_channels"))
+        .filter(columns::column_name.eq("config_json"))
+        .select(columns::column_name)
+        .load(conn)
+        .await?;
+    Ok(!present.is_empty())
+}
+
+/// The create unit: the user's lock (Email), the count, the insert, all over the typed `notification_channels` (the table of every start:
+/// the baseline migration leaves it with every column the insert names). A table with no `config_json` column is answered before the
+/// transaction (`CreateStep::ConfigColumn`). A failure names the step it was at (the route keeps the text it always had for each).
 async fn create(
     conn: &mut Conn,
     channel: &NewPersonalChannel,
@@ -572,8 +586,7 @@ async fn create(
 ) -> Result<ChannelInsert, (CreateStep, RepoError)> {
     let at = |error: RepoError| (CreateStep::Probe, error);
     let created_at = instant(channel.created_at).map_err(at)?;
-    let shape = read_shape(conn).await.map_err(at)?;
-    if !shape.config_json && !shape.config {
+    if !has_config_column(conn).await.map_err(at)? {
         return Err((
             CreateStep::ConfigColumn,
             RepoError::Internal(
@@ -595,15 +608,6 @@ async fn create(
             .await?;
         }
         step.set(CreateStep::Insert);
-        if !shape.is_baseline() {
-            let created = create_legacy(tx, channel, cap, created_at, shape).await?;
-            step.set(CreateStep::Commit);
-            return Ok(if created {
-                ChannelInsert::Created
-            } else {
-                ChannelInsert::CapReached
-            });
-        }
         if channel.channel_type == "Email" {
             // (`kind IS NULL`: a channel of a cluster is the cluster's, never one of the user's unverified Email channels; since S7b-2
             // such a row has no `user_id` at all, so the filter changes no count of a real deployment)

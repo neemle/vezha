@@ -275,10 +275,6 @@ const SITUATIONS: &[Situation] = &[
         "ALTER TABLE notification_channels RENAME COLUMN verify_failures TO qa12_failures",
     ),
     sit(
-        "column-missing-channels-display-name",
-        "ALTER TABLE notification_channels RENAME COLUMN display_name TO qa12_display",
-    ),
-    sit(
         "column-missing-sends-last-sent-at",
         "DELETE FROM otps; ALTER TABLE email_verification_sends RENAME COLUMN last_sent_at TO qa12_last",
     ),
@@ -1207,25 +1203,14 @@ async fn qa_sraw12_the_personal_channel_path_answers_the_same_before_and_after_i
         return;
     }
     // The committed transcript is the one of the code BEFORE S-RAW-12 (`17ee4c99`): a line that differs is a line this slice owns, and the
-    // ones it owns are pinned here, each with its reason (TESTING.md `## VEZHA-29 S-RAW-12`, section "the differential"). ONE situation
-    // differs, `column-missing-channels-display-name`: the OLD routes tolerated a table with no `display_name` column on the reads
-    //    (`try_get(..).ok()`); the typed reads select it, so every read of a channel of such a table is a FAILED READ (a 500), never an
-    //    answer: they fail closed. The column is created by the baseline migration at every start (`ADD COLUMN IF NOT EXISTS`), so a
-    //    service whose table lacks it did not start. The new answers are committed in `..._display_name_new.txt`.
+    // ones it owns are pinned here, each with its reason (TESTING.md `## VEZHA-29 S-RAW-12`, section "the differential"). NO situation
+    // differs now. (S-RAW-12b removed the one that did, `column-missing-channels-display-name`, from the situations AND from the committed
+    // transcript, under rulebook 701.1: the OLD routes tolerated a table with no `display_name` column on the reads (`try_get(..).ok()`), the
+    // typed reads select it, so every read of such a table is a failed read; the situation is an unreachable state, because the baseline
+    // migration adds the column at every start (`ADD COLUMN IF NOT EXISTS`) before any route runs.)
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the committed transcript");
-    let display_name_new = std::fs::read_to_string(DISPLAY_NAME_NEW_FILE)
-        .expect("the committed answers of the display-name situation");
-    let situation = |line: &&str| line.starts_with(DISPLAY_NAME_SITUATION);
-    let recorded: Vec<String> = recorded
-        .lines()
-        .filter(|l| !situation(l))
-        .map(known_difference)
-        .collect();
-    let now: Vec<String> = out
-        .lines()
-        .filter(|l| !situation(l))
-        .map(known_difference)
-        .collect();
+    let recorded: Vec<String> = recorded.lines().map(known_difference).collect();
+    let now: Vec<String> = out.lines().map(known_difference).collect();
     let different: Vec<_> = recorded
         .iter()
         .zip(now.iter())
@@ -1238,20 +1223,7 @@ async fn qa_sraw12_the_personal_channel_path_answers_the_same_before_and_after_i
         recorded.len(),
         now.len()
     );
-    let new_lines: Vec<&str> = out.lines().filter(situation).collect();
-    assert_eq!(
-        new_lines,
-        display_name_new.lines().collect::<Vec<_>>(),
-        "the display-name situation changed"
-    );
 }
-
-const DISPLAY_NAME_NEW_FILE: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/src/notifications_sraw12_xdiff_display_name_new.txt"
-);
-
-const DISPLAY_NAME_SITUATION: &str = "column-missing-channels-display-name |";
 
 /// A line of the transcript as it is compared. (The four fixed 500 texts of the delete, the verification and the create are the steps of
 /// the units of the port and are byte-identical to the old ones: nothing is neutralised.)
