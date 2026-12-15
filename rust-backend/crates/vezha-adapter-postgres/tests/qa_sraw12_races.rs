@@ -567,10 +567,10 @@ async fn no_limit_deciding_write_answers_granted_for_a_write_that_is_not_stored_
                 let token = tokens[n as usize % tokens.len()].clone();
                 let id = Uuid::new_v4();
                 if let Ok(Some(_)) = store
-                    .redeem_telegram_link(&[token.clone()], id, r#"{"chat_id":"9"}"#)
+                    .redeem_telegram_link(std::slice::from_ref(&token), id, r#"{"chat_id":"9"}"#)
                     .await
                 {
-                    redeemed.push((token, id));
+                    redeemed.push((token.clone(), id));
                 }
             }
             if let Ok(SendDecision::Reserved) = mail
@@ -635,8 +635,8 @@ async fn no_limit_deciding_write_answers_granted_for_a_write_that_is_not_stored_
         "a lifetime attempt answered is stored"
     );
     assert!(
-        created <= channels - 1,
-        "a channel answered as created is there"
+        created < channels,
+        "a channel answered as created is there (`channels` counts the seed channel too)"
     );
     assert!(
         reserved <= sends,

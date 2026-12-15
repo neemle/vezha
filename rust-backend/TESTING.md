@@ -78505,7 +78505,7 @@ QA role for the slice S-RAW-12 (the legacy per-user Email / Telegram channel pat
 
 **A killer on every limit-deciding write** (every other session of the database terminated every 9 to 30 ms, 60 to 200 ms for the longer create unit; the first draft's 2 ms left nothing that succeeded, 1 guess in 150): what was answered as granted is stored: guesses 215/215 counted, lifetime attempts 174/174, creates 101/101 (plus the 29 redeemed tokens: each used and its channel there), sends 96/96, no token redeemed twice.
 
-**Clock and zone.** The decision instants are the APPLICATION's, as before: `take_verify_attempt(now)`, the send windows (`now` and `now - 1 h` / `now - 1 day`, to the microsecond), the day ceiling's `day_start` (`utc_day_start` of the app's `now`: epoch arithmetic, no zone), the lifetime lock (`now` and `now + 24 h`). The database's own clock is used where it was before: the link tokens (`expires_at > NOW()`, the sweep's `NOW() - interval '1 day'`, the redemption's `used_at = NOW()`). The old code's "per user per day" is a ROLLING 24 h window over the send log (never a calendar day) and still is; the ceiling is the UTC calendar day and still is. No statement of the slice has a `date`, a `timestamp` without zone or a zone name, so a server or session time zone cannot move a boundary; `qa_sraw12_boundaries.rs` pins the edges to the microsecond with instants the database clock does not know (2027, past the lab's clock): the planted "expiry on the database clock" is red.
+**Clock and zone.** The decision instants are the APPLICATION's, as before: `take_verify_attempt(now)`, the send windows (`now` and `now - 1 h` / `now - 1 day`, to the microsecond), the day ceiling's `day_start` (`utc_day_start` of the app's `now`: epoch arithmetic, no zone), the lifetime lock (`now` and `now + 24 h`). The database's own clock is used where it was before: the link tokens (`expires_at > NOW()`, the sweep's `NOW() - interval '1 day'`, the redemption's `used_at = NOW()`). The old code's "per user per day" is a ROLLING 24 h window over the send log (never a calendar day) and still is; the ceiling is the UTC calendar day and still is. No statement of the slice has a `date`, a `timestamp` without zone or a zone name, so a server or session time zone cannot move a boundary (measured: the server role set to `Pacific/Kiritimati`, UTC+14, and the client `TZ` the same, the two contracts, the edge tests and the `returning` tests: 27 of 27 green, then reset); `qa_sraw12_boundaries.rs` pins the edges to the microsecond with instants the database clock does not know (2027, past the lab's clock): the planted "expiry on the database clock" is red.
 
 ### 4. Secrets (item 3)
 
@@ -78538,7 +78538,21 @@ The added lines of the diff `17ee4c99..946b4ea1` in `src/` of every crate hold n
 
 **The private `table!` (F-3).** A `table!` per legacy shape (the first draft: 16, counted by the compiler guard as 16 new pinned invocations) is the wrong trade; ONE `table!` with every column is the smallest declaration that serves the shapes, and it is correct as an engineering answer to "port the shapes". The better answer is that the shapes need no port: see F-3.
 
-@@GATES@@
+**Gates, measured on the QA tree (never summed; each in the throw-away repository `/gate1` of the worker: base `17ee4c99`, head the QA branch, its own target directory, the two synthetic `stack/` stand-ins added for the tests that include them):**
+
+| gate | result |
+|---|---|
+| `fmt-gate.sh backend` | OK |
+| `cargo test --workspace --no-run` and `cargo clippy --workspace --all-targets` (the brief's `cargo check --workspace --tests`: every test target of the workspace compiles) | OK (the first clippy run of the QA's own tests found `int_plus_one` and `cloned_ref_to_slice_refs` in `qa_sraw12_races.rs`: fixed) |
+| `arch-gate.sh` | ratchet **863 in 168** (baseline 863 in 168), statement text **256 in 252**, no slack |
+| `clippy-gate.sh backend` (`--all-targets`) | **98 in 29**, equal to the baseline, no slack |
+| `check-sql-lint.sh` | OK: preconditions, canary 86 of 110, **six configurations** (native, release, x86_64-musl, release x86_64-musl, aarch64-musl, release aarch64-musl: 23, 63, 46, 50, 48, 55 s warm), the all-targets compiled-set check (1,170 files, 164 targets): **256 sites in 101 groups** = baseline, macros **89 in 8** = baseline, library 37 = 37, no slack; test code (informational, not pinned, owner question D2): diesel 120, diesel_async 286, tokio_postgres 1,652 |
+| `baseline-guard.sh` (base = `17ee4c99`) | exactly ONE finding, the dev's: `sql-macros.txt: new group 'diesel_derives::table_proc .. legacy_channel_shapes.rs' (1)` (the QA's own change, the db floor 2666 -> 2690, is a raise and passes) |
+| `check-adapter-postgres-deps.sh` and its self-test | OK, 121 cases |
+| `check-application-deps.sh` / `check-domain-deps.sh` and their self-tests | OK, 218 / 196 cases |
+| `export-standalone.sh --check-only` (gawk, a tree with `.gitattributes` and `docker/Dockerfile.agent-*`) | `RESULT: PASS`: 640 files exported, structure and floors in step |
+| plain tier (`cargo test --workspace --no-fail-fast`, the worker's network cut) | **5,306 passed, 0 failed** (159 `test result` lines) |
+| db tier (`-p vezha-backend -p vezha-adapter-postgres -- --ignored --test-threads 8`, skipping `real_keycloak real_redis real_nats mail_e2e real_netfault`, ONE `--no-fail-fast` run) | 2,686 passed, 4 failed (98 `test result` lines): the four were the QA's own race tests, put out of connections by the tier's eight threads on a server with 300 connections; the counts held (5 compared, 25 taken, 10 stored), the "no error" assertion did not. Fixed (the heavy QA tests run one at a time inside their binary) and the binary re-run at eight threads: 8 of 8, 3 of 3 for the plan lab: **2,690** = 2,666 + 24. `grpc_ingress_tests::eight_concurrent_joins_with_one_otp_create_one_server` passed in this run |
 
 ### 8. Plants and the 701.1 list (item 7)
 
@@ -78596,11 +78610,11 @@ Of the dev's 28 doubles' plants, 22 have a counterpart above; the other six are 
 
 ### 9. Tests added and floors
 
-@@FLOORS@@
+All 24 new tests are database tier (`#[ignore]`d, run by the tier): adapter `qa_sraw12_returning` 3, `qa_sraw12_races` 8, `qa_sraw12_plans` 3 (the EXPLAIN lab asserts the plans, prints the clock), `qa_sraw12_migration` 2, `qa_sraw12_failures` 3, `qa_sraw12_boundaries` 3 (22); backend `notifications_sraw12_xdiff_tests::qa`: the extension of the differential (3,667-line transcript `notifications_sraw12_qa_xdiff_matrix.txt`, recorded on the OLD tree) and the secrets canaries (2). No wall-clock threshold is asserted anywhere. `ci/baselines/test-floor.txt`: **db 2,666 -> 2,690, plain unchanged at 5,306** (measured, the tier lines of the gate table in section 7). The only production files touched by the QA: none; the one pre-existing source file edited is `notifications_sraw12_xdiff_tests.rs` (`mod qa;`, one line, which the old tree needs too).
 
 ### 10. Trial merge
 
-@@MERGE@@
+The slice (`run8-sraw12`, and the QA branch on top of it) against the local main of the day: with `17ee4c99` (the base it was cut from) a clean merge. **Local main has MOVED since: `refactor/backend-hexagonal` is now `6627b51f` (batch 17, `run8-be-int22` `62837c20` plus its two documentation commits), and `git merge-tree --write-tree` of the slice against it reports 18 conflicts, all textual and mechanical:** `ci/arch/architecture.toml`, `ci/arch/baseline.txt`, `ci/baselines/clippy-backend.txt`, `sql-lint.txt`, `sql-text.txt`, `test-floor.txt` (both sides moved the same numbers: re-measure on the merged tree), `rust-backend/TESTING.md` (both appended sections), and the field lists both sides extended: `vezha-adapter-postgres/src/lib.rs` and `repositories.rs` (`PgRepositories`: `audit` / `admin_read` against `personal_channels` / `mail_guard`), `vezha-application/src/lib.rs`, `ports.rs`, `testing/mod.rs`, `unwired.rs` (`Ports`), `vezha-backend/src/app_state.rs`, `bootstrap/config.rs` (`BusinessAdapters`), `mail_composition_tests.rs`, `viewer_join_stream_tests.rs`, `vezha-adapter-redis/tests/backend_census.rs` (the spelling of the `Ports` literal). Each hunk read is "keep both sides' fields"; nothing semantic collides (the audit log has its own pool class since S-RAW-13b, the platform-admin read sits on the directory pool, the slice's ports on the favourites pool). The integrator re-measures the floors and the arch / sql-text / sql-lint / clippy baselines on the merged tree.
 
 ### 11. Not verified
 
@@ -78615,4 +78629,4 @@ Of the dev's 28 doubles' plants, 22 have a counterpart above; the other six are 
 
 ### 12. Cleanup
 
-@@CLEANUP@@
+Removed: the containers `qasraw12-w` and `qasraw12-pg` (`docker stop`, then `docker rm -v`, no `-f`), the network `qasraw12-net`; the worker's layers went with the worker (its two target directories were 5.4 GB and 2.3 GB, the copies of the trees 0.5 GB), and the Postgres held only the QA's own throw-away databases. No image was built or pulled (the worker image and `neemle/pg.lite` were there). `C:` had 61 GB free at the start and at the end (never below 47 GB; the 40 GB stop line was never near). Left behind, on purpose: the worktree `.claude/worktrees/qasraw12` and the branch `run8-sraw12-qa` (the evidence); and about 0.9 GB of extracted branch tips and scripts in this session's scratchpad directory (`scratchpad/tips`, `scratchpad/main`, `scratchpad/mut`: the recursive delete is refused by the CRR-3 hook, and was not worked around).
