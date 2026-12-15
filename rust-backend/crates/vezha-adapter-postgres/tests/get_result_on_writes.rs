@@ -858,3 +858,464 @@ fn the_mcp_audit_row_is_not_read_by_get_result_any_more() {
         "insert_call_row reads the whole stream"
     );
 }
+
+// ---- S-RAW-12b QA: the guard attacked (the evasion table, as tests) ----
+//
+// Three tables. `FLAGGED`: shapes of an autocommit `get_result` on a write that the scan MUST name. `PASSING`: shapes that must NOT be named
+// (a read, the whole stream, the transaction forms). `BLIND`: shapes of a real trap (or of a real transaction) that the scan does NOT see
+// today: they are RECORDED here as what the scan does, not as what it should do; a stronger scan turns an entry of `BLIND` red, and the
+// entry then moves to `FLAGGED` (that is the point: the blind spots are a list, not a surprise).
+
+/// The problems the whole guard (the exposed sites with the pinned allow-list and its call check) finds in `texts`.
+fn full_problems(texts: &[(String, String)]) -> Vec<String> {
+    let sites = crate_sites(texts);
+    let exposed: Vec<&Site> = sites
+        .iter()
+        .filter(|s| s.write && !s.in_transaction)
+        .collect();
+    let mut problems = helper_problems(texts);
+    for site in &exposed {
+        if !ALLOWED
+            .iter()
+            .any(|(file, function, _, _)| *file == site.file && *function == site.function)
+        {
+            problems.push(format!(
+                "{}:{} (fn {})",
+                site.file, site.line, site.function
+            ));
+        }
+    }
+    for (file, function, count, _) in ALLOWED {
+        let n = exposed
+            .iter()
+            .filter(|s| s.file == *file && s.function == *function)
+            .count();
+        if n != *count {
+            problems.push(format!(
+                "ALLOWED ({file}, {function}) matches {n}, pinned {count}"
+            ));
+        }
+    }
+    problems
+}
+
+const FLAGGED: &[(&str, &str)] = &[
+    (
+        "insert returning",
+        "async fn f(c: &mut C) { let id = diesel::insert_into(t::table).values(&r).returning(t::id).get_result::<Uuid>(c).await?; }",
+    ),
+    (
+        "update returning",
+        "async fn f(c: &mut C) { let a = diesel::update(t::table.find(1)).set(t::a.eq(2)).returning(t::a).get_result::<i32>(c).await?; }",
+    ),
+    (
+        "delete returning optional",
+        "async fn f(c: &mut C) { let a = diesel::delete(t::table.find(1)).returning(t::a).get_result::<i32>(c).await.optional()?; }",
+    ),
+    (
+        "upsert returning",
+        "async fn f(c: &mut C) { insert_into(t::table).values(x).on_conflict(t::id).do_update().set(t::n.eq(t::n + 1)).returning(t::n).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "insert, the whole row (no returning)",
+        "async fn f(c: &mut C) { let row = diesel::insert_into(t::table).values(&r).get_result::<Row>(c).await?; }",
+    ),
+    (
+        "the base bound to a let, the returning in the chain",
+        "async fn f(c: &mut C) { let upsert = insert_into(t::table).values(x).on_conflict(t::id).do_update().set(a);\n let n = FilterDsl::filter(upsert, t::n.lt(3)).returning(t::n).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "the whole statement in a macro body",
+        "macro_rules! take { ($c:expr) => { diesel::insert_into(t::table).values(x).returning(t::id).get_result::<i64>($c).await } }",
+    ),
+    (
+        "a macro that builds the write",
+        "macro_rules! w { () => { update(t::table).set(a) } }\nasync fn f(c: &mut C) { w!().returning(t::a).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "build_transaction configured, never run",
+        "async fn f(conn: &mut C) { let b = conn.build_transaction().read_only();\n update(t::table).set(a).returning(i).get_result::<i64>(conn).await?; }",
+    ),
+    (
+        "a transaction AFTER the write",
+        "async fn f(conn: &mut C) { insert_into(t::table).values(x).returning(i).get_result::<i64>(conn).await?;\n conn.transaction::<_, E, _>(async |tx| { Ok(()) }).await?; }",
+    ),
+    (
+        "a transaction BEFORE the write (closed)",
+        "async fn f(conn: &mut C) { conn.transaction::<_, E, _>(async |tx| { Ok(()) }).await?;\n update(t::table).set(a).returning(i).get_result::<i64>(conn).await?; }",
+    ),
+    (
+        "a spawned task",
+        "async fn f(c: C) { tokio::spawn(async move { update(t::table).set(a).returning(i).get_result::<i64>(&mut c).await }); }",
+    ),
+    (
+        "a match arm",
+        "async fn f(c: &mut C) { let r = match k { A => insert_into(t::table).values(x).returning(i).get_result::<i64>(c).await?, B => 0 }; }",
+    ),
+    (
+        "an if let",
+        "async fn f(c: &mut C) { if let Some(x) = update(t::table).set(a).returning(i).get_result::<i64>(c).await.optional()? { go(x); } }",
+    ),
+    (
+        "an async block bound to a let",
+        "async fn f(c: &mut C) { let fut = async { update(t::table).set(a).returning(i).get_result::<i64>(c).await }; fut.await; }",
+    ),
+    (
+        "a line break before the turbofish",
+        "async fn f(c: &mut C) { update(t::table)\n    .set(a)\n    .returning(i)\n    .get_result\n    ::<i64>(c).await?; }",
+    ),
+    (
+        "`transaction(` only in a comment and a string",
+        "async fn f(c: &mut C) {\n // conn.transaction(async |tx| {\n let s = \"conn.transaction(\";\n update(t::table).set(a).returning(i).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "inside #[cfg(test)] (informational)",
+        "#[cfg(test)]\nmod tests { async fn t(c: &mut C) { insert_into(t::table).values(x).returning(i).get_result::<i64>(c).await.unwrap(); } }",
+    ),
+    (
+        "the trait imported under another name (a method call is unaffected)",
+        "use diesel_async::RunQueryDsl as R;\nasync fn f(c: &mut C) { update(t::table).set(a).returning(i).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a write in a closure passed to a method called `run`",
+        "async fn f(c: &mut C) { x.run(|c2| async { insert_into(t::table).values(v).returning(i).get_result::<i64>(c2).await }).await; }",
+    ),
+];
+
+const PASSING: &[(&str, &str)] = &[
+    (
+        "a select",
+        "async fn f(c: &mut C) { let n = t::table.select(t::n).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a select by function",
+        "async fn f(c: &mut C) { let at = diesel::select(now()).get_result::<Ts>(c).await?; }",
+    ),
+    (
+        "the whole stream of a write",
+        "async fn f(c: &mut C) { let ids = insert_into(t::table).values(x).returning(i).get_results::<i64>(c).await?; }",
+    ),
+    (
+        "execute on a write",
+        "async fn f(c: &mut C) { let n = update(t::table).set(a).execute(c).await?; }",
+    ),
+    (
+        "load, then the first",
+        "async fn f(c: &mut C) { let r = update(t::table).set(a).returning(i).load::<i64>(c).await?.into_iter().next(); }",
+    ),
+    (
+        "a write in a transaction",
+        "async fn f(c: &mut C) { c.transaction::<_, E, _>(async |tx| { insert_into(t::table).values(x).returning(i).get_result::<i64>(tx).await }).await?; }",
+    ),
+    (
+        "a write in a nested closure of a transaction",
+        "async fn f(c: &mut C) { c.transaction::<_, E, _>(async |tx| { for _ in 0..2 { let g = || { update(t::table).set(a).returning(i).get_result::<i64>(tx) }; } Ok(()) }).await?; }",
+    ),
+    (
+        "a write in build_transaction().run",
+        "async fn f(c: &mut C) { c.build_transaction().serializable().run(|tx| async move { update(t::table).set(a).returning(i).get_result::<i64>(tx).await }.scope_boxed()).await?; }",
+    ),
+    (
+        "a first on a select",
+        "async fn f(c: &mut C) { let r = t::table.filter(t::a.eq(1)).first::<Row>(c).await.optional()?; }",
+    ),
+    (
+        "the words in a comment and a string",
+        "async fn f() { // update(t).returning(i).get_result(c)\n let s = \"insert_into(t).get_result(c)\"; }",
+    ),
+    (
+        "an unrelated method named get_result",
+        "async fn f(job: Job) { let r = job.output().get_result(); }",
+    ),
+    (
+        "an unrelated function whose name holds the word",
+        "async fn f(c: &mut C) { let r = my_get_result(update_all(t)).await; }",
+    ),
+];
+
+/// What the scan does NOT see (a real trap, or a real transaction it takes for none). Each entry is a recorded blind spot.
+const BLIND: &[(&str, &str)] = &[
+    (
+        "a write builder bound to a let, read on a later line (the stated limit)",
+        "async fn f(c: &mut C) { let q = diesel::insert_into(t::table).values(&r).returning(t::id);\n let id = q.get_result::<i64>(c).await?; }",
+    ),
+    (
+        "the returning moved into the let that already holds the write (the shape of take_day_slot's own text)",
+        "async fn f(c: &mut C) { let upsert = insert_into(daily::table).values(x).on_conflict(daily::day).do_update().set(a).returning(daily::sent);\n let n = FilterDsl::filter(upsert, daily::sent.lt(3)).get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a helper function that returns the builder",
+        "fn q() -> impl LoadQuery { update(t::table).set(a).returning(i) }\nasync fn f(c: &mut C) { let r = q().get_result::<i64>(c).await?; }",
+    ),
+    (
+        "the trait method called by path (no leading dot)",
+        "async fn f(c: &mut C) { let r = RunQueryDsl::get_result::<i64>(update(t::table).set(a).returning(i), c).await?; }",
+    ),
+    (
+        "the builder constructor imported under another name",
+        "use diesel::insert_into as ins;\nasync fn f(c: &mut C) { let r = ins(t::table).values(x).get_result::<Row>(c).await?; }",
+    ),
+    (
+        "a macro that takes the builder as an argument",
+        "macro_rules! one { ($q:expr, $c:expr) => { $q.get_result::<i64>($c).await } }\nasync fn f(c: &mut C) { let r = one!(update(t::table).set(a).returning(i), c)?; }",
+    ),
+    (
+        "save_changes (diesel-async's `get_result` inside)",
+        "async fn f(c: &mut C) { let r = row.save_changes::<Row>(c).await?; }",
+    ),
+    (
+        "a raw statement (the raw-SQL gates are the guard of that)",
+        "async fn f(c: &mut C) { let r = sql_query(\"UPDATE t SET a = 1 RETURNING a\").get_result::<R>(c).await?; }",
+    ),
+    (
+        "an autocommit write on ANOTHER connection inside a transaction closure",
+        "async fn f(conn: &mut C) { conn.transaction::<_, E, _>(async |tx| { let mut other = pool.get().await?; update(t::table).set(a).returning(i).get_result::<i64>(&mut other).await }).await?; }",
+    ),
+    (
+        "a free function that is called `transaction` and is none",
+        "async fn f(c: &mut C) { transaction(async |c2| { update(t::table).set(a).returning(i).get_result::<i64>(c2).await }).await?; }",
+    ),
+    (
+        "a method called `transaction` of something that is no connection",
+        "async fn f(l: &mut Log, c: &mut C) { l.transaction(|c2| { update(t::table).set(a).returning(i).get_result::<i64>(c2) }); }",
+    ),
+];
+
+// ---- the proposed stronger rule, measured (a function-level taint) ----
+//
+// A `get_result` (method or path) outside a transaction closure, in a function whose text mentions ANY write word (`insert_into(`,
+// `update(`, `delete(`, `returning(`, `on_conflict(`, `values(`, `save_changes`, `sql_query(`), is named, whatever the builder looks
+// like at the call: a builder bound to a `let`, returned by a helper, passed to a macro, an alias of the constructor, `save_changes`, a
+// raw statement. The price is the false positive of a function that holds a write read by `execute` AND an autocommit read by
+// `get_result`; the test below counts them on this tree.
+
+const WRITE_WORDS: &[(&str, Option<u8>)] = &[
+    ("insert_into", Some(b'(')),
+    ("update", Some(b'(')),
+    ("delete", Some(b'(')),
+    ("returning", Some(b'(')),
+    ("on_conflict", Some(b'(')),
+    ("values", Some(b'(')),
+    ("save_changes", None),
+    ("sql_query", Some(b'(')),
+];
+
+fn fn_span(code: &str, at: usize) -> (usize, usize) {
+    let b = code.as_bytes();
+    let mut start = 0;
+    let mut from = 0;
+    while let Some(found) = code[from..at].find("fn ") {
+        let s = from + found;
+        from = s + 3;
+        if s > 0 && is_word_byte(b[s - 1]) {
+            continue;
+        }
+        start = s;
+    }
+    let mut end = code.len();
+    let mut from = at;
+    while let Some(found) = code[from..].find("fn ") {
+        let s = from + found;
+        from = s + 3;
+        if s > 0 && is_word_byte(b[s - 1]) {
+            continue;
+        }
+        end = s;
+        break;
+    }
+    (start, end)
+}
+
+/// (line, function) of every site the stronger rule names in `src`.
+fn strong_sites(src: &str) -> Vec<(usize, String)> {
+    let code = blank(src);
+    let b = code.as_bytes();
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(found) = code[from..].find("get_result") {
+        let start = from + found;
+        let end = start + "get_result".len();
+        from = end;
+        if (start > 0 && is_word_byte(b[start - 1])) || (end < b.len() && is_word_byte(b[end])) {
+            continue;
+        }
+        // a method call (`.get_result`) or a path (`X::get_result`), never the definition `fn get_result`
+        let mut k = start;
+        while k > 0 && b[k - 1].is_ascii_whitespace() {
+            k -= 1;
+        }
+        let method = k > 0 && b[k - 1] == b'.';
+        let path = k >= 2 && &b[k - 2..k] == b"::";
+        if !(method || path) {
+            continue;
+        }
+        let inside = if method {
+            in_transaction(&code, k - 1)
+        } else {
+            in_transaction(&code, k - 2)
+        };
+        if inside {
+            continue;
+        }
+        let (s, e) = fn_span(&code, start);
+        let body = &code[s..e];
+        if WRITE_WORDS.iter().any(|(w, next)| has_word(body, w, *next)) {
+            out.push((
+                code[..start].bytes().filter(|&c| c == b'\n').count() + 1,
+                enclosing_fn(&code, start),
+            ));
+        }
+    }
+    out
+}
+
+#[test]
+fn qa_the_stronger_rule_sees_what_the_scan_is_blind_to() {
+    let missed_by_strong: Vec<&str> = BLIND
+        .iter()
+        .filter(|(_, src)| strong_sites(src).is_empty())
+        .map(|(name, _)| *name)
+        .collect();
+    // what the function-level rule still cannot see: a builder built in ANOTHER function (a helper that returns it, a macro that takes
+    // it), a write on a second connection inside a transaction closure, and a function that is called `transaction` and is none (those
+    // are about what a transaction IS, not about the builder)
+    eprintln!("blind to the stronger rule too: {missed_by_strong:?}");
+    assert_eq!(
+        missed_by_strong,
+        vec![
+            "a helper function that returns the builder",
+            "a macro that takes the builder as an argument",
+            "save_changes (diesel-async's `get_result` inside)",
+            "an autocommit write on ANOTHER connection inside a transaction closure",
+            "a free function that is called `transaction` and is none",
+            "a method called `transaction` of something that is no connection",
+        ]
+    );
+    // and it keeps every shape of the PASSING table quiet (the table has no function that reads with `get_result` beside a write)
+    let loud: Vec<&str> = PASSING
+        .iter()
+        .filter(|(_, src)| !strong_sites(src).is_empty())
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(loud.is_empty(), "{loud:?}");
+}
+
+#[test]
+fn qa_the_stronger_rule_on_this_tree_costs_this_many_false_positives() {
+    let mut named: Vec<String> = Vec::new();
+    for (file, text) in crate_texts() {
+        for (line, function) in strong_sites(&text) {
+            let allowed = ALLOWED
+                .iter()
+                .any(|(f, n, _, _)| *f == file && *n == function);
+            if !allowed {
+                named.push(format!("{file}:{line} fn {function}"));
+            }
+        }
+    }
+    eprintln!(
+        "the stronger rule names {} site(s) the scan does not: {named:#?}",
+        named.len()
+    );
+    // the count is the finding: zero means the stronger rule is a free tightening of the guard on today's tree
+    assert!(named.is_empty(), "{named:#?}");
+}
+
+#[test]
+fn qa_attack_every_shape_that_must_be_flagged_is_flagged() {
+    let missed: Vec<&str> = FLAGGED
+        .iter()
+        .filter(|(_, src)| exposed(src) == 0)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        missed.is_empty(),
+        "the scan does not name these ({} of {}): {missed:?}",
+        missed.len(),
+        FLAGGED.len()
+    );
+    assert!(FLAGGED.len() >= 15);
+}
+
+#[test]
+fn qa_attack_every_shape_that_must_pass_passes() {
+    let named: Vec<&str> = PASSING
+        .iter()
+        .filter(|(_, src)| exposed(src) != 0)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(named.is_empty(), "the scan wrongly names: {named:?}");
+    assert!(PASSING.len() >= 8);
+}
+
+#[test]
+fn qa_the_blind_spots_are_a_recorded_list() {
+    let seen: Vec<&str> = BLIND
+        .iter()
+        .filter(|(_, src)| exposed(src) != 0)
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(
+        seen.is_empty(),
+        "the scan now sees these: move each to FLAGGED: {seen:?}"
+    );
+}
+
+#[test]
+fn qa_a_transaction_wrapper_of_another_name_is_a_false_positive() {
+    // a real transaction behind a helper of the crate (`run_in_tx`): the scan names it (the cost of a name-based rule)
+    let src = "async fn f(c: &mut C) { run_in_tx(c, async |tx| { update(t::table).set(a).returning(i).get_result::<i64>(tx).await }).await?; }";
+    assert_eq!(exposed(src), 1);
+}
+
+#[test]
+fn qa_an_allowed_helper_called_from_another_file_is_not_checked() {
+    // `bump_policy` made visible to another module and called from there outside a transaction: `helper_problems` reads the calls of the
+    // helper's OWN file only
+    let mut texts = crate_texts();
+    assert!(full_problems(&texts).is_empty(), "the tree is clean");
+    let planted = "async fn qa_plant(conn: &mut Conn) { bump_policy(conn, id, 1, now).await; }\n";
+    let channels = texts
+        .iter_mut()
+        .find(|(f, _)| f == "channels.rs")
+        .expect("channels.rs");
+    channels.1.push_str(planted);
+    assert!(
+        full_problems(&texts).is_empty(),
+        "the scan now follows the helper into other files: move this to the flagged shapes"
+    );
+}
+
+#[test]
+fn qa_a_second_function_with_an_allowed_name_is_caught_by_the_pinned_count() {
+    let mut texts = crate_texts();
+    let policy = texts
+        .iter_mut()
+        .find(|(f, _)| f == "policy.rs")
+        .expect("policy.rs");
+    policy.1.push_str(
+        "\nimpl Other { async fn bump_policy(conn: &mut Conn) { update(t::table).set(a).returning(i).get_result::<i64>(conn).await; } }\n",
+    );
+    let problems = full_problems(&texts);
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("ALLOWED (policy.rs, bump_policy)")),
+        "{problems:?}"
+    );
+}
+
+#[test]
+fn qa_a_new_autocommit_write_in_a_new_file_is_caught() {
+    let mut texts = crate_texts();
+    texts.push((
+        "brand_new.rs".to_string(),
+        "async fn fresh(c: &mut Conn) { update(t::table).set(a).returning(i).get_result::<i64>(c).await; }"
+            .to_string(),
+    ));
+    let problems = full_problems(&texts);
+    assert!(
+        problems.iter().any(|p| p.starts_with("brand_new.rs:1")),
+        "{problems:?}"
+    );
+}

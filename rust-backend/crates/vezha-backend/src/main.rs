@@ -362,6 +362,8 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
+mod qa_sraw12b_mcp_commit_refusal_tests;
+#[cfg(test)]
 mod qa_sraw13_faults_tests;
 #[cfg(test)]
 mod qa_sraw13_latency_tests;
