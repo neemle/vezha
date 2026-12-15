@@ -350,13 +350,13 @@ async fn the_merged_adapters_that_answer_from_a_get_result() {
     eprintln!(
         "McpStore::insert_audit_row under an AFTER-row error: {answer:?}, rows stored {stored} (the call is performed only when this is Ok)"
     );
-    // a statement that failed must not answer Ok: recorded as a finding when it does
-    if answer.is_ok() {
-        assert_eq!(stored, 0, "Ok for a row that is not there");
-        eprintln!(
-            "QA FINDING (S-RAW-3, on main): the write-ahead audit row answers Ok for a row the server rolled back"
-        );
-    }
+    // S-RAW-12b (F-1 fixed): a statement the server rolled back at its COMMIT is an ERROR and stores nothing (it answered Ok before:
+    // the write-ahead row of an MCP call, and the call ran with no audit row)
+    assert!(
+        answer.is_err(),
+        "the write-ahead audit row answers Ok for a row the server rolled back: {answer:?}"
+    );
+    assert_eq!(stored, 0, "nothing was stored");
 
     // the same trigger on a `get_result` that is the LAST statement of an explicit transaction (the policy save, S9b): the COMMIT is
     // a statement of its own and its error is read, so it is an error (the trap is the autocommit write)
