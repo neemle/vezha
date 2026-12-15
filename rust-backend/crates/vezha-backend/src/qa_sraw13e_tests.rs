@@ -876,6 +876,7 @@ async fn qae_db_a_runtime_that_stops_while_cut_writes_are_owned_does_not_wait_fo
             .expect("runtime");
         rt.block_on(async {
             let mut config = audit_pool_config(&url, 4).expect("class");
+            // bound-alone: the writes that find the pool taken are refused at once so that the runtime can stop; no connect is in play
             config.acquire_timeout = Duration::from_millis(300);
             let pool = PgPool::build(&config).expect("pool");
             let warm = PgAuditLog::new(pool.clone());

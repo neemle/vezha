@@ -372,7 +372,7 @@ mod qa_sraw13c_tests;
 #[cfg(test)]
 mod qa_sraw13d_tests;
 #[cfg(test)]
-mod qa_sraw13e_session_lab;
+mod qa_sraw13e_session_lab_tests;
 #[cfg(test)]
 mod qa_sraw13e_tests;
 #[cfg(test)]
