@@ -178,9 +178,11 @@ async fn change(
                     servers::alias.eq(None::<String>),
                 ))
                 .returning(server_columns!())
-                .get_result::<ServerRow>(conn)
-                .await
-                .optional()?
+                // the WHOLE stream (S-RAW-7b, the S-RAW-12 QA): an autocommit write must see its COMMIT's error
+                .get_results::<ServerRow>(conn)
+                .await?
+                .into_iter()
+                .next()
         }
         keep_or_set => {
             let alias = match keep_or_set {
@@ -204,9 +206,10 @@ async fn change(
                     )),
                 ))
                 .returning(server_columns!())
-                .get_result::<ServerRow>(conn)
-                .await
-                .optional()?
+                .get_results::<ServerRow>(conn)
+                .await?
+                .into_iter()
+                .next()
         }
     };
     row.map(ServerRow::into_domain).transpose()
@@ -216,9 +219,10 @@ async fn pause(conn: &mut Conn, server: Uuid, paused: bool) -> Result<Option<Ser
     diesel::update(servers::table.find(server))
         .set(servers::platform_paused.eq(paused))
         .returning(server_columns!())
-        .get_result::<ServerRow>(conn)
-        .await
-        .optional()?
+        .get_results::<ServerRow>(conn)
+        .await?
+        .into_iter()
+        .next()
         .map(ServerRow::into_domain)
         .transpose()
 }

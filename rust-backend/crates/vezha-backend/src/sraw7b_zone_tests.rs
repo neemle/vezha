@@ -103,9 +103,12 @@ async fn every_pool_class_reports_the_databases_zone_and_the_directory_pool_judg
             ))
             .await
             .expect("seed");
-        // the database's own day (this session has the database's zone) and the UTC day
+        // the database's own day (this harness session is NOT in the database's zone: the zone is named) and the UTC day
         let database_day: String = admin
-            .query_one("SELECT CURRENT_DATE::text", &[])
+            .query_one(
+                &format!("SELECT (now() AT TIME ZONE '{zone}')::date::text"),
+                &[],
+            )
             .await
             .expect("the database's day")
             .get(0);

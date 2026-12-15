@@ -640,3 +640,204 @@ async fn a_null_mismatch_policy_is_an_error_of_the_policy_row_and_never_no_polic
         "and it stays an error"
     );
 }
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// S-RAW-7b (the S-RAW-12 QA): the writes of the two ports that answer from a RETURNING row in AUTOCOMMIT
+
+/// A constraint trigger that raises at COMMIT (`DEFERRABLE INITIALLY DEFERRED`): the statement itself succeeds and returns its row, the
+/// COMMIT of the autocommit statement fails. diesel-async's `get_result` takes the first row and DROPS the stream, so it answered `Ok` for a
+/// row the server rolled back; `get_results` reads the whole stream and sees the error.
+async fn refuse_at_commit(conn: &mut diesel_async::AsyncPgConnection, table: &str, event: &str) {
+    conn.batch_execute(&format!(
+        "CREATE OR REPLACE FUNCTION sraw7b_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused at commit'; END $$;
+         CREATE CONSTRAINT TRIGGER sraw7b_refuse_t AFTER {event} ON {table} DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION sraw7b_refuse();"
+    ))
+    .await
+    .expect("the deferred trigger");
+}
+
+async fn accept_again(conn: &mut diesel_async::AsyncPgConnection, table: &str) {
+    conn.batch_execute(&format!("DROP TRIGGER sraw7b_refuse_t ON {table}"))
+        .await
+        .expect("drop the trigger");
+}
+
+/// Every write of the two ports that has a RETURNING and runs OUTSIDE an explicit transaction (the pin, the take of a bootstrap token, the
+/// registry's update in its three shapes and the pause) is an ERROR when the COMMIT fails, and nothing of it stands afterwards.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_autocommit_write_with_a_returning_is_an_error_when_its_commit_fails() {
+    use vezha_application::server_registry::AliasChange;
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let runtime = PgAgentRuntime::new(db.pool(2));
+    let registry = PgServerRegistry::new(db.pool(2), db.pool(2));
+    let agent_fixture = RealAgentFixture::connect(db.url()).await;
+    let registry_fixture = RealRegistryFixture::connect(db.url()).await;
+    let mut conn = db.connection().await;
+
+    // the pin: stick mode off and no address stored, so the statement WRITES
+    let owner = agent_fixture.account(AccountMark::Active, "Allow").await;
+    let cluster = agent_fixture.cluster(owner, None).await;
+    let server = agent_fixture.server(cluster).await;
+    agent_fixture
+        .mark_server(server, false, "Active", None, false)
+        .await;
+    refuse_at_commit(&mut conn, "servers", "UPDATE").await;
+    assert!(
+        runtime.pin_address(server, "192.0.2.5").await.is_err(),
+        "pin_address: a pin whose COMMIT failed is an error, not the row it returned"
+    );
+    accept_again(&mut conn, "servers").await;
+    assert_eq!(
+        runtime
+            .policy_row(server)
+            .await
+            .expect("the row")
+            .expect("a row")
+            .pinned_ip,
+        "",
+        "and nothing was stored"
+    );
+
+    // the registry: update (the alias kept, set, cleared) and the pause
+    let cluster = registry_fixture.cluster().await;
+    let target = registry_fixture.server(cluster, "before").await;
+    let before = registry.get(target).await.expect("get").expect("a server");
+    refuse_at_commit(&mut conn, "servers", "UPDATE").await;
+    for alias in [
+        AliasChange::Keep,
+        AliasChange::Set("alias".to_string()),
+        AliasChange::Clear,
+    ] {
+        let shape = format!("{alias:?}");
+        assert!(
+            registry
+                .update(
+                    target,
+                    ServerUpdate {
+                        name: Some("after".to_string()),
+                        ingest_mode: None,
+                        alias,
+                    },
+                )
+                .await
+                .is_err(),
+            "update ({shape}): an update whose COMMIT failed is an error, not the row it returned"
+        );
+    }
+    assert!(
+        registry.set_platform_paused(target, true).await.is_err(),
+        "set_platform_paused: the same"
+    );
+    accept_again(&mut conn, "servers").await;
+    let stands = registry.get(target).await.expect("get").expect("a server");
+    assert_eq!(
+        (stands.name.as_str(), stands.platform_paused),
+        (before.name.as_str(), before.platform_paused),
+        "and nothing was stored"
+    );
+
+    // the take of a bootstrap token: a token whose DELETE was rolled back at COMMIT is NOT taken (it must still be there to take)
+    runtime
+        .issue_bootstrap_token(vec![9; 32], server, 30)
+        .await
+        .expect("issue");
+    refuse_at_commit(&mut conn, "bootstrap_tokens", "DELETE").await;
+    assert!(
+        runtime
+            .take_bootstrap_token(vec![9; 32], server)
+            .await
+            .is_err(),
+        "take_bootstrap_token: a take whose COMMIT failed is an error, not a grant"
+    );
+    accept_again(&mut conn, "bootstrap_tokens").await;
+    assert!(
+        runtime
+            .take_bootstrap_token(vec![9; 32], server)
+            .await
+            .expect("the take")
+            .is_some(),
+        "and the token is still there to be taken"
+    );
+}
+
+/// The writes that answer from a COUNT (`execute`) or run in an explicit transaction are immune: `execute` reads to the end of the response
+/// and the transaction's COMMIT is awaited. Proved, not assumed: with a trigger that raises at COMMIT on the table each one writes, every
+/// one of them is an error too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn every_other_write_of_the_two_ports_is_an_error_when_its_commit_fails_too() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let runtime = PgAgentRuntime::new(db.pool(2));
+    let registry = PgServerRegistry::new(db.pool(2), db.pool(2));
+    let agent_fixture = RealAgentFixture::connect(db.url()).await;
+    let registry_fixture = RealRegistryFixture::connect(db.url()).await;
+    let mut conn = db.connection().await;
+    let owner = agent_fixture.account(AccountMark::Active, "Allow").await;
+    let cluster = agent_fixture.cluster(owner, None).await;
+    let server = agent_fixture.server(cluster).await;
+    let hello = || vezha_application::agent_runtime::HelloRecord {
+        agent_version: Some("1".into()),
+        arch: None,
+        last_ip: None,
+        has_gui: false,
+    };
+
+    refuse_at_commit(&mut conn, "servers", "UPDATE").await;
+    assert!(
+        runtime.record_hello(server, hello()).await.is_err(),
+        "record_hello"
+    );
+    assert!(runtime.touch_last_seen(server).await.is_err(), "touch_last_seen");
+    accept_again(&mut conn, "servers").await;
+
+    // issue: an explicit transaction (the cleanup and the insert)
+    refuse_at_commit(&mut conn, "bootstrap_tokens", "INSERT").await;
+    assert!(
+        runtime
+            .issue_bootstrap_token(vec![1; 32], server, 30)
+            .await
+            .is_err(),
+        "issue_bootstrap_token"
+    );
+    let far = vezha_domain::datetime::end_of_day(
+        vezha_domain::datetime::parse_day("2099-01-01").expect("a day"),
+    );
+    assert!(
+        runtime
+            .restore_bootstrap_token(vec![2; 32], server, far)
+            .await
+            .is_err(),
+        "restore_bootstrap_token"
+    );
+    accept_again(&mut conn, "bootstrap_tokens").await;
+
+    refuse_at_commit(&mut conn, "ca_credentials", "INSERT").await;
+    assert!(runtime.insert_ca("cert", "key").await.is_err(), "insert_ca");
+    accept_again(&mut conn, "ca_credentials").await;
+
+    refuse_at_commit(&mut conn, "revoked_agent_certs", "INSERT").await;
+    assert!(
+        runtime.revoke_cert("abc", None, "test").await.is_err(),
+        "revoke_cert"
+    );
+    accept_again(&mut conn, "revoked_agent_certs").await;
+    assert!(
+        !runtime.cert_revoked("abc").await.expect("a read"),
+        "and nothing was stored"
+    );
+
+    // the registry's delete: ONE transaction
+    let target = registry_fixture
+        .server(registry_fixture.cluster().await, "doomed")
+        .await;
+    refuse_at_commit(&mut conn, "servers", "DELETE").await;
+    assert!(registry.delete(target).await.is_err(), "delete");
+    accept_again(&mut conn, "servers").await;
+    assert!(
+        registry.get(target).await.expect("get").is_some(),
+        "and the server is still there"
+    );
+}

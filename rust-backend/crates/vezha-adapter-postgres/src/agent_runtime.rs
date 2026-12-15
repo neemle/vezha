@@ -237,9 +237,12 @@ async fn pin(conn: &mut Conn, server: Uuid, address: &str) -> Result<Option<PinS
     )
     .set(servers::pinned_ip.eq(address))
     .returning((coalesce(servers::pinned_ip, ""), servers::ip_stick_mode))
-    .get_result(conn)
-    .await
-    .optional()?;
+    // the WHOLE stream (S-RAW-7b, the S-RAW-12 QA): `get_result` takes the first row and drops the stream, so on an autocommit write it
+    // answers Ok for a row the server rolled back at COMMIT (a deferred constraint trigger that raises)
+    .get_results::<(String, bool)>(conn)
+    .await?
+    .into_iter()
+    .next();
     // nothing written: another hello got there first or the mode changed since the policy was read; a statement of its own, so its
     // snapshot is taken after the winner's commit (the update that lost waited for it)
     let stands = match wrote {
@@ -316,10 +319,12 @@ async fn take(
     hash: Vec<u8>,
     server: Uuid,
 ) -> Result<Option<BootstrapGrant>, RepoError> {
+    // the whole stream: a token the server rolled back at COMMIT is NOT taken (see `pin`)
     let taken: Option<(Uuid, OffsetDateTime)> = take_query!(hash, server)
-        .get_result(conn)
-        .await
-        .optional()?;
+        .get_results::<(Uuid, OffsetDateTime)>(conn)
+        .await?
+        .into_iter()
+        .next();
     taken
         .map(|(server_id, expires_at)| {
             Ok(BootstrapGrant {
