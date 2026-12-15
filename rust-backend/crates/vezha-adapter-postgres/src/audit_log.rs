@@ -16,9 +16,10 @@
 //! the write is never retried here (a retry after a lost answer would be a second row: the caller decides).
 //!
 //! VEZHA-29 S-RAW-13c, two bounds the S-RAW-13b QA asked for. (1) The wait for the ANSWER of the insert is bounded by the CLIENT
-//! ([`crate::PgPool::statement_bound`]: the pool's statement bound plus a grace): a write that meets a network black hole is cut there, its
-//! connection thrown away, and the caller counts the row as lost like any other fail-open loss, where it used to wait for the kernel's 30 s
-//! with a user's session behind it. (2) The pages of the cluster read pass a gate of [`DEFAULT_PAGE_CONCURRENCY`] places before they take a
+//! ([`crate::PgPool::statement_bound`]: the pool's statement bound plus a grace): a write that meets a network black hole is cut there and
+//! the caller counts the row as lost like any other fail-open loss, where it used to wait for the kernel's 30 s with a user's session
+//! behind it (since S-RAW-13e the caller is released at the bound and the connection is thrown away when the task's own bound ends it,
+//! see below). (2) The pages of the cluster read pass a gate of [`DEFAULT_PAGE_CONCURRENCY`] places before they take a
 //! connection, so slow pages cannot hold the connections the audit writes need.
 //!
 //! VEZHA-29 S-RAW-13d, the findings of the S-RAW-13c QA. (QC-F1) The place of the gate is owned by the TASK that runs the page
@@ -29,6 +30,13 @@
 //! pool's client bound ([`crate::PgPool::statement_bound`]) like the write: a page in a network black hole ends at the bound, its
 //! connection thrown away, the place released, the statement counted ([`PgAuditLog::unanswered_page_statements`]). (QC-F5) A page that
 //! finds no place within the acquire bound is [`PageStep::Busy`], not a refusal of the pool.
+//!
+//! VEZHA-29 S-RAW-13e, the findings of the S-RAW-13d QA. (QD-F1) The write bound releases the CALLER and not the statement: the insert
+//! runs in a task that owns its connection (`call::answered_within`) until the server answers or the pool's statement bound ends it, so a
+//! lock on `audit_log` of 10 to 20 s no longer makes the pool throw its connections away every 3 s (27 to 43 sessions on the server
+//! against 11, 16 to 74 % more rows missing than with the 15.1 s bound). A write cut at its bound is counted
+//! ([`PgAuditLog::cut_writes`]) and its row may still be stored later: an over-count, never a duplicate. (QD-F2) A page is held to ONE
+//! deadline, one statement bound from the start of its task, not to one bound per statement.
 
 use async_trait::async_trait;
 use diesel::dsl::{count_star, now};
@@ -45,7 +53,8 @@ use vezha_application::audit_log::{
 use vezha_domain::datetime::{self, Timestamp};
 
 use crate::call::{
-    Caller, TaskEnded, checkout, finish, owned_by_a_task, within, within_statement_bound,
+    Answered, Caller, TaskEnded, answered_within, checkout, finish, owned_by_a_task,
+    within_deadline, within_statement_bound,
 };
 use crate::error::{RepoError, Unavailable};
 use crate::favorites::to_timestamp;
@@ -112,6 +121,9 @@ pub struct PgAuditLog {
     /// Statements of a page that were not answered within the client's bound (S-RAW-13d, QC-F2): counted once each, see
     /// [`PgAuditLog::unanswered_page_statements`].
     unanswered_page_statements: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    /// Writes whose caller was released at the write bound while the statement was still running (S-RAW-13e, QD-F1): counted once each,
+    /// see [`PgAuditLog::cut_writes`].
+    cut_writes: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 impl PgAuditLog {
@@ -124,6 +136,7 @@ impl PgAuditLog {
             pages: PageGate::new(DEFAULT_PAGE_CONCURRENCY),
             write_bound: None,
             unanswered_page_statements: std::sync::Arc::default(),
+            cut_writes: std::sync::Arc::default(),
         }
     }
 
@@ -152,6 +165,14 @@ impl PgAuditLog {
     pub fn unanswered_page_statements(&self) -> u64 {
         self.unanswered_page_statements
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// How many writes were handed back to their caller at the write bound while their statement was still running (VEZHA-29 S-RAW-13e,
+    /// QD-F1 of the S-RAW-13d QA): each is a row the caller counts as lost and the SERVER may still store (an over-count, never a
+    /// duplicate: nothing is retried), the statement and its connection stay with the task of the write until the server answers or the
+    /// pool's statement bound ends it. It only grows. A caller that is refused a connection is not counted here (nothing was sent).
+    pub fn cut_writes(&self) -> u64 {
+        self.cut_writes.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// At most `places` pages of the cluster audit read at once (at least one): the composition root's policy
@@ -353,13 +374,16 @@ fn counted(unanswered: &std::sync::atomic::AtomicU64, error: &RepoError) {
     }
 }
 
-/// The three statements of a page, on a connection the caller of this function owns, each held to the CLIENT's statement bound of the pool
+/// The three statements of a page, on a connection the caller of this function owns, held to the CLIENT's statement bound of the pool
 /// the page reads on (VEZHA-29 S-RAW-13d, QC-F2 of the S-RAW-13c QA: the bound the audit write got in S-RAW-13c; a page in a network
-/// black hole held the only place of the gate for the kernel's 30 s). `Ok(None)` is a page whose reader went away before a statement
-/// that was still to be started: the statement that was running was waited for, the next one is not started, nothing is answered.
+/// black hole held the only place of the gate for the kernel's 30 s) **as ONE deadline for the whole page** (S-RAW-13e, QD-F2 of the
+/// S-RAW-13d QA: three bounds in a row held the place for their sum, 26.0 s measured with two slow statements and up to 45 s): all three
+/// are awaited up to `deadline`, one statement bound after the task began, and a deadline that has passed before a statement starts ends
+/// the page without sending it. `Ok(None)` is a page whose reader went away before a statement that was still to be started: the
+/// statement that was running was waited for, the next one is not started, nothing is answered.
 async fn page_on(
     conn: &mut Conn,
-    pool: &PgPool,
+    deadline: tokio::time::Instant,
     caller: &Caller,
     unanswered: &std::sync::atomic::AtomicU64,
     query: PageQuery,
@@ -372,7 +396,7 @@ async fn page_on(
         offset,
     } = query;
     // a database that has no audit table answers an empty page, as the route always did
-    let exists = within_statement_bound(pool, async {
+    let exists = within_deadline(deadline, async {
         diesel::select(to_regclass("public.audit_log").is_not_null())
             .get_result::<bool>(&mut *conn)
             .await
@@ -392,7 +416,7 @@ async fn page_on(
         from,
         to
     );
-    let total = within_statement_bound(pool, async {
+    let total = within_deadline(deadline, async {
         count
             .get_result::<i64>(&mut *conn)
             .await
@@ -404,7 +428,7 @@ async fn page_on(
     if caller.is_gone() {
         return Ok(None);
     }
-    let rows = within_statement_bound(pool, async {
+    let rows = within_deadline(deadline, async {
         rows_query!(cluster_id, from, to, limit, offset)
             .load::<RowTuple>(&mut *conn)
             .await
@@ -432,6 +456,9 @@ async fn run_page(
     unanswered: std::sync::Arc<std::sync::atomic::AtomicU64>,
     query: PageQuery,
 ) -> Result<AuditPage, PageError> {
+    // the page's ONE deadline (S-RAW-13e, QD-F2): one statement bound from the start of the task, so the place is never owned for longer,
+    // whatever the number of slow statements (the wait for the connection is inside it, and is itself bounded by the acquire bound)
+    let deadline = tokio::time::Instant::now() + pool.statement_bound();
     let at_connect = |error: PortError| PageError {
         step: PageStep::Connect,
         error,
@@ -447,7 +474,7 @@ async fn run_page(
         taken = checkout(&pool) => taken.map_err(at_connect)?,
         () = caller.gone() => return Err(abandoned()),
     };
-    match page_on(&mut conn, &pool, &caller, &unanswered, query).await {
+    match page_on(&mut conn, deadline, &caller, &unanswered, query).await {
         Ok(Some(page)) => finish(conn, Ok(page)).map_err(at_connect),
         Ok(None) => {
             let _ = finish(conn, Ok(()));
@@ -465,28 +492,51 @@ async fn run_page(
 #[async_trait]
 impl AuditLog for PgAuditLog {
     async fn append(&self, entry: &AuditEntry) -> Result<(), PortError> {
-        let mut conn = checkout(&self.pool).await?;
+        let conn = checkout(&self.pool).await?;
         // VEZHA-29 S-RAW-13c (QF-2 of the S-RAW-13b QA): the wait for the ANSWER has a bound of the client's own. A write issued into a
         // network black hole within the verify window of its connection is never answered, the server's `statement_timeout` cannot fire
         // and the kernel's guard is 30 s away, and the session paths write the `TerminalClose` row BEFORE they release the socket: an
-        // unbounded wait held a user's session. Cut at the pool's statement bound (plus its grace) the call ends as `Unanswered`, which
-        // `finish` answers by throwing the connection away (it may still hold the statement in flight), and the caller counts the row as
-        // lost like every other fail-open loss. NEVER retried here: the answer may be what was lost, and a second attempt would be a second
-        // row (the S-RAW-13b QA measured a duplicate at 27 of 27 answer-lost cuts).
+        // unbounded wait held a user's session. The caller is released at the bound and counts the row as lost like every other fail-open
+        // loss. NEVER retried here: the answer may be what was lost, and a second attempt would be a second row (the S-RAW-13b QA
+        // measured a duplicate at 27 of 27 answer-lost cuts).
         //
         // VEZHA-29 S-RAW-13d (QC-F3 of the S-RAW-13c QA): the bound is [`PgAuditLog::write_bound`], the composition root's
         // `AUDIT_WRITE_BOUND` (3 s, measured: the worst healthy whole call of the 32-writer lab was 0.92 s, the worst p99.9 0.2 s) and never
         // more than the pool's statement bound, which it replaces only downwards: a session end that waits for this row in a black hole was
         // held 15 s, and 20 s with typed lines queued behind it.
-        let result = within(self.write_bound(), async {
-            insert_row!(entry)
-                .execute(&mut *conn)
-                .await
-                .map(|_| ())
-                .map_err(RepoError::from)
-        })
-        .await;
-        finish(conn, result)
+        //
+        // VEZHA-29 S-RAW-13e (QD-F1 of the S-RAW-13d QA): **the bound releases the CALLER, not the statement.** The insert runs in a task
+        // that owns the connection ([`answered_within`]) and ends its own call with the pool's statement bound. Where the cut also threw
+        // the connection away (the tree of S-RAW-13d) a LOCK on `audit_log` of 10 s or more (a non-concurrent `CREATE INDEX`, a `VACUUM
+        // FULL`, an `ACCESS EXCLUSIVE` queued behind a long reader) made the pool throw its connections away every 3 s, and the
+        // replacements blocked in the prepare of the INSERT behind the same lock and were cut in turn: 27 to 43 sessions on the server
+        // against 11, and 16 to 74 % more rows missing than with the 15.1 s bound, because only the first eight cut statements were ever
+        // stored. Now the pool keeps its connections, the server its sessions, and the row of a cut write is stored when the lock ends.
+        let pool = self.pool.clone();
+        let entry = entry.clone();
+        let insert = async move {
+            let mut conn = conn;
+            let result = within_statement_bound(&pool, async {
+                insert_row!(entry)
+                    .execute(&mut *conn)
+                    .await
+                    .map(|_| ())
+                    .map_err(RepoError::from)
+            })
+            .await;
+            finish(conn, result)
+        };
+        match answered_within(self.write_bound(), insert).await {
+            Answered::In(outcome) => outcome,
+            Answered::Cut => {
+                self.cut_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(RepoError::Unavailable(Unavailable::Unanswered).into())
+            }
+            Answered::TaskEnded => Err(PortError::Internal(
+                "the task of the audit write ended without an answer".into(),
+            )),
+        }
     }
 
     async fn page(

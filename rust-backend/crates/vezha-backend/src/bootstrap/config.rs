@@ -456,6 +456,23 @@ pub(crate) const AUDIT_PAGE_CONCURRENCY: usize = 1;
 /// for a connection (the pool's acquire bound, 5 s) is NOT shortened: a stall of the database of two to five seconds must not turn the
 /// rows queued behind it into losses, and what it would save is only the time a session end waits behind a database that has already
 /// failed (8 s instead of 5 s with typed lines queued and production's hold-off).
+///
+/// **What the bound means (S-RAW-13e, QD-F1 of the S-RAW-13d QA; the semantics for the owner).** It releases the CALLER: the insert runs
+/// in a task that owns its connection and ends at the server's answer or at the pool's statement bound (15.1 s), whichever comes first.
+/// So **a write cut at 3 s is a row the caller counts as lost (`insert failed: ..`) while the statement is still running**: if the
+/// server stores it later (a lock on `audit_log` ends, a slow commit finishes) the table holds a row that was counted as lost: an
+/// OVER-COUNT, never a duplicate (nothing is retried, so a row is sent once), and never a loss that was not counted (a row told stored is
+/// stored). The 3 s cut does **not** throw the connection away: the pool keeps its connections and the server its sessions (what the
+/// tree of S-RAW-13d did, and made a lock of 10 s or more on `audit_log` worse than the 15.1 s bound it replaced). A stall that outlasts
+/// the cut keeps the pool's connections busy with their cut statements, so the writes behind them wait for a connection for at most the
+/// acquire bound (5 s) and are then refused (counted, as `no database connection`): the rows missing are those of the 15.1 s bound.
+///
+/// **No environment knob, on purpose (QD-F5 of the S-RAW-13d QA).** The number is a compile-time constant like every pool bound of the
+/// platform (`REPOSITORY_STATEMENT_TIMEOUT`, the acquire bounds, the verify window): it is derived from the lab's healthy tail with a
+/// factor, pinned by `the_write_bound_of_the_audit_port_is_pinned_derived_and_what_the_policy_gives_the_port`, and a knob would let one
+/// deployment run a bound no test measured (0 cuts every write at its first await; a value above 15.1 s is the pool's anyway, the port
+/// caps it). The port's `with_write_bound` takes zero as given and caps a huge value, pinned by `a_zero_write_bound_is_taken_as_given_and_a_huge_one_is_the_pools`:
+/// where a deployment needs another number, it is a rebuild with a new measurement.
 pub(crate) const AUDIT_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
 
 /// The policy of the composition root on the audit port: the pages behind their gate ([`AUDIT_PAGE_CONCURRENCY`]) and the write held to
@@ -831,18 +848,53 @@ pub(crate) fn open_pg_adapters_warning_to(
     business_pool_size: usize,
     gate: &crate::pg_bounds_warning::BoundsGate,
 ) -> Result<PgPorts> {
-    let configs = (
-        repository_pool_config(connection, business_pool_size)?,
-        favorites_pool_config(connection, business_pool_size)?,
-        account_pool_config(connection, business_pool_size)?,
-        notification_pool_config(connection, business_pool_size)?,
-        audit_pool_config(connection, business_pool_size)?,
-        audit_retention_config(connection)?,
-    );
+    // VEZHA-29 S-RAW-13e (QD-F6 of the S-RAW-13d QA): the five classes are built FROM THE REGISTRY, and the destructuring below has as
+    // many names as the registry has lines, so a class added to the registry without a place here (or the other way round) does not
+    // compile; the budget of connections (`sraw13d_tests::connection_budget`) is derived from the same registry
+    let [directory, favorites, account, notification, audit] =
+        adapter_pool_configs(connection, business_pool_size)?;
+    let retention = audit_retention_config(connection)?;
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
     open_pg_adapters_on(
-        configs.0, configs.1, configs.2, configs.3, configs.4, configs.5,
+        directory,
+        favorites,
+        account,
+        notification,
+        audit,
+        retention,
     )
+}
+
+/// A pool class of the business API's adapters: its name and the function that builds its configuration from the business connection string
+/// and the in-tree pool's size.
+pub(crate) type PoolClassBuilder = fn(&str, usize) -> Result<vezha_adapter_postgres::PgConfig>;
+
+/// **THE registry of the adapter pool classes a business-api replica opens beside its in-tree pool** (VEZHA-29 S-RAW-13e, QD-F6 of the
+/// S-RAW-13d QA: the list the budget of connections is derived from was typed in a test file, so a class added to the composition root
+/// without a line there left the pin green). [`open_pg_adapters_warning_to`] builds the configurations of the production start from it, in
+/// this order (the order of the parameters of `open_pg_adapters_on`), and the pin of the budget
+/// (`sraw13d_tests::connection_budget`) reads the size of every class from the configuration its builder gives, so a new class is ONE line
+/// here and nothing typed anywhere else: the S-RAW-7 agent class of four connections will be.
+pub(crate) const ADAPTER_POOL_CLASSES: [(&str, PoolClassBuilder); 5] = [
+    ("directory", repository_pool_config),
+    ("favourites", favorites_pool_config),
+    ("account", account_pool_config),
+    ("notification", notification_pool_config),
+    ("audit", audit_pool_config),
+];
+
+/// The configurations of [`ADAPTER_POOL_CLASSES`], in the order of the registry.
+fn adapter_pool_configs(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<[vezha_adapter_postgres::PgConfig; ADAPTER_POOL_CLASSES.len()]> {
+    let configs = ADAPTER_POOL_CLASSES
+        .iter()
+        .map(|(_, build)| build(connection, business_pool_size))
+        .collect::<Result<Vec<_>>>()?;
+    configs
+        .try_into()
+        .map_err(|_| anyhow!("the registry of the adapter pool classes changed while it was read"))
 }
 
 /// The configuration the audit retention worker dials with (VEZHA-29 S-RAW-13): the business connection string and the production socket

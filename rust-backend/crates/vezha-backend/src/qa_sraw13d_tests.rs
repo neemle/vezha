@@ -295,6 +295,9 @@ enum Arm {
     /// the in-tree pool the audit write used before S-RAW-13: 10 connections, the same server-side 15 s, no client bound of its own
     /// (modelled with the client bound off the 15.1 s of the pool: the server's own cancellation is what ends a statement)
     Old10,
+    /// S-RAW-13e: the composition root's policy AND a server-side `lock_timeout` of 2.5 s on the audit class (the QA's option B on the tree
+    /// before the fix, option C, "both", on the tree with the owning task): the server abandons a lock wait itself
+    Lock25,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -345,9 +348,12 @@ async fn one_run(arm: Arm, stall: Stall, duration: Duration, rate: u64, tag: &st
     if arm == Arm::Old10 {
         config.max_size = 10;
     }
+    if arm == Arm::Lock25 {
+        config = config.with_lock_timeout(Duration::from_millis(2500));
+    }
     let pool = PgPool::build(&config).expect("pool");
     let port = match arm {
-        Arm::Shipped3s => audit_log_policy(PgAuditLog::new(pool.clone())),
+        Arm::Shipped3s | Arm::Lock25 => audit_log_policy(PgAuditLog::new(pool.clone())),
         Arm::Pool15s | Arm::Old10 => PgAuditLog::new(pool.clone()),
     };
     // warm the whole pool (every connection open and verified)
@@ -610,11 +616,14 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
                 (_, Some(_)) => panic!("only the slow stall takes duration/latency"),
             };
             let duration = Duration::from_secs_f64(seconds.parse::<f64>().expect("seconds"));
+            // (arm, rows really missing, peak sessions) of this stall, for the invariants of a LOCK stall below
+            let mut group: Vec<(Arm, u64, u64)> = Vec::new();
             for arm_name in arms_text.split(',') {
                 let arm = match arm_name {
                     "Shipped3s" => Arm::Shipped3s,
                     "Pool15s" => Arm::Pool15s,
                     "Old10" => Arm::Old10,
+                    "Lock25" => Arm::Lock25,
                     other => panic!("unknown arm {other}"),
                 };
                 n += 1;
@@ -642,23 +651,66 @@ async fn qad_db_maintenance_stalls_audit_rows_counted_lost_and_really_missing_pe
                     "every call is stored or counted"
                 );
                 assert_eq!(out.ok + out.lost, out.calls);
+                group.push((
+                    arm,
+                    out.calls - out.stored.min(out.calls),
+                    out.peak_sessions,
+                ));
+            }
+            // S-RAW-13e (QD-F1 of the S-RAW-13d QA): what the fix owes the composition root's port in a LOCK on `audit_log`, whatever its
+            // length: the rows really missing are not more than those of the 15.1 s bound (a margin of 16, 0.4 s of arrivals: the arrivals
+            // are an open loop on a shared host), and the sessions of the server never exceed those of the 15.1 s bound by more than the
+            // two sessions of the harness's sampler
+            if stall == Stall::Lock {
+                let reference = group.iter().find(|g| g.0 == Arm::Pool15s).copied();
+                for &(arm, missing, sessions) in group.iter().filter(|g| g.0 == Arm::Shipped3s) {
+                    if let Some((_, reference_missing, reference_sessions)) = reference {
+                        assert!(
+                            missing <= reference_missing + 16,
+                            "D={item}s {arm:?}: {missing} rows missing against {reference_missing} for the 15.1 s bound"
+                        );
+                        assert!(
+                            sessions <= reference_sessions + 2,
+                            "D={item}s {arm:?}: {sessions} sessions on the server against {reference_sessions} for the 15.1 s bound"
+                        );
+                    } else {
+                        assert!(sessions <= 8 + 4, "D={item}s {arm:?}: {sessions} sessions");
+                    }
+                }
             }
         }
     }
 }
 
-/// The place a page owns is held for the SUM of its statements, not for one bound: each of the three statements is held to 15.1 s on its
-/// own (`within_statement_bound`), so a database that answers each of the slow ones just before its bound keeps the only place for up to
-/// three bounds. Here: the count waits 13 s for a lock on `audit_log` (ended by the release of that lock), the rows query 13 s for a lock
-/// on `app_users` it joins (taken before the page, released at 26 s); the page is SERVED after about 26 s, a second reader that asked at
-/// 2 s was refused `Busy` at 7 s and the place was owned all that time. RECORDED (QA finding, LOW): the doc says "held to the client's
-/// bound", which is true of each statement and not of the page.
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "lab, real time (about 30 s): needs VEZHA_TEST_DATABASE_URL (disposable Postgres)"]
-async fn qad_db_a_page_of_two_slow_statements_owns_the_place_for_their_sum() {
+/// The place a page owns is held for ONE bound, not for the SUM of its statements (FLIPPED by S-RAW-13e, QD-F2: the QA's version of this
+/// test, `qad_db_a_page_of_two_slow_statements_owns_the_place_for_their_sum`, recorded the page SERVED after 26.0 s of real time, each of
+/// its statements held to 15.1 s on its own). The count waits for a lock on `audit_log` and the rows query for a lock on `app_users` it
+/// joins; the clock is MOVED (never read): 13 s into the page the first lock is released, the count answers, the rows query waits for the
+/// second lock, and the page must end by itself at the page's ONE deadline (15.1 s after its task began), with `ConnectionLost` at the step
+/// that was in flight (`Rows`), that statement counted once, its connection thrown away and its place back. With a bound for each statement
+/// the rows query would run to 13 + 15.1 s and the ladder's horizon fails the test.
+#[tokio::test]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qad_db_a_page_of_two_slow_statements_is_held_to_one_deadline_not_to_their_sum() {
+    async fn jump(by: Duration) {
+        tokio::time::pause();
+        tokio::time::advance(by).await;
+        tokio::time::resume();
+    }
+    /// The rows query of a page that waits for a lock.
+    async fn rows_waiting(probe: &tokio_postgres::Client) -> i64 {
+        probe
+            .query_one(
+                "SELECT count(*)::BIGINT FROM pg_stat_activity WHERE datname = current_database() AND state = 'active' \
+                 AND wait_event_type = 'Lock' AND pid <> pg_backend_pid() AND query ILIKE '%left outer join \"app_users\"%'",
+                &[],
+            )
+            .await
+            .expect("count")
+            .get(0)
+    }
     let db = TestDb::create().await.expect("a test database");
     let (probe, _owner, cluster) = seeded(&db, 50).await;
-    let _ = probe;
     let locker_a = crate::connect_postgres(db.url(), "qad-locker")
         .await
         .expect("locker a");
@@ -676,38 +728,67 @@ async fn qad_db_a_page_of_two_slow_statements_owns_the_place_for_their_sum() {
         .batch_execute("BEGIN; LOCK TABLE audit_log IN ACCESS EXCLUSIVE MODE")
         .await
         .expect("lock audit");
-    let begun = Instant::now();
     let page = {
         let log = log.clone();
-        tokio::spawn(async move {
-            let outcome = log.page(cluster, &all_rows(), 50, 0).await;
-            (outcome.is_ok(), begun.elapsed())
-        })
+        tokio::spawn(async move { log.page(cluster, &all_rows(), 50, 0).await })
     };
-    tokio::time::sleep(Duration::from_secs(2)).await;
-    let second = log.page(cluster, &all_rows(), 50, 0).await;
-    let second_at = begun.elapsed();
-    tokio::time::sleep(Duration::from_secs(6)).await;
+    let mut polls = 0;
+    while page_statements(&probe).await < 1 {
+        polls += 1;
+        assert!(polls < 1_500, "the count never reached its lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    // 13 s into the page: the count has waited that long, and answers when its lock goes
+    jump(Duration::from_secs(13)).await;
     locker_a
         .batch_execute("ROLLBACK")
         .await
         .expect("unlock audit");
-    tokio::time::sleep(Duration::from_secs(13)).await;
+    let mut polls = 0;
+    while rows_waiting(&probe).await < 1 {
+        polls += 1;
+        assert!(polls < 1_500, "the rows query never reached its lock");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let mut seen = None;
+    for step in 1..=6u64 {
+        jump(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if page.is_finished() {
+            seen = Some(step);
+            break;
+        }
+    }
+    let seen = seen
+        .expect("the page has no deadline of its own: its rows query waits for a bound of its own");
+    let failed = page
+        .await
+        .expect("the page task")
+        .expect_err("the page ran out of time");
+    eprintln!(
+        "QAD-LAB two slow statements: the page ended {seen} s after the count was answered at virtual +13 s, {failed:?}; statements cut: {}",
+        log.unanswered_page_statements()
+    );
+    assert_eq!(
+        failed.step,
+        vezha_application::audit_log::PageStep::Rows,
+        "the statement that was in flight"
+    );
+    assert_eq!(failed.error, vezha_application::RepoError::ConnectionLost);
+    assert!(
+        seen <= 3,
+        "the page ends at its deadline (15.1 s into it), not a bound after the count: step {seen}"
+    );
+    assert_eq!(log.unanswered_page_statements(), 1, "one statement counted");
+    assert_eq!(pool.stats().size, 0, "its connection was thrown away");
+    // the place is back: a page after the lock goes is served
     locker_u
         .batch_execute("ROLLBACK")
         .await
         .expect("unlock users");
-    let (served, took) = page.await.expect("the page task");
-    eprintln!(
-        "QAD-LAB two slow statements: first page served={served} after {:.1} s; the reader that asked at 2 s was {:?} at {:.1} s; statements cut: {}",
-        took.as_secs_f64(),
-        second.as_ref().map(|_| "served").map_err(|e| e.step),
-        second_at.as_secs_f64(),
-        log.unanswered_page_statements()
-    );
-    assert!(served, "each statement ended before its own bound");
-    assert!(second.is_err(), "the place was owned by the first page");
-    assert_eq!(log.unanswered_page_statements(), 0);
+    log.page(cluster, &all_rows(), 50, 0)
+        .await
+        .expect("the place and the pool are free");
 }
 
 /// A page whose reader goes away while the page WAITS FOR A CONNECTION starts nothing (the record's D1g, "not planted: the window is a wait

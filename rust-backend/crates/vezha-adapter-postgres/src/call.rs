@@ -50,6 +50,65 @@ pub(crate) async fn within_statement_bound<T>(
     within(pool.statement_bound(), statement).await
 }
 
+/// Like [`within`], with ONE deadline for several statements in a row (VEZHA-29 S-RAW-13e, QD-F2 of the S-RAW-13d QA): a call of
+/// three statements that is held to the bound statement by statement owns what it holds for the SUM of the bounds (26.0 s measured for a
+/// page with two slow statements, up to three bounds). Here every statement of the call is awaited up to the same instant. A deadline
+/// that has passed before the statement starts ends it as [`Unavailable::Unanswered`] WITHOUT sending it (the clock is read first:
+/// `timeout_at` would poll the statement once, and a statement is sent by its first poll).
+pub(crate) async fn within_deadline<T>(
+    deadline: tokio::time::Instant,
+    statement: impl std::future::Future<Output = Result<T, RepoError>>,
+) -> Result<T, RepoError> {
+    if tokio::time::Instant::now() >= deadline {
+        return Err(RepoError::Unavailable(Unavailable::Unanswered));
+    }
+    match tokio::time::timeout_at(deadline, statement).await {
+        Ok(result) => result,
+        Err(_) => Err(RepoError::Unavailable(Unavailable::Unanswered)),
+    }
+}
+
+/// What a call run by [`answered_within`] ended as.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Answered<T> {
+    /// the task answered within the caller's bound
+    In(T),
+    /// the caller's bound ran out first: the task goes on with what it started (see [`answered_within`])
+    Cut,
+    /// the task ended without an answer (it panicked, or its runtime stopped)
+    TaskEnded,
+}
+
+/// Runs `work` in a task of its own and waits for its answer for at most `bound` (VEZHA-29 S-RAW-13e, QD-F1 of the S-RAW-13d QA: the
+/// audit WRITE the way the audit PAGE has run since S-RAW-13d). The task OWNS everything `work` holds (the connection of the write) and
+/// ends the call itself (the caller of this function never sees the connection), so a caller that is cut at `bound`, or goes away, does
+/// not take the connection with it: **the statement and its connection stay with the task until the server answers or the task's OWN
+/// bound ends it** (`work` holds itself to the pool's statement bound). A call cut at the caller's bound and then thrown away at the
+/// connection (the tree of S-RAW-13d) made the pool open a replacement whose first statement waited for the very lock the cut one waited
+/// for, was cut in turn, and so on: every `bound` the pool's connections were thrown away, dead backends piled up on the server until its
+/// own statement timeout (27 to 43 sessions against 11) and the rows of the cut writes were never stored. Here the pool keeps its size, the
+/// server keeps the sessions it had, and the statement that was cut for its caller runs to its end: a row the server stores after the
+/// caller was told "lost" is an over-count, never a duplicate (there is no retry anywhere).
+///
+/// A caller is released at `bound` ([`Answered::Cut`]); the task is not: at most as many tasks as the pool has connections can be in this
+/// state (each holds one), and each ends at the statement bound at the latest.
+pub(crate) async fn answered_within<T, Fut>(bound: std::time::Duration, work: Fut) -> Answered<T>
+where
+    T: Send + 'static,
+    Fut: std::future::Future<Output = T> + Send + 'static,
+{
+    let (answer, answered) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        // a late answer finds nobody: the work has ended its call (and given its connection back or closed it) before it is sent
+        let _ = answer.send(work.await);
+    });
+    match tokio::time::timeout(bound, answered).await {
+        Ok(Ok(outcome)) => Answered::In(outcome),
+        Ok(Err(_)) => Answered::TaskEnded,
+        Err(_) => Answered::Cut,
+    }
+}
+
 /// The side of a call that is run by [`owned_by_a_task`] which tells the task whether anybody still waits for its answer.
 pub(crate) struct Caller {
     watch: tokio::sync::watch::Receiver<()>,
@@ -346,6 +405,149 @@ mod tests {
         .await;
         assert_eq!(outcome, Err(TaskEnded));
         assert_eq!(places.available_permits(), 1, "a panic leaks no place");
+    }
+
+    /// What a call holds (the connection of a write): sets its flag when it is dropped.
+    struct Held(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for Held {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    fn released() -> (
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) {
+        let flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        (flag.clone(), flag)
+    }
+
+    fn is_released(flag: &std::sync::atomic::AtomicBool) -> bool {
+        flag.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// VEZHA-29 S-RAW-13e (QD-F1 of the S-RAW-13d QA), plain tier, paused clock: the caller is released at EXACTLY its bound ([`Answered::Cut`])
+    /// and what the call holds (the connection of the write) is NOT released with it: it stays with the task until the call has ended, at its
+    /// own end. (The tree before the fix dropped the call at the caller's bound, which closed its connection every bound.)
+    #[tokio::test(start_paused = true)]
+    async fn a_call_cut_at_the_callers_bound_keeps_what_it_holds_until_it_has_ended() {
+        let (flag, guard_flag) = released();
+        let bound = Duration::from_secs(3);
+        let call = Duration::from_secs(10);
+        let started = Instant::now();
+        let outcome = answered_within(bound, async move {
+            let _connection = Held(guard_flag);
+            tokio::time::sleep(call).await;
+            7u8
+        })
+        .await;
+        assert_eq!(outcome, Answered::Cut);
+        assert_eq!(
+            started.elapsed(),
+            bound,
+            "the caller is released at the bound"
+        );
+        assert!(
+            !is_released(&flag),
+            "the cut released the caller and NOT the connection"
+        );
+        tokio::time::sleep(call - bound - Duration::from_millis(1)).await;
+        assert!(
+            !is_released(&flag),
+            "one millisecond before the call ends it still holds its connection"
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        assert!(
+            is_released(&flag),
+            "the call ended: its connection goes with it"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_answered_in_time_is_answered_and_a_caller_that_goes_away_leaves_the_call_to_end()
+     {
+        let started = Instant::now();
+        let outcome = answered_within(Duration::from_secs(3), async {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            7u8
+        })
+        .await;
+        assert_eq!(outcome, Answered::In(7));
+        assert_eq!(started.elapsed(), Duration::from_secs(2));
+        // the caller is dropped half way (the HTTP request went away): the call runs to its end all the same
+        let (flag, guard_flag) = released();
+        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+        let caller = tokio::spawn(answered_within(Duration::from_secs(60), async move {
+            let _connection = Held(guard_flag);
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let _ = done_tx.send(());
+        }));
+        tokio::task::yield_now().await;
+        caller.abort();
+        let _ = caller.await;
+        assert!(!is_released(&flag), "the caller left: the call goes on");
+        done_rx.await.expect("the call ran to its end");
+        tokio::task::yield_now().await;
+        assert!(is_released(&flag), "and let go of what it held at its end");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_call_that_panics_is_task_ended_and_lets_go_of_what_it_held() {
+        let (flag, guard_flag) = released();
+        let outcome = answered_within(Duration::from_secs(3), async move {
+            let _connection = Held(guard_flag);
+            if true {
+                panic!("the write task panicked (the test's own)");
+            }
+            0u8
+        })
+        .await;
+        assert_eq!(outcome, Answered::TaskEnded);
+        assert!(
+            is_released(&flag),
+            "a panic drops the connection with the task"
+        );
+    }
+
+    /// VEZHA-29 S-RAW-13e (QD-F2 of the S-RAW-13d QA), plain tier, paused clock: statements run in a row are held to ONE deadline, not to a
+    /// bound each. Two statements of 8 s under a deadline of 10 s: the first is answered, the second is cut at the DEADLINE (2 s into it),
+    /// not 10 s into it; a deadline that has passed ends a statement without starting it.
+    #[tokio::test(start_paused = true)]
+    async fn statements_in_a_row_share_one_deadline_and_a_passed_deadline_starts_nothing() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let started = Instant::now();
+        let first = within_deadline(deadline, async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            Ok::<u8, RepoError>(1)
+        })
+        .await;
+        assert_eq!(first, Ok(1));
+        assert_eq!(started.elapsed(), Duration::from_secs(8));
+        let second = within_deadline(deadline, async {
+            tokio::time::sleep(Duration::from_secs(8)).await;
+            Ok::<u8, RepoError>(2)
+        })
+        .await;
+        assert_eq!(second, Err(RepoError::Unavailable(Unavailable::Unanswered)));
+        assert_eq!(
+            started.elapsed(),
+            Duration::from_secs(10),
+            "cut at the deadline of the whole, not 8 s into the second statement"
+        );
+        // the deadline has passed: the statement is not even polled (a statement is sent by its first poll)
+        let polled = std::sync::atomic::AtomicBool::new(false);
+        let third = within_deadline(deadline, async {
+            polled.store(true, std::sync::atomic::Ordering::SeqCst);
+            Ok::<u8, RepoError>(3)
+        })
+        .await;
+        assert_eq!(third, Err(RepoError::Unavailable(Unavailable::Unanswered)));
+        assert!(
+            !polled.load(std::sync::atomic::Ordering::SeqCst),
+            "a statement after the deadline is never started"
+        );
     }
 
     fn pool_of_one() -> PgPool {

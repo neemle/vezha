@@ -1304,6 +1304,38 @@ pub(crate) async fn build_database_app_in_zone(
     }
 }
 
+/// `build_database_app` for `Env::Plain` whose audit port is `wrap(the port of the composition root)` (VEZHA-29 S-RAW-13e: a test counts the
+/// calls the router makes to the port). Its own function and not a parameter of [`build_database_app_in_zone`], whose source a pin reads
+/// (`the_characterization_builder_warms_the_adapter_pools_before_it_hands_the_app_out`); it warms the pools the same way.
+pub(crate) async fn build_database_app_wrapping_audit(
+    suite: &Suite,
+    dirs: &TestDirs,
+    wrap: impl FnOnce(
+        std::sync::Arc<dyn vezha_application::AuditLog>,
+    ) -> std::sync::Arc<dyn vezha_application::AuditLog>
+    + 'static,
+) -> Built {
+    let db = TestDb::create().await.expect("create the test database");
+    let fixture = (suite.seed)(&db).await;
+    let stubs = start_stubs(Env::Plain).await;
+    let app = builder_for(Env::Plain, dirs, &stubs)
+        .database(db)
+        .wrap_audit_port(wrap)
+        .build()
+        .await;
+    crate::http_harness::warm_adapter_pools(&app.state).await;
+    Built {
+        app,
+        fixture: Some(fixture),
+        agent_rx: None,
+        mail: stubs.mail,
+        nats: stubs.nats,
+        agent: None,
+        ingress: None,
+        socket: Default::default(),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Running a case
 // ---------------------------------------------------------------------------
