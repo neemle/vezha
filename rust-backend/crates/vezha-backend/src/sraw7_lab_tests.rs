@@ -181,9 +181,13 @@ async fn sraw7_lab_the_hot_paths_old_statement_against_the_port() {
         .collect();
 
     // the old path: the in-tree pool as business-api builds it (10 connections); the new path: the agent pool as the composition builds it
-    let old_pool = PgPool::new(db.url(), "sraw7-lab-old")
-        .await
-        .expect("the in-tree pool");
+    let old_pool = PgPool::with_config(
+        db.url(),
+        "sraw7-lab-old",
+        crate::pg_pool::PoolConfig::new(10),
+    )
+    .await
+    .expect("the in-tree pool");
     // `SRAW7_LAB_POOL`: the size of the agent pool under test (default: the product's, `AGENT_POOL_MAX_SIZE`), for the sweep of the decision
     let pool_size = env_number(
         "SRAW7_LAB_POOL",
