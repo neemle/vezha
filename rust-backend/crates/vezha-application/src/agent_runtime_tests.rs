@@ -72,10 +72,6 @@ fn an_unwired_port_names_itself_and_the_operation_and_never_answers() {
             nw("geo_rules")
         );
         assert_eq!(
-            runtime.ip_mismatch_policy(Uuid::nil()).await.unwrap_err(),
-            nw("ip_mismatch_policy")
-        );
-        assert_eq!(
             runtime
                 .pin_address(Uuid::nil(), "1.2.3.4")
                 .await
@@ -119,7 +115,6 @@ fn a_scripted_failure_is_an_error_of_every_method_and_never_an_answer() {
         assert_eq!(runtime.policy_row(server).await.unwrap_err(), lost);
         assert_eq!(runtime.licence_facts(server).await.unwrap_err(), lost);
         assert_eq!(runtime.geo_rules(owner).await.unwrap_err(), lost);
-        assert_eq!(runtime.ip_mismatch_policy(owner).await.unwrap_err(), lost);
         assert_eq!(
             runtime.pin_address(server, "1.2.3.4").await.unwrap_err(),
             lost
@@ -149,6 +144,25 @@ fn a_scripted_failure_is_an_error_of_every_method_and_never_an_answer() {
     });
 }
 
+/// S-RAW-7b: the owner's mismatch policy is a column of the policy row; a server whose owner has NO account row (the double can say it;
+/// on a database `clusters.owner_id` is a foreign key) reads no policy and the standing `Missing`, never a default text.
+#[test]
+fn an_owner_without_an_account_reads_no_policy_and_a_missing_standing() {
+    use vezha_domain::access::OwnerState;
+    let runtime = double();
+    block_on(async {
+        let cluster = runtime.cluster(Uuid::new_v4(), None).await;
+        let server = runtime.server(cluster).await;
+        let row = runtime
+            .policy_row(server)
+            .await
+            .expect("the read")
+            .expect("a row");
+        assert_eq!(row.ip_mismatch_policy, None);
+        assert_eq!(row.owner.state, OwnerState::Missing);
+    });
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Flaw {
     TakeTwice,
@@ -166,7 +180,7 @@ enum Flaw {
     RevokedFailsOpen,
     RevokeIsNotIdempotent,
     InsertCaAlwaysWins,
-    MismatchPolicyDefaultsToAllow,
+    MismatchPolicyAlwaysAllow,
 }
 
 struct Flawed {
@@ -191,6 +205,9 @@ impl AgentRuntime for Flawed {
             if self.is(Flaw::OwnerAlwaysActive) {
                 row.owner.state = vezha_domain::access::OwnerState::Active;
             }
+            if self.is(Flaw::MismatchPolicyAlwaysAllow) {
+                row.ip_mismatch_policy = Some("Allow".to_string());
+            }
         }
         Ok(row)
     }
@@ -212,14 +229,6 @@ impl AgentRuntime for Flawed {
             rules.reverse();
         }
         Ok(rules)
-    }
-
-    async fn ip_mismatch_policy(&self, owner: Uuid) -> Result<Option<String>, RepoError> {
-        let found = self.inner.ip_mismatch_policy(owner).await?;
-        if found.is_none() && self.is(Flaw::MismatchPolicyDefaultsToAllow) {
-            return Ok(Some("Allow".to_string()));
-        }
-        Ok(found)
     }
 
     async fn pin_address(
@@ -434,7 +443,7 @@ plant!(
     "the second loses"
 );
 plant!(
-    the_contract_is_red_on_a_default_mismatch_policy_for_an_unknown_owner,
-    Flaw::MismatchPolicyDefaultsToAllow,
+    the_contract_is_red_on_a_mismatch_policy_that_always_reads_allow,
+    Flaw::MismatchPolicyAlwaysAllow,
     "left:"
 );

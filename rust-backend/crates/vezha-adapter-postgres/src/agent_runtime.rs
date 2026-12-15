@@ -7,7 +7,7 @@
 //! | `policy_row` | `SELECT s.cluster_id, s.platform_paused, COALESCE(s.pinned_ip, '') AS pinned_ip, s.ip_stick_mode, s.ingest_mode, c.owner_id, c.enabled_collectors_json, <owner columns> FROM servers s JOIN clusters c ON c.id = s.cluster_id LEFT JOIN app_users u ON u.id = c.owner_id WHERE s.id = $1` (spliced the owner-standing column list) | the same join, `coalesce(pinned_ip, "")`, the owner's marks `.nullable()` and classified by the domain's `OwnerState::classify` |
 //! | `licence_facts` | the statement of `load_licence_facts` | the access repository's typed statement (`access::licences_of_server`), the SAME function: one text for both pools |
 //! | `geo_rules` | `SELECT level, code FROM geo_blocks WHERE customer_id = $1`, then `SELECT level, code FROM global_geo_blocks WHERE block_type IN ('Ingress', 'Total')` | the same two reads on one connection; a failure of either is an error |
-//! | `ip_mismatch_policy` | `SELECT ip_mismatch_policy FROM app_users WHERE id = $1` | the same, by the primary key |
+//! | `PolicyRow::ip_mismatch_policy` | `SELECT ip_mismatch_policy FROM app_users WHERE id = $1` (S-RAW-7: a statement of its own) | the same column of the policy row's LEFT JOIN (S-RAW-7b, QF-5 of the S-RAW-7 QA: one statement and one checkout less on every hello and every 30 s refresh, the agent is told the policy in every Welcome); an account whose policy is NULL is an error, no account is `None` |
 //! | `pin_address` | `UPDATE servers SET pinned_ip = $2::text WHERE id = $1 AND ((ip_stick_mode AND pinned_ip IS DISTINCT FROM $2::text) OR (NOT ip_stick_mode AND (pinned_ip IS NULL OR pinned_ip = ''))) RETURNING COALESCE(pinned_ip, ''), ip_stick_mode`, then, when no row came back, `SELECT COALESCE(pinned_ip, ''), ip_stick_mode FROM servers WHERE id = $1` | the same two statements on one connection |
 //! | `record_hello` | `UPDATE servers SET agent_version = $1, arch = COALESCE($2, arch), last_ip = COALESCE($3, last_ip), has_gui = $4, last_seen_at = NOW() WHERE id = $5` | the same, `coalesce_nullable`, `now` |
 //! | `touch_last_seen` | `UPDATE servers SET last_seen_at = NOW() WHERE id = $1` | the same (HOT: one keyed statement, the plan of the old text) |
@@ -93,6 +93,7 @@ type PolicyReadRow = (
     Option<OffsetDateTime>,
     Option<bool>,
     Option<bool>,
+    Option<String>,
 );
 
 /// The statement of [`AgentRuntime::policy_row`] (a macro: the builder's type has no name; the text function below renders the SAME builder).
@@ -114,6 +115,8 @@ macro_rules! policy_query {
                 app_users::deleted_at.nullable(),
                 app_users::platform_paused.nullable(),
                 app_users::is_admin.nullable(),
+                // (S-RAW-7b: the owner's mismatch policy rides on the row the standing is read from; a left join gives NULL for no account)
+                app_users::ip_mismatch_policy.nullable(),
             ))
     };
 }
@@ -171,10 +174,18 @@ async fn policy_of(conn: &mut Conn, server: Uuid) -> Result<Option<PolicyRow>, R
         deleted_at,
         owner_paused,
         is_admin,
+        ip_mismatch_policy,
     )) = row
     else {
         return Ok(None);
     };
+    // FAIL CLOSED (as the standalone read of S-RAW-7 was): an account row whose policy is NULL is a read that FAILED, not "no policy" (the
+    // column is NOT NULL in the schema; a legacy database could differ), and a missing account row is the one that reads `None`
+    if account.is_some() && ip_mismatch_policy.is_none() {
+        return Err(RepoError::Internal(
+            "the owner's ip_mismatch_policy is NULL".into(),
+        ));
+    }
     let blocked_at = blocked_at.map(to_timestamp).transpose()?;
     let deleted_at = deleted_at.map(to_timestamp).transpose()?;
     Ok(Some(PolicyRow {
@@ -193,6 +204,7 @@ async fn policy_of(conn: &mut Conn, server: Uuid) -> Result<Option<PolicyRow>, R
             ),
             is_admin: is_admin.unwrap_or(false),
         },
+        ip_mismatch_policy,
     }))
 }
 
@@ -212,15 +224,6 @@ async fn geo_of(conn: &mut Conn, owner: Uuid) -> Result<Vec<GeoRule>, RepoError>
         .chain(global)
         .map(|(level, code)| GeoRule { level, code })
         .collect())
-}
-
-async fn mismatch_of(conn: &mut Conn, owner: Uuid) -> Result<Option<String>, RepoError> {
-    Ok(app_users::table
-        .find(owner)
-        .select(app_users::ip_mismatch_policy)
-        .first::<String>(conn)
-        .await
-        .optional()?)
 }
 
 async fn pin(conn: &mut Conn, server: Uuid, address: &str) -> Result<Option<PinState>, RepoError> {
@@ -375,12 +378,6 @@ impl AgentRuntime for PgAgentRuntime {
     async fn geo_rules(&self, owner: Uuid) -> Result<Vec<GeoRule>, PortError> {
         let mut conn = checkout(&self.pool).await?;
         let result = geo_of(&mut conn, owner).await;
-        finish(conn, result)
-    }
-
-    async fn ip_mismatch_policy(&self, owner: Uuid) -> Result<Option<String>, PortError> {
-        let mut conn = checkout(&self.pool).await?;
-        let result = mismatch_of(&mut conn, owner).await;
         finish(conn, result)
     }
 

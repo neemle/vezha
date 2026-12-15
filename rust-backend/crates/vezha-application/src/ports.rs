@@ -18,8 +18,8 @@ use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
-use crate::server_registry::ServerRegistry;
 use crate::platform_admin_read::PlatformAdminRead;
+use crate::server_registry::ServerRegistry;
 use crate::unwired::Unwired;
 
 /// The outbound ports of the application, each as a trait object.

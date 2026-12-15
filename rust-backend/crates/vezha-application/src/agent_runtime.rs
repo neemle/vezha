@@ -16,7 +16,7 @@
 //! | [`AgentRuntime::policy_row`] | `policy.rs:152` the server row joined with its cluster and the owner's account (the per-hello and per-refresh read) |
 //! | [`AgentRuntime::licence_facts`] | `policy.rs:261` ALL the licence assignments of the server with the database's `CURRENT_DATE` |
 //! | [`AgentRuntime::geo_rules`] | `policy.rs:365, 373` the owner's geo blocks, then the global blocks the ingress enforces |
-//! | [`AgentRuntime::ip_mismatch_policy`] | `policy.rs:466` `app_users.ip_mismatch_policy` of the owner |
+//! | `PolicyRow::ip_mismatch_policy` | `policy.rs:466` `app_users.ip_mismatch_policy` of the owner: a statement of its own in S-RAW-7, a column of the policy row since S-RAW-7b |
 //! | [`AgentRuntime::pin_address`] | `ip_stick.rs:73, 83` the pin statement and, when it wrote nothing, the read of what stands |
 //! | [`AgentRuntime::record_hello`] | `agent_stream.rs:199` the hello's facts and `last_seen_at` |
 //! | [`AgentRuntime::touch_last_seen`] | `agent_frames.rs:410` HOT: `last_seen_at` of a stream that proved it is alive (bounded rate, per stream) |
@@ -78,6 +78,11 @@ pub struct PolicyRow {
     pub enabled_collectors_json: Option<String>,
     /// The owner's standing (a missing account row is `Missing`).
     pub owner: OwnerStanding,
+    /// The owner's `app_users.ip_mismatch_policy` as stored, read by the SAME statement as the standing (VEZHA-29 S-RAW-7b, QF-5 of the
+    /// S-RAW-7 QA: a statement and a pool checkout less on every hello and every 30 s refresh; the agent is told the policy in every
+    /// Welcome and PolicyUpdate, so it is read every time). `None` only when the owner has no account row. A row whose stored value is
+    /// NULL is NOT `None`: the read is an error (the old statement's read as a text failed on it, and the hello fails closed).
+    pub ip_mismatch_policy: Option<String>,
 }
 
 /// What a hello records of its agent (the caller has bounded and cleaned the texts).
@@ -121,7 +126,7 @@ impl std::fmt::Debug for CaRow {
 /// The agent runtime of the business database.
 #[async_trait]
 pub trait AgentRuntime: Send + Sync {
-    /// The policy row of a server; `None` when there is no such server (or its cluster).
+    /// The policy row of a server (with the owner's standing and mismatch policy); `None` when there is no such server (or its cluster).
     async fn policy_row(&self, server: Uuid) -> Result<Option<PolicyRow>, RepoError>;
 
     /// All the licence assignments of a server with the database's today; `None` for a server with none.
@@ -129,9 +134,6 @@ pub trait AgentRuntime: Send + Sync {
 
     /// The geo rules that apply to an owner's hello (see the module rules); an error when a table cannot be read.
     async fn geo_rules(&self, owner: Uuid) -> Result<Vec<GeoRule>, RepoError>;
-
-    /// The owner's IP mismatch policy as stored; `None` when the owner has no account row.
-    async fn ip_mismatch_policy(&self, owner: Uuid) -> Result<Option<String>, RepoError>;
 
     /// Pins `address` (the text of an effective client address) when the row has to change; answers what stands afterwards.
     async fn pin_address(&self, server: Uuid, address: &str)

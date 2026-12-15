@@ -107,15 +107,12 @@ async fn seed(url: &str, agents: u64) -> (Uuid, Vec<Uuid>) {
     (owner, ids.into_iter().map(|r| r.id).collect())
 }
 
-/// What a hello does at the port, in the order of the code: the policy row, the licence, the geo rules, the mismatch policy, the hello's
-/// write (the pin is a no-op for a server with no address).
+/// What a hello does at the port, in the order of the code: the policy row (with the owner's mismatch policy since S-RAW-7b), the licence,
+/// the geo rules, the hello's write (the pin is a no-op for a server with no address).
 async fn hello_at_port(rt: &dyn AgentRuntime, server: Uuid, owner: Uuid) -> Result<(), String> {
     rt.policy_row(server).await.map_err(|e| e.to_string())?;
     rt.licence_facts(server).await.map_err(|e| e.to_string())?;
     rt.geo_rules(owner).await.map_err(|e| e.to_string())?;
-    rt.ip_mismatch_policy(owner)
-        .await
-        .map_err(|e| e.to_string())?;
     rt.record_hello(
         server,
         HelloRecord {
@@ -134,9 +131,6 @@ async fn policy_cycle(rt: &dyn AgentRuntime, server: Uuid, owner: Uuid) -> Resul
     rt.policy_row(server).await.map_err(|e| e.to_string())?;
     rt.licence_facts(server).await.map_err(|e| e.to_string())?;
     rt.geo_rules(owner).await.map_err(|e| e.to_string())?;
-    rt.ip_mismatch_policy(owner)
-        .await
-        .map_err(|e| e.to_string())?;
     rt.licence_facts(server).await.map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -243,16 +237,33 @@ async fn qa_sraw7_lab_locks() {
         return;
     }
     let window = Duration::from_secs(number("QA_SRAW7_LAB_SECS", 30));
-    // (label, pool size, lock_timeout of the pool): the old in-tree pool's size, the pool as built, and two bounds that would end the wait
+    // (label, pool size, lock_timeout of the pool): the old in-tree pool's size, the S-RAW-7 pool of four as it was built (no lock bound), and
+    // the pool as S-RAW-7b builds it (`AGENT_POOL_MAX_SIZE`, or `QA_SRAW7_LAB_POOL`) with its `lock_timeout` of 1 s
+    let chosen = number(
+        "QA_SRAW7_LAB_POOL",
+        vezha_adapter_postgres::AGENT_POOL_MAX_SIZE as u64,
+    ) as usize;
     for (label, pool_size, lock_ms) in [
         (
-            "pool 10 (the in-tree pool's size), no lock bound",
+            "pool 10 (the in-tree pool's size), no lock bound".to_string(),
             10usize,
             None,
         ),
-        ("pool 4 as built, no lock bound", 4, None),
-        ("pool 4, lock_timeout 2 s", 4, Some(2000u64)),
-        ("pool 4, lock_timeout 1 s", 4, Some(1000)),
+        (
+            "pool 4 as S-RAW-7 built it, no lock bound".to_string(),
+            4,
+            None,
+        ),
+        (
+            format!("pool {chosen} (S-RAW-7b), no lock bound"),
+            chosen,
+            None,
+        ),
+        (
+            format!("pool {chosen} (S-RAW-7b), lock_timeout 1 s"),
+            chosen,
+            Some(1000u64),
+        ),
     ] {
         let db = FavoritesDb::create().await;
         let (owner, servers) = seed(db.url(), 64).await;
@@ -263,7 +274,9 @@ async fn qa_sraw7_lab_locks() {
         let rt = Arc::new(PgAgentRuntime::new(PgPool::build(&config).expect("pool")));
         // a long lock on four server rows (a DBA session, a migration step): UPDATEs of those rows wait, reads do not
         let mut holder = AsyncPgConnection::establish_for_lab(db.url()).await;
-        let locked: Vec<Uuid> = servers.iter().take(4).copied().collect();
+        // (`QA_SRAW7_LAB_LOCKED`: how many rows are locked, 4 as the QA measured it; S-RAW-7b asks for as many as the pool has connections)
+        let locked_count = number("QA_SRAW7_LAB_LOCKED", 4) as usize;
+        let locked: Vec<Uuid> = servers.iter().take(locked_count).copied().collect();
         let list = locked
             .iter()
             .map(|s| format!("'{s}'"))
@@ -275,7 +288,7 @@ async fn qa_sraw7_lab_locks() {
             ))
             .await
             .expect("lock");
-        let others: Vec<Uuid> = servers.iter().skip(8).copied().collect();
+        let others: Vec<Uuid> = servers.iter().skip(locked_count.max(8)).copied().collect();
         let began = Instant::now();
         // the four agents of the locked rows: a hello (bounded by the handler's 10 s deadline, a dropped call closes its connection), then
         // their reconnect after 3 s, over and over
@@ -347,7 +360,7 @@ async fn qa_sraw7_lab_locks() {
             stuck_report.push(s.await.expect("stuck"));
         }
         eprintln!(
-            "QA-SRAW7-LAB locks [{label}] 4 rows locked for {waited:?}: other agents' refreshes ok {touch_ok}/{} (p95 {:.0} ms); hellos ok {hello_ok}/{} (p50 {:.0} ms, p95 {:.0} ms, max {:.0} ms); the four locked agents (tries, failed): {stuck_report:?}",
+            "QA-SRAW7-LAB locks [{label}] {locked_count} rows locked for {waited:?}: other agents' refreshes ok {touch_ok}/{} (p95 {:.0} ms); hellos ok {hello_ok}/{} (p50 {:.0} ms, p95 {:.0} ms, max {:.0} ms); the four locked agents (tries, failed): {stuck_report:?}",
             touch_ms.len(),
             pct(&mut touch_ms, 0.95),
             hello_ms.len(),

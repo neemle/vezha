@@ -294,24 +294,25 @@ pub async fn contract_geo_rules(port: &dyn AgentRuntime, world: &dyn AgentFixtur
     );
 }
 
-/// The policy is the stored text; no account is `None`.
+/// The owner's mismatch policy is the stored text, read WITH the policy row (S-RAW-7b: the same statement as the owner's standing). An
+/// owner without an account row cannot be built on a database (`clusters.owner_id` is a foreign key); the double's `None` for it is the
+/// application crate's own test.
 pub async fn contract_ip_mismatch_policy(port: &dyn AgentRuntime, world: &dyn AgentFixture) {
     for policy in ["Allow", "Ignore", "Reject"] {
         let owner = world.account(AccountMark::Active, policy).await;
+        let cluster = world.cluster(owner, None).await;
+        let server = world.server(cluster).await;
+        let row = port
+            .policy_row(server)
+            .await
+            .expect("the read")
+            .expect("a row");
         assert_eq!(
-            port.ip_mismatch_policy(owner)
-                .await
-                .expect("the read")
-                .as_deref(),
-            Some(policy)
+            row.ip_mismatch_policy.as_deref(),
+            Some(policy),
+            "the policy of the owner is the stored text"
         );
     }
-    assert_eq!(
-        port.ip_mismatch_policy(unknown())
-            .await
-            .expect("an unknown owner"),
-        None
-    );
 }
 
 fn pin(text: &str, stick: bool) -> Option<PinState> {

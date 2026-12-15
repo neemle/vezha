@@ -722,13 +722,6 @@ impl crate::agent_runtime::AgentRuntime for Unwired {
         Err(RepoError::NotWired(nw("agent_runtime", "geo_rules")))
     }
 
-    async fn ip_mismatch_policy(&self, _owner: Uuid) -> Result<Option<String>, RepoError> {
-        Err(RepoError::NotWired(nw(
-            "agent_runtime",
-            "ip_mismatch_policy",
-        )))
-    }
-
     async fn pin_address(
         &self,
         _server: Uuid,

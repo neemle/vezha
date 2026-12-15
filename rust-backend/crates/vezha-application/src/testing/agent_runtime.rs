@@ -161,6 +161,7 @@ impl AgentRuntime for InMemoryAgentRuntime {
                 state: owner_state,
                 is_admin: false,
             },
+            ip_mismatch_policy: account.map(|(_, a)| a.policy.clone()),
         }))
     }
 
@@ -207,15 +208,6 @@ impl AgentRuntime for InMemoryAgentRuntime {
                 .map(rule),
         );
         Ok(rules)
-    }
-
-    async fn ip_mismatch_policy(&self, owner: Uuid) -> Result<Option<String>, RepoError> {
-        let state = self.up()?;
-        Ok(state
-            .accounts
-            .iter()
-            .find(|(a, _)| *a == owner)
-            .map(|(_, a)| a.policy.clone()))
     }
 
     async fn pin_address(

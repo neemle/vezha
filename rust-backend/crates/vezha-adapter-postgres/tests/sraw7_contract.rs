@@ -10,7 +10,7 @@
 //! * the take of a bootstrap token is the one statement: forty concurrent takers over two pools, exactly one winner;
 //! * the pin: forty concurrent hellos from forty addresses on a server that must stay put, one winner, and every answer is the winner's;
 //! * FAIL CLOSED, the hammer: with the sessions of the runtime's pool killed under it, every answer of the reads that gate an agent
-//!   (`policy_row`, `licence_facts`, `geo_rules`, `ip_mismatch_policy`, `cert_revoked`, `take_bootstrap_token`) is the true one or an error,
+//!   (`policy_row` with the owner's mismatch policy, `licence_facts`, `geo_rules`, `cert_revoked`, `take_bootstrap_token`) is the true one or an error,
 //!   never another answer; and a table a read depends on that is missing is an error of that read, never an empty answer.
 
 mod common;
@@ -258,14 +258,8 @@ async fn a_failed_gate_read_is_an_error_and_never_an_answer() {
                     }
                     Err(_) => errors += 1,
                 }
-                match victim.ip_mismatch_policy(owner).await {
-                    Ok(Some(text)) => {
-                        assert_eq!(text, "Reject");
-                        answers += 1;
-                    }
-                    Ok(None) => panic!("a failed policy read was read as no account"),
-                    Err(_) => errors += 1,
-                }
+                // (the owner's mismatch policy is a column of the policy row since S-RAW-7b: `row == policy` above compares it, and a
+                // failed read of it is the row's error, never "no account")
                 match victim.cert_revoked("abc123").await {
                     Ok(true) => answers += 1,
                     Ok(false) => panic!("a failed revocation read was read as not revoked"),
@@ -498,5 +492,151 @@ async fn the_licence_day_is_the_databases_in_a_zone_apart_from_utc() {
     assert!(
         apart >= 1,
         "one of the two zones is a day apart from UTC at every hour of the day"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// S-RAW-7b (QF-3 of the S-RAW-7 QA: the plant "the pin rewrites an address that already stands" survived the developer's suites)
+
+#[derive(diesel::QueryableByName)]
+struct RowVersion {
+    #[diesel(sql_type = diesel::sql_types::Text)]
+    v: String,
+}
+
+/// The row's `xmin`: it moves when a row version is written, and it is the only thing a rewrite of the same value changes.
+async fn row_version(conn: &mut diesel_async::AsyncPgConnection, server: Uuid) -> String {
+    use diesel_async::RunQueryDsl;
+    diesel::sql_query(format!(
+        "SELECT xmin::text AS v FROM servers WHERE id = '{server}'"
+    ))
+    .get_result::<RowVersion>(conn)
+    .await
+    .expect("the row version")
+    .v
+}
+
+/// `pin_address` writes ONLY when the row has to change (the port's rule): the 30 s refresh of a steady stream calls it with the address
+/// that already stands, and a write there would be a row version and a row lock on `servers` per stream per 30 s (167 a second at 5,000
+/// agents). Stick mode on and the same address: no version; another address: one. Stick mode off and an address stored: no version
+/// whatever comes. Stick mode off and no address: the first one is written, once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_pin_that_already_stands_writes_no_row_version() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let runtime = PgAgentRuntime::new(db.pool(2));
+    let fixture = RealAgentFixture::connect(db.url()).await;
+    let owner = fixture.account(AccountMark::Active, "Allow").await;
+    let cluster = fixture.cluster(owner, None).await;
+    let server = fixture.server(cluster).await;
+    let mut conn = db.connection().await;
+
+    fixture
+        .mark_server(server, false, "Active", Some("198.51.100.1"), true)
+        .await;
+    let before = row_version(&mut conn, server).await;
+    for _ in 0..5 {
+        let stands = runtime
+            .pin_address(server, "198.51.100.1")
+            .await
+            .expect("the pin")
+            .expect("the row");
+        assert_eq!(stands.pinned_ip, "198.51.100.1");
+    }
+    assert_eq!(
+        row_version(&mut conn, server).await,
+        before,
+        "stick mode on, the address that stands: no row version"
+    );
+    runtime
+        .pin_address(server, "198.51.100.2")
+        .await
+        .expect("the pin");
+    assert_ne!(
+        row_version(&mut conn, server).await,
+        before,
+        "stick mode on, another address: written"
+    );
+
+    fixture
+        .mark_server(server, false, "Active", Some("203.0.113.9"), false)
+        .await;
+    let before = row_version(&mut conn, server).await;
+    for address in ["203.0.113.9", "198.51.100.77"] {
+        let stands = runtime
+            .pin_address(server, address)
+            .await
+            .expect("the pin")
+            .expect("the row");
+        assert_eq!(stands.pinned_ip, "203.0.113.9", "what stands is returned");
+    }
+    assert_eq!(
+        row_version(&mut conn, server).await,
+        before,
+        "stick mode off, an address stored: nothing written whatever address comes"
+    );
+
+    fixture
+        .mark_server(server, false, "Active", None, false)
+        .await;
+    let before = row_version(&mut conn, server).await;
+    runtime
+        .pin_address(server, "192.0.2.5")
+        .await
+        .expect("the pin");
+    let written = row_version(&mut conn, server).await;
+    assert_ne!(
+        written, before,
+        "stick mode off, no address: the first one is written"
+    );
+    runtime
+        .pin_address(server, "192.0.2.6")
+        .await
+        .expect("the pin");
+    assert_eq!(
+        row_version(&mut conn, server).await,
+        written,
+        "and only once"
+    );
+}
+
+/// FAIL CLOSED (S-RAW-7b): the owner's mismatch policy rides on the policy row now. A stored NULL (the column is NOT NULL in the schema;
+/// a legacy database may differ) is a read that FAILED, an error of the row, never "no policy" (which the domain reads as Allow): the
+/// hello is refused with the fixed database failure, as it was when the policy was a statement of its own. An owner with an account
+/// and a text is read; the error does not poison the pool.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn a_null_mismatch_policy_is_an_error_of_the_policy_row_and_never_no_policy() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let runtime = PgAgentRuntime::new(db.pool(2));
+    let fixture = RealAgentFixture::connect(db.url()).await;
+    let owner = fixture.account(AccountMark::Active, "Reject").await;
+    let cluster = fixture.cluster(owner, None).await;
+    let server = fixture.server(cluster).await;
+    let other_owner = fixture.account(AccountMark::Active, "Ignore").await;
+    let other_cluster = fixture.cluster(other_owner, None).await;
+    let other_server = fixture.server(other_cluster).await;
+    let mut conn = db.connection().await;
+    conn.batch_execute(&format!(
+        "ALTER TABLE app_users ALTER COLUMN ip_mismatch_policy DROP NOT NULL;
+         UPDATE app_users SET ip_mismatch_policy = NULL WHERE id = '{owner}'"
+    ))
+    .await
+    .expect("a NULL policy");
+    assert!(
+        runtime.policy_row(server).await.is_err(),
+        "a NULL policy is an error of the row, not an owner with no policy"
+    );
+    let row = runtime
+        .policy_row(other_server)
+        .await
+        .expect("the other owner's row")
+        .expect("a row");
+    assert_eq!(row.ip_mismatch_policy.as_deref(), Some("Ignore"));
+    assert!(
+        runtime.policy_row(server).await.is_err(),
+        "and it stays an error"
     );
 }

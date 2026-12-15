@@ -136,9 +136,9 @@ struct PolicyRead {
 }
 
 /// The loader half of `resolve_server_policy` (VEZHA-34 D2): SQL and the GeoIP lookup, no rule. It
-/// reads in this order, as the function did before the split: the server row with the owner's standing,
-/// the licence (only for an owner who may run agents), the geo rules and, when rules apply, the lookup of
-/// the address, the owner's IP mismatch policy. The only choice it makes is WHAT TO READ.
+/// reads in this order, as the function did before the split: the server row with the owner's standing
+/// and IP mismatch policy (S-RAW-7b: one statement), the licence (only for an owner who may run agents),
+/// the geo rules and, when rules apply, the lookup of the address. The only choice it makes is WHAT TO READ.
 async fn load_policy_facts(
     runtime: &dyn AgentRuntime,
     server_id: Uuid,
@@ -152,6 +152,7 @@ async fn load_policy_facts(
         .map_err(port_status)?
         .ok_or_else(|| fixed(Code::NotFound, "[0x000C0009] Server not found"))?;
     let owner = row.owner;
+    let row_ip_mismatch_policy: Option<String> = row.ip_mismatch_policy;
 
     let owner_id: Uuid = row.owner_id;
     let platform_paused: bool = row.platform_paused;
@@ -187,11 +188,10 @@ async fn load_policy_facts(
     // FAIL CLOSED (VEZHA-29 S-RAW-7): the owner's mismatch policy is a gate (it decides whether an agent that comes from another address is
     // admitted, ignored or rejected); a read that FAILED used to be read as "no policy", which `decide_ip_mismatch_policy` reads as Allow.
     // A failed read is the fixed database failure now: the hello is refused, a refresh of a live stream keeps the stream as it keeps it for
-    // every failed refresh.
-    let ip_mismatch_policy = runtime
-        .ip_mismatch_policy(owner_id)
-        .await
-        .map_err(port_status)?;
+    // every failed refresh. Since S-RAW-7b the policy is a column of the policy row (read above, in the statement that reads the owner's
+    // standing): it is told to the agent in every Welcome and PolicyUpdate, so it is read every time, at no statement of its own; `None`
+    // is an owner with no account row (the port's error is the policy row's, handled at its read).
+    let ip_mismatch_policy = row_ip_mismatch_policy;
 
     Ok(PolicyRead {
         facts: PolicyFacts {
