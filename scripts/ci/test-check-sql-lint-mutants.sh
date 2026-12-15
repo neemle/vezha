@@ -299,6 +299,19 @@ add 160 "table! is no longer on the list of the macros whose expansion is ignore
   '    "diesel_derives::table_proc",  #' '    "diesel_derives::nothing",  #'
 add 161 "the outermost expansion is read from the first level instead of the last" $P \
   '        if not nxt or guard > 200:' '        if True:'
+# S-RAW-12c: the readers that drop the stream (get_result and its kin) are a class of the config, the canary and the pin like any other
+add 162 "S-RAW-12c: the config lists a typo of diesel_async's get_result (the compiler stops reporting the reader that hides a late COMMIT error)" $T \
+  'path = "diesel_async::RunQueryDsl::get_result"' 'path = "diesel_async::RunQueryDsl::get_resul"'
+add 163 "S-RAW-12c: get_result is not a required path of the script (the three copies of the list stop being equal)" $P \
+  'diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream' 'diesel_async::RunQueryDsl::load_stream'
+add 164 "S-RAW-12c: the adapter canary no longer uses diesel_async's get_result (a path that no longer resolves would go unnoticed)" ci/sql-lint/canary-adapter.rs.in \
+  '    let _ = diesel_async::RunQueryDsl::get_result::<bool>(diesel::select(true.into_sql::<Bool>()), c);
+' ''
+add 165 "S-RAW-12c: the adapter canary uses a neighbour of the blocking get_result instead of it" ci/sql-lint/canary-adapter.rs.in \
+  '    let _ = diesel::RunQueryDsl::get_result::<bool>(' '    let _ = diesel::RunQueryDsl::get_result_of_nothing::<bool>('
+add 166 "S-RAW-12c: the pin holds a get_result site (the zero of the class is no longer pinned)" ci/baselines/sql-lint.txt \
+  '1 rustc::unsafe_code rust-backend/crates/mock-agent/build.rs' '1 diesel_async::RunQueryDsl::get_result rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs
+1 rustc::unsafe_code rust-backend/crates/mock-agent/build.rs'
 
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'

@@ -1240,6 +1240,22 @@ carriers of a raw fragment (types), the typed-binding macros, and the process an
    `ci/sql-lint/clippy.toml` (the compiler's own record that the configuration was read). This replaces the reachability reasoning of the
    scan for compiled code; the scan keeps `unreachable-rust-file` for files no target compiles.
 
+**The readers that leave an answer unread (S-RAW-12c; not SQL text, the same machinery).** diesel-async's `get_result` takes the FIRST row of an
+answer and DROPS the stream, and the COMMIT of an autocommit statement arrives after the rows, so a deferred constraint trigger that raises at
+COMMIT leaves `get_result` (and `get_result(..).optional()`) answering `Ok` for a write the server rolled back (the write-ahead audit row of an
+MCP call, S-RAW-12; five more sites, S-RAW-7b). Ten more paths are therefore in `ci/sql-lint/clippy.toml`, `sql_lint.py REQUIRED_METHODS` and
+the adapter canary: `diesel_async::RunQueryDsl::{get_result, load_stream}`, `diesel_async::SaveChangesDsl::save_changes` and
+`diesel_async::UpdateAndFetchResults::update_and_fetch` (the last two call `get_result` inside the library), the connection's own
+doc-hidden `diesel_async::AsyncConnectionCore::load`, and the blocking forms `diesel::RunQueryDsl::{get_result, load_iter}`,
+`diesel::SaveChangesDsl::save_changes`, `diesel::query_dsl::UpdateAndFetchResults::update_and_fetch`, `diesel::connection::LoadConnection::load`.
+They are resolved like every other path (an alias, a path call, a let-bound builder, a helper that returns the builder, a macro argument, a
+second connection in a transaction closure all end at the same definition), and the pin holds **ZERO** sites of them: the crate has one reader,
+`call::FirstRow::first_row` (the whole answer, its first row, `NotFound` for none, so the contract of `get_result` is kept), and a new
+`get_result` anywhere is a new line of `ci/baselines/sql-lint.txt`, which the PR guard refuses without the owner's label. `first`, `get_results`,
+`load` and `execute` are not listed: `first` needs `LimitDsl`, which no INSERT / UPDATE / DELETE has (the compiler refuses it on a write), and the
+others read to the end of the answer. The plain-tier text scan `rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs` stays as
+the backstop (every crate's `src/`, the function-level rule, no allow-list).
+
 It FAILS CLOSED on a run that did not finish, output that is not JSON, a build that compiled nothing, a report that is not a use of a
 listed item (a config problem) and a missing source or dep-info. The ordinary clippy gate is untouched: it reads `rust-backend/clippy.toml`
 (the `tonic::Status` list of VEZHA-253), the SQL lists live in `ci/sql-lint/` and are reached by `CLIPPY_CONF_DIR`.

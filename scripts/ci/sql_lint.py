@@ -57,6 +57,10 @@ diesel::query_builder::CollectedQuery::new diesel::query_builder::AstPass::push_
 diesel::query_builder::QueryBuilder::push_sql diesel::query_builder::QueryBuilder::push_identifier
 diesel::connection::SimpleConnection::batch_execute diesel::connection::AnsiTransactionManager::begin_transaction_sql
 diesel_async::SimpleAsyncConnection::batch_execute diesel_async::AnsiTransactionManager::begin_transaction_sql
+diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream diesel_async::SaveChangesDsl::save_changes
+diesel_async::UpdateAndFetchResults::update_and_fetch diesel::RunQueryDsl::get_result diesel::RunQueryDsl::load_iter
+diesel::SaveChangesDsl::save_changes diesel::query_dsl::UpdateAndFetchResults::update_and_fetch
+diesel_async::AsyncConnectionCore::load diesel::connection::LoadConnection::load
 std::process::Command::new tokio::process::Command::new std::os::unix::process::CommandExt::exec nix::unistd::execv
 nix::unistd::execve nix::unistd::execvp nix::unistd::execvpe nix::unistd::fexecve nix::unistd::execveat duct::cmd xshell::Shell::cmd
 """.split()

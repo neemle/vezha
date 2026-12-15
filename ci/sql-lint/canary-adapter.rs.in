@@ -10,7 +10,7 @@ use diesel::connection::SimpleConnection;
 use diesel::pg::{Pg, PgQueryBuilder};
 use diesel::query_builder::{AstPass, QueryBuilder, QueryFragment};
 use diesel::sql_types::{Bool, Integer};
-use diesel::{QueryResult, RunQueryDsl};
+use diesel::{IntoSql, QueryResult, RunQueryDsl};
 use diesel_async::{AsyncPgConnection, SimpleAsyncConnection};
 
 async fn functions_and_methods(c: &mut AsyncPgConnection) {
@@ -31,6 +31,40 @@ async fn functions_and_methods(c: &mut AsyncPgConnection) {
 
 fn sync_simple_connection<C: SimpleConnection>(c: &mut C) {
     let _ = SimpleConnection::batch_execute(c, "x");
+}
+
+// S-RAW-12c: the readers that take ONE row of an answer and leave the rest unread (a late COMMIT error is never read). Called by path
+// (UFCS), because both `RunQueryDsl` traits are in scope in this file and a method call would be ambiguous; a generic connection / row
+// stands in for what the build has no value of (no libpq connection, no `Identifiable` struct).
+async fn the_readers_that_drop_the_stream(c: &mut AsyncPgConnection) {
+    let _ = diesel_async::RunQueryDsl::get_result::<bool>(diesel::select(true.into_sql::<Bool>()), c);
+    let _ = diesel_async::RunQueryDsl::load_stream::<bool>(diesel::select(true.into_sql::<Bool>()), c);
+    let _ = diesel_async::AsyncConnectionCore::load(c, diesel::select(true.into_sql::<Bool>()));
+}
+
+fn the_blocking_readers_that_drop_the_cursor<C: diesel::connection::LoadConnection<Backend = Pg>>(c: &mut C) {
+    let _ = diesel::RunQueryDsl::get_result::<bool>(diesel::select(true.into_sql::<Bool>()), c);
+    let _ = diesel::RunQueryDsl::load_iter::<bool, diesel::connection::DefaultLoadingMode>(diesel::select(true.into_sql::<Bool>()), c);
+    let _ = diesel::connection::LoadConnection::load(c, diesel::select(true.into_sql::<Bool>()));
+}
+
+async fn the_saving_writers<C, R, O>(c: &mut C, row: R, again: R)
+where
+    C: diesel_async::UpdateAndFetchResults<R, O> + Send,
+    R: diesel::associations::Identifiable + diesel::associations::HasTable + diesel_async::SaveChangesDsl<C> + Send + 'static,
+    O: 'static,
+{
+    let _ = <R as diesel_async::SaveChangesDsl<C>>::save_changes::<O>(row, c);
+    let _ = <C as diesel_async::UpdateAndFetchResults<R, O>>::update_and_fetch(c, again);
+}
+
+fn the_blocking_saving_writers<C, R, O>(c: &mut C, row: R, again: R)
+where
+    C: diesel::query_dsl::UpdateAndFetchResults<R, O>,
+    R: diesel::associations::Identifiable + diesel::associations::HasTable + diesel::SaveChangesDsl<C>,
+{
+    let _ = <R as diesel::SaveChangesDsl<C>>::save_changes::<O>(row, c);
+    let _ = <C as diesel::query_dsl::UpdateAndFetchResults<R, O>>::update_and_fetch(c, again);
 }
 
 struct Fragment;

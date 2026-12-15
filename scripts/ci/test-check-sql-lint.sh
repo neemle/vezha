@@ -422,6 +422,48 @@ build_tree
 run
 check "PLANTED the config is emptied" 1 'disallowed-methods is missing or empty'
 
+# -------------------------------------------------------------------------- S-RAW-12c: the readers that leave an answer unread
+# diesel-async's `get_result` takes the first row and DROPS the stream, so the COMMIT of an autocommit write that the server refuses afterwards
+# is never read (rust-backend/TESTING.md S-RAW-12 QA F-1, S-RAW-12b, S-RAW-7b, S-RAW-12c). The paths of that class are in the config like every
+# other, canaried, and PINNED at ZERO sites in ci/baselines/sql-lint.txt: a new call anywhere is a new line, which the PR guard refuses.
+S12C_PATHS="diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream diesel_async::SaveChangesDsl::save_changes diesel_async::UpdateAndFetchResults::update_and_fetch diesel::RunQueryDsl::get_result diesel::RunQueryDsl::load_iter diesel::SaveChangesDsl::save_changes diesel::query_dsl::UpdateAndFetchResults::update_and_fetch diesel_async::AsyncConnectionCore::load diesel::connection::LoadConnection::load"
+for p in $S12C_PATHS; do
+  build_tree
+  tedit ci/sql-lint/clippy.toml "/path = \"$p\"/d"
+  run
+  check "PLANTED S-RAW-12c: $p is removed from the config (the trap could come back unseen)" 1 "disallowed-methods does not list $p"
+  build_tree
+  run FAKE_OMIT_PATH="$p" FAKE_ONLY=canary
+  check "PLANTED S-RAW-12c: the canary run does not report $p (a config clippy does not read, a path that no longer resolves)" 1 "did not report $p:"
+done
+build_tree
+run FAKE_EXTRA_SITE="diesel_async::RunQueryDsl::get_result rust-backend/crates/vezha-adapter-postgres/src/new_reader.rs" FAKE_ONLY=prod
+check "PLANTED S-RAW-12c: a NEW get_result in a NEW file (a (path, file) group the pin does not hold: the PR guard refuses the line)" 1 'new_reader.rs'
+build_tree
+run FAKE_EXTRA_SITE="diesel_async::RunQueryDsl::get_result rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs" FAKE_ONLY=prod
+check "PLANTED S-RAW-12c: the trap put back in a file that holds none today (the audit row of an MCP call)" 1 'mcp_store.rs'
+build_tree
+run FAKE_EXTRA_SITE="diesel::RunQueryDsl::get_result rust-backend/crates/vezha-adapter-postgres/src/migrator.rs" FAKE_ONLY=prod
+check "PLANTED S-RAW-12c: the blocking get_result (the migrator's connection wrapper) put back" 1 'migrator.rs'
+# the committed pin holds NO site of the class, and the canary names every path of it (a canary line deleted would leave the path unreported only
+# in the real run, which this fake cannot do: so the text of the canary is read here)
+s12c_in_pin=$(grep -c -E 'RunQueryDsl::(get_result|load_stream|load_iter)|SaveChangesDsl::save_changes|UpdateAndFetchResults::update_and_fetch|AsyncConnectionCore::load|LoadConnection::load' "$root/ci/baselines/sql-lint.txt" || true)
+if [ "$s12c_in_pin" = 0 ]; then
+  cases=$((cases + 1)); echo "ok: the pin holds no get_result / load_stream / load_iter / save_changes / update_and_fetch site (S-RAW-12c: every reader is first_row)"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: ci/baselines/sql-lint.txt holds $s12c_in_pin site(s) of the S-RAW-12c class: convert them to FirstRow::first_row (the pin only shrinks)"
+fi
+s12c_uncanaried=""
+for p in $S12C_PATHS; do
+  rx=$(printf '%s' "$p" | sed -E 's/^(.*)::([a-z_]+)$/\1(<[^;]*>)?::\2([^a-z_]|$)/')
+  grep -q -E -- "$rx" "$root/ci/sql-lint/canary-adapter.rs.in" || s12c_uncanaried="$s12c_uncanaried $p"
+done
+if [ -z "$s12c_uncanaried" ]; then
+  cases=$((cases + 1)); echo "ok: the adapter canary uses every path of the S-RAW-12c class"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the adapter canary does not use:$s12c_uncanaried"
+fi
+
 # ----------------------------------------------------------------------------------------------- PLANTED: the canary
 build_tree
 run FAKE_OMIT_PATH=tokio_postgres::Client::query FAKE_ONLY=canary
