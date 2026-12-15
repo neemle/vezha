@@ -583,7 +583,7 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         cluster_access: Arc::new(repositories.access),
         mcp_store: Arc::new(repositories.mcp),
         server_registry: Arc::new(repositories.servers),
-        // EXPERIMENT agent_runtime kept
+        agent_runtime: Arc::new(agent.runtime),
         ..(*owned.ports).clone()
     });
     Arc::new(owned)
