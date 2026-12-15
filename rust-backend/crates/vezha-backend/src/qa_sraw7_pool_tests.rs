@@ -11,8 +11,9 @@ use crate::pg_test_harness::TestDb;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_in_the_databases_zone_and_never_more_than_four()
+async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_lock_bounded_in_the_databases_zone_and_never_more_than_the_pool_size()
  {
+    let pool_size = vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
     let db = TestDb::create().await.expect("a database");
     let admin = crate::connect_postgres(db.url(), "qa-sraw7-admin")
         .await
@@ -30,7 +31,7 @@ async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_in_the_databases_zone
         format!("{url}{sep}application_name={name}")
     };
     let config = agent_pool_config(&named("qa-agent"), 10).expect("config");
-    assert_eq!(config.max_size, 4);
+    assert_eq!(config.max_size, pool_size);
     // the sessions of the harness itself (the admin connection above and whatever else is on the database before the pool exists)
     let baseline: i64 = admin
         .query_one(
@@ -44,12 +45,13 @@ async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_in_the_databases_zone
     let agent =
         vezha_adapter_postgres::PgAgentRepositories::lazy(&config).expect("the agent runtime");
     let pool = agent.pool().clone();
-    // production settings as the pooled connection itself reports them
+    // production settings as the pooled connection itself reports them (VEZHA-29 S-RAW-7b, QF-1 of the S-RAW-7 QA: the lock bound is 1 s;
+    // it was `0`, no bound, and four hellos that waited for four locked rows held the whole pool)
     for (name, expected) in [
         ("plan_cache_mode", "force_custom_plan"),
         ("TimeZone", "Etc/GMT+12"),
         ("statement_timeout", "15s"),
-        ("lock_timeout", "0"),
+        ("lock_timeout", "1s"),
     ] {
         assert_eq!(
             pool.setting(name)
@@ -59,12 +61,17 @@ async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_in_the_databases_zone
             "the agent pool's {name}"
         );
     }
-    // the directory pool, for contrast: the driver's UTC (the other adapter pools judge CURRENT_DATE by UTC: not a defect of this slice)
+    // the directory pool: the database's zone too since S-RAW-7b (QF-3 / QF-6 of the S-RAW-7 QA: it was the driver's UTC), and the lock
+    // bound that is its own (2 s), not the agent class's
     let directory = vezha_adapter_postgres::PgPool::build(
         &repository_pool_config(&named("qa-directory"), 10).expect("config"),
     )
     .expect("pool");
-    assert_eq!(directory.setting("TimeZone").await.expect("zone"), "UTC");
+    assert_eq!(
+        directory.setting("TimeZone").await.expect("zone"),
+        "Etc/GMT+12"
+    );
+    assert_eq!(directory.setting("lock_timeout").await.expect("lock"), "2s");
     assert_eq!(
         directory.setting("plan_cache_mode").await.expect("mode"),
         "force_custom_plan"
@@ -129,9 +136,9 @@ async fn qa_sraw7_a_pooled_agent_connection_is_custom_plan_in_the_databases_zone
     eprintln!("QA-SRAW7 peak sessions of the agent pool under 400 concurrent calls: {peak}");
     eprintln!("QA-SRAW7 harness sessions before the pool existed: {baseline}");
     assert!(
-        peak - baseline <= 4,
+        peak - baseline <= pool_size as i64,
         "the agent pool held {} sessions (peak {peak}, harness {baseline})",
         peak - baseline
     );
-    assert!(pool.stats().size <= 4);
+    assert!(pool.stats().size <= pool_size);
 }

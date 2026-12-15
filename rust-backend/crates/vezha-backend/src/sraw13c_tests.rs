@@ -522,17 +522,20 @@ fn the_doc_of_the_pool_budget_states_the_budget_the_constants_make() {
         + ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + AUDIT_POOL_MAX_SIZE;
-    assert_eq!(replica, 30);
-    // one container of every mode (the in-tree defaults: 31 with the business API's adapter pools, 20 for the other seven modes)
-    let one_per_mode = 31 + 20;
+        + AUDIT_POOL_MAX_SIZE
+        + vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
+    // (VEZHA-29 S-RAW-7b: the agent pool of six joined: 30 + 6)
+    assert_eq!(replica, 36);
+    // one container of every mode (S-RAW-7b: 31 in-tree + the business API's 26 adapter pools + the 18 of the standalone ingress and
+    // enrolment processes and the alert evaluator; it was 31 + 20 = 51)
+    let one_per_mode = 31 + 26 + 18;
     let fits = (100 - 3 - one_per_mode) / replica;
     assert_eq!(
-        fits, 1,
-        "one EXTRA business-api replica fits a default server"
+        fits, 0,
+        "a default server carries the stack ONCE with every pool full: no EXTRA business-api replica fits"
     );
     let three_replicas = one_per_mode + 2 * replica;
-    assert_eq!(three_replicas, 111);
+    assert_eq!(three_replicas, 147);
     let config = include_str!("bootstrap/config.rs");
     let doc_start = config
         .find("pub(crate) const REPOSITORY_POOL_MAX_SIZE")
@@ -545,10 +548,10 @@ fn the_doc_of_the_pool_budget_states_the_budget_the_constants_make() {
     for expected in [
         format!("= **{replica}** connections"),
         format!(
-            "TWO business-api replicas fit ({one_per_mode} + {replica} = {})",
+            "fits ONCE with every pool full and a second business-api replica comes to {}",
             one_per_mode + replica
         ),
-        format!("THREE come to {three_replicas}"),
+        format!("three {three_replicas} + 3"),
         "max_connections".to_string(),
         "The owner checks the real replica count".to_string(),
     ] {

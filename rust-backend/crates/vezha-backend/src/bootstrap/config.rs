@@ -298,15 +298,19 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
 /// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8
-/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) = **30** connections (it was 22 before the audit class). **The server's side of that
-/// number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; pinned by `qab_the_replicas_a_default_postgres_carries_are_pinned`):
-/// no code reads the rule "the sum over all replicas stays at 70 or below", the only hard limit is the server's `max_connections`
-/// (PostgreSQL's 100 unless the deployment sets another, keeping 3 for superusers). One container of every mode holds 31 + 20 = 51 at
-/// most, every further business-api replica adds 30, so on a default server TWO business-api replicas fit (51 + 30 = 81) and THREE come to
-/// 111 and fail with `too many clients` under load (the pools are lazy: a quiet replica holds one or two audit connections, the full 30
-/// is the worst case, and the audit pool never shrinks once a burst has grown it). The owner checks the real replica count and
-/// `max_connections` of the stack before this is deployed, then raises `max_connections` (three replicas need 114 and headroom) or
-/// lowers `DB_POOL_MAX_SIZE`, which caps every class.**
+/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) + 6 (the agent runtime, VEZHA-29 S-RAW-7b: [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`],
+/// 4 in S-RAW-7) = **36** connections (22 before the audit class, 30 with it, 34 with the agent pool of S-RAW-7 as built). **The server's side
+/// of that number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; S-RAW-7b, QF-7 of the S-RAW-7 QA; pinned by
+/// `qab_the_replicas_a_default_postgres_carries_are_pinned` and `agent_pool_budget_tests`): no code reads the rule "the sum over all replicas
+/// stays at 70 or below", the only hard limit is the server's `max_connections` (PostgreSQL's 100 unless the deployment sets another, keeping
+/// 3 for superusers). One container of every mode holds, every pool full, 31 (the in-tree pools of the eight modes) + 26 (the business API's
+/// adapter pools: 6 + 2 + 2 + 2 + 8 + 6) + 8 (the standalone ingress: the MCP store's favourites pool 2 + its agent pool of min(6, 6)) + 6
+/// (the standalone enrolment: 2 + min(4, 6)) + 4 (the alert evaluator: the incident reads 2 + the lazy agent pool of its own, min(2, 6), that
+/// reads the licence of every server it evaluates) = 75 at most; every further business-api replica adds 36, so on a default server the stack
+/// fits ONCE with every pool full and a second business-api replica comes to 111 and fails with `too many clients` under load (the pools are
+/// lazy: a quiet replica holds a connection or two per class, the full 36 is the worst case, and the audit and agent pools never shrink once a
+/// burst has grown them). The owner checks the real replica count and `max_connections` of the stack before this is deployed, then raises
+/// `max_connections` (two replicas need 111 + 3 = 114 and headroom, three 147 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
 /// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
@@ -498,11 +502,36 @@ pub(crate) fn notification_pool_config_with(
     )
 }
 
+/// The server-side `lock_timeout` of the AGENT pool (VEZHA-29 S-RAW-7b, QF-1 of the S-RAW-7 QA): **1 s**. The agent side's writes
+/// (`record_hello`, `pin_address`, `touch_last_seen`) are best-effort and wait for a row lock of `servers` (an admin's open transaction, a
+/// DDL step, a delete); with no bound four hellos that waited for four locked rows held all four connections of the pool for the hello's
+/// 10 s deadline and every OTHER agent's refresh (bound 1 s) and hello was cut or queued behind them (measured: over 25 s with four rows
+/// locked, 136 of 482 refreshes and 36 of 60 hellos served, the old pool of ten 482 and 60; `lock_timeout` 1 s restored 482 and 60). A write
+/// that cannot take its lock in a second ends with SQLSTATE 55P03, the connection goes back to the pool healthy (a dropped call would
+/// have closed it), and the caller treats it as it treats any failed best-effort write. No statement of the class waits longer on purpose:
+/// the server delete, which holds the row lock, is on the FAVOURITES pool, and the bootstrap token's take and issue touch rows no other
+/// statement holds for more than the length of one statement. Below the statement bound ([`REPOSITORY_STATEMENT_TIMEOUT`]), so the lock
+/// bound is the one that answers; a string that sets `options` itself loses it, and the one start-up WARN names it
+/// ([`warn_repositories_disabled_bounds`]: the lock bound is in the set that the line reports, the agent pool is one of the pools it speaks of).
+pub(crate) const AGENT_LOCK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+/// How long a call of the AGENT pool waits for a connection (VEZHA-29 S-RAW-7b, QF-2 of the S-RAW-7 QA): **9 s**, where the other classes use
+/// the in-tree pool's 5 s (the directory pool's is 3 s, shorter on purpose: it SHEDS a crowd of routes). The agent pool's crowd is a fleet
+/// that restarts, 5,000 hellos at the same instant, and the calls of a hello are bounded by the hello's own deadline (10 s, and the policy
+/// refresh by its step bound, the `last_seen_at` refresh by its 1 s): a call that waits 5 s in a queue the pool will drain in 7 s is refused
+/// while its caller would still have waited, the agent retries and the work that was queued ahead of it is done twice. Measured
+/// (`## VEZHA-29 S-RAW-7b`): a restart of 5,000 agents on a pool of six, 9 rounds, same-process alternating arms: the whole crowd served in
+/// every round with either bound on a quiet host; on a loaded one (a first series, where the whole crowd drained in 6.3 to 8.1 s) the 5 s
+/// bound refused 5 to 47 % of the hellos in 5 of 9 rounds, a drain that a 9 s bound holds. Nothing waits longer than the caller's own bound
+/// allows, so this is not a longer hang, it is a queue that is not cut before its caller is; in a database that does not answer, the pool's
+/// connect gate (hold-off after a failed connect), the statement bound and the callers' bounds end the calls as before.
+pub(crate) const AGENT_ACQUIRE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(9);
+
 /// The configuration of the AGENT pool (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded `last_seen_at`
 /// refresh of the agent side, on a pool of their own (`PgAgentRepositories`) of at most [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`]
 /// connections and at most the in-tree pool's size. The same string and bounds as [`repository_pool_config`] (the statement bound of the
-/// repositories), no lock bound (the agent side writes `servers`, whose row an admin's delete may lock: a write waits for it, and the caller
-/// bounds the wait: the refresh at 1 s, the policy step at its own limit).
+/// repositories), the lock bound [`AGENT_LOCK_TIMEOUT`] (S-RAW-7b: a write that waits for a row lock must not hold the pool), the acquire
+/// bound [`AGENT_ACQUIRE_TIMEOUT`] and, like every class, the DATABASE's time zone ([`pool_config_with`]).
 pub(crate) fn agent_pool_config(
     connection: &str,
     business_pool_size: usize,
@@ -516,16 +545,15 @@ pub(crate) fn agent_pool_config_with(
     business_pool_size: usize,
     statement_timeout: std::time::Duration,
 ) -> Result<vezha_adapter_postgres::PgConfig> {
-    // (the licence a hello is judged by is dated by the DATABASE's calendar, VEZHA-180: a session in the driver's UTC would judge it by
-    // another day in a database whose zone is not UTC, as the in-tree connection never did)
-    pool_config_with(
+    let mut config = pool_config_with(
         connection,
         business_pool_size.min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE),
         statement_timeout,
-        None,
+        Some(AGENT_LOCK_TIMEOUT),
         "agent",
-    )
-    .map(vezha_adapter_postgres::PgConfig::with_database_time_zone)
+    )?;
+    config.acquire_timeout = AGENT_ACQUIRE_TIMEOUT;
+    Ok(config)
 }
 
 /// The most connections the INCIDENT READS pool may open (VEZHA-208 E-INC-8): the pool of the alert evaluator's reads that are not in its
@@ -636,7 +664,13 @@ fn pool_config_with(
     // (`tcp_user_timeout`, keepalive), also for the string that sets `options` itself (the fallback below keeps it)
     let config = adapter_config(connection, size)?
         // (VEZHA-29 S-RAW-2c: no verifying round trip for a connection handed out within the last 5 s, the in-tree pool's own rule)
-        .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER);
+        .with_verify_idle_after(vezha_adapter_postgres::config::DEFAULT_VERIFY_IDLE_AFTER)
+        // VEZHA-29 S-RAW-7b (QF-3 / QF-6 of the S-RAW-7 QA): EVERY class judges a calendar day by the DATABASE's time zone. diesel-async
+        // sets every session it opens to UTC, so a typed `CURRENT_DATE` (the licence facts of the access reads and of the agent runtime,
+        // the platform administrator's licence labels) was the UTC day in a database whose zone is not UTC, a day away from the licence
+        // check the in-tree connection made (VEZHA-180). The reset is one round trip per NEW connection, none per call, and it is
+        // independent of `options` (a string that sets its own keeps it).
+        .with_database_time_zone();
     let mut bounded = config.clone().with_statement_timeout(statement_timeout);
     if let Some(lock_timeout) = lock_timeout {
         bounded = bounded.with_lock_timeout(lock_timeout);

@@ -33,6 +33,8 @@ pub(crate) fn cluster_from_row(row: &tokio_postgres::Row) -> Cluster {
     }
 }
 
+/// (VEZHA-29 S-RAW-7b: only the tests read a server row by hand now; the routes read through the `ServerRegistry` port)
+#[cfg(test)]
 pub(crate) fn server_from_row(row: &tokio_postgres::Row) -> Server {
     Server {
         id: row.get("id"),

@@ -151,10 +151,12 @@ impl PgAuditRepositories {
     }
 }
 
-/// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7): the hello, the policy refresh of every live stream and the bounded
-/// `last_seen_at` refresh. The sizes are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md`
-/// (`## VEZHA-29 S-RAW-7`) counts, measured at 1 000 and 5 000 connected agents.
-pub const AGENT_POOL_MAX_SIZE: usize = 4;
+/// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7b, which re-sized the 4 of S-RAW-7): the hello, the policy refresh of every
+/// live stream (4 port calls, 5 statements, per stream per 30 s) and the bounded `last_seen_at` refresh. The sizes are the composition root's policy; this is
+/// the number the accounting of `rust-backend/TESTING.md` (`## VEZHA-29 S-RAW-7b`) counts, measured with the 30 s policy refresh of every
+/// stream and a restart of the whole fleet at 5,000 and 10,000 connected agents: four was too small for 10,000 agents (policy-cycle p95
+/// 39 ms against 6 ms at ten), six holds the old pool's figures at 10,000 and serves a restart of 5,000.
+pub const AGENT_POOL_MAX_SIZE: usize = 6;
 
 /// The agent runtime (VEZHA-29 S-RAW-7) on a pool of ITS OWN. The agent side is the busiest reader and writer of the platform (every hello
 /// reads the policy, the licence, the geo blocks and the mismatch policy and writes the row; every live stream does the same every 30 s;
