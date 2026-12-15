@@ -6,7 +6,7 @@
 # only in the commit that removes tests on purpose. scripts/ci/test-backend-tests.sh is the self-test.
 #   plain: `cargo test --workspace`   db: `cargo test -p vezha-backend -p vezha-adapter-postgres -- --ignored` (the adapter since VEZHA-35 PG0b)
 plain 5371
-db 2757
+db 2764
 # agent (VEZHA-223): the host agent, `cargo test --locked` in agent/ (scripts/ci/agent-tests.sh), the
 # Unix-only tests included (Linux). It is not read by backend-tests.sh, which looks up only plain and db.
 # The agent script still only prints the line to raise the floor to.
