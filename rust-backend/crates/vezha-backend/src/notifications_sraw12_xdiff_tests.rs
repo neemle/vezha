@@ -1810,3 +1810,6 @@ async fn worker_lines() -> (String, usize) {
     }
     (out, requests)
 }
+
+/// The QA's extension of the differential (S-RAW-12 QA): more situations, concurrent edits, more of the worker; its own transcript.
+mod qa;
