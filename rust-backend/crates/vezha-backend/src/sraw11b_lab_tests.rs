@@ -11,6 +11,7 @@
 //!   `SRAW11B_ROUNDS=5`.
 //! * `sraw11b_serial_lab`: ONE caller, request after request: the cost of the request without any queue (a request that costs more
 //!   in-process shows here too), p50 / p95 over `SRAW11B_SERIAL=1500` requests.
+//!
 //! (The statements a request sends, counted on the wire, are `auth_f1_qa_compare_tests::db_statements_per_authenticated_request_are_counted_on_the_wire`.)
 //!
 //! Opt-in with `SRAW11B_LAB=1`.
