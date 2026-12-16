@@ -78,7 +78,8 @@ fn quick_pool(db: &FavoritesDb, url: &str, size: usize) -> PgPool {
 
 /// The URL of the test database for a role (trust authentication on the disposable server).
 fn url_as(db: &FavoritesDb, role: &str) -> String {
-    db.url().replacen("postgres://postgres@", &format!("postgres://{role}@"), 1)
+    db.url()
+        .replacen("postgres://postgres@", &format!("postgres://{role}@"), 1)
 }
 
 /// A login role that may read every table of the schema but the ones named in `except`; dropped by the caller with `drop_role`.
@@ -147,7 +148,9 @@ async fn qb_the_legacy_read_is_an_error_in_every_way_it_can_fail_and_never_no_su
     tokio::time::sleep(Duration::from_millis(100)).await;
     let during = store.by_email("served@qb.test").await;
     assert_eq!(
-        during.expect("the lookup is served while the legacy read waits").map(|u| u.id),
+        during
+            .expect("the lookup is served while the legacy read waits")
+            .map(|u| u.id),
         Some(id),
         "F-1: a lock on the legacy table must not hold the lookups of the account pool"
     );
@@ -222,7 +225,9 @@ async fn qb_the_legacy_read_is_an_error_in_every_way_it_can_fail_and_never_no_su
     drop((held_a, held_b));
 
     // 6. the table the join needs is gone: the old code's `None` (SQLSTATE 42P01), recorded as the same on both trees
-    conn.batch_execute("DROP TABLE customers").await.expect("drop");
+    conn.batch_execute("DROP TABLE customers")
+        .await
+        .expect("drop");
     let answer = store
         .legacy_by_email("legacy.admin@qb.test")
         .await
@@ -258,9 +263,13 @@ struct Seed {
 async fn seed(lic_fx: &RealLicenceFixture, acc_fx: &RealAccountFixture) -> Seed {
     let (admin, customer) = (lic_fx.account().await, lic_fx.account().await);
     let server = lic_fx.server().await;
-    let held = lic_fx.licence(LifecycleLicenceSpec::in_force(customer)).await;
+    let held = lic_fx
+        .licence(LifecycleLicenceSpec::in_force(customer))
+        .await;
     lic_fx.assignment(server.server, held, -1, None).await;
-    let spare = lic_fx.licence(LifecycleLicenceSpec::in_force(customer)).await;
+    let spare = lic_fx
+        .licence(LifecycleLicenceSpec::in_force(customer))
+        .await;
     let paused = {
         let mut spec = LifecycleLicenceSpec::in_force(customer);
         spec.paused = true;
@@ -301,7 +310,6 @@ const CALLS: &[&str] = &[
     "assignments",
     "cancellation_state",
 ];
-
 
 /// Runs ONE call against the seed; `true` when it failed.
 async fn run_call(name: &str, accounts: &PgAccounts, licences: &PgLicences, s: &Seed) -> bool {
@@ -374,7 +382,8 @@ const DIGEST: &str = "SELECT md5(coalesce((SELECT string_agg(t::text, '|' ORDER 
 /// calls that do not touch it may answer (a rename of `app_users` does not stop a licence unit: its foreign keys are by object id).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qb_every_call_of_both_ports_is_an_error_when_the_table_is_gone_locked_unreadable_or_the_pool_is_held() {
+async fn qb_every_call_of_both_ports_is_an_error_when_the_table_is_gone_locked_unreadable_or_the_pool_is_held()
+ {
     let _ = NEEDS_DATABASE;
     let db = FavoritesDb::create().await;
     let mut probe = db.connection().await;
@@ -435,7 +444,9 @@ async fn qb_every_call_of_both_ports_is_an_error_when_the_table_is_gone_locked_u
                 failures.push(format!("{table} renamed: `{name}` ANSWERED"));
             }
             if failed && before != after {
-                failures.push(format!("{table} renamed: `{name}` failed but changed the database"));
+                failures.push(format!(
+                    "{table} renamed: `{name}` failed but changed the database"
+                ));
             }
         }
     }
@@ -473,7 +484,9 @@ async fn qb_every_call_of_both_ports_is_an_error_when_the_table_is_gone_locked_u
                 failures.push(format!("no privilege on {table}: `{name}` ANSWERED"));
             }
             if failed && before != after {
-                failures.push(format!("no privilege on {table}: `{name}` failed but changed the database"));
+                failures.push(format!(
+                    "no privilege on {table}: `{name}` failed but changed the database"
+                ));
             }
         }
         drop_role(&db, &role).await;
@@ -555,7 +568,9 @@ async fn qb_two_hundred_callers_at_the_production_pool_sizes_leave_exact_counts(
     let mut tasks = Vec::new();
     for _ in 0..64 {
         let (accounts, email) = (accounts.clone(), email.clone());
-        tasks.push(tokio::spawn(async move { accounts.provision(&user(&email)).await }));
+        tasks.push(tokio::spawn(async move {
+            accounts.provision(&user(&email)).await
+        }));
     }
     let mut answered = 0usize;
     let mut ids = std::collections::BTreeSet::new();
@@ -565,8 +580,15 @@ async fn qb_two_hundred_callers_at_the_production_pool_sizes_leave_exact_counts(
             ids.insert(row.id);
         }
     }
-    let rows = text(&mut probe, "SELECT count(*)::text AS v FROM app_users WHERE email = 'one@qb.test'").await;
-    assert_eq!(rows, "1", "64 first sign-ins of one e-mail left {rows} accounts");
+    let rows = text(
+        &mut probe,
+        "SELECT count(*)::text AS v FROM app_users WHERE email = 'one@qb.test'",
+    )
+    .await;
+    assert_eq!(
+        rows, "1",
+        "64 first sign-ins of one e-mail left {rows} accounts"
+    );
     assert_eq!(ids.len(), 1, "every answered caller read the same account");
     assert!(answered > 0);
 
@@ -614,15 +636,15 @@ async fn qb_two_hundred_callers_at_the_production_pool_sizes_leave_exact_counts(
         "SELECT count(*)::text AS v FROM server_license_assignments WHERE deactivated_at IS NULL",
     )
     .await;
-    let audited = text(
-        &mut probe,
-        "SELECT count(*)::text AS v FROM audit_log",
-    )
-    .await;
+    let audited = text(&mut probe, "SELECT count(*)::text AS v FROM audit_log").await;
     eprintln!("QB-COUNTS issued {issued} licences {made} open {open} audit {audited}");
     assert_eq!(made, issued.to_string(), "licences made != issues answered");
     assert_eq!(open, "20", "exactly one open assignment per server");
-    assert_eq!(audited, issued.to_string(), "an audit row per answered issue");
+    assert_eq!(
+        audited,
+        issued.to_string(),
+        "an audit row per answered issue"
+    );
     assert!(issued >= 20);
 
     // 200 attaches of ONE trial licence to different servers: at most one holds it
@@ -662,7 +684,10 @@ async fn qb_two_hundred_callers_at_the_production_pool_sizes_leave_exact_counts(
     )
     .await;
     eprintln!("QB-COUNTS trial attaches answered {attached}, servers holding it {holders}");
-    assert_eq!(holders, "1", "a trial licence is held by exactly one server");
+    assert_eq!(
+        holders, "1",
+        "a trial licence is held by exactly one server"
+    );
 }
 
 /// A storm of every licence unit at once on a few servers and licences (production favourites size 2): no deadlock, no trial held by two
@@ -687,7 +712,11 @@ async fn qb_a_mixed_storm_of_every_licence_unit_deadlocks_nowhere_and_keeps_its_
     let mut pool_of_licences = Vec::new();
     for i in 0..12 {
         // one trial per customer (a unique index): every trial licence has a customer of its own
-        let owner = if i % 3 == 0 { lic_fx.account().await } else { customer };
+        let owner = if i % 3 == 0 {
+            lic_fx.account().await
+        } else {
+            customer
+        };
         let mut spec = LifecycleLicenceSpec::in_force(owner);
         spec.trial = i % 3 == 0;
         pool_of_licences.push(lic_fx.licence(spec).await);
@@ -756,12 +785,17 @@ async fn qb_a_mixed_storm_of_every_licence_unit_deadlocks_nowhere_and_keeps_its_
             Err(e) => errors.push(e),
         }
     }
-    eprintln!("QB-STORM issued {issued} attached {attached} errors {}", errors.len());
+    eprintln!(
+        "QB-STORM issued {issued} attached {attached} errors {}",
+        errors.len()
+    );
     for e in errors.iter().take(5) {
         eprintln!("QB-STORM error: {e}");
     }
     assert!(
-        errors.iter().all(|e| !e.to_lowercase().contains("deadlock")),
+        errors
+            .iter()
+            .all(|e| !e.to_lowercase().contains("deadlock")),
         "a deadlock between the units: {errors:?}"
     );
     let audited = text(&mut probe, "SELECT count(*)::text AS v FROM audit_log").await;
@@ -776,7 +810,10 @@ async fn qb_a_mixed_storm_of_every_licence_unit_deadlocks_nowhere_and_keeps_its_
          WHERE l.is_trial AND a.deactivated_at IS NULL GROUP BY license_id HAVING count(DISTINCT server_id) > 1) t",
     )
     .await;
-    assert_eq!(trial_held_twice, "0", "a trial licence is held by two servers");
+    assert_eq!(
+        trial_held_twice, "0",
+        "a trial licence is held by two servers"
+    );
 }
 
 /// The production figure of the legacy read's server-side bound, asked of the SERVER (no sleep, no clock): the legacy `users` is a view

@@ -50,16 +50,33 @@ async fn qb_the_repository_set_runs_each_call_on_the_pool_of_its_class() {
     let lic_fx = RealLicenceFixture::connect(db.url()).await;
     let existing = acc_fx.account(AccountSpec::live("wired@qb.test")).await;
     let customer = lic_fx.account().await;
-    let licence = lic_fx.licence(LifecycleLicenceSpec::in_force(customer)).await;
+    let licence = lic_fx
+        .licence(LifecycleLicenceSpec::in_force(customer))
+        .await;
 
     // (name, which pool it must run on: 'a' account, 'f' favourites) and the call
     let (d0, f0, a0) = (counts(&directory), counts(&favourites), counts(&account));
-    repositories.accounts.by_email("wired@qb.test").await.expect("by_email");
+    repositories
+        .accounts
+        .by_email("wired@qb.test")
+        .await
+        .expect("by_email");
     repositories.accounts.by_id(existing).await.expect("by_id");
     let (d1, f1, a1) = (counts(&directory), counts(&favourites), counts(&account));
-    assert!(a1.since(a0).statements >= 2, "the lookups run on the ACCOUNT pool");
-    assert_eq!(f1.since(f0).statements, 0, "a lookup put a statement on the favourites pool");
-    assert_eq!(d1.since(d0).statements, 0, "a lookup put a statement on the directory pool");
+    assert!(
+        a1.since(a0).statements >= 2,
+        "the lookups run on the ACCOUNT pool"
+    );
+    assert_eq!(
+        f1.since(f0).statements,
+        0,
+        "a lookup put a statement on the favourites pool"
+    );
+    assert_eq!(
+        d1.since(d0).statements,
+        0,
+        "a lookup put a statement on the directory pool"
+    );
 
     // the first read of the acceptance (nothing is pending) is a lookup of the account pool
     repositories
@@ -72,7 +89,11 @@ async fn qb_the_repository_set_runs_each_call_on_the_pool_of_its_class() {
         a_accept.since(a1).statements >= 1,
         "the first read of the acceptance runs on the ACCOUNT pool"
     );
-    repositories.accounts.set_admin_flag(existing, true).await.expect("flag");
+    repositories
+        .accounts
+        .set_admin_flag(existing, true)
+        .await
+        .expect("flag");
     repositories
         .accounts
         .provision(&user("wired2@qb.test"))
@@ -84,23 +105,49 @@ async fn qb_the_repository_set_runs_each_call_on_the_pool_of_its_class() {
         .await
         .expect("legacy");
     let (d2, f2, a2) = (counts(&directory), counts(&favourites), counts(&account));
-    assert!(f2.since(f1).statements >= 3, "the writes and the legacy read run on the FAVOURITES pool");
+    assert!(
+        f2.since(f1).statements >= 3,
+        "the writes and the legacy read run on the FAVOURITES pool"
+    );
     assert_eq!(
         a2.since(a_accept).statements,
         0,
         "a write or the legacy read put statements on the account pool"
     );
-    assert_eq!(d2.since(d1).statements, 0, "the accounts port put a statement on the directory pool");
+    assert_eq!(
+        d2.since(d1).statements,
+        0,
+        "the accounts port put a statement on the directory pool"
+    );
 
-    repositories.licences.pause(licence, "wired").await.expect("pause");
-    repositories.licences.assignments(Uuid::new_v4()).await.expect("assignments");
+    repositories
+        .licences
+        .pause(licence, "wired")
+        .await
+        .expect("pause");
+    repositories
+        .licences
+        .assignments(Uuid::new_v4())
+        .await
+        .expect("assignments");
     repositories
         .licences
         .cancellation_state(licence)
         .await
         .expect("cancellation_state");
     let (d3, f3, a3) = (counts(&directory), counts(&favourites), counts(&account));
-    assert!(f3.since(f2).statements >= 3, "every licence call runs on the FAVOURITES pool");
-    assert_eq!(a3.since(a2).statements, 0, "a licence call put a statement on the account pool");
-    assert_eq!(d3.since(d2).statements, 0, "a licence call put a statement on the directory pool");
+    assert!(
+        f3.since(f2).statements >= 3,
+        "every licence call runs on the FAVOURITES pool"
+    );
+    assert_eq!(
+        a3.since(a2).statements,
+        0,
+        "a licence call put a statement on the account pool"
+    );
+    assert_eq!(
+        d3.since(d2).statements,
+        0,
+        "a licence call put a statement on the directory pool"
+    );
 }

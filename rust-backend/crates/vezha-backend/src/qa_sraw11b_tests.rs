@@ -97,7 +97,8 @@ async fn run_cases(cases: Vec<(&'static str, bool, bool, Call)>) {
     let mut failed: Vec<&'static str> = Vec::new();
     for (name, unit, on_account, make) in cases {
         let make = Arc::new(make);
-        let outcome = tokio::spawn(async move { into_a_hole(name, unit, on_account, &make).await }).await;
+        let outcome =
+            tokio::spawn(async move { into_a_hole(name, unit, on_account, &make).await }).await;
         if outcome.is_err() {
             failed.push(name);
         }
@@ -205,7 +206,10 @@ async fn into_a_hole(name: &str, unit: bool, on_account_pool: bool, make: &Call)
             break;
         }
     }
-    assert!(served_accounts, "{name}: the account pool is not served after the heal");
+    assert!(
+        served_accounts,
+        "{name}: the account pool is not served after the heal"
+    );
     let mut served_licences = false;
     for _ in 0..3 {
         let attempt = tokio::time::timeout(
@@ -219,7 +223,10 @@ async fn into_a_hole(name: &str, unit: bool, on_account_pool: bool, make: &Call)
             break;
         }
     }
-    assert!(served_licences, "{name}: the favourites pool is not served after the heal");
+    assert!(
+        served_licences,
+        "{name}: the favourites pool is not served after the heal"
+    );
     assert!(endpoint.accepted() > accepted, "{name}: on new connections");
 }
 
@@ -271,7 +278,12 @@ async fn db_every_call_of_the_accounts_port_into_a_black_hole_ends_at_its_bound(
                 shown(
                     a.accept_invitations(Uuid::new_v4(), "hole@x.test")
                         .await
-                        .map_err(|e| format!("accept failed: sqlstate {:?} (lost under the statement)", e.sqlstate)),
+                        .map_err(|e| {
+                            format!(
+                                "accept failed: sqlstate {:?} (lost under the statement)",
+                                e.sqlstate
+                            )
+                        }),
                 )
             }),
         ),
@@ -424,7 +436,10 @@ async fn db_a_first_sign_in_beside_a_locked_legacy_table_is_refused_and_creates_
         .await
         .expect("the account")
         .get(0);
-    assert_eq!(name, "Legacy Admin", "control: the account is the legacy row's");
+    assert_eq!(
+        name, "Legacy Admin",
+        "control: the account is the legacy row's"
+    );
 
     // control 2: a stranger, the legacy tables readable: 200, an ordinary account
     let token = app.stub.mint(&TokenSpec::user("stranger@qb.test"));
@@ -462,7 +477,10 @@ async fn db_a_first_sign_in_beside_a_locked_legacy_table_is_refused_and_creates_
             .await
             .expect("count")
             .get(0);
-        assert_eq!(rows, 0, "{email}: an account was created by a refused sign-in");
+        assert_eq!(
+            rows, 0,
+            "{email}: an account was created by a refused sign-in"
+        );
     }
     eprintln!("QB-HTTP first sign-ins beside a locked legacy table: {refused:?}");
 
@@ -479,4 +497,39 @@ async fn db_a_first_sign_in_beside_a_locked_legacy_table_is_refused_and_creates_
         .expect("the account")
         .get(0);
     assert_eq!(name, "Legacy Admin Two");
+}
+
+/// Plain tier: the lab seam of the account class (`SRAW11B_LAB_ACCOUNT_POOL`) is read ONLY in a test build. It is a runtime `cfg!(test)`, not a
+/// `#[cfg(test)]` item (`sraw2c_tests` reads the production half of the file up to the first such attribute), so a change of the guard to a
+/// condition that holds in production (`if true`) compiled, passed every test and let an environment variable of the operator resize the
+/// class the budget pins at eight. The variable's name may appear only inside the branch that `cfg!(test)` guards.
+#[test]
+fn the_lab_seam_of_the_account_class_is_read_only_under_cfg_test() {
+    let config = include_str!("bootstrap/config.rs");
+    let start = config
+        .find("fn account_class_size()")
+        .expect("the size of the account class");
+    let body = &config[start..];
+    let body = &body[..body.find("\n}\n").expect("the end of the function")];
+    let guard = body
+        .find("if cfg!(test) {")
+        .expect("the seam is under `if cfg!(test)`");
+    let name = body
+        .find("SRAW11B_LAB_ACCOUNT_POOL")
+        .expect("the seam reads its variable");
+    assert!(
+        guard < name,
+        "the variable of the lab seam is read outside the `cfg!(test)` branch"
+    );
+    let outside = &body[body.find("} else {").expect("the production branch")..];
+    assert!(
+        outside.contains("ACCOUNT_POOL_MAX_SIZE") && !outside.contains("env::var"),
+        "the production branch is the constant and reads no environment"
+    );
+    // and nothing else of the file reads the variable
+    assert_eq!(
+        config.matches("SRAW11B_LAB_ACCOUNT_POOL").count(),
+        2,
+        "the doc and the seam: no other reader of the variable"
+    );
 }

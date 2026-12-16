@@ -63,8 +63,12 @@ async fn qb_lab_the_legacy_reads_beside_the_licence_writes_on_the_favourites_cla
         let failed = Arc::new(AtomicUsize::new(0));
         let mut tasks = Vec::new();
         for r in 0..readers {
-            let (accounts, stop, served, failed) =
-                (accounts.clone(), stop.clone(), served.clone(), failed.clone());
+            let (accounts, stop, served, failed) = (
+                accounts.clone(),
+                stop.clone(),
+                served.clone(),
+                failed.clone(),
+            );
             tasks.push(tokio::spawn(async move {
                 let mut i = 0usize;
                 while !stop.load(Ordering::SeqCst) {

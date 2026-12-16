@@ -29,9 +29,7 @@ use tokio::net::{TcpListener, TcpStream};
 use uuid::Uuid;
 use vezha_adapter_postgres::{PgAccounts, PgLicences, PgPool};
 use vezha_application::accounts::Accounts;
-use vezha_application::licences::{
-    AssignLicence, IssueLicence, Licences, NewLicence,
-};
+use vezha_application::licences::{AssignLicence, IssueLicence, Licences, NewLicence};
 use vezha_application::testing::{
     AccountFixture, AccountSpec, LicenceFixture, LifecycleLicenceSpec, day_after,
 };
@@ -341,9 +339,13 @@ async fn once(
     // seed (on the fixtures' own connections)
     let (admin, customer) = (lic_fx.account().await, lic_fx.account().await);
     let server = lic_fx.server().await;
-    let held = lic_fx.licence(LifecycleLicenceSpec::in_force(customer)).await;
+    let held = lic_fx
+        .licence(LifecycleLicenceSpec::in_force(customer))
+        .await;
     lic_fx.assignment(server.server, held, -1, None).await;
-    let spare = lic_fx.licence(LifecycleLicenceSpec::in_force(customer)).await;
+    let spare = lic_fx
+        .licence(LifecycleLicenceSpec::in_force(customer))
+        .await;
     let paused = {
         let mut spec = LifecycleLicenceSpec::in_force(customer);
         spec.paused = true;
@@ -484,13 +486,7 @@ async fn once(
     let digest_after = text(&mut probe, DIGEST).await;
     let counts_after = text(&mut probe, COUNTS).await;
     let d = delta(&counts_before, &counts_after);
-    (
-        answer,
-        digest_before,
-        digest_after,
-        format!("{d:?}"),
-        fired,
-    )
+    (answer, digest_before, digest_after, format!("{d:?}"), fired)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -507,10 +503,10 @@ async fn qb_a_session_cut_at_every_round_trip_of_every_call_is_an_error_and_atom
         .ok()
         .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
     for case in CASES {
-        if let Some(only) = &only {
-            if !only.contains(&format!("{case:?}")) {
-                continue;
-            }
+        if let Some(only) = &only
+            && !only.contains(&format!("{case:?}"))
+        {
+            continue;
         }
         // the control: the untouched call, and the shape it leaves
         let (control_answer, _, _, success_delta, fired) = once(&db, *case, None).await;
@@ -542,7 +538,8 @@ async fn qb_a_session_cut_at_every_round_trip_of_every_call_is_an_error_and_atom
                     }
                     // by design (and as the old code was): `provision` is TWO autocommit statements, the upsert and the read-back of the
                     // row; a cut at the read-back (round trip 3 and later) is an error AFTER the upsert committed
-                    let by_design = matches!(case, Case::ProvisionNew | Case::ProvisionExisting) && n >= 3;
+                    let by_design =
+                        matches!(case, Case::ProvisionNew | Case::ProvisionExisting) && n >= 3;
                     if before != after_digest && !by_design {
                         failures.push(format!(
                             "{case:?} cut BEFORE round trip {n}: the database changed ({got_delta}) although the call failed"

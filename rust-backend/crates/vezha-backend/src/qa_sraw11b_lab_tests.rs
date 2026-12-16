@@ -36,9 +36,7 @@ fn env_number(name: &str, default: usize) -> usize {
 async fn app_with_one_user() -> (Arc<TestApp>, String) {
     let db = TestDb::create().await.expect("create the test database");
     let url = db.url().to_string();
-    let probe = connect_postgres(db.url(), "qb-lab")
-        .await
-        .expect("probe");
+    let probe = connect_postgres(db.url(), "qb-lab").await.expect("probe");
     probe
         .batch_execute(&format!(
             "INSERT INTO app_users (id, email, password, name) VALUES ('{USER}', 'crowd@x.test', 'oidc:x', 'Crowd')"
@@ -60,7 +58,11 @@ fn percentile(sorted: &[u128], p: f64) -> u128 {
 
 /// Samples the number of sessions of the test database (other than the sampler) every few milliseconds until stopped; the peak is the
 /// number of connections the process really opened.
-fn sampler(url: String, stop: Arc<AtomicBool>, peak: Arc<AtomicUsize>) -> tokio::task::JoinHandle<()> {
+fn sampler(
+    url: String,
+    stop: Arc<AtomicBool>,
+    peak: Arc<AtomicUsize>,
+) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         let Ok(probe) = connect_postgres(&url, "qb-sampler").await else {
             return;
