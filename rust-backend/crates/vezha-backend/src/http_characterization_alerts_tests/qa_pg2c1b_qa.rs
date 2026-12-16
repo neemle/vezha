@@ -899,16 +899,17 @@ async fn qa_a_replica_holds_at_most_its_three_pools_connections_under_a_crowd_of
             + defaults[0].min(directory)
             + defaults[0].min(account)
             + defaults[0].min(favorites),
-        // (VEZHA-29 S-RAW-11, 701.1: 22 and 43, were 20 and 41: the account class is 4, was 2, D9 of the user lookup)
-        22,
-        "a business-api replica: in-tree 10 + 6 + 4 + 2"
+        // (VEZHA-29 S-RAW-11b, 701.1: derived from `PINNED_ACCOUNT_POOL` (6); it was typed 22 and 43 by S-RAW-11 for an account class of 4,
+        // and 20 and 41 for 2)
+        10 + 6 + crate::sraw13b_tests::PINNED_ACCOUNT_POOL + 2,
+        "a business-api replica: in-tree 10 + 6 + the account class + 2"
     );
     assert_eq!(
         defaults.iter().sum::<usize>()
             + defaults[0].min(directory)
             + defaults[0].min(account)
             + defaults[0].min(favorites),
-        43,
+        31 + 6 + crate::sraw13b_tests::PINNED_ACCOUNT_POOL + 2,
         "one container per mode"
     );
 

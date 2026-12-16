@@ -342,12 +342,14 @@ fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_contain
     let repositories = business_api.min(REPOSITORY_POOL_MAX_SIZE)
         + business_api.min(ACCOUNT_POOL_MAX_SIZE)
         + business_api.min(FAVORITES_POOL_MAX_SIZE);
-    // (VEZHA-29 S-RAW-11, 701.1: 43 and 45, were 41 and 43: the account class is 4, was 2, D9 of the user lookup)
-    assert_eq!(defaults + repositories, 43);
+    // (VEZHA-29 S-RAW-11b, 701.1: derived from `PINNED_ACCOUNT_POOL` (6); typed 43 and 45 by S-RAW-11 for an account class of 4, 41 and 43
+    // before it)
+    let account_class = crate::sraw13b_tests::PINNED_ACCOUNT_POOL;
+    assert_eq!(defaults + repositories, 31 + 6 + account_class + 2);
     assert_eq!(
         defaults + repositories + reads,
-        45,
-        "one container per mode peaks at 45 (it was 43 from E-INC-8 to S-RAW-11)"
+        31 + 6 + account_class + 2 + 2,
+        "one container per mode peaks at the in-tree pools of the eight modes (31) + the directory, account and favourites classes + the incident reads (2)"
     );
 }
 

@@ -645,13 +645,20 @@ fn the_notification_pool_is_two_connections_and_a_replica_holds_twenty_two() {
     // connections missed D9, so the replica is 24 here: the audit class's 8 are counted in `qab_the_replicas_a_default_postgres_carries_are_pinned`)
     let in_tree = 10;
     assert_eq!(REPOSITORY_POOL_MAX_SIZE, 6);
-    assert_eq!(crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE, 4);
+    // (VEZHA-29 S-RAW-11b, 701.1: the size is `PINNED_ACCOUNT_POOL` (6), not a number of this test; 4 since S-RAW-11)
+    assert_eq!(
+        crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE,
+        crate::sraw13b_tests::PINNED_ACCOUNT_POOL
+    );
     let per_replica = in_tree
         + REPOSITORY_POOL_MAX_SIZE
         + crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE;
-    assert_eq!(per_replica, 24);
+    assert_eq!(
+        per_replica,
+        10 + 6 + crate::sraw13b_tests::PINNED_ACCOUNT_POOL + 2 + 2
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

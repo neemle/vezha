@@ -113,16 +113,17 @@ pub(crate) fn connection_budget() -> Budget {
 /// `REPOSITORY_POOL_MAX_SIZE` and every other pin are checked against the DERIVED budget, never against a number of their own.
 pub(crate) const PINNED_BUDGET: Budget = Budget {
     in_tree_all_modes: 31,
-    business_api_adapter_pools: 26,
+    // (VEZHA-29 S-RAW-11b: 30, was 26: the account class is 6, was 2 (S-RAW-11: 4); 31 + 30 + 20 = 81 and 10 + 30 = 40, were 77 and 36)
+    business_api_adapter_pools: 30,
     standalone_pools: 20,
-    replica: 36,
-    one_per_mode: 77,
+    replica: 40,
+    one_per_mode: 81,
 };
 
 /// What a default server carries: `max_connections` 100 and 3 kept for superusers.
 pub(crate) const DEFAULT_SERVER_USABLE: usize = 100 - 3;
 
-/// The budget the constants and the registries make IS the one pinned above (31 + 26 + 20 = 77 per container of every mode, 36 per
+/// The budget the constants and the registries make IS the one pinned above (31 + 30 + 20 = 81 per container of every mode, 40 per
 /// business-api replica), and what it means for a default server.
 #[test]
 fn the_connection_budget_is_what_the_owner_was_told() {

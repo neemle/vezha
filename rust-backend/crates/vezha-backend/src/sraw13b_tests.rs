@@ -299,8 +299,10 @@ fn the_connection_budget_of_a_replica_is_pinned_with_the_audit_class() {
     );
 }
 
-/// The account pool's size as pinned (see `ACCOUNT_POOL_MAX_SIZE`; 2 before VEZHA-29 S-RAW-11).
-const PINNED_ACCOUNT_POOL: usize = 4;
+/// The account pool's size as pinned (see `ACCOUNT_POOL_MAX_SIZE`; 2 before VEZHA-29 S-RAW-11, 4 there, 6 since S-RAW-11b: the budget
+/// of the request model, `rust-backend/TESTING.md` `## VEZHA-29 S-RAW-11b`, section 5). THE one typed copy of the size: the tests that
+/// pin a sum with the account class in it (`pg2b_small_fixes_tests`, `notification_channels_tests`, `qa_pg2c1b_qa`, `qa_einc8`) read this.
+pub(crate) const PINNED_ACCOUNT_POOL: usize = 6;
 
 /// The agent pool's size as pinned (see `AGENT_POOL_MAX_SIZE`).
 const PINNED_AGENT_POOL: usize = 6;
