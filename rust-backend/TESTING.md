@@ -83056,7 +83056,7 @@ Sources read: the pinned ones of `Cargo.lock` (diesel-async 0.10.0, diesel 2.4.0
 | layer | what was planted | result |
 |---|---|---|
 | `test-check-sql-lint.sh` (fake cargo, real scripts) | 34 new cases: each of the 12 paths removed from the config and not reported by the canary (the two new ones included), a corpus shape not reported (s22, s22b, s29, s01, s20, s34, s35, s06), a control or an uncompiled shape reported (s16, s19b, c01, c03, c07), a shape reported under another path, a report outside every block, the corpus not compiled, a block without a row, a row without a block, a renamed marker, a shape recorded as caught by NEITHER layer (s22, c07), a row naming a path outside the class, a control row with a path, the corpus source gone, a corpus file that exists before the run, a failed canary run that leaves the corpus file, the required rows of S-RAW-12d, the shape count | **217 cases, 177 planted failures red as planted, 0 unexpected** (183 / 147 before); first run 45 red that were my fake's (deviation 3), then green |
-| `test-check-sql-lint-mutants.sh` | the 14 mutants of this slice (167 to 180: the two toml typos, the script list, the canary uses, the corpus check skipped, the corpus not compiled with the canary, the corpus file not removed / not refused before the run, the NEITHER rule off, the controls may be reported, a stray report ignored, a block without a row accepted, a row without a block accepted) and the 116 + 5 of the earlier slices | RUNNING at the time of this commit on the merged tree (5 parallel shards); the result is appended below in "Mutants: result" |
+| `test-check-sql-lint-mutants.sh` | the 14 mutants of this slice (167 to 180: the two toml typos, the script list, the canary uses, the corpus check skipped, the corpus not compiled with the canary, the corpus file not removed / not refused before the run, the NEITHER rule off, the controls may be reported, a stray report ignored, a block without a row accepted, a row without a block accepted) and the 116 + 5 of the earlier slices | **all 130 killed, 0 survived**, on the merged tree `/gate2` (the 14 of this slice, the 5 of S-RAW-12c, the 111 older ones; run in parallel shards of the self-test, each shard with its own unmutated control run, which was green every time); the 14 new ones were killed by their named planted cases (167, 168, 169, 173 by the first PASS case of the self-test: a typo or a missing path breaks the whole run; 170, 171 by the canary-text check; 172 and 177 to 180 by the corpus cases; 174 by the failed-run case; 175 by the leftover-file case; 176 by the NEITHER case) |
 | `test-get-result-scan-mutants.sh` (new) | 19 mutants of the text scan: the function-level rule off, every site in a transaction, `load_iter` / `update_and_fetch` / `save_changes` / `internal_load` not readers, only one crate scanned, the chain rule off, the path form unseen, `*_tests` files skipped, **M11** (the judgement restricted to the adapter), **M12** (the crate listing narrowed to two), the innermost function instead of the outermost (QF-2), the signature rule off, the helper rule off in the chain, a reader outside every function not exposed, a corpus block named by any site, a missing crate not reported, the trap not planted | **19 killed, 0 survived** on the final file (M11 by `no_write_is_read_with_a_reader_that_drops_the_stream_outside_a_transaction`, M12 by four tests and by the crate listing); four (16, 18, 19, 20) survived the first run and the tests were strengthened (section 4) |
 | `test-baseline-guard.sh` | an edit of each of the corpus source, the corpus table, `get_result_on_writes.rs`, `first_row_contract.rs` is a `guard-paths` finding (4 cases) | **249 cases, 169 planted red, 0 unexpected** (245 / 165 before) |
 | the real scan on the real tree | `the_real_tree_has_no_builder_helper_and_no_builder_signature_that_a_reader_could_hide_in` | it failed on my first version of `returns_a_builder` (the `where Self: LoadQuery` of `FirstRow::first_row`): the plant that the tree itself made |
@@ -83133,3 +83133,62 @@ Sources read: the pinned ones of `Cargo.lock` (diesel-async 0.10.0, diesel 2.4.0
 **Commits.** Authored by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend; `.claude/` not committed; nothing pushed, no workflow triggered, no ticket created.
 
 **Cleanup.** The containers `sraw12d-w` and `sraw12d-pg` (`docker stop`, then `docker rm -v`, no `-f`, one call each), the network `sraw12d-net`, the scratch files of this session, and the contents of the worktree `.claude/worktrees/sraw12d` (`git worktree remove`, no `--force`); the branch `run8-sraw12d` stays. `C:` had 68 GB free at the start and at the end; never below 40 GB.
+
+### 11. Appendix: the corpus table, shape by shape (`ci/sql-lint/corpus.txt`, generated from it)
+
+"Compiler layer" is what clippy (`--force-warn clippy::disallowed_methods`) reports in the shape's block; "text scan" is `tests/get_result_on_writes.rs`. The 46 evasion shapes and the 6 controls (s16, s17, s18, s18b, s19, s19b); **caught by neither layer: none**.
+
+| shape | compiler layer (clippy) | text scan | what it is |
+|---|---|---|---|
+| s01 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | control: the plain method on a write |
+| s02 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | UFCS, short path |
+| s03 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | UFCS, fully qualified |
+| s04 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | `use .. as R; R::get_result(..)` |
+| s05 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | re-export through a module, method form |
+| s05b | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | re-export through a module, path form |
+| s06 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | wrapper fn taking `impl LoadQuery` (text: the signature names a builder type; S-RAW-12d) |
+| s07 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | generic fn over the builder (same rule) |
+| s08 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | async closure |
+| s09 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | the method as a function value |
+| s10 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | local macro_rules! expanding to the reader (text: a reader in a macro body is exposed; S-RAW-12d) |
+| s11 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | #[allow(clippy::disallowed_methods)] on the item: --force-warn is the level no attribute lowers |
+| s12 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | inner #![allow] on a module |
+| s13 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | #[expect(..)] |
+| s14 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | #[cfg_attr(all(), allow(..))] |
+| s15 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | #[allow(clippy::all)] #[allow(warnings)] |
+| s16 | quiet | quiet (control) | control: a method `get_result` of ANOTHER type |
+| s17 | quiet | quiet (control) | control: `load` reads to the end of the answer |
+| s18 | quiet | quiet (control) | control: `get_results` |
+| s18b | quiet | quiet (control) | control: `execute` |
+| s19 | quiet | quiet (control) | control: `first` on a SELECT (it needs LimitDsl: it cannot be a write) |
+| s19b | quiet | quiet (control) | control: crate::call::FirstRow::first_row, the one reader of the crate |
+| s20 | **reported**: `diesel_async::RunQueryDsl::load_stream` | **named** | the row stream handed out |
+| s21 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | behind map and `?` |
+| s22 | **reported**: `diesel_async::methods::LoadQuery::internal_load` | **named** | QF-1 of the S-RAW-12c QA: the method that every reader calls, UFCS (was NEITHER layer) |
+| s22b | **reported**: `diesel_async::methods::LoadQuery::internal_load` | **named** | QF-1: the trait path form (was NEITHER layer) |
+| s22c | **reported**: `diesel_async::methods::LoadQuery::internal_load` | **named** | QF-1: the EXACT shape of tests/qa_sraw12c_ban_hole.rs (the database proof that Ok(Some(10)) and 0 rows stored were real): it does not pass the guard a |
+| s23 | **reported**: `diesel_async::AsyncConnectionCore::load` | quiet | compiler only: `load` is the safe reader's name, not text-checkable |
+| s24 | **reported**: `diesel_async::AsyncConnectionCore::load` | quiet | compiler only: the same, UFCS |
+| s25 | **reported**: `diesel_async::SaveChangesDsl::save_changes` | **named** | get_result inside the library |
+| s26 | **reported**: `diesel_async::UpdateAndFetchResults::update_and_fetch` | **named** | get_result inside the library |
+| s27 | **reported**: `diesel::RunQueryDsl::get_result` | **named** | the BLOCKING get_result on the connection wrapper |
+| s28 | **reported**: `diesel::RunQueryDsl::load_iter` | **named** | the blocking cursor handed out |
+| s29 | **reported**: `diesel::query_dsl::LoadQuery::internal_load` | **named** | QF-1: the blocking method that every blocking reader calls (was NEITHER layer) |
+| s30 | **reported**: `diesel::connection::LoadConnection::load` | quiet | compiler only: the blocking connection's own `load`, not text-checkable |
+| s31 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | inside a spawned task |
+| s32 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | beside a boxed closure binding |
+| s33 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | a trait default method |
+| s34 | **reported**: `diesel_async::RunQueryDsl::get_result` | quiet | inside `conn.transaction`: the compiler ban is about the reader (immune by construction, the scan leaves it) |
+| s35 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | the builder returned by a helper fn (text: a crate fn that returns a builder is a write; S-RAW-12d) |
+| s36 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | the helper's builder through a wrapper fn (text: the wrapper's signature) |
+| c01 | quiet | **named** | #[cfg(windows)]: no configuration compiles it, the text scan does |
+| c02 | quiet | **named** | #[cfg(feature = "qa_never")]: the same |
+| c03 | quiet here, reported by the matching production configuration (measured) | **named** | musl only |
+| c04 | quiet here, reported by the matching production configuration (measured) | **named** | release only |
+| c05 | quiet here, reported by the matching production configuration (measured) | **named** | aarch64 only |
+| c06 | reported in a test target only | **named** | a #[cfg(test)] module: the production runs do not compile it, the text scan does |
+| c07 | quiet | **named** | QF-6: a helper's builder under #[cfg(windows)]: no compiler, and the text scan closes it since S-RAW-12d |
+| t01 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | QF-2: a nested fn between the write and the reader (the text scan used to miss it) |
+| t02 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | QF-2: the nested fn first, the write on a let |
+| x01 | reported (measured by hand) | **named** | a macro_rules! of ANOTHER crate that expands to the reader (QF-4: clippy DOES report it at the call site; the text scan names the reader where the mac |
+| x02 | reported (measured by hand) | quiet | a function-like proc macro of another crate that builds the call from a string (QF-4: reported by clippy; the text scan cannot see inside a string) |
