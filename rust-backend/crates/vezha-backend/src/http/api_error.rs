@@ -142,6 +142,19 @@ impl ApiError {
 /// Code of the 503 `PgPool::get` answers when it cannot hand out a connection.
 pub(crate) const ERR_POOL_UNAVAILABLE: u64 = 0x00090001;
 
+/// Code of the 503 the cluster audit READ answers when the place a page takes was not free within the wait a reader may make (VEZHA-29
+/// S-RAW-13d, QC-F5 of the S-RAW-13c QA): the same status and the same `Retry-After` as the pool's refusal, a code and a message of its own,
+/// so that a client and an alert that counts [`ERR_POOL_UNAVAILABLE`] (an outage of the database) do not count a reader that asked while
+/// another page was still running. Carries nothing of the gate, the pool or the table.
+pub(crate) const ERR_AUDIT_READ_BUSY: u64 = 0x00090002;
+
+impl ApiError {
+    /// The audit read is busy (see [`ERR_AUDIT_READ_BUSY`]): a 503 to retry, `Retry-After` the platform's (5 s).
+    pub(crate) fn audit_read_busy() -> Self {
+        Self::service_unavailable(ERR_AUDIT_READ_BUSY, "audit log busy, retry")
+    }
+}
+
 /// The `Retry-After` of every 503 an [`ApiError`] answers (VEZHA-214), in seconds. Short on
 /// purpose: the outages these answers describe are a restarting database or a dropped
 /// connection, and a client that backs off by this long (the frontend's refresh policy reads

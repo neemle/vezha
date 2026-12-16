@@ -69,8 +69,16 @@ pub(crate) async fn get_audit_by_cluster(
         )
         .await
         .map_err(|failure| {
+            // VEZHA-29 S-RAW-13d (QC-F5 of the S-RAW-13c QA): a reader that found the audit read busy is told so, not that the database
+            // is down: the pages of the audit read run one at a time (`AUDIT_PAGE_CONCURRENCY`) and this one waited for its place in vain
+            if failure.step == PageStep::Busy {
+                tracing::debug!(error = %failure, "the audit read is busy, the answer is a 503 to retry");
+                return ApiError::audit_read_busy();
+            }
             let message = match failure.step {
-                PageStep::Connect | PageStep::Rows => "failed to list audit entries",
+                PageStep::Busy | PageStep::Connect | PageStep::Rows => {
+                    "failed to list audit entries"
+                }
                 PageStep::Exists => "failed to inspect database schema",
                 PageStep::Count => "failed to count audit entries",
             };
@@ -154,24 +162,23 @@ pub(crate) fn mcp_token_actor_label(metadata: &serde_json::Value) -> String {
 /// **The wait for the answer is bounded (VEZHA-29 S-RAW-13c, QF-2 of the S-RAW-13b QA).** The session paths write the `TerminalClose` row
 /// BEFORE they release the socket, so a write that is never answered would hold a user's session: a write issued into a network black
 /// hole within the verify window of its connection waited for the kernel's `tcp_user_timeout` (30 s; the kernel's 15 minutes where an
-/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the pool's
-/// statement bound plus a grace (15.1 s on the audit pool: `PgPool::statement_bound`, one rung of the pool ladder between the
-/// repositories' `statement_timeout` and `tcp_user_timeout`), throws that connection away (it is never handed out again) and answers
-/// `ConnectionLost`; this function counts it like every other lost row (`record_audit_write_failure`: the count, one ERROR line, the
-/// action still done). There is NO retry-once instead: where the answer is what was lost the statement had run, and the S-RAW-13b QA
+/// operator's connection string removes the guard). The adapter now gives up on a statement that is not answered within the write bound
+/// (S-RAW-13d, QC-F3 of the S-RAW-13c QA: `AUDIT_WRITE_BOUND`, 3 s, measured; it was the pool's statement bound plus a grace, 15.1 s on the
+/// audit pool, which held a session end 15 s and 20 s with typed lines queued behind it, and the pool's bound is still the cap of the
+/// write bound) and answers `ConnectionLost`; this function counts it like every other lost row (`record_audit_write_failure`: the count,
+/// one ERROR line, the action still done). **The cut releases the caller, not the statement (S-RAW-13e, QD-F1 of the S-RAW-13d QA):** the
+/// insert runs in a task that keeps the statement and its connection until the server answers or the pool's statement bound ends it, so
+/// the connection is NOT thrown away every 3 s (a lock on `audit_log` of 10 s or more did that, and was worse than the 15.1 s it
+/// replaced), and the row of a write that was cut may still be stored by the server later: a row counted as lost that is in the table (an
+/// over-count). There is NO retry-once instead: where the answer is what was lost the statement had run, and the S-RAW-13b QA
 /// measured a DUPLICATE row at 27 of 27 server-to-client cut positions with one; a bounded loss that is counted is the policy, a second
 /// row in an audit log is not.
 ///
-/// **Known limit, judged and kept (VEZHA-29 S-RAW-13b, QF-7 of the S-RAW-13 QA; the same on the tree before the move):** the write runs in
-/// the future of the caller. A request that is DROPPED (the client went away) while its row is being written leaves the row absent and
-/// nothing counted, because a dropped future runs no more code. The window is the checkout of a connection and the one statement: the
-/// sweep of `qa_sraw13_cancel_sweep` (the future dropped after its n-th poll) finds the row absent for polls 1 to 3 and the call complete
-/// at poll 4 on a pool whose connection is still to be opened, never a row twice, the pool serving the next call (the tree before the
-/// move: absent at poll 1, PRESENT at poll 2 because the statement had been sent, complete at poll 3; S-RAW-2c's window removes the
-/// verifying round trip of a hot connection, which is the one await the QA counted that the old path never had). Detaching the write (a
-/// spawned task) would close the window, at a price this move does not make: a stalled database would then hold the audit pool's
-/// connection to the statement bound (15 s) for every dropped request instead of releasing it at the drop. Recorded as a hardening for
-/// the owner.
+/// **A dropped request (VEZHA-29 S-RAW-13b, QF-7 of the S-RAW-13 QA; narrowed by S-RAW-13e):** the checkout of the connection still runs in
+/// the future of the caller, so a request that is DROPPED (the client went away) while it WAITS for a connection leaves the row absent
+/// and nothing counted, because a dropped future runs no more code (the sweep of `qa_sraw13_cancel_sweep`). Once the connection is taken
+/// the insert is a task of its own: a request dropped after that has its row written all the same (the statement is sent and runs to
+/// its end), never a row twice, and a failure of that insert is not counted because nobody is left to count it.
 pub(crate) async fn write_audit_log(
     audit: &dyn AuditLog,
     cluster_id: Uuid,

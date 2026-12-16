@@ -95,10 +95,11 @@ impl PoolConfig {
         }
     }
 
-    /// The default size of the pools of one mode (VEZHA-33): the architect's estimate from what the
-    /// mode runs, under Postgres's default `max_connections` of 100 with one container per mode (the
-    /// rule for the deployment notes: the sum of `max_size` over all replicas stays at 70 or below, the
-    /// rest is for the private connections of the audit retention and the vacuum, and for operators).
+    /// The default size of the IN-TREE pool of one mode (VEZHA-33): the architect's estimate from what the mode runs. It is one term of
+    /// the connection budget of a container; the budget (this pool, the adapter classes of the business API, the MCP store of the
+    /// standalone ingress and enrolment containers) and what it means for the server's `max_connections` are stated, and pinned
+    /// against the constants, at `bootstrap::config::REPOSITORY_POOL_MAX_SIZE`. (This doc used to name a rule about the sum over all
+    /// replicas that no code reads and no number kept.)
     pub(crate) fn default_max_size(mode: crate::ServiceMode) -> usize {
         use crate::ServiceMode::{
             AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,

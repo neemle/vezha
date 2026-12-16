@@ -404,9 +404,26 @@ pub(crate) struct TestAppBuilder {
     /// (integration 9) The pool the start warmed is cooled back to ONE connection once the app is
     /// built: the fault-injection tests (`database_through`) were written for a one-connection pool.
     cold_pool: bool,
+    /// (VEZHA-29 S-RAW-13e) A decorator of the audit port, applied to the assembled state before the router is built from it: a test
+    /// that counts the calls the router makes to the port (`qac_the_unauthorised_never_reach_the_gate_..`) counts REQUESTS, not seconds.
+    audit_wrap: Option<AuditWrap>,
 }
 
+/// What [`TestAppBuilder::wrap_audit_port`] takes.
+type AuditWrap =
+    Box<dyn FnOnce(Arc<dyn vezha_application::AuditLog>) -> Arc<dyn vezha_application::AuditLog>>;
+
 impl TestAppBuilder {
+    /// (VEZHA-29 S-RAW-13e) The audit port of the app is `wrap(the port of the composition root)`.
+    pub(crate) fn wrap_audit_port(
+        mut self,
+        wrap: impl FnOnce(Arc<dyn vezha_application::AuditLog>) -> Arc<dyn vezha_application::AuditLog>
+        + 'static,
+    ) -> Self {
+        self.audit_wrap = Some(Box::new(wrap));
+        self
+    }
+
     /// (VEZHA-33 F2) The business pool of the app is `pool`: a fault endpoint's, one that never
     /// connects (`PgPool::unconnected`), any. The start-up (schema, legacy-user sync) does not
     /// run: there is no database behind it unless the pool has one, and then the test seeded it.
@@ -545,6 +562,17 @@ impl TestAppBuilder {
         } else {
             state
         };
+        let state = match self.audit_wrap {
+            Some(wrap) => {
+                let mut owned = (*state).clone();
+                owned.ports = Arc::new(vezha_application::Ports {
+                    audit_log: wrap(owned.ports.audit_log.clone()),
+                    ..(*owned.ports).clone()
+                });
+                Arc::new(owned)
+            }
+            None => state,
+        };
         let router = build_router(state.clone(), self.expose_swagger);
         TestApp {
             router,
@@ -626,6 +654,7 @@ impl TestApp {
             business_db_url: None,
             business_pool: None,
             cold_pool: false,
+            audit_wrap: None,
         }
     }
 

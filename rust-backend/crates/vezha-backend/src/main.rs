@@ -388,6 +388,12 @@ mod qa_sraw13c_lab_tests;
 #[cfg(test)]
 mod qa_sraw13c_tests;
 #[cfg(test)]
+mod qa_sraw13d_tests;
+#[cfg(test)]
+mod qa_sraw13e_session_lab_tests;
+#[cfg(test)]
+mod qa_sraw13e_tests;
+#[cfg(test)]
 mod sraw13b_pool_lab_tests;
 #[cfg(test)]
 mod sraw13b_tests;
@@ -395,6 +401,18 @@ mod sraw13b_tests;
 mod sraw13c_lab_tests;
 #[cfg(test)]
 mod sraw13c_tests;
+#[cfg(test)]
+mod sraw13d_db_tests;
+#[cfg(test)]
+mod sraw13d_lab_tests;
+#[cfg(test)]
+mod sraw13d_tests;
+#[cfg(test)]
+mod sraw13e_db_tests;
+#[cfg(test)]
+mod sraw13f_db_tests;
+#[cfg(test)]
+mod sraw13f_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]

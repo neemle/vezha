@@ -711,66 +711,47 @@ async fn qab_the_first_write_into_a_black_hole_by_idle_gap() {
 /// unseen. (Worst case: every pool full, the retention and the vacuum's private connections not counted, as in the PG2c-1b accounting.)
 #[test]
 fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
-    use crate::ServiceMode::{
-        AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
-        Notifications,
-    };
-    use crate::bootstrap::config::{
-        ACCOUNT_POOL_MAX_SIZE, AUDIT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE,
-        REPOSITORY_POOL_MAX_SIZE,
-    };
-    let in_tree = |m| crate::pg_pool::PoolConfig::default_max_size(m);
-    let one_per_mode_in_tree: usize = [
-        BusinessApi,
-        Enrollment,
-        Ingress,
-        LiveView,
-        AlertEvaluator,
-        Notifications,
-        AuditExport,
-        DbMigrator,
-    ]
-    .into_iter()
-    .map(in_tree)
-    .sum();
-    let adapter_pools = REPOSITORY_POOL_MAX_SIZE
-        + ACCOUNT_POOL_MAX_SIZE
-        + FAVORITES_POOL_MAX_SIZE
-        + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + AUDIT_POOL_MAX_SIZE
-        + vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
-    // VEZHA-29 S-RAW-7b (QF-7 of the S-RAW-7 QA): the other processes that build pools of the adapter. The standalone ingress and enrolment
-    // processes hold the MCP store's favourites pool and an agent pool (`min(the mode's in-tree pool, AGENT_POOL_MAX_SIZE)`), the alert
-    // evaluator the incident reads' pool and a lazy agent pool of its own. (The favourites and incident-read pools were not counted before.)
-    let agent_of = |m| in_tree(m).min(vezha_adapter_postgres::AGENT_POOL_MAX_SIZE);
-    let other_processes = (FAVORITES_POOL_MAX_SIZE + agent_of(Ingress))
-        + (FAVORITES_POOL_MAX_SIZE + agent_of(Enrollment))
-        + (crate::bootstrap::config::INCIDENT_READS_POOL_MAX_SIZE + agent_of(AlertEvaluator));
-    let per_extra_replica = in_tree(BusinessApi) + adapter_pools;
-    let fixed = one_per_mode_in_tree + adapter_pools + other_processes;
+    // VEZHA-29 S-RAW-13f (the merge of S-RAW-13d and S-RAW-7b): ONE computed figure. This test used to derive its own (55 on the audit
+    // chain, 75 on main: the agent pool of S-RAW-7b and the pools of the standalone containers); it reads the budget the registries and
+    // the constants make (`sraw13d_tests::connection_budget`) and the typed pin of the owner's figures that sits next to it
+    // (`PINNED_BUDGET`), and states what they mean for a default server.
+    // The real LIMIT of the connection budget (S-RAW-13b QA, QF-3: the documented "sum over all replicas stays at 70 or below" is read by no
+    // code; the only hard limit is the server's `max_connections`, 100 unless the deployment sets it): one container per mode holds the
+    // in-tree pools of every mode, the business API's adapter pools and the pools of the standalone containers; every ADDITIONAL
+    // business-api replica adds its own in-tree pool and all its adapter pools. With the 3 connections PostgreSQL keeps for superusers,
+    // `fixed + extra * k <= 97` gives the number of extra replicas a default server carries. (Worst case: every pool full, the retention
+    // and the vacuum's private connections not counted, as in the PG2c-1b accounting.)
+    use crate::sraw13d_tests::{DEFAULT_SERVER_USABLE, PINNED_BUDGET, connection_budget};
+    let budget = connection_budget();
     assert_eq!(
-        one_per_mode_in_tree, 31,
+        budget, PINNED_BUDGET,
+        "the budget moved: the owner's decision, in the doc of REPOSITORY_POOL_MAX_SIZE and TESTING.md"
+    );
+    assert_eq!(
+        budget.in_tree_all_modes, 31,
         "the in-tree pools of the eight modes"
     );
     assert_eq!(
-        adapter_pools, 26,
-        "the business API's adapter pools (20 before the agent pool, 24 with the pool of four of S-RAW-7)"
+        budget.business_api_adapter_pools, 26,
+        "the business API's adapter pools: 6 + 2 + 2 + 2 + 8 + 6 (20 before the agent pool, 24 with the pool of four of S-RAW-7)"
     );
     assert_eq!(
-        other_processes, 18,
-        "ingress 8, enrolment 6, alert evaluator 4"
+        budget.standalone_pools, 20,
+        "ingress 8, enrolment 6, alert evaluator 4 (S-RAW-7b) and the notification worker 2 (S-RAW-12, counted since S-RAW-13f)"
     );
     assert_eq!(
-        per_extra_replica, 36,
+        budget.replica, 36,
         "what one more business-api replica adds (30 before the agent pool)"
     );
-    let reserved_and_headroom = 3; // superuser_reserved_connections
-    let extra_replicas = (100 - reserved_and_headroom - fixed) / per_extra_replica;
-    assert_eq!(fixed, 75, "one container per mode, every pool full");
+    assert_eq!(
+        budget.one_per_mode, 77,
+        "one container per mode, every pool full"
+    );
+    let extra_replicas = (DEFAULT_SERVER_USABLE - budget.one_per_mode) / budget.replica;
     assert_eq!(
         extra_replicas, 0,
         "a default server (max_connections 100) carries the stack ONCE with every pool full; a second business-api replica needs \
-         max_connections of at least 114 or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
+         max_connections of at least 116 or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
          pools were counted: (100 - 3 - 51) / 30)"
     );
 }

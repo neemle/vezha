@@ -292,29 +292,34 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// authenticated request (the sign-in family and the session watchdog's tick included): a request makes up to five checkouts one after
 /// the other (the account, the cluster, the owner, the member row, the grant: counted by `pg2c3_checkouts`), a remote-control tick eight
 /// (the account, the server's cluster, the owner and the member row twice, the pause, the licence), and the pool is the first queue every
-/// one of them meets. The pools of one process share one Postgres (`max_connections`, the rule of
-/// `PoolConfig::default_max_size`: the sum of the sizes over all replicas stays at 70 or below). The pool is lazy and grows on demand,
+/// one of them meets. The pools of one process share one Postgres, whose `max_connections` is the only limit (no code reads a rule about
+/// the sum over the replicas; the budget is below). The pool is lazy and grows on demand,
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
 /// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8
 /// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) + 6 (the agent runtime, VEZHA-29 S-RAW-7b: [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`],
 /// 4 in S-RAW-7) = **36** connections (22 before the audit class, 30 with it, 34 with the agent pool of S-RAW-7 as built). **The server's side
-/// of that number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA; S-RAW-7b, QF-7 of the S-RAW-7 QA; pinned by
-/// `qab_the_replicas_a_default_postgres_carries_are_pinned` and `agent_pool_budget_tests`): no code reads the rule "the sum over all replicas
-/// stays at 70 or below", the only hard limit is the server's `max_connections` (PostgreSQL's 100 unless the deployment sets another, keeping
-/// 3 for superusers). One container of every mode holds, every pool full, 31 (the in-tree pools of the eight modes) + 26 (the business API's
-/// adapter pools: 6 + 2 + 2 + 2 + 8 + 6) + 8 (the standalone ingress: the MCP store's favourites pool 2 + its agent pool of min(6, 6)) + 6
-/// (the standalone enrolment: 2 + min(4, 6)) + 4 (the alert evaluator: the incident reads 2 + the lazy agent pool of its own, min(2, 6), that
-/// reads the licence of every server it evaluates) = 75 at most; every further business-api replica adds 36, so on a default server the stack
-/// fits ONCE with every pool full and a second business-api replica comes to 111 and fails with `too many clients` under load (the pools are
-/// lazy: a quiet replica holds a connection or two per class, the full 36 is the worst case, and the audit and agent pools never shrink once a
-/// burst has grown them). The owner checks the real replica count and `max_connections` of the stack before this is deployed, then raises
-/// `max_connections` (two replicas need 111 + 3 = 114 and headroom, three 147 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
+/// of that number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA, S-RAW-13d, QC-F4 of the S-RAW-13c QA, S-RAW-7b, QF-7 of the
+/// S-RAW-7 QA, and S-RAW-13f, QE-F2 of the S-RAW-13e QA; pinned by `the_doc_of_the_pool_budget_states_the_budget_the_constants_make`, which
+/// DERIVES every figure below from the constants, the registries [`ADAPTER_POOL_CLASSES`] and `STANDALONE_POOL_CLASSES` and the list of the
+/// modes, with no number typed, so a class or a mode that grows makes this paragraph wrong and that test red): no code reads a rule about the
+/// sum over all replicas, the only hard limit is the server's `max_connections` (PostgreSQL's 100 unless the deployment sets another, keeping
+/// 3 for superusers). One container of every mode holds, every pool full, at most 31 (the in-tree defaults of the eight modes) + 26 (the
+/// business API's adapter pools) + 20 (the pools of the standalone containers, one line each in `STANDALONE_POOL_CLASSES`: the ingress 8
+/// (the MCP store's favourites pool 2 + its agent pool of min(6, 6)), the enrolment 6 (2 + min(4, 6)), the alert evaluator 4 (the incident
+/// reads 2 + the lazy agent pool of its own, min(2, 6), that reads the licence of every server it evaluates) and the notification worker 2
+/// (the personal channels on the favourites class, S-RAW-12: it was in no figure before S-RAW-13f)) = **77**; every further business-api
+/// replica adds 36, so on a default server the stack fits ONCE with every pool full and a second business-api replica comes to 113 and fails
+/// with `too many clients` under load (the pools are lazy: a quiet replica holds a connection or two per class, the full 36 is the worst case,
+/// and the audit and agent pools never shrink once a burst has grown them). The metrics pool of each container (`PgPool::new(.., "metrics")`,
+/// at most 4 and at most the mode's default) is on the metrics database, which may be the same server (the stack is the owner's: not verified
+/// here) and is NOT in these figures. The owner checks the real replica count and `max_connections` of the stack before this is deployed, then
+/// raises `max_connections` (two replicas need 113 + 3 = 116 and headroom, three 149 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
-/// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of 22 per replica is
-/// unchanged), so that a lock on the member rows, which fills this pool with gate reads that wait for it, cannot turn away the sign-in.
+/// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of that time, 22 per replica, was
+/// unchanged by the carve-out; the figure of today is above), so that a lock on the member rows, which fills this pool with gate reads that wait for it, cannot turn away the sign-in.
 /// Eight, not four (PG2c-1 QA F-1, measured in `## VEZHA-35 PG2c-1b`): every gate of the platform reads on this pool, up to four
 /// checkouts one after the other (the server's cluster, the owner, the member row, the grant: never two held at once, so a pool of ONE
 /// serves every gate), and a crowd of 2000 gate calls at once on a host under load refused 40 to 200 of every 500 at a pool of four;
@@ -417,7 +422,8 @@ pub(crate) fn favorites_pool_config(
 /// is the one write of the platform whose rate is set by the CROWD: the favourites class of two connections carried about 300 inserts a
 /// second and above that every row waited for the 5 s acquire bound and was lost (counted, fail-open: the policy of the audit pipeline).
 /// The number is measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`, section 2; the per-replica budget is
-/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this = **22 + this = 30**; the pool is lazy and opens
+/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this + 6 (agent) = **22 + this + 6 = 36** (30 before the
+/// agent class of S-RAW-7b; the figure is the doc of [`REPOSITORY_POOL_MAX_SIZE`]'s and is pinned there); the pool is lazy and opens
 /// only what the concurrency asks for, and the in-tree pool, which carried the audit rows before S-RAW-13, no longer does. (The
 /// connections of a whole deployment against the server's `max_connections`: see [`REPOSITORY_POOL_MAX_SIZE`].)
 pub(crate) const AUDIT_POOL_MAX_SIZE: usize = 8;
@@ -432,6 +438,56 @@ pub(crate) const AUDIT_POOL_MAX_SIZE: usize = 8;
 /// lever, not only the pool's size); and the alternative that was measured and not taken, the pages on the DIRECTORY pool, took the access
 /// reads of every cluster route from 4,679 a second to 12 (p50 2 s) while eight pages ran. No connection is added to a replica.
 pub(crate) const AUDIT_PAGE_CONCURRENCY: usize = 1;
+
+/// How long an audit WRITE waits for the ANSWER of its insert before the client gives it up as lost (VEZHA-29 S-RAW-13d, QC-F3 of the
+/// S-RAW-13c QA): **3 s**. It used to be the pool's statement bound (15.1 s), which held the end of a user's session 15 s in a network
+/// black hole, **20 s with typed lines queued behind the close row** (production's 3 s hold-off of a failed connect) and 34 s without the
+/// hold-off, because the session paths write their rows BEFORE they release the socket. The write is fail-open and never retried, so the
+/// bound is the time a row may take before it is a counted loss; it only matters where the answer never comes (a black hole: nothing the
+/// server does can answer) or a healthy insert is slower than the number.
+///
+/// **Derivation (measured, `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13d`, section 4; `sraw13d_lab_the_audit_write_tail_beside_retention_
+/// pages_and_checkpoints`): the bound must be well above the slowest HEALTHY insert and far below the 15 s it replaces.** The lab times the
+/// whole call (the wait for one of the pool's eight connections included, so an upper bound of the statement's own time) of 64,000 writes by
+/// 32 writers that never pause, on a shared 4-CPU host: alone, beside a retention run deleting 2.2 million rows with no pause between its
+/// batches, beside a page of a 1.2 million row cluster, beside a `CHECKPOINT` every half second, and all three: **p99.9 0.10 to 0.24 s,
+/// the slowest call of any arm 0.92 s, no call over 1 s in 320,000**. 3 s is 3.2 times the slowest healthy call seen and 12 times the worst
+/// p99.9, and a lock wait cannot be what it cuts, because nothing in the platform takes a lock that an insert waits for (the retention takes
+/// row locks, the readers `ACCESS SHARE`; only DDL or an operator's `LOCK TABLE` does). A write that waits longer than this is a counted loss
+/// whose row the SERVER may still store later (a lock wait ends, the statement runs): an over-count, never a duplicate (there is no retry).
+///
+/// The bound is the CLIENT's, set on the port ([`audit_log_policy`]) and never above the pool's statement bound; the server's own
+/// `statement_timeout` (15 s) stays what it was, because the pages of the audit read share the audit pool and are held to it. The wait
+/// for a connection (the pool's acquire bound, 5 s) is NOT shortened: a stall of the database of two to five seconds must not turn the
+/// rows queued behind it into losses, and what it would save is only the time a session end waits behind a database that has already
+/// failed (8 s instead of 5 s with typed lines queued and production's hold-off).
+///
+/// **What the bound means (S-RAW-13e, QD-F1 of the S-RAW-13d QA; the semantics for the owner).** It releases the CALLER: the insert runs
+/// in a task that owns its connection and ends at the server's answer or at the pool's statement bound (15.1 s), whichever comes first.
+/// So **a write cut at 3 s is a row the caller counts as lost (`insert failed: ..`) while the statement is still running**: if the
+/// server stores it later (a lock on `audit_log` ends, a slow commit finishes) the table holds a row that was counted as lost: an
+/// OVER-COUNT, never a duplicate (nothing is retried, so a row is sent once), and never a loss that was not counted (a row told stored is
+/// stored). The 3 s cut does **not** throw the connection away: the pool keeps its connections and the server its sessions (what the
+/// tree of S-RAW-13d did, and made a lock of 10 s or more on `audit_log` worse than the 15.1 s bound it replaced). A stall that outlasts
+/// the cut keeps the pool's connections busy with their cut statements, so the writes behind them wait for a connection for at most the
+/// acquire bound (5 s) and are then refused (counted, as `no database connection`): the rows missing are those of the 15.1 s bound.
+///
+/// **No environment knob, on purpose (QD-F5 of the S-RAW-13d QA).** The number is a compile-time constant like every pool bound of the
+/// platform (`REPOSITORY_STATEMENT_TIMEOUT`, the acquire bounds, the verify window): it is derived from the lab's healthy tail with a
+/// factor, pinned by `the_write_bound_of_the_audit_port_is_pinned_derived_and_what_the_policy_gives_the_port`, and a knob would let one
+/// deployment run a bound no test measured (0 cuts every write at its first await; a value above 15.1 s is the pool's anyway, the port
+/// caps it). The port's `with_write_bound` takes zero as given and caps a huge value, pinned by `a_zero_write_bound_is_taken_as_given_and_a_huge_one_is_the_pools`:
+/// where a deployment needs another number, it is a rebuild with a new measurement.
+pub(crate) const AUDIT_WRITE_BOUND: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The policy of the composition root on the audit port: the pages behind their gate ([`AUDIT_PAGE_CONCURRENCY`]) and the write held to
+/// [`AUDIT_WRITE_BOUND`]. The ONE function both the wiring and the tests use, so that a test of the port tests what production runs.
+pub(crate) fn audit_log_policy(
+    log: vezha_adapter_postgres::PgAuditLog,
+) -> vezha_adapter_postgres::PgAuditLog {
+    log.with_page_concurrency(AUDIT_PAGE_CONCURRENCY)
+        .with_write_bound(AUDIT_WRITE_BOUND)
+}
 
 /// The configuration of the AUDIT pool (VEZHA-29 S-RAW-13b): the same string and bounds as the favourites (the statement bound, the
 /// in-tree acquire bound, no lock bound: the audit insert waits for no lock of its own), at most [`AUDIT_POOL_MAX_SIZE`] connections
@@ -475,9 +531,9 @@ pub(crate) const AUDIT_VERIFY_IDLE_AFTER: std::time::Duration = std::time::Durat
 /// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
 /// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
-/// bulkhead (PG2b QA F-1). A business-api replica holds at most 10 (in-tree) + 8 (directory, since PG2c-1b) + 2 (favourites) + 2
-/// (notification) = 22 connections (it was 18 with the directory pool of 4 that S7b-2 was written against; **30 since the audit pool of
-/// S-RAW-13b**: see [`REPOSITORY_POOL_MAX_SIZE`] for the total and what it means for the server's `max_connections`).
+/// bulkhead (PG2b QA F-1). **The budget of a business-api replica is [`REPOSITORY_POOL_MAX_SIZE`]'s** (36 today: the in-tree pool and the
+/// adapter classes, the notification class's 2 among them; the figure a doc once typed here went stale with every class added): see there
+/// for the total and what it means for the server's `max_connections`.
 pub(crate) fn notification_pool_config(
     connection: &str,
     business_pool_size: usize,
@@ -915,19 +971,105 @@ pub(crate) fn open_pg_adapters_warning_to(
     business_pool_size: usize,
     gate: &crate::pg_bounds_warning::BoundsGate,
 ) -> Result<PgPorts> {
-    let configs = (
-        repository_pool_config(connection, business_pool_size)?,
-        favorites_pool_config(connection, business_pool_size)?,
-        account_pool_config(connection, business_pool_size)?,
-        notification_pool_config(connection, business_pool_size)?,
-        audit_pool_config(connection, business_pool_size)?,
-        audit_retention_config(connection)?,
-        agent_pool_config(connection, business_pool_size)?,
-    );
+    // VEZHA-29 S-RAW-13e (QD-F6 of the S-RAW-13d QA), S-RAW-13f (QE-F2 of the S-RAW-13e QA): the six classes (the agent runtime's of
+    // S-RAW-7b is the sixth) are built FROM THE REGISTRY, and the destructuring below has as many names as the registry has lines, so a
+    // class added to the registry without a place here (or the other way round) does not compile; the budget of connections
+    // (`sraw13d_tests::connection_budget`) is derived from the same registry
+    let [directory, favorites, account, notification, audit, agent] =
+        adapter_pool_configs(connection, business_pool_size)?;
+    let retention = audit_retention_config(connection)?;
     warn_repositories_disabled_bounds(connection, gate, std::time::Instant::now());
     open_pg_adapters_on(
-        configs.0, configs.1, configs.2, configs.3, configs.4, configs.5, configs.6,
+        directory,
+        favorites,
+        account,
+        notification,
+        audit,
+        retention,
+        agent,
     )
+}
+
+/// A pool class of the business API's adapters: its name and the function that builds its configuration from the business connection string
+/// and the in-tree pool's size.
+pub(crate) type PoolClassBuilder = fn(&str, usize) -> Result<vezha_adapter_postgres::PgConfig>;
+
+/// **THE registry of the adapter pool classes a business-api replica opens beside its in-tree pool** (VEZHA-29 S-RAW-13e, QD-F6 of the
+/// S-RAW-13d QA: the list the budget of connections is derived from was typed in a test file, so a class added to the composition root
+/// without a line there left the pin green). [`open_pg_adapters_warning_to`] builds the configurations of the production start from it, in
+/// this order (the order of the parameters of `open_pg_adapters_on`, whose audit retention's configuration, which is no pool class, sits
+/// between the audit and the agent parameters), and the pin of the budget (`sraw13d_tests::connection_budget`) reads the size of every
+/// class from the configuration its builder gives, so a new class is ONE line here and nothing typed anywhere else. VEZHA-29 S-RAW-13f
+/// (QE-F2 of the S-RAW-13e QA): the agent runtime's class of S-RAW-7b is the sixth line, and the pools the OTHER modes open are in
+/// `STANDALONE_POOL_CLASSES`.
+pub(crate) const ADAPTER_POOL_CLASSES: [(&str, PoolClassBuilder); 6] = [
+    ("directory", repository_pool_config),
+    ("favourites", favorites_pool_config),
+    ("account", account_pool_config),
+    ("notification", notification_pool_config),
+    ("audit", audit_pool_config),
+    ("agent", agent_pool_config),
+];
+
+/// **THE registry of the pools a STANDALONE container opens** (VEZHA-29 S-RAW-13f, QE-F2 of the S-RAW-13e QA: the registry above covers the
+/// business API only, and the pools of the other modes, opened outside `open_pg_adapters_on`, were in no registry, so the budget typed which
+/// modes hold a store and the figure of the standalone containers was a count of two names). One line per pool of a mode: the mode, the
+/// class it is, and the builder of its configuration; the size of the line is the `max_size` that builder gives for the in-tree pool of
+/// THAT mode (`PoolConfig::default_max_size`), which is what the start passes as `business_pool_size`. The pin of the budget
+/// (`sraw13d_tests::connection_budget`) sums the lines, and `sraw13f_tests` scans the production source for every opener of a standalone
+/// pool and fails for a call that has no line here and for a line no call serves, so a mode that opens a pool without a line is red:
+/// - `MODE=ingress` and `MODE=enrollment` ([`open_mcp_store`], [`open_agent_runtime`], both from `build_grpc_runtime_state`);
+/// - `MODE=alert-evaluator` (`PgPool::incident_reads` and `PgPool::agent_runtime`, both from `spawn_aux_workers`);
+/// - `MODE=notifications` ([`open_personal_channels`], from `spawn_aux_workers`).
+///
+/// The business API's own classes are in [`ADAPTER_POOL_CLASSES`]; the in-tree pools of every mode are `PoolConfig::default_max_size`.
+///
+/// Test build only: the starts of those modes build their pools through the openers above and `PgPool`, which no registry feeds (the
+/// business API's does feed its start, so a class without a line does not compile; here the scan is the guard), and a production
+/// constant nothing reads is a dead-code warning.
+#[cfg(test)]
+pub(crate) const STANDALONE_POOL_CLASSES: [(crate::ServiceMode, &str, PoolClassBuilder); 7] = [
+    (
+        crate::ServiceMode::Ingress,
+        "favourites (the MCP store)",
+        favorites_pool_config,
+    ),
+    (crate::ServiceMode::Ingress, "agent", agent_pool_config),
+    (
+        crate::ServiceMode::Enrollment,
+        "favourites (the MCP store)",
+        favorites_pool_config,
+    ),
+    (crate::ServiceMode::Enrollment, "agent", agent_pool_config),
+    (
+        crate::ServiceMode::AlertEvaluator,
+        "incident reads",
+        incident_reads_pool_config,
+    ),
+    (
+        crate::ServiceMode::AlertEvaluator,
+        "agent",
+        agent_pool_config,
+    ),
+    (
+        crate::ServiceMode::Notifications,
+        "favourites (the personal channels)",
+        favorites_pool_config,
+    ),
+];
+
+/// The configurations of [`ADAPTER_POOL_CLASSES`], in the order of the registry.
+fn adapter_pool_configs(
+    connection: &str,
+    business_pool_size: usize,
+) -> Result<[vezha_adapter_postgres::PgConfig; ADAPTER_POOL_CLASSES.len()]> {
+    let configs = ADAPTER_POOL_CLASSES
+        .iter()
+        .map(|(_, build)| build(connection, business_pool_size))
+        .collect::<Result<Vec<_>>>()?;
+    configs
+        .try_into()
+        .map_err(|_| anyhow!("the registry of the adapter pool classes changed while it was read"))
 }
 
 /// The configuration the audit retention worker dials with (VEZHA-29 S-RAW-13): the business connection string and the production socket
@@ -1045,11 +1187,8 @@ fn open_pg_adapters_on(
         server_registry: Arc::new(repositories.servers),
         agent_runtime: Arc::new(agent.runtime),
         // VEZHA-29 S-RAW-13c (QF-5): the pages of the audit read take at most `AUDIT_PAGE_CONCURRENCY` of the class's connections
-        audit_log: Arc::new(
-            audit_repositories
-                .audit
-                .with_page_concurrency(AUDIT_PAGE_CONCURRENCY),
-        ),
+        // (S-RAW-13d, QC-F3: and the write is held to `AUDIT_WRITE_BOUND`, both through `audit_log_policy`)
+        audit_log: Arc::new(audit_log_policy(audit_repositories.audit)),
         audit_retention: Arc::new(audit_retention),
         admin_read: repositories.admin_read,
         channels,

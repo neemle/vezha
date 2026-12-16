@@ -266,6 +266,13 @@ fn the_connection_budget_of_a_replica_is_pinned_with_the_audit_class() {
             2,
         ),
         ("audit", AUDIT_POOL_MAX_SIZE, PINNED_AUDIT_POOL),
+        // VEZHA-29 S-RAW-13f: the agent runtime's class of S-RAW-7b is the sixth line of the registry (the merge of that slice and this
+        // one left this pin at 30)
+        (
+            "agent",
+            vezha_adapter_postgres::AGENT_POOL_MAX_SIZE,
+            PINNED_AGENT_POOL,
+        ),
     ];
     for (name, actual, pinned) in classes {
         assert_eq!(
@@ -277,11 +284,20 @@ fn the_connection_budget_of_a_replica_is_pinned_with_the_audit_class() {
     let total = in_tree + classes.iter().map(|(_, actual, _)| actual).sum::<usize>();
     assert_eq!(
         total,
-        22 + PINNED_AUDIT_POOL,
-        "a business-api replica holds at most {} connections (22 before the audit class)",
-        22 + PINNED_AUDIT_POOL
+        22 + PINNED_AUDIT_POOL + PINNED_AGENT_POOL,
+        "a business-api replica holds at most {} connections (22 before the audit class, 30 before the agent class)",
+        22 + PINNED_AUDIT_POOL + PINNED_AGENT_POOL
+    );
+    // and the six constants are the six lines of the registry the budget is derived from
+    assert_eq!(
+        total,
+        crate::sraw13d_tests::connection_budget().replica,
+        "the classes typed here are the classes of ADAPTER_POOL_CLASSES"
     );
 }
+
+/// The agent pool's size as pinned (see `AGENT_POOL_MAX_SIZE`).
+const PINNED_AGENT_POOL: usize = 6;
 
 /// The audit pool's size as pinned (see `AUDIT_POOL_MAX_SIZE`).
 const PINNED_AUDIT_POOL: usize = 8;

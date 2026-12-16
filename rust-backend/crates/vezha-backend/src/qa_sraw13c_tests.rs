@@ -788,41 +788,83 @@ async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silentl
 // cancellation at every instant: the call has one outcome, the pool serves the next
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The write is dropped (a `timeout` of a few hundred microseconds to a few milliseconds, which lands at every await point of the checkout,
-/// the prepare, the bind and the answer): a call that returned Ok is stored once; a dropped call is stored zero or one time, never two;
-/// and the pool serves the very next call.
-#[tokio::test]
+/// The write is dropped after a NUMBER OF POLLS (VEZHA-29 S-RAW-13f, QE-F6 of the S-RAW-13e QA: it used to be dropped by a `timeout` of 50
+/// microseconds to 5 milliseconds, which on a loaded host completed none of the 400 and failed "the sweep must cover both sides"; a
+/// threshold in time is a flake by construction). The future is polled `n` times by hand, the task yielding between the polls so that the
+/// connection and the server make progress, and dropped if it has not ended: `n` = 0 drops it before its first poll (a call dropped
+/// unstarted: ALWAYS dropped, never stored), a few polls drop it at one await point after another of the checkout, the prepare, the bind
+/// and the answer, and the rounds that poll to the end are ALWAYS completed, so the sweep covers both sides on any host, by
+/// construction and not by luck. A call that returned Ok is stored once; a dropped call is stored zero or one time, never two (the insert of
+/// a dropped call is a task of its own since S-RAW-13e and may still finish: it is counted at the end, after the pool is quiet); and the
+/// pool serves the very next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_pool_serves_the_next()
 {
+    use std::future::Future;
+    use std::task::Poll;
+    /// Polls `call` at most `polls` times (`None`: to the end), a yield between two polls; `Some(result)` if it ended, `None` if it
+    /// was dropped. The only net is a 60 s `timeout` around the whole call (a call that never ends fails instead of hanging the tier).
+    async fn polled<T>(polls: Option<usize>, call: impl Future<Output = T>) -> Option<T> {
+        let mut call = std::pin::pin!(call);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut polled = 0usize;
+            loop {
+                if polls.is_some_and(|limit| polled >= limit) {
+                    return None;
+                }
+                polled += 1;
+                if let Poll::Ready(result) =
+                    std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+                {
+                    return Some(result);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a call that was polled to the end never ended")
+    }
+
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
     let pool = PgPool::build(&audit_pool_config(db.url(), 4).expect("class")).expect("pool");
     let port = PgAuditLog::new(pool.clone());
     let (mut done, mut dropped, mut stored_after_drop) = (0u32, 0u32, 0u32);
-    for round in 0..400u64 {
+    const ROUNDS: usize = 400;
+    for round in 0..ROUNDS {
         let action = format!("QacCancel{round}");
-        let cut = Duration::from_micros(50 + round * 12);
-        let outcome = tokio::time::timeout(cut, port.append(&entry(cluster, owner, &action))).await;
+        // 0 polls (dropped unstarted), 1 to 39 polls, and every 40th round to the end
+        let polls = match round % 40 {
+            39 => None,
+            n => Some(n),
+        };
+        let outcome = polled(polls, port.append(&entry(cluster, owner, &action))).await;
         let present = rows_of(&probe, &action).await;
         match outcome {
-            Ok(Ok(())) => {
+            Some(Ok(())) => {
                 done += 1;
                 assert_eq!(present, 1, "round {round}: told stored");
             }
-            Ok(Err(error)) => panic!("round {round}: {error:?}"),
-            Err(_) => {
+            Some(Err(error)) => panic!("round {round}: {error:?}"),
+            None => {
                 dropped += 1;
                 assert!(
                     present <= 1,
                     "round {round}: dropped but stored {present} times"
                 );
                 stored_after_drop += u32::from(present == 1);
+                if polls == Some(0) {
+                    assert_eq!(
+                        present, 0,
+                        "round {round}: a call dropped before its first poll stored a row"
+                    );
+                }
             }
         }
         // the very next call is served, on whatever connection the pool has
         tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             port.append(&entry(cluster, owner, &format!("QacCancelNext{round}"))),
         )
         .await
@@ -832,7 +874,27 @@ async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_po
     eprintln!(
         "QAC-LAB cancel sweep: completed {done}, dropped {dropped} (of which stored {stored_after_drop})"
     );
-    assert!(done > 0 && dropped > 0, "the sweep must cover both sides");
+    // by construction: 10 rounds poll to the end, 10 are dropped before their first poll
+    assert!(
+        done >= (ROUNDS / 40) as u32 && dropped >= (ROUNDS / 40) as u32,
+        "the sweep must cover both sides"
+    );
+    // the inserts of dropped calls are tasks of their own: once the pool is quiet, no action was stored twice
+    let mut polls = 0;
+    while pool.stats().idle < pool.stats().size {
+        polls += 1;
+        assert!(polls < 1_500, "the pool never went quiet");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let twice: i64 = probe
+        .query_one(
+            "SELECT count(*)::BIGINT FROM (SELECT action FROM audit_log WHERE action LIKE 'QacCancel%' GROUP BY action HAVING count(*) > 1) t",
+            &[],
+        )
+        .await
+        .expect("duplicates")
+        .get(0);
+    assert_eq!(twice, 0, "a row stored twice");
     assert!(pool.stats().size <= 4);
 }
 
@@ -864,9 +926,15 @@ fn all_rows() -> AuditWindow {
 /// are cancelled while in flight, each after the SERVER was seen running its count: how many pages the server runs at once is printed.
 /// A cancelled page gives its place back at once, but its statement is still running on the server (no cancel request is sent; the
 /// connection is closed): the number of server-side pages after eight cancellations is the measure of what the gate does NOT bound.
+///
+/// FLIPPED by S-RAW-13d (QC-F1; it was `qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive_their_clients`, which
+/// recorded `[1, 2, 3, 4, 5, 6, 7, 8]`): the place is owned by the task that runs the page, so a cancelled page keeps its place until its
+/// statement has ended and the pages behind it WAIT: the server runs exactly one page statement after each of the eight cancellations,
+/// and the next page is served as soon as the abandoned statement ends.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive_their_clients() {
+async fn qac_db_cancelled_pages_keep_their_place_and_the_servers_statements_never_outnumber_the_places()
+ {
     let db = TestDb::create().await.expect("a test database");
     let (probe, _owner, cluster) = seeded(&db).await;
     let ports = crate::bootstrap::config::open_pg_adapters(db.url(), 10).expect("the adapters");
@@ -927,19 +995,29 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
         let audit = audit.clone();
         let page = tokio::spawn(async move { audit.page(cluster, &all_rows(), 50, 0).await });
         let net = Instant::now() + Duration::from_secs(20);
-        while pages_blocked_on_the_server(&probe).await < round {
+        // the first page reaches the lock; the pages after it cannot be admitted while the abandoned one holds the place (they are
+        // given a moment to be admitted wrongly: the invariant asserted below is what the server runs, never a time)
+        while round == 1 && pages_blocked_on_the_server(&probe).await < 1 {
             assert!(
                 Instant::now() < net,
-                "round {round}: the next page was not admitted after the cancel"
+                "round {round}: the first page did not reach the lock"
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if round > 1 {
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
         page.abort();
         let _ = page.await;
         seen_on_the_server.push(pages_blocked_on_the_server(&probe).await);
     }
     eprintln!(
-        "QAC-LAB gate=1 but after each of 8 cancellations the server runs this many pages: {seen_on_the_server:?}"
+        "QAC-LAB gate=1 and after each of 8 cancellations the server runs this many pages: {seen_on_the_server:?}"
+    );
+    assert_eq!(
+        seen_on_the_server,
+        vec![1; 8],
+        "the place stays owned until the abandoned statement ends: one page statement on the server, never more"
     );
     locker.batch_execute("ROLLBACK").await.expect("unlock");
     let net = Instant::now() + Duration::from_secs(20);
@@ -962,9 +1040,14 @@ async fn qac_db_cancelled_pages_leak_no_place_and_the_servers_statements_outlive
 /// close, so nothing ends it: an hour of virtual time later the page is still waiting, and every other reader of the replica is refused
 /// at the acquire bound (the pool's 503). THIS TEST RECORDS THE LIMIT (finding QF-C1 of the S-RAW-13c QA) and is to be flipped, with the
 /// bound added to `page_on`, to "the page ends at the statement bound".
+///
+/// FLIPPED by S-RAW-13d (QC-F2; it was `qac_db_a_page_in_a_black_hole_has_no_client_bound_and_holds_the_only_place`): each statement of a
+/// page is held to the pool's client bound, so the first page ENDS inside the virtual horizon (at the bound, `ConnectionLost`, one
+/// statement counted, its connection thrown away), a second reader that asked meanwhile is refused as BUSY (the place was taken), and
+/// once the bound has fired the place is free again: a reader after the network is back is served.
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
-async fn qac_db_a_page_in_a_black_hole_has_no_client_bound_and_holds_the_only_place() {
+async fn qac_db_a_page_in_a_black_hole_ends_at_the_statement_bound_and_gives_the_place_back() {
     let db = TestDb::create().await.expect("a test database");
     let (_probe, _owner, cluster) = seeded(&db).await;
     let endpoint = FaultyPostgres::forwarding(db.url()).await;
@@ -1014,21 +1097,44 @@ async fn qac_db_a_page_in_a_black_hole_has_no_client_bound_and_holds_the_only_pl
             .to_string()
             .contains("places of the audit read")
     );
-    // an hour later the first page is still waiting: no bound of the client's ends it
-    jump(Duration::from_secs(3600)).await;
-    let still = tokio::time::timeout(Duration::from_millis(500), &mut first).await;
-    eprintln!(
-        "QAC-LAB first page an hour later: {}",
-        if still.is_err() {
-            "STILL WAITING"
-        } else {
-            "ended"
+    assert_eq!(
+        refused.step,
+        vezha_application::audit_log::PageStep::Busy,
+        "a reader that found the place taken is told BUSY, not that the database is down (QC-F5)"
+    );
+    // the first page ends by itself, at the client's bound, inside the horizon of the ladder (the virtual seconds it was seen finished at
+    // are printed: the bound is 15.1 s, the second reader's wait was part of them)
+    let mut ended = None;
+    for step in 1..=25u64 {
+        jump(Duration::from_secs(1)).await;
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        if let Ok(done) = tokio::time::timeout(Duration::from_millis(100), &mut first).await {
+            ended = Some((step, done));
+            break;
         }
+    }
+    let (step, done) = ended.expect("the page ends at the client's bound: it has one now");
+    eprintln!(
+        "QAC-LAB first page ended {step} virtual s after the second reader's refusal: {done:?}"
     );
-    assert!(
-        still.is_err(),
-        "a page has no client bound: if this fails the bound was added, flip this test"
+    let failed = done.expect_err("a page into a black hole fails");
+    assert_eq!(
+        failed.error,
+        PortError::ConnectionLost,
+        "cut at the bound: the connection was lost under the statement"
     );
+    assert_eq!(
+        log.unanswered_page_statements(),
+        1,
+        "the statement that was cut is counted, once"
+    );
+    // the place came back with the end of the page: once the network is back a reader is served (the pool was emptied by the cut, the
+    // next page opens a new connection)
+    endpoint.restore();
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    log.page(cluster, &all_rows(), 50, 0)
+        .await
+        .expect("the place is free and the pool serves again");
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
@@ -1175,10 +1281,17 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
     tokio::time::sleep(Duration::from_millis(500)).await;
     let asked = Instant::now();
     let second = log.page(cluster, &all_rows(), 50, 0).await;
+    let second = second.map(|_| ()).map_err(|e| (e.step, e.error));
     eprintln!(
-        "QAC-LAB real hole, page: second reader answered after {:?}: {:?}",
+        "QAC-LAB real hole, page: second reader answered after {:?}: {second:?}",
         asked.elapsed(),
-        second.map(|_| ()).map_err(|e| e.error)
+    );
+    // FLIPPED by S-RAW-13d (QC-F2: the first page held the place for the kernel's 30.36 s and nothing of the client's ended it): the
+    // second reader is told BUSY, and what ends the first page is the CLIENT's bound (one statement counted as unanswered), not the
+    // kernel's `tcp_user_timeout` (which would count none); no wall-clock threshold is asserted, the durations are printed
+    assert_eq!(
+        second.expect_err("a second reader is refused").0,
+        vezha_application::audit_log::PageStep::Busy
     );
     let (outcome, ended) = tokio::time::timeout(Duration::from_secs(150), first)
         .await
@@ -1188,68 +1301,62 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
         "QAC-LAB real hole, page: the first page held the place for {:?}: {outcome:?}",
         ended.duration_since(started)
     );
+    assert_eq!(outcome, Err("ConnectionLost".to_string()));
+    assert_eq!(
+        log.unanswered_page_statements(),
+        1,
+        "the client's bound ended the page, not the kernel's guard"
+    );
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------
 // QF-1: the budget figures are DERIVED (the dev's pin types 31 and 20 as literals)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The per-replica figure (30), the one-container-per-mode figure (51) and the replicas a default server carries are derived here from the
-/// enum of the modes and the constants, with no number typed: `the_doc_of_the_pool_budget_states_the_budget_the_constants_make` types
-/// `31 + 20`, so a mode whose in-tree default grows (the ingress from 6 to 10) would leave its pin green and its doc wrong.
+/// The per-replica figure, the one-container-per-mode figure and the replicas a default server carries are derived here from the enum of the
+/// modes, the constants and the two registries, with no number typed (VEZHA-29 S-RAW-13f: this test typed 30, 31 and 55 from its own list of
+/// constants, which did not hold the agent pool of S-RAW-7b nor the pools of the standalone containers; it now reads the ONE derivation,
+/// `sraw13d_tests::connection_budget`, and compares it with the pin that sits next to it, `PINNED_BUDGET`). `the_doc_of_the_pool_budget_...`
+/// types no number either, so a mode whose in-tree default grows (the ingress from 6 to 10) cannot leave a pin green and a doc wrong.
 #[test]
 fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
-    use crate::ServiceMode::{
-        AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
-        Notifications,
-    };
     use crate::bootstrap::config::{
         ACCOUNT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
     };
-    let modes = [
-        BusinessApi,
-        Enrollment,
-        Ingress,
-        LiveView,
-        AlertEvaluator,
-        Notifications,
-        AuditExport,
-        DbMigrator,
-    ];
-    // the list above is every mode: a new mode is a compile error here (the match has no wildcard)
-    for mode in modes {
-        match mode {
-            BusinessApi | Enrollment | Ingress | LiveView | AlertEvaluator | Notifications
-            | AuditExport | DbMigrator => {}
-        }
-    }
-    let in_tree: usize = modes
-        .into_iter()
-        .map(crate::pg_pool::PoolConfig::default_max_size)
-        .sum();
-    let adapter_pools = REPOSITORY_POOL_MAX_SIZE
+    use crate::sraw13d_tests::{DEFAULT_SERVER_USABLE, PINNED_BUDGET, connection_budget, modes};
+    let b = connection_budget();
+    // the pieces are the constants' own: the business API's classes are the registry's six, and a class changed in its constant moves the sum
+    let adapter_pools_by_constant = REPOSITORY_POOL_MAX_SIZE
         + ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + crate::bootstrap::config::AUDIT_POOL_MAX_SIZE;
-    let replica = crate::pg_pool::PoolConfig::default_max_size(BusinessApi) + adapter_pools;
-    let one_per_mode = in_tree + adapter_pools;
-    assert_eq!(replica, 30, "per business-api replica (documented as 30)");
-    assert_eq!(in_tree, 31, "the in-tree defaults of the eight modes");
+        + crate::bootstrap::config::AUDIT_POOL_MAX_SIZE
+        + vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
     assert_eq!(
-        one_per_mode, 51,
-        "one container of every mode (documented as 51)"
+        b.business_api_adapter_pools, adapter_pools_by_constant,
+        "the registry's six classes are the six constants"
+    );
+    assert_eq!(
+        b.in_tree_all_modes,
+        modes()
+            .into_iter()
+            .map(crate::pg_pool::PoolConfig::default_max_size)
+            .sum::<usize>()
+    );
+    assert_eq!(
+        b, PINNED_BUDGET,
+        "the budget the constants make is the one the owner was told"
     );
     // what a default server (100, 3 kept for superusers) carries
-    let replicas_that_fit = 1 + (100 - 3 - one_per_mode) / replica;
+    let replicas_that_fit = 1 + (DEFAULT_SERVER_USABLE - b.one_per_mode) / b.replica;
     assert_eq!(
-        replicas_that_fit, 2,
-        "two business-api replicas fit, the third does not"
+        replicas_that_fit, 1,
+        "ONE business-api replica fits (the stack once, every pool full), the second does not"
     );
     assert!(
-        one_per_mode + 2 * replica > 100 - 3,
-        "three replicas ({}) do not",
-        one_per_mode + 2 * replica
+        b.one_per_mode + b.replica > DEFAULT_SERVER_USABLE,
+        "two replicas ({}) do not",
+        b.one_per_mode + b.replica
     );
 }
 
@@ -1378,7 +1485,10 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
             config.reconnect_backoff = Duration::ZERO;
         }
         let pool = PgPool::build(&config).expect("pool");
-        let port: Arc<dyn AuditLog> = Arc::new(PgAuditLog::new(pool.clone()));
+        // (FLIPPED by S-RAW-13d, QC-F3: the port the composition root builds, with its write bound: `audit_log_policy`)
+        let port: Arc<dyn AuditLog> = Arc::new(crate::bootstrap::config::audit_log_policy(
+            PgAuditLog::new(pool.clone()),
+        ));
         write_audit_log(
             &*port,
             cluster,
@@ -1438,9 +1548,25 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
         eprintln!(
             "QAC-LAB session end in a black hole with {queued} typed lines queued, production hold-off {production_hold_off}: finished at virtual +{seen} s (drain limit {:?}, close-row bound {:?})",
             crate::http::ws_terminal::TERMINAL_AUDIT_DRAIN_LIMIT,
-            pool.statement_bound()
+            crate::bootstrap::config::AUDIT_WRITE_BOUND
         );
         assert!(seen <= 50, "{queued} queued: {seen} s");
+        // FLIPPED by S-RAW-13d (QC-F3: 15 s with nothing queued, 20 s typed-ahead with the production hold-off, 34 s without it): the close row
+        // is held to the WRITE bound (`AUDIT_WRITE_BOUND`), and with typed lines queued the one connect the next row attempts is held to the
+        // pool's acquire bound; the figures are derived from the constants, with a step or two of slack for the one-second ladder
+        let write = crate::bootstrap::config::AUDIT_WRITE_BOUND.as_secs();
+        let acquire = pool.acquire_bound().as_secs();
+        if queued == 0 {
+            assert!(
+                (write.saturating_sub(1)..=write + 2).contains(&seen),
+                "nothing queued: the end of the session is held to the write bound ({write} s), not the statement bound: {seen} s"
+            );
+        } else if production_hold_off {
+            assert!(
+                seen <= write + acquire + 2,
+                "{queued} queued with the production hold-off: one write bound and one acquire bound ({write} + {acquire} s), the rest refused at once: {seen} s"
+            );
+        }
         endpoint.restore();
         tokio::time::sleep(Duration::from_millis(100)).await;
     }

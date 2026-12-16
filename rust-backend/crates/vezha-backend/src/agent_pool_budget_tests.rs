@@ -76,6 +76,17 @@ fn the_agent_pools_of_every_process_that_builds_one_are_in_the_stack_budget() {
     // enrolment, and the incident reads of the evaluator, were uncounted since S-RAW-3 and E-INC-8: the pin of
     // `qab_the_replicas_a_default_postgres_carries_are_pinned` counts all of them now)
     assert_eq!(ingress + enrolment + evaluator, 18);
+    // VEZHA-29 S-RAW-13f: the same three figures are what `STANDALONE_POOL_CLASSES` makes for those modes (the registry the budget sums),
+    // and the fourth standalone container that holds a pool, the notification worker (the personal channels of S-RAW-12, on the
+    // favourites class), adds its 2 to the 18 there: 20 in all
+    use crate::sraw13d_tests::standalone_pools_of;
+    assert_eq!(standalone_pools_of(Ingress), ingress);
+    assert_eq!(standalone_pools_of(Enrollment), enrolment);
+    assert_eq!(standalone_pools_of(AlertEvaluator), evaluator);
+    assert_eq!(
+        standalone_pools_of(crate::ServiceMode::Notifications),
+        FAVORITES_POOL_MAX_SIZE
+    );
 }
 
 #[test]

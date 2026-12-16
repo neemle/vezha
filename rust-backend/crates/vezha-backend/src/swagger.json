@@ -1555,7 +1555,7 @@
         }
       }
     },
-    "/api/audit/cluster/{cluster_id}": {
+    "/api/clusters/{cluster_id}/audit": {
       "get": {
         "summary": "Get paginated audit logs for cluster",
         "tags": ["Audit"],
@@ -1567,7 +1567,14 @@
           {"name": "to", "in": "query", "schema": {"type": "string", "format": "date-time"}, "required": false}
         ],
         "responses": {
-          "200": {"description": "Audit log page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuditResponse"}}}}
+          "200": {"description": "Audit log page", "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuditResponse"}}}},
+          "503": {
+            "description": "The audit log cannot be read right now; retry after the number of seconds in Retry-After. The code in the body names the cause: 0x00090002 (the audit read is busy: one page of the audit read runs at a time per replica and this one waited for its place in vain) or 0x00090001 (no database connection, or the connection was lost under the read, a page that ran out of its time included).",
+            "headers": {
+              "Retry-After": {"description": "Seconds to wait before retrying", "schema": {"type": "integer"}}
+            },
+            "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Error"}}}
+          }
         }
       }
     },

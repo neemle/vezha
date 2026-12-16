@@ -100,6 +100,11 @@ pub struct AuditPage {
 /// Which step of [`AuditLog::page`] failed, so the route can say what it always said for that step.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PageStep {
+    /// The audit read is busy (VEZHA-29 S-RAW-13d, QC-F5 of the S-RAW-13c QA): every place the store gives to a page at a time was taken
+    /// for the whole wait a reader may make, so the page was not started: no connection was taken and no statement ran. The reader
+    /// retries. Told apart from [`PageStep::Connect`], where the DATABASE gave no connection, because the two mean different things to a
+    /// client and to an alert (an outage of the database against a reader that asks for more than one page at a time).
+    Busy,
     /// No connection could be had: no statement ran.
     Connect,
     /// The check that the audit table exists.
