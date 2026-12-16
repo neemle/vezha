@@ -1071,7 +1071,9 @@ fn the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port() {
     ] {
         let body = body_of(adapter, function);
         assert_eq!(
-            body.matches("conn.transaction").count(),
+            // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's:
+            // `the_licence_units_are_one_transaction_each_by_the_unit_macro` pins that)
+            body.matches("unit!(conn, progress,").count(),
             1,
             "{function}: ONE transaction"
         );
@@ -1137,7 +1139,8 @@ fn the_attach_statement_audits_every_caller_not_only_a_platform_admin() {
     let adapter = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
     let unit = body_of(adapter, "async fn assign(");
     assert!(
-        unit.contains("request.caller,\n                \"LicenseAssign\""),
+        // (VEZHA-29 S-RAW-11b, 701.1: whitespace-free, the layout is rustfmt's and the unit is a `unit!` block now)
+        crate::source_corpus::squashed(unit).contains("request.caller,\"LicenseAssign\""),
         "the actor of the audit row is the caller the handler bound"
     );
     assert!(

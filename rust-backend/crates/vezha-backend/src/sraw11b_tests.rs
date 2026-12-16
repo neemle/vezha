@@ -225,3 +225,45 @@ async fn db_a_licence_unit_into_a_black_hole_ends_at_its_bound_and_its_connectio
     .expect("a read after the heal is served");
     assert_eq!(endpoint.accepted(), accepted + 1, "on a new connection");
 }
+
+/// F-6 (plain tier): every unit of the licences adapter is a `unit!` block, whose macro holds the ONE `conn.transaction` of the file, and the
+/// macro notes the step a closure ended with BEFORE it returns it (the manager of diesel-async may replace the closure's error with the
+/// ROLLBACK's). A unit written with a bare `conn.transaction` would lose its step again; this is the red of it. (The source scans of the
+/// handlers count `unit!(conn, progress,` in a unit: `http_characterization_admin_tests`, `vezha82`, `vezha33_d3`, `clusters`.)
+#[test]
+fn the_licence_units_are_one_transaction_each_by_the_unit_macro() {
+    let adapter = crate::source_corpus::squashed(include_str!(
+        "../../vezha-adapter-postgres/src/licences.rs"
+    ));
+    assert_eq!(
+        adapter
+            .matches(".transaction::<$outcome,Abort<$outcome>")
+            .count(),
+        1,
+        "the macro holds the only transaction of a UNIT (the list of assignments reads in a transaction of its own, which is not a unit)"
+    );
+    assert_eq!(
+        adapter.matches(".transaction::<").count(),
+        2,
+        "the macro's and the snapshot of the assignment list: a third is a unit written without the macro"
+    );
+    assert_eq!(
+        adapter.matches("unit!(conn,progress,").count(),
+        7,
+        "create, pause, unpause, cancel, delete, issue, assign"
+    );
+    let at = adapter.find("macro_rules!unit{").expect("the macro");
+    let macro_text = &adapter[at..];
+    let macro_text = &macro_text[..macro_text.find("}};}").expect("its end")];
+    let begin = macro_text
+        .find("progress.begin()")
+        .expect("it notes the start");
+    let note = macro_text
+        .find("progress.note(&result)")
+        .expect("it notes the result");
+    let returned = macro_text.rfind("result").expect("it returns the result");
+    assert!(
+        begin < note && note < returned,
+        "the step is noted before the result is returned"
+    );
+}

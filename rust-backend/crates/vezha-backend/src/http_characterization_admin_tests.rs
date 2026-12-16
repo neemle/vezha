@@ -7817,7 +7817,8 @@ fn the_licence_delete_is_one_unit_that_also_deactivates_the_assignments() {
     let unit = &adapter[start..];
     let unit = &unit[..unit.find("\n}\n").unwrap()];
     assert_eq!(
-        unit.matches("conn.transaction").count(),
+        // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's)
+        unit.matches("unit!(conn, progress,").count(),
         1,
         "one transaction"
     );

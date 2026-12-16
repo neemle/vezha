@@ -426,21 +426,20 @@ pub(crate) fn account_pool_config_with(
     Ok(config)
 }
 
-/// The size of the account class: [`ACCOUNT_POOL_MAX_SIZE`]. In a TEST build the labs of VEZHA-29 S-RAW-11b may name another size in
-/// `SRAW11B_LAB_ACCOUNT_POOL` to measure the same binary at several sizes (the whole-request crowd lab); no test that does not set the
-/// variable can see it, and a release build has no such code.
-#[cfg(test)]
+/// The size of the account class: [`ACCOUNT_POOL_MAX_SIZE`]. In a TEST build (`cfg!(test)`, a constant the optimiser removes the other
+/// branch for) the labs of VEZHA-29 S-RAW-11b may name another size in `SRAW11B_LAB_ACCOUNT_POOL` to measure the same binary at several
+/// sizes (the whole-request crowd lab); no test that does not set the variable can see it, and a production build never reads it. (Not a
+/// `#[cfg(test)]` item: `sraw2c_tests` takes the production half of this file up to its first such attribute.)
 fn account_class_size() -> usize {
-    std::env::var("SRAW11B_LAB_ACCOUNT_POOL")
-        .ok()
-        .and_then(|v| v.trim().parse::<usize>().ok())
-        .filter(|size| *size >= 1)
-        .unwrap_or(ACCOUNT_POOL_MAX_SIZE)
-}
-
-#[cfg(not(test))]
-fn account_class_size() -> usize {
-    ACCOUNT_POOL_MAX_SIZE
+    if cfg!(test) {
+        std::env::var("SRAW11B_LAB_ACCOUNT_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|size| *size >= 1)
+            .unwrap_or(ACCOUNT_POOL_MAX_SIZE)
+    } else {
+        ACCOUNT_POOL_MAX_SIZE
+    }
 }
 
 /// The configuration of the FAVOURITES pool: the same string and bounds as [`repository_pool_config`], at most

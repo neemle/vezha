@@ -608,7 +608,7 @@ async fn the_production_policy_refuses_http_and_private_addresses_unless_the_ope
 // ---------------------------------------------------------------------------------------------------------------------
 
 #[test]
-fn the_notification_pool_is_two_connections_and_a_replica_holds_twenty_two() {
+fn the_notification_pool_is_two_connections_and_a_replica_holds_the_sum_of_its_classes() {
     use crate::bootstrap::config::{
         FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE, notification_pool_config,
     };

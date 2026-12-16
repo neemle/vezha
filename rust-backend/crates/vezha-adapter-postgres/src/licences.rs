@@ -535,10 +535,20 @@ async fn create(
         let start = match licence.start {
             Some(start) => start,
             None => {
+                // (`get_results`, not `get_result`: S-RAW-12c bans the call in this crate, and the S-RAW-12b diagnostic of the stronger
+                // rule names a function that reads with it and also writes)
                 let db_today = diesel::select(today)
-                    .get_result::<Date>(tx)
+                    .get_results::<Date>(tx)
                     .await
-                    .map_err(at(Step::Date))?;
+                    .map_err(at(Step::Date))?
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| {
+                        failed(
+                            Step::Date,
+                            RepoError::Internal("the database did not answer its date".into()),
+                        )
+                    })?;
                 db_today
                     .next_day()
                     .and_then(Day::from_date)

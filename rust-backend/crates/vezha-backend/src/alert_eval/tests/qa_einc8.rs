@@ -303,7 +303,7 @@ async fn qa8_the_reads_pool_has_the_repositories_bounds_and_a_string_with_option
 }
 
 #[test]
-fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_container_per_mode_is_forty_three()
+fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_container_per_mode_is_the_sum_of_its_pools()
  {
     use crate::ServiceMode::{
         AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,

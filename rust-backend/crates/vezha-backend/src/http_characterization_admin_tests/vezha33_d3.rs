@@ -639,7 +639,8 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
         let text = &adapter_text[start..];
         let text = crate::source_corpus::squashed(&text[..text.find("\n}\n").unwrap()]);
         assert_eq!(
-            text.matches("conn.transaction").count(),
+            // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's)
+            text.matches("unit!(conn,progress,").count(),
             1,
             "`{name}`: one transaction"
         );

@@ -3945,7 +3945,8 @@ fn the_assignment_is_one_unit_and_the_handler_has_no_second_write() {
     let unit = &adapter_text[start..];
     let unit = crate::source_corpus::squashed(&unit[..unit.find("\n}\n").unwrap()]);
     assert_eq!(
-        unit.matches("conn.transaction").count(),
+        // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's)
+        unit.matches("unit!(conn,progress,").count(),
         1,
         "one transaction"
     );
