@@ -774,7 +774,8 @@ async fn qa_the_advisory_keys_are_the_old_statements_keys_in_pg_locks() {
             waiting = text(
                 &mut probe,
                 "SELECT coalesce(string_agg(classid::text || '/' || objid::text || '/' || objsubid::text, ','), '') AS v \
-                 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted",
+                 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted \
+                 AND database = (SELECT oid FROM pg_database WHERE datname = current_database())",
             )
             .await;
             if !waiting.is_empty() {
