@@ -362,6 +362,10 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
+mod qa_sraw11_gate_tests;
+#[cfg(test)]
+mod qa_sraw11_xdiff2_tests;
+#[cfg(test)]
 mod qa_sraw13_faults_tests;
 #[cfg(test)]
 mod qa_sraw13_latency_tests;
