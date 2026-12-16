@@ -311,7 +311,7 @@ impl PgPool {
         let started = Instant::now();
         let mut conn = self.get().await?;
         let one = diesel::select(1_i32.into_sql::<Integer>())
-            .first_row::<i32>(&mut *conn)
+            .first_row::<i32>(&mut conn)
             .await
             .map_err(RepoError::from)?;
         if one != 1 {
@@ -332,7 +332,7 @@ impl PgPool {
     pub async fn setting(&self, name: &str) -> Result<String, RepoError> {
         let mut conn = self.get().await?;
         diesel::select(crate::functions::current_setting(name))
-            .first_row::<String>(&mut *conn)
+            .first_row::<String>(&mut conn)
             .await
             .map_err(RepoError::from)
     }
