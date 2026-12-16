@@ -778,3 +778,34 @@ async fn qb_a_mixed_storm_of_every_licence_unit_deadlocks_nowhere_and_keeps_its_
     .await;
     assert_eq!(trial_held_twice, "0", "a trial licence is held by two servers");
 }
+
+/// The production figure of the legacy read's server-side bound, asked of the SERVER (no sleep, no clock): the legacy `users` is a view
+/// whose `email` is the `statement_timeout` the reading transaction runs with, so the read of the e-mail `5s` finds a row if and only if
+/// the transaction of the read was bound to five seconds. (The adapter's own tests inject a short bound; nothing but this pins the
+/// constant itself, which a mutant of 60 s survived.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn qb_the_legacy_read_runs_with_a_server_side_bound_of_five_seconds() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let mut conn = db.connection().await;
+    conn.batch_execute(
+        "CREATE TABLE customers (id uuid PRIMARY KEY, license_level text NOT NULL, license_expires_at timestamptz, platform_paused boolean NOT NULL DEFAULT false); \
+         INSERT INTO customers VALUES ('00000000-0000-4000-8000-000000000001', 'Total', NULL, false); \
+         CREATE VIEW users AS SELECT '00000000-0000-4000-8000-0000000000a1'::uuid AS id, '00000000-0000-4000-8000-000000000001'::uuid AS customer_id, \
+            current_setting('statement_timeout')::text AS email, 'h'::text AS password_hash, 'Bound'::text AS name, false AS is_platform_admin, now() AS created_at",
+    )
+    .await
+    .expect("the view that reports its own bound");
+    let store = PgAccounts::new(db.pool(2), db.pool(2));
+    let found = store
+        .legacy_by_email("5s")
+        .await
+        .expect("the legacy read")
+        .map(|u| u.name);
+    assert_eq!(
+        found.as_deref(),
+        Some("Bound"),
+        "the legacy read must run with statement_timeout = 5s (the transaction's SET LOCAL)"
+    );
+}

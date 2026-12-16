@@ -92,6 +92,22 @@ where
     Box::new(move |accounts, licences| Box::pin(f(accounts, licences)))
 }
 
+/// Every case, each in a task of its own: a case that fails does not hide the ones after it (the failures are named at the end).
+async fn run_cases(cases: Vec<(&'static str, bool, bool, Call)>) {
+    let mut failed: Vec<&'static str> = Vec::new();
+    for (name, unit, on_account, make) in cases {
+        let make = Arc::new(make);
+        let outcome = tokio::spawn(async move { into_a_hole(name, unit, on_account, &make).await }).await;
+        if outcome.is_err() {
+            failed.push(name);
+        }
+    }
+    assert!(
+        failed.is_empty(),
+        "calls that did not end at their bound as an error: {failed:?}"
+    );
+}
+
 /// One call into a black hole: the hole opens after the pools are warm (a connection handed out a moment ago is inside its verify window, so
 /// the call's own statement is the first to meet the hole), the clock is moved to one second before the bound and then past it.
 async fn into_a_hole(name: &str, unit: bool, on_account_pool: bool, make: &Call) {
@@ -259,9 +275,7 @@ async fn db_every_call_of_the_accounts_port_into_a_black_hole_ends_at_its_bound(
             }),
         ),
     ];
-    for (name, unit, on_account, make) in &cases {
-        into_a_hole(name, *unit, *on_account, make).await;
-    }
+    run_cases(cases).await;
 }
 
 #[tokio::test]
@@ -357,9 +371,13 @@ async fn db_every_call_of_the_licences_port_into_a_black_hole_ends_at_its_bound(
             call(|_, l| async move { shown(l.cancellation_state(Uuid::new_v4()).await) }),
         ),
     ];
-    for (name, unit, make) in &cases {
-        into_a_hole(name, *unit, false, make).await;
-    }
+    run_cases(
+        cases
+            .into_iter()
+            .map(|(name, unit, make)| (name, unit, false, make))
+            .collect(),
+    )
+    .await;
 }
 
 const LEGACY_TABLES: &str = "\
