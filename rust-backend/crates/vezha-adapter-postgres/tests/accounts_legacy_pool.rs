@@ -156,7 +156,7 @@ async fn the_legacy_read_is_cut_by_the_server_at_its_own_bound_and_is_an_error_n
     };
     let text = error.to_string();
     assert!(
-        text.contains("statement timeout") || text.contains("canceling statement"),
+        text.contains("gave up on the statement (timeout)"),
         "the server's own cancellation: {text}"
     );
     // the one connection of the pool is clean: with the view fast again, the same call is served by it

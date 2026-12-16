@@ -379,11 +379,16 @@ async fn db_statements_per_authenticated_request_are_counted_on_the_wire() {
 /// check): a connection handed out within the last 5 s is no longer verified by a round trip, so the
 /// lines are the BASE TREE's again, 20 / 30 / 20 / 20 / 4 / 20 (the first request of a new user pays its
 /// four, its connections being new): the typed path no longer sends a statement the old path did not.
+///
+/// VEZHA-29 S-RAW-11b (701.1): the first request of a new user is 7, was 4. Its legacy read (F-1 of the S-RAW-11 QA) is a transaction of its
+/// own now, on the favourites pool, with a server-side statement bound: `BEGIN`, the `SET LOCAL`, the read (an undefined table fails in the
+/// parse and sends no statement), `ROLLBACK`: three statements more, ONCE per person on the first request that finds no account, and none on
+/// any request of a known user (every other line is the base's, unchanged).
 const EXPECTED_STATEMENTS: [&str; 6] = [
     "me (known user): 20 statements in 10 request(s)",
     "clusters (known user): 30 statements in 10 request(s)",
     "admin route (admin): 20 statements in 10 request(s)",
     "me (blocked user, refused): 20 statements in 10 request(s)",
-    "me (first request of a new user): 4 statements in 1 request(s)",
+    "me (first request of a new user): 7 statements in 1 request(s)",
     "me (the same new user, again): 20 statements in 10 request(s)",
 ];
