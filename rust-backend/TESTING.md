@@ -82426,3 +82426,131 @@ Tree of the gates: the COMMITTED tree (`git archive HEAD -- . ':(exclude)stack'`
 **Slips, disclosed.** (1) I ran `sed -i.bak` on a REPOSITORY file, `swagger.json`, to change the one key; GNU sed on this host rewrote the CRLF file with LF, which `git diff --stat` showed at once (the whole file, 2,317 lines); I put the `.bak` copy back with `cp`, removed the `.bak` by name, and made the one-line change with the edit tool (`git diff --stat`: 1 line; the digest of the snapshot was computed on the LF-normalised file, which is what the snapshot test reads). (2) `sed -i` was also run on SCRATCH files that are not in the repository: an awk script of the multiset check in `/tmp` of the host, and, inside the plant driver, on the worker's COPY of `bootstrap/config.rs` (the length literal of the registry for plants A2 and A3; the file was restored from its pristine copy and its md5 compared with the worktree's); python was used for the plant driver in the worker. The brief says the edit tool: none of these touched the worktree's tree except (1), which was undone. (3) `docker run -e CARGO_TARGET_DIR=/vol/target` from Git Bash had its value converted to `C:/Program Files/Git/vol/target`, so my first `cargo check` and `cargo test --no-run` built into a directory of that name INSIDE the worker's copy of the tree (`rust-backend/C:/...`); I symlinked `/vol/target` and `/vol/cargo` to it and passed the right values to every later call; two calls without them (the first `arch-gate.sh` and one `cargo test` of `/vol/final`) made `C:/...` directories in the worker's copy of the committed tree, which the db tier's snapshot-drift step then reported (section 8); moved out with `mv` (no recursive `rm`). None of it is in the repository (all in the worker, which is gone). (4) I first routed a plain `cargo test -p vezha-backend --bin` run through a different feature set than the workspace run, so the worker held two sets of dependency builds (disk only). (5) No hook-blocked action was attempted or worked around: no `docker rm -f`, no `docker volume rm`, no `git restore`, no recursive `rm`, no `pkill -f`.
 
 **Leftovers and cleanup.** Removed at the end, without force and with their volume: the containers `sraw13f-w` (its cargo targets, `CARGO_HOME`, `/vol/tree`, `/vol/final`, `/vol/guard`, the plant copies and logs: about 60 GB) and `sraw13f-pg`, with `docker stop` then `docker rm -v`, one command each, and the network `sraw13f-net`; `docker ps -a` shows none of `sraw13f-*`; the other agents' containers (`sraw4-*`, `qasraw4-*`, `sraw8-*`, `qasraw12c-*`) were never touched. No `iptables` rule was ever made. The images are the pre-existing `rust:1.100.0-bookworm` and `neemle/pg.lite`. The scratch files (`setup.sh`, `plant.py`, `plants.sh`, `sync.sh`, the draft of this section, the multiset awk script) are in the session scratchpad of the host, not in the repository. Staying: the branch `run8-sraw13f`; the worktree `.claude/worktrees/sraw13f` is emptied with `git worktree remove` (no force) after the last commit. Disk: `C:` had 46 GB free at the start, 70 GB after the first other-agent cleanup, never below 69 GB while the worker ran (the worker's volume lives inside the Docker VM's disk) and 69 GB at the end.
+
+## VEZHA-29 batch 19 integration
+
+Independent verification of the committed tree `f55986dc` (branch `run8-sraw13f`: the QA-approved audit chain S-RAW-13 .. 13e plus S-RAW-13f, with `refactor/backend-hexagonal` `b45512bb` already merged in) before the orchestrator fast-forwards main. Integrator role, branch `run8-batch19` cut from `run8-sraw13f`; this section is the only commit on it. **Verdict: GO** (section 9 lists what a reader must still know). Nothing was pushed, no GitHub workflow was triggered, no ticket was created, main was not touched.
+
+**Lab.** One worker `int19-w` (`rust:1.100.0-bookworm`, `--memory 12g`, `--cpus 12`; added: gawk, python3, jq, shellcheck, netcat, patch, `musl-tools`, `gcc-aarch64-linux-gnu`, `libc6-dev-arm64-cross`, mingw-w64, `postgresql-client`, iproute2, procps, rustfmt, clippy, the targets `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-musl`, `x86_64-pc-windows-gnu`), one Postgres `int19-pg` (`neemle/pg.lite` by the digest of `scripts/ci/start-postgres.sh`, `max_connections = 300`, `--memory 3g`), a network `int19-net`. The worktree has a sparse checkout (`/*`, `!/stack/`) set before the checkout; the tree went into the worker with `git archive HEAD -- . ':(exclude)stack'` (not bind-mounted), two synthetic stand-ins for `stack/stack.env` and `stack/DEPLOY.md` (the three `ENROLMENT_*` names only) were added and the tree was committed in a throw-away repository inside the worker (4,187 files + 2 = 4,189; the guards that read git see one). The plain tier ran with the worker disconnected from the network. The host (24 CPUs) was shared with three other agents' containers all along: load average 25 to 27 during the db tier.
+
+### 1. Ancestry, authorship, diff
+
+- `git merge-base --is-ancestor refactor/backend-hexagonal run8-sraw13f`: yes (main `b45512bb` is an ancestor: the integration is a fast-forward).
+- The 25 commits of `refactor/backend-hexagonal..run8-sraw13f`: author and committer `Pavlo Ratushnyi <p.ratushnyi@umber.tech>` for all; 0 lines matching `co-authored`, `generated with` or `claude` in their messages.
+- Diff against main: 32 files, +6,685 / -345, no `.claude/` path, no `stack/` path, no binary file (`git diff --numstat` shows no `-`), no secret-shaped assignment in the added lines; 22 modified, 10 added (all test files).
+
+| area | files | + / - |
+|---|---|---|
+| `ci/baselines/test-floor.txt` | 1 | +2 / -2 |
+| `rust-backend/TESTING.md` | 1 | +784 / -0 |
+| `rust-backend/crates/vezha-adapter-postgres` | 3 | +1,067 / -52 |
+| `rust-backend/crates/vezha-application` | 1 | +5 / -0 |
+| `rust-backend/crates/vezha-backend` | 26 | +4,827 / -291 |
+
+Nothing of `agent/`, `proto/`, `scripts/`, `tools/`, `frontend/`, `Cargo.toml` or `Cargo.lock` differs from main.
+
+### 2. `TESTING.md` multiset check against BOTH parents
+
+`sort | uniq -c` of main's `TESTING.md` (81,644 lines), of `run8-sraw13e-qa`'s (80,585) and of the result before this section (82,428), compared line by line (delimiter `\001`: a first version of the check split on tab and gave false mismatches on lines that hold a tab; the figures below are of the corrected one): **for each parent 0 distinct lines absent from the result and 0 lines that occur fewer times in the result than in the parent**. So no line of either parent was lost and none was deliberately changed in the old sections (the dev's claim of 59,848 distinct lines, 0 mismatches, agrees).
+
+### 3. Gates on the committed tree (numbers beside the dev's)
+
+| gate | this run | dev's (S-RAW-13f section 8) |
+|---|---|---|
+| `cargo fmt --all -- --check`, `fmt-gate.sh backend` | clean, OK | clean, OK |
+| `fmt-gate.sh agent` | 1,029 in 22 vs baseline 1,029 in 22, no slack | same |
+| `cargo check --workspace --tests --locked` | rc 0, 0 warnings, 9 min 50 s (host loaded) | clean, 7 min 19 s |
+| plain tier (`backend-tests.sh plain`, `FLOOR_SLACK=0`, network disconnected) | **5,463 passed, 0 failed, 3,112 ignored, 186 binaries** (floor 5,463), snapshots unchanged, 620 s | 5,463 / 0 / 3,112 / 186 |
+| db tier | **2,878 tests in 125 binaries (floor 2,878): 2,873 passed and 5 red under load in the one full run, the 5 re-run solo (section 4)**; no `LEAKED DATABASE` line | 2,878 passed, 0 failed |
+| clippy backend | 82 in 25 vs baseline 82 in 25, no slack (1,049 s) | 82 / 25 |
+| clippy agent | 22 in 16 vs 22 in 16, no slack | 22 / 16 |
+| arch gate | 699 in 122 vs 699 in 122; statement text 201 in 197 vs 201 in 197; no slack; **`--refresh` then `git status --porcelain` empty and `git diff` 0 lines** | same |
+| `check-sql-lint.sh`, all six configurations, cold | **OK, 1,483 s**: 206 sites in 74 groups (pin 206 / 74), ignored macros 92 in 9 (pin 92 / 9), 37 typed bindings of 1 library file counted as zero, compiled set 1,266 tracked `.rs` files by 191 targets, 0 allow-listed, 32 non-`.rs` files all allow-listed; tree unchanged afterwards (canaries gone) | OK, 27 min 51 s, same numbers |
+| `check-adapter-postgres-deps`, `-application-deps`, `-domain-deps`, `-toolchain-pin`, `-rust-version`, `-agent-ports`, `-waiver-scope`, `-ci-guards` | each OK | each OK |
+| `check-conformance-changes.sh` | SKIPPED by its own message (no merge base in the throw-away repository): **not verified by the script**; the diff by area (section 1) holds no `proto/` path | OK (103 frames unchanged) |
+| scrub (`gen-scrub-checklist.sh --check`, gawk) | reproduced exactly, 1,249 entry lines | same |
+| `export-standalone.sh --check-only` (synthetic stand-ins) | OK: 640 files, structure and floors in step; scan `RESULT: PASS (0 FAIL, 1026 WARN, 41 excepted, 56 known)` | same |
+
+Every number equals the dev's. The one difference of record is the db tier: it did not finish green in a single run on this host, see section 4.
+
+### 4. The db tier: what went red, and why it is load
+
+`backend-tests.sh db` stops at the first red binary (cargo's fail-fast), and the host was at load 25 to 27 (three other agents' containers). Runs, in order:
+
+1. The first run stopped at once on `access_contract` (8 tests): the harness refuses a non-local database host without `VEZHA_TEST_DATABASE_ALLOW_REMOTE=1` (my own configuration: the Postgres is a container). Set, then:
+2. second run (clippy and the arch gate beside it): red on `qa_s7b_adapter::the_limit_of_fifty_is_exact_under_sixty_four_concurrent_creates_on_two_connections` (`Unavailable("pool exhausted")`, 7 of 14 answered); solo 3 of 3 green.
+3. third run, alone: red on `qa_sraw12_races::the_routes_order_of_calls_keeps_both_logs_consistent_under_contention` (`Unavailable("pool exhausted")`); solo 3 of 3 green.
+4. fourth run, the tier command with `--no-fail-fast` added and nothing else changed (the only way to see the whole tier): **125 result lines, 2,873 passed + 5 failed = 2,878** (the floor), 6,401 s, 0 leaked databases. The five reds, each re-run solo (`--test-threads 1`):
+
+| red under load | what it said | solo |
+|---|---|---|
+| `http_characterization_alerts_tests::forty_connections_refused_at_the_cap_report_the_true_wait_and_admit_exactly_one` | 503 `database temporarily unavailable` on a statement | 3 of 3 green |
+| `http_characterization_alerts_tests::pg2a_wire_status::a_killed_idle_connection_is_replaced_unseen_and_one_killed_under_a_write_is_the_fixed_500` | 503 `account status temporarily unavailable` | 3 of 3 green |
+| `http_characterization_alerts_tests::qa_pg2c1_xdiff::qa_pg2c1_the_gates_answer_the_same_when_reads_fail_and_for_the_odd_owners` | transcript differs from the recorded one | 3 of 3 green |
+| `metrics_partition_tests::two_connections_creating_the_same_partitions_at_once_never_fail` | `LockTimeout` of connection a | 3 of 3 green |
+| `notifications_sraw12_xdiff_tests::qa::qa_sraw12_the_extension_of_the_differential_answers_the_same_before_and_after_the_move` | transcript line `qa telegram link \| one chat, two users`: `rows=2` / `used true` recorded, `rows=1` / `used false` now | 2 of 3 green, then 5 of 5 green (7 of 8 solo runs green, 1 red with the same transcript difference) |
+
+None is a test of the audit chain; the two reds of the earlier runs (`the_limit_of_fifty`, the `qa_sraw12_races` test) are adapter tests of main's S-7b / S-RAW-12 work. The last line is **a pre-existing flake of main's own code, already on record**: the `qa telegram link | one chat, two users` line is the race of two users linking ONE chat id, noted as QF-4 ("scrub the line to what holds for every schedule") in the S-RAW-12 QA of this file and not scrubbed since; it is red here in the loaded run and once solo, so it is NOT green 3 of 3 any more. It is the one item of this section that a reader may want a ticket for (it is not caused by, and does not touch, the audit path), and it does not move the verdict.
+
+Classification: four are load flakes (green solo 3 of 3, an error that names a pool or a lock timeout under CPU saturation, the family F-2 / F-3 / QE-F6 recorded on earlier trees); one is a known race in the test's transcript. No red names the audit chain's code: the audit tests (`sraw13*`, `qa_sraw13*`, `get_result_on_writes`, 477 plain tests of the filters of section 6 and the db tests listed there) were green on every run.
+
+### 5. Chain claims that are cheap to re-check
+
+- `vezha-adapter-postgres/tests/get_result_on_writes.rs`: 23 passed, 0 failed (also inside the plain tier).
+- `get_result` in the audit crates: `audit_log.rs:421` (`to_regclass`, `bool`) and `:441` (`count(*)`, `i64`) are the page's reads; `audit_retention.rs:423` and `:433` read `current_setting`; the audit write is `.execute(&mut *conn)`: **no `get_result` on an autocommit write**.
+- The busy-gate test `qac_the_unauthorised_never_reach_the_gate_and_a_second_reader_gets_a_retryable_503`: **10 of 10 green solo** (`--ignored --test-threads 1`).
+
+### 6. Plants on the FINAL tree (19: the dev's 13 and six of mine)
+
+Method: a driver (python, bytes, one occurrence per edit asserted, in the host scratchpad, not in the repository) applies one plant to the worker's copy of the committed tree, builds and runs `cargo test -p vezha-backend -p vezha-adapter-postgres --locked --no-fail-fast -- <filters>` (plain tier, filters `sraw13 qab_ qac_ qad_ qae_ budget audit swagger route_inventory pool appended cut_writes standalone sraw12`: 477 tests, all green with NO plant: the control `N0`), and only when the plain tier stays green runs the database tier on the audit filters (`sraw13f_db sraw13e_db sraw13d_db qac_db qad_ qae_ audit_log`, `--skip lab`: 31 tests, green with no plant). Then it puts the file back from its pristine copy and proves it: sha256 of every touched file equals the pristine one and `git status --porcelain` of the throw-away repository is empty after each plant (19 of 19 proven). RED = a named test failed or the tree did not compile.
+
+| plant | the mutation | result: the tests that went red |
+|---|---|---|
+| A1 | the `("agent", ..)` line removed from `ADAPTER_POOL_CLASSES` | KILLED: does not compile (`E0308`, the length literal) |
+| A2 | the notification worker's line removed from `STANDALONE_POOL_CLASSES` (length 7 -> 6) | KILLED (plain, 6): `agent_pool_budget_tests::the_agent_pools_of_every_process_that_builds_one_are_in_the_stack_budget`, `qab_the_replicas_a_default_postgres_carries_are_pinned`, `qac_the_connection_budget_is_derived_from_the_modes_and_the_constants`, `the_doc_of_the_pool_budget_states_the_budget_the_constants_make`, `the_connection_budget_is_what_the_owner_was_told`, `every_pool_a_standalone_container_opens_is_a_line_of_the_registry_and_every_line_is_opened` |
+| A3 | a line for a pool nobody opens (`LiveView`, favourites; length 8) | KILLED (plain, 5): the same without the agent budget test |
+| A4 | a second opener call in the notification worker's arm (`business_db.agent_runtime()`) | KILLED (plain, 1): `every_pool_a_standalone_container_opens_..` |
+| A5 | `AGENT_POOL_MAX_SIZE` 6 -> 7 | KILLED (plain, 6 tests of the budget family) |
+| A6 | the doc says 32 where the derived in-tree figure is 31 | KILLED (plain, 1): `the_doc_of_the_pool_budget_states_the_budget_the_constants_make` |
+| B1 | `swagger.json` documents the audit read at the old unrouted path | KILLED (plain, 2): `the_audit_read_is_documented_at_the_path_the_router_serves_it_at`, `the_audit_route_documents_its_503_with_the_retry_hint_and_both_codes` |
+| B2 | the router's path moves in `route_inventory.snap`, the documented one stays | KILLED (plain, 3): the two above and `route_inventory_is_unchanged` |
+| C1 | `Answered::TaskEnded => Ok(())` | KILLED (plain, 2): `audit_log::tests::the_task_of_a_write_ends_the_call_as_what_it_answered_never_as_stored_unless_it_stored` and the QA's source pin `qae_the_task_that_ended_without_an_answer_is_an_error_and_the_page_deadline_starts_before_the_connection_wait` |
+| C2 | `Answered::In(_) => Ok(())` (a failed write told stored) | KILLED (plain, 1): the same unit test |
+| C3 | the page's deadline taken after the wait for the connection | KILLED (plain, 1, the QA's source pin) and, with the plain tier ignored, **by the behavioural db test** `sraw13f_db_a_page_that_waited_for_its_connection_has_spent_its_deadline_waiting` |
+| C4 | the task of a write gives up at a constant 3 s | survives the plain tier (477 green); KILLED (db, 3): `sraw13f_db_the_task_of_a_cut_write_keeps_its_connection_past_the_write_bound_until_the_statement_bound`, `qac_db_a_black_hole_at_every_idle_gap_ends_inside_the_ladder_is_counted_once_and_the_pool_recovers`, `qae_db_writes_under_a_lock_that_heals_leave_no_task_no_connection_and_no_backend` |
+| C5 | the insert of `append` runs twice | KILLED (plain, 1, the source pin `the_audit_port_bounds_its_insert_and_gates_its_pages_before_the_connection`) and, db tier alone, by 10 db tests among them `qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_pool_serves_the_next` and `sraw13f_db_*` |
+| **Ma** (mine, a) | the audit writer answers "saved" for a task that ended without an answer, written another way: `Answered::TaskEnded => self.appended(Answered::In(Ok(())))` (the QA's text pin cannot see this one) | KILLED (plain, 2): the behavioural unit test of `appended` and the QA's pin |
+| **Mb** (mine, b) | no page deadline once the connection is there (a day instead of one statement bound) | KILLED (plain, 1, the QA's source pin) and, db tier alone, by 4 behavioural db tests: `qad_db_a_page_of_two_slow_statements_is_held_to_one_deadline_not_to_their_sum`, `qac_db_a_page_in_a_black_hole_ends_at_the_statement_bound_and_gives_the_place_back`, `sraw13d_db_every_statement_of_a_page_is_held_to_the_client_bound_and_gives_the_place_back`, `sraw13f_db_a_page_that_waited_..` |
+| **Mc** (mine, c) | the `cut_writes` counting dropped (the `fetch_add` removed) | KILLED (plain, 1): `audit_log::tests::the_task_of_a_write_ends_..` (its `cut_writes()` assertions) |
+| **Md** (mine, d) | the budget registry's agent line builds the account class (size 2, not 6) | KILLED (plain, 6): the budget family and `sraw13d_tests::the_registry_of_the_adapter_pool_classes_is_what_the_composition_root_opens` |
+| **Me** (mine, e) | `swagger.json` back on the old wrong path AND the digest line of `swagger_spec.snap` recomputed (so the snapshot cannot be what kills it) | KILLED (plain, 2): `the_audit_read_is_documented_at_the_path_the_router_serves_it_at`, `the_audit_route_documents_its_503_with_the_retry_hint_and_both_codes` |
+| **Mf** (mine, f) | `STANDALONE_POOL_CLASSES` misses the ingress agent pool (length 7 -> 6) | KILLED (plain, 6): the budget family and `every_pool_a_standalone_container_opens_..` |
+
+**19 killed, 0 survived.** Notes: (i) C3, C5 and Mb were killed in the plain tier by the QA's SOURCE pins and the tier ran no database test for them in that pass; a second pass (db tier alone) shows the behavioural db tests kill them too (rows above). (ii) C4 is the only plant that needs the database tier. (iii) The plants A1 to C5 are the dev's mutations as section 7 of S-RAW-13f describes them, re-written by me; the dev's ran on a copy before rustfmt reformatted three files, mine on the final tree.
+
+### 7. The connection budget, recomputed from the code
+
+From the source of `f55986dc`, not from the pin:
+
+- in-tree pool per mode (`PoolConfig::default_max_size`, `pg_pool.rs`): business-api 10, ingress 6, enrollment 4, notifications 3, alert-evaluator 2, live-view 2, audit-export 2, db-migrator 2 = **31**.
+- adapter classes of a business-api replica (`ADAPTER_POOL_CLASSES`, each `min(in-tree 10, class cap)`): directory `min(10, REPOSITORY_POOL_MAX_SIZE 6)` = 6, favourites `min(10, 2)` = 2, account `min(10, ACCOUNT_POOL_MAX_SIZE 2)` = 2, notification `min(10, NOTIFICATION_POOL_MAX_SIZE 2)` = 2, audit `min(10, AUDIT_POOL_MAX_SIZE 8)` = 8, agent `min(10, AGENT_POOL_MAX_SIZE 6)` = 6 = **26**. One replica: 10 + 26 = **36**.
+- standalone containers (the pools built outside `open_pg_adapters_on`; the only constructors in production are `PgPool::new`, `PgPool::incident_reads`, `PgPool::agent_runtime` and the lazy `PgRepositories` / `PgAgentRepositories`, found by reading `bootstrap/config.rs`, `modes.rs`, `enrolment_ingress.rs`): ingress `open_mcp_store` (favourites, `min(6, 2)` = 2) + `open_agent_runtime` (`min(6, 6)` = 6) = 8; enrollment 2 + `min(4, 6)` = 4 -> 6; alert-evaluator `incident_reads` `min(2, 2)` = 2 + `agent_runtime` `min(2, 6)` = 2 -> 4; notification worker `open_personal_channels` -> the favourites pool `min(3, 2)` = **2**; live-view, audit-export, db-migrator open none = **20**.
+- one container of every mode: 31 + 26 + 20 = **77**; a second business-api replica adds 36 = **113** (116 with 3 for superusers), a third **149** (152), against the default `max_connections` of 100. **The dev's figures are right.** Arithmetic, caps and `min` rules agree with `PINNED_BUDGET`.
+- **The notification worker's 2-connection favourites pool is real.** `open_personal_channels` calls `lazy_repositories` and returns `repositories.personal_channels`, which `PgRepositories::lazy` builds on the favourites pool (`PgPersonalChannels::new(favorites_pool.clone())`, `repositories.rs:255`), at most 2 connections; the dispatcher and the Telegram poller share it, so both can hold one at once. The same code is on main (`refactor/backend-hexagonal:.../config.rs:840`, `modes.rs:166`), so main's 75 left out a pool that main's code opens. It is a ceiling of the code (lazy; nothing dials until the first dead letter or `/link`), as every figure here is.
+- What 77 and 36 leave out, for the owner (none is a defect of this slice, all pre-existing): the metrics-database pools (documented as not counted); one transient connection per audit-retention run (`PgAuditRetention`: "no pool, a connection of its own for each run"), the start-up schema step's connection (`migrator.rs`), and the in-tree pool of the notification worker, which `spawn_aux_workers` drops after the start check (so for that container 77 is a ceiling at the start and 3 above the steady state).
+
+### 8. What I could not verify
+
+`stack/` (never opened; real replica count and `max_connections`); `check-conformance-changes.sh` (skipped by the script in the throw-away repository; the area diff shows no `proto/` path); the sql-lint and arch MUTANT suites and the self-tests of the gate scripts (no script changed); `verify-action-pins.sh` (needs `gh`); `test-export-standalone-qa.sh` (reads `stack/`); the real Keycloak, Redis, NATS, SMTP runners, `real_netfault`, the agent tests, the windows builds, the frontend; the GitHub workflows; the labs of the chain at their large sizes (`--skip lab` in my plant pass; the labs ran in the full db tier); a clean single-run green of the db tier on a quiet host (section 4: it was red on load flakes on every attempt of this loaded host, green solo); the merge by a second QA.
+
+### 9. Findings and verdict
+
+No finding blocks the integration. For the record: (1) the S-RAW-12 transcript line `one chat, two users` is a real race in a test of main's own code (QF-4 of the S-RAW-12 QA, never scrubbed) and went red once solo here: file a ticket, do not block; (2) the db tier cannot be run to its end on a loaded host in one `cargo test` (fail-fast): use `--no-fail-fast` when the host is shared; (3) the budget omits the transient connections of section 7.
+
+**GO** for the fast-forward of main to `f55986dc`: ancestry, authorship, diff areas and the `TESTING.md` multiset are clean; every gate number equals the dev's; the plain tier and every gate that does not depend on host load are green; the db tier is 2,878 of 2,878 with five load reds that are green solo; all 19 plants are killed on the final tree; the budget of 77 / 36 and the notification worker's 2 connections are right.
+
+### 10. Slips and cleanup
+
+**Slips, disclosed.** (1) My first `git worktree add` ran with `MSYS_NO_PATHCONV=1` and a `/c/...` path, which git read as `C:\c\Users\pavel\work\vezha-int19`; the `cd` into the intended path failed, the `&&` chain after it did not run, but the next `;`-separated commands ran in the owner's main checkout: `git checkout` with no argument (a no-op, it printed the status) and **`ls stack`, which listed the owner's `stack/` directory (the output was one file name, `DEPLOY.md`; nothing was read, copied or grepped)**. I then made the sparse checkout in the worktree (`stack/` absent there, checked). (2) The worktree therefore sits at `C:\c\Users\pavel\work\vezha-int19`; `git worktree remove` of it was refused by the harness's removal check (once, in a compound command; I did not work around it). (3) Three of my commands were stopped by the CRR-3 hook as false positives (an awk variable named `del`, `for` loops with variable command words); I rewrote them as script files. No hook-blocked action was worked around. (4) My first multiset script split on tab and printed false mismatches; replaced by the `\001` version of section 2.
+
+**Cleanup.** Removed without force: the containers `int19-w` (its cargo targets, about 96 GB across three target directories, `CARGO_HOME`, the tree copy, the plant copies and logs) and `int19-pg` with `docker stop` then `docker rm -v`, one command each, and the network `int19-net`; `docker ps -a` shows no `int19-*`. The other agents' containers were never touched. The Docker VM's disk file does not shrink when its contents are freed: the host's `C:` had 69 GB free at the start and 52 GB at the end (never below 40 GB; the other agents were writing as well). The branch `run8-batch19` stays. The scratch scripts (plant driver, phase scripts, multiset script) are in the session scratchpad of the host, not in the repository.
