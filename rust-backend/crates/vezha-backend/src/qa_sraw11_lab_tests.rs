@@ -17,8 +17,15 @@
 //! `SRAW11_SIZES=3,4,6`, one arm per size that rebuilds the account class with THAT many connections (the lookup and the standing read share
 //! the pool, as the production composition does), so the size can be chosen by measurement without a rebuild per size.
 //!
+//! **VEZHA-29 S-RAW-11b (F-4 of the S-RAW-11 QA): the topology of the arms.** `TestApp` builds every pool from the in-tree size of a test
+//! process (`TEST_POOL_MAX_SIZE`, four), and every adapter class is `min(that, its own size)`: the OLD arm's lookup used to run on a pool of
+//! FOUR (the business API's is ten) and its standing read on the production account class (the new size, not the old two), and the
+//! "production" arm's account class was `min(4, size)`. The OLD arm now owns its pools as the old code composed them (an in-tree pool of
+//! ten for the lookup, an account class of two for the standing read), and the labs that go through `TestApp` give it the production
+//! composition with `SRAW11B_LAB_BUSINESS_POOL=10` (the seam of `pg_pool::lab_pool_size`, test builds only).
+//!
 //! Opt-in (`SRAW11_LAB=1`), database tier, no assertion on a clock; the numbers go to the record (`rust-backend/TESTING.md`,
-//! `## VEZHA-29 S-RAW-11`).
+//! `## VEZHA-29 S-RAW-11` and `## VEZHA-29 S-RAW-11b`).
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -27,6 +34,7 @@ use vezha_application::{Accounts, ClusterAccess};
 
 use crate::connect_postgres;
 use crate::http_harness::TestApp;
+use crate::pg_pool::PoolConfig;
 use crate::pg_test_harness::TestDb;
 
 /// The statement of `load_user_by_email` as the backend sent it before the move.
@@ -38,8 +46,14 @@ const ACCOUNTS: usize = 150_000;
 
 /// One arm of the lab.
 enum Arm {
-    /// The statement of the old code on a connection of the in-tree pool.
-    Old,
+    /// The OLD production topology (VEZHA-29 S-RAW-11b, F-4 of the S-RAW-11 QA): the statement of the old code on a connection of an in-tree
+    /// pool of `OLD_IN_TREE_POOL` (ten, the size of the business API's in-tree pool: `TestApp`'s own is four, `TEST_POOL_MAX_SIZE`, so the
+    /// arm used to give the old lookup four connections and the standing read, on the PRODUCTION account class, the new size), and the
+    /// standing read on an account class of `OLD_ACCOUNT_POOL` connections (two, what PG2c-4 had before this slice).
+    Old {
+        pool: crate::pg_pool::PgPool,
+        access: Arc<dyn ClusterAccess>,
+    },
     /// The production composition as built.
     Production,
     /// An account class of its own size, built here: the port and the access read over ONE pool of that many connections.
@@ -55,12 +69,30 @@ enum Model {
     Request,
 }
 
-async fn old_lookup(state: &crate::AppState, email: &str) -> bool {
-    let conn = state
-        .business_db
-        .get()
-        .await
-        .expect("an in-tree connection");
+/// The size of the in-tree pool of a business-api process (`PoolConfig::default_max_size`).
+const OLD_IN_TREE_POOL: usize = 10;
+/// The account class before S-RAW-11 (it carried the standing read alone).
+const OLD_ACCOUNT_POOL: usize = 2;
+
+/// The standing read over an account class of `size` connections and a directory pool, as the production composition builds them.
+fn access_over(url: &str, size: usize) -> (vezha_adapter_postgres::PgPool, Arc<dyn ClusterAccess>) {
+    let mut account = crate::bootstrap::config::account_pool_config(url, 64)
+        .expect("the account pool's configuration");
+    account.max_size = size;
+    let account = vezha_adapter_postgres::PgPool::build(&account).expect("the account pool");
+    let directory = vezha_adapter_postgres::PgPool::build(
+        &crate::bootstrap::config::repository_pool_config(url, 10)
+            .expect("the directory pool's configuration"),
+    )
+    .expect("the directory pool");
+    let access: Arc<dyn ClusterAccess> = Arc::new(
+        vezha_adapter_postgres::PgClusterAccess::new(directory).with_account_pool(account.clone()),
+    );
+    (account, access)
+}
+
+async fn old_lookup(pool: &crate::pg_pool::PgPool, email: &str) -> bool {
+    let conn = pool.get().await.expect("an in-tree connection");
     let client: &tokio_postgres::Client = &conn;
     client
         .query_opt(OLD_BY_EMAIL, &[&email])
@@ -72,10 +104,7 @@ async fn old_lookup(state: &crate::AppState, email: &str) -> bool {
 
 async fn one(state: &crate::AppState, arm: &Arm, model: Model, email: &str, id: uuid::Uuid) {
     let (found, access): (bool, Arc<dyn ClusterAccess>) = match arm {
-        Arm::Old => (
-            old_lookup(state, email).await,
-            state.ports.cluster_access.clone(),
-        ),
+        Arm::Old { pool, access } => (old_lookup(pool, email).await, access.clone()),
         Arm::Production => (
             state
                 .ports
@@ -191,8 +220,19 @@ async fn sraw11_lab_the_user_lookup_of_every_request_old_path_against_the_new() 
     let app = TestApp::with_database(db).await;
     let state = app.state.clone();
     // the arms: the old statement, the production composition, and one account class per size asked for
+    let old_pool =
+        crate::pg_pool::PgPool::with_config(&url, "sraw11-old", PoolConfig::new(OLD_IN_TREE_POOL))
+            .await
+            .expect("the old in-tree pool");
+    let (_, old_access) = access_over(&url, OLD_ACCOUNT_POOL);
     let mut arms: Vec<(String, Arc<Arm>)> = vec![
-        ("OLD ".to_string(), Arc::new(Arm::Old)),
+        (
+            "OLD ".to_string(),
+            Arc::new(Arm::Old {
+                pool: old_pool,
+                access: old_access,
+            }),
+        ),
         (
             format!("NEW{:>2}", crate::bootstrap::config::ACCOUNT_POOL_MAX_SIZE),
             Arc::new(Arm::Production),
@@ -203,15 +243,7 @@ async fn sraw11_lab_the_user_lookup_of_every_request_old_path_against_the_new() 
         .split(',')
         .filter_map(|s| s.trim().parse::<usize>().ok())
     {
-        let mut account = crate::bootstrap::config::account_pool_config(&url, 64)
-            .expect("the account pool's configuration");
-        account.max_size = size;
-        let account = vezha_adapter_postgres::PgPool::build(&account).expect("the account pool");
-        let directory = vezha_adapter_postgres::PgPool::build(
-            &crate::bootstrap::config::repository_pool_config(&url, 10)
-                .expect("the directory pool's configuration"),
-        )
-        .expect("the directory pool");
+        let (account, access) = access_over(&url, size);
         let favorites = vezha_adapter_postgres::PgPool::build(
             &crate::bootstrap::config::favorites_pool_config(&url, 10)
                 .expect("the favourites pool's configuration"),
@@ -220,14 +252,8 @@ async fn sraw11_lab_the_user_lookup_of_every_request_old_path_against_the_new() 
         arms.push((
             format!("NEW{size:>2}"),
             Arc::new(Arm::Sized {
-                accounts: Arc::new(vezha_adapter_postgres::PgAccounts::new(
-                    account.clone(),
-                    favorites,
-                )),
-                access: Arc::new(
-                    vezha_adapter_postgres::PgClusterAccess::new(directory)
-                        .with_account_pool(account),
-                ),
+                accounts: Arc::new(vezha_adapter_postgres::PgAccounts::new(account, favorites)),
+                access,
             }),
         ));
     }

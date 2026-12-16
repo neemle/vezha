@@ -536,8 +536,12 @@ fn licence_steps(world: &World, full: bool) -> Vec<Step> {
             ("create start far future", "+262142-12-31"),
             ("create start before 4714 BC", "-4713-11-23"),
             ("create start first storable day", "-4713-11-24"),
-            ("create start leap day", "2028-02-29"),
-            ("create start month end", "2027-01-31"),
+            // (VEZHA-29 S-RAW-11b, F-2: these two were `2028-02-29` and `2027-01-31`, days that are a fixed number of days from ONE day
+            // of the year: the transcript printed them `D+441` and `D+47` and was right on the day it was recorded only. Years the
+            // calendar of the transcript (+-1500 days) can never reach, still a leap day (2400 is divisible by 400) and a month end
+            // (31 January + 1 month: the 28th of a common year), printed as the days they are.)
+            ("create start leap day", "2400-02-29"),
+            ("create start month end", "2399-01-31"),
         ] {
             v.push(create(
                 label,
@@ -1558,9 +1562,181 @@ async fn snapshot(world: &World, label: &str, tables: &[&str]) -> String {
 const LICENCE_TABLES: [&str; 4] = ["licenses", "assignments", "audit", "servers"];
 const ACCOUNT_TABLES: [&str; 3] = ["accounts", "members", "invitations"];
 
+/// VEZHA-29 S-RAW-11b (F-2 of the S-RAW-11 QA: this transcript was green on the day it was recorded and red on the next): the pairs (start
+/// offset from the database's today, months) whose END the create route computes by month arithmetic from a start that is relative to the
+/// database's today (`licence_steps`: the default start, tomorrow; today; thirty days ago). A date that is the end of such a licence is NOT a
+/// fixed offset from today: `today + 1 day + 3 months` is 89 to 93 days away, `+ 12 months` 365 to 367, `+ 1200 months` 36,524 or 36,525
+/// (the leap days of the century), so printed `D+k` the transcript is right on one day of the year and wrong on the others. Such an end is
+/// printed as what it IS, `start+Nmo`, when the licence is one of the handlers' (a random id) and the end is exactly what the domain's own
+/// `license_duration::end_date` makes of the start and the months (a row that does not match is printed as the date it holds, a visible
+/// difference). The seeds (fixed ids) and every other row keep the offsets they were given. [`the_symbolic_ends_never_meet_a_day_the_world_names`]
+/// proves for EVERY day of eleven years that no end of these pairs is also a day the world names, so no date is ever printed two ways.
+const CALENDAR_ENDS: [(i32, i32); 8] = [
+    (1, 0),
+    (1, 1),
+    (1, 3),
+    (1, 12),
+    (1, 1200),
+    (0, 0),
+    (0, 6),
+    (-30, 24),
+];
+
+/// What the ISSUE route stores as a licence's `durationMonths` (`http/licences.rs`): the difference of the calendar months of the two days,
+/// `(end year - start year) * 12 + (end month - start month)`, whatever the days of the month. It is not a fixed number for a start and an
+/// end that are fixed offsets from today (`today -> today + 40 days` is one month on most days and two on the days that cross two month
+/// boundaries; `-4713-11-24 -> today` grows by one every month): printed `ym` when it is exactly that.
+fn calendar_month_difference(
+    start: vezha_domain::datetime::Day,
+    end: vezha_domain::datetime::Day,
+) -> i64 {
+    // (only what the domain crate of BOTH trees offers: this file runs on the tree before the move too)
+    let ((start_year, start_month), (end_year, end_month)) = (
+        vezha_domain::datetime::year_month(start),
+        vezha_domain::datetime::year_month(end),
+    );
+    i64::from(end_year - start_year) * 12 + i64::from(end_month) - i64::from(start_month)
+}
+
+/// Is `id` one of the world's fixed ids (`{prefix}0000000-0000-4000-8000-{n}`), as opposed to one a handler made?
+fn is_world_id(id: &str) -> bool {
+    id.get(1..23) == Some("0000000-0000-4000-8000")
+}
+
+/// What replaces the months and the end of a licence the handlers made (see [`CALENDAR_ENDS`] and [`calendar_month_difference`]).
+#[derive(Default, PartialEq, Debug)]
+struct Symbols {
+    months: Option<String>,
+    end: Option<String>,
+}
+
+/// A day as the answers and the snapshot print it: the API's `2026-12-16` and `+262142-12-31` (JSON), and PostgreSQL's text of a row, in which
+/// the year before the common era is `4714-11-24 BC` (the astronomical year -4713) and a year of more than four digits has no sign.
+fn day_of_text(text: &str) -> Option<vezha_domain::datetime::Day> {
+    use vezha_domain::datetime::parse_day;
+    let text = text.trim_matches('"');
+    if let Some(before_common_era) = text.strip_suffix(" BC") {
+        let (year, rest) = before_common_era.split_once('-')?;
+        let astronomical = 1 - year.parse::<i64>().ok()?;
+        return parse_day(&format!("{astronomical:+05}-{rest}"));
+    }
+    let (year, _) = text.split_once('-')?;
+    if year.len() > 4 && year.bytes().all(|b| b.is_ascii_digit()) {
+        return parse_day(&format!("+{text}"));
+    }
+    parse_day(text)
+}
+
+/// The symbols of a handler-made licence's months and end, in the order of precedence: the end the create route computed by month
+/// arithmetic (`start+Nmo`), else the months the issue route computed from the two days (`ym`); a seed (a fixed id), or a row that is
+/// neither, is printed as it is.
+fn symbols(days: &HashMap<String, i32>, id: &str, start: &str, months: &str, end: &str) -> Symbols {
+    if is_world_id(id) {
+        return Symbols::default();
+    }
+    let (Some(from), Some(to), Ok(count)) =
+        (day_of_text(start), day_of_text(end), months.parse::<i32>())
+    else {
+        return Symbols::default();
+    };
+    let start = start.trim_matches('"');
+    if let Some(offset) = days.get(start)
+        && CALENDAR_ENDS.contains(&(*offset, count))
+        && vezha_domain::license_duration::end_date(from, count).ok() == Some(to)
+    {
+        return Symbols {
+            months: None,
+            end: Some(format!("start+{count}mo")),
+        };
+    }
+    if calendar_month_difference(from, to) == i64::from(count) {
+        return Symbols {
+            months: Some("ym".to_string()),
+            end: None,
+        };
+    }
+    Symbols::default()
+}
+
+/// The ends of the handlers' licences, as [`symbolic_end`] says, in the JSON of an answer
+/// (`"durationMonths":N,"endDate":"..",..,"id":"..",..,"startDate":".."`, the keys in the order serde_json prints them) and in the rows of
+/// the `licenses` snapshot (`(id,customer,level,start,months,end,..)`).
+fn relative_ends(text: &str, days: &HashMap<String, i32>) -> String {
+    const KEY: &str = "\"durationMonths\":";
+    const END: &str = ",\"endDate\":\"";
+    let mut out = String::with_capacity(text.len());
+    for line in text.split_inclusive('\n') {
+        // the rows of the snapshot
+        if let Some(at) = line.find(" | state licenses | (") {
+            let head = at + " | state licenses | (".len();
+            let fields: Vec<&str> = line[head..].splitn(7, ',').collect();
+            if fields.len() == 7 {
+                let symbols = symbols(days, fields[0], fields[3], fields[4], fields[5]);
+                out.push_str(&line[..head]);
+                out.push_str(&format!(
+                    "{},{},{},{},{},{},{}",
+                    fields[0],
+                    fields[1],
+                    fields[2],
+                    fields[3],
+                    symbols.months.as_deref().unwrap_or(fields[4]),
+                    symbols.end.as_deref().unwrap_or(fields[5]),
+                    fields[6]
+                ));
+                continue;
+            }
+            out.push_str(line);
+            continue;
+        }
+        // the objects of an answer
+        let mut rest = line;
+        while let Some(at) = rest.find(KEY) {
+            let (head, tail) = rest.split_at(at + KEY.len());
+            out.push_str(head);
+            let digits_len = tail.bytes().take_while(u8::is_ascii_digit).count();
+            let (digits, after) = tail.split_at(digits_len);
+            let Some(end_from) = after.strip_prefix(END) else {
+                rest = tail;
+                continue;
+            };
+            let Some(quote) = end_from.find('"') else {
+                rest = tail;
+                continue;
+            };
+            let end_text = &end_from[..quote];
+            // the whole object: from its `{` (before the key) to the first `}` after it
+            let object_from = rest[..at].rfind('{').unwrap_or(0);
+            let object_to = at + KEY.len() + digits_len + after.find('}').unwrap_or(after.len());
+            let object = &rest[object_from..object_to];
+            let field = |name: &str| {
+                let at = object.find(name)? + name.len();
+                let value = &object[at..];
+                value.find('"').map(|q| &value[..q])
+            };
+            // a licence: `id` and `startDate`; a row of an assignment list: `licenseId` and `activatesAt` (the day the licence the issue
+            // made begins; a seed licence has a fixed id and is left alone)
+            let symbols = match (
+                field("\"licenseId\":\"").or_else(|| field("\"id\":\"")),
+                field("\"startDate\":\"").or_else(|| field("\"activatesAt\":\"")),
+            ) {
+                (Some(id), Some(start)) => symbols(days, id, start, digits, end_text),
+                _ => Symbols::default(),
+            };
+            out.push_str(symbols.months.as_deref().unwrap_or(digits));
+            out.push_str(END);
+            out.push_str(symbols.end.as_deref().unwrap_or(end_text));
+            rest = &end_from[quote..];
+        }
+        out.push_str(rest);
+    }
+    out
+}
+
 /// The numbers of an answer that are the instants of the run and the ids the handlers made, replaced; the days of the database's calendar
 /// printed relative to its today.
 fn scrub(text: &str, days: &HashMap<String, i32>) -> String {
+    let text = relative_ends(text, days);
+    let text = text.as_str();
     let bytes = text.as_bytes();
     let mut out = String::with_capacity(text.len());
     let mut ids: Vec<String> = Vec::new();
@@ -1802,4 +1978,111 @@ async fn qa_sraw11_the_licence_routes_and_the_sign_in_answer_the_same_before_and
         recorded.len(),
         now.len()
     );
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------
+// VEZHA-29 S-RAW-11b (F-2 of the S-RAW-11 QA): the symbolic ends and months are the same on EVERY day (plain tier, no database, no clock)
+// ---------------------------------------------------------------------------------------------------------------------------------
+
+/// The licences the ISSUE route makes in the story, as (start offset, end offset) from the database's today: `licence_steps` (`issue to s2
+/// today`, `issue to s1 again, past dates`, and the issues of the other steps).
+const ISSUED_ROWS: [(i32, i32); 5] = [(0, 40), (10, 40), (-30, 1), (0, 10), (0, 0)];
+
+/// Every day of eleven years (the leap days of 2028, 2032 and 2036, every month end, every year end) as "today": a licence the create route
+/// makes is ALWAYS printed `start+Nmo` for its end, and an issued row is ALWAYS printed the same way (it never turns into the other kind
+/// on a day when its end happens to be the arithmetic end of a month count). This is the proof that no date of the transcript is printed
+/// two ways, which a run on three or four days could not give.
+#[test]
+fn the_symbolic_ends_and_months_are_the_same_on_every_day_of_eleven_years() {
+    use time::{Date, Duration, Month};
+    let first = Date::from_calendar_date(2026, Month::January, 1).expect("a date");
+    let last = Date::from_calendar_date(2036, Month::December, 31).expect("a date");
+    let at = |day: Date, offset: i32| {
+        vezha_domain::datetime::Day::from_date(day + Duration::days(i64::from(offset)))
+            .expect("a supported day")
+    };
+    let random_id = "11111111-2222-4333-8444-555555555555";
+    let mut issued_kind: Vec<Option<Symbols>> = ISSUED_ROWS.iter().map(|_| None).collect();
+    let mut day = first;
+    let mut checked = 0u32;
+    while day <= last {
+        for (offset, months) in CALENDAR_ENDS {
+            let start = at(day, offset);
+            let end = vezha_domain::license_duration::end_date(start, months).expect("an end");
+            let text = vezha_domain::datetime::day_to_string(start);
+            let days = HashMap::from([(text.clone(), offset)]);
+            let got = symbols(
+                &days,
+                random_id,
+                &text,
+                &months.to_string(),
+                &vezha_domain::datetime::day_to_string(end),
+            );
+            assert_eq!(
+                got.end.as_deref(),
+                Some(format!("start+{months}mo").as_str()),
+                "a created licence ({offset}, {months}) on {day}"
+            );
+            checked += 1;
+        }
+        for (n, (from, to)) in ISSUED_ROWS.iter().enumerate() {
+            let (start, end) = (at(day, *from), at(day, *to));
+            let months = calendar_month_difference(start, end);
+            let days = HashMap::from([
+                (vezha_domain::datetime::day_to_string(start), *from),
+                (vezha_domain::datetime::day_to_string(end), *to),
+            ]);
+            let got = symbols(
+                &days,
+                random_id,
+                &vezha_domain::datetime::day_to_string(start),
+                &months.to_string(),
+                &vezha_domain::datetime::day_to_string(end),
+            );
+            match &issued_kind[n] {
+                None => issued_kind[n] = Some(got),
+                Some(first_kind) => assert_eq!(
+                    first_kind, &got,
+                    "the issued row {from} -> {to} is printed differently on {day}"
+                ),
+            }
+            checked += 1;
+        }
+        // the issues at the ends of the calendar (the first storable day to today, today to the last supported day), in the text of the API
+        // and in the text of a row: their months grow with the calendar and are always printed `ym`
+        let today = vezha_domain::datetime::day_to_string(at(day, 0));
+        for (start, end) in [
+            ("-4713-11-24", today.as_str()),
+            ("4714-11-24 BC", today.as_str()),
+            (today.as_str(), "+262142-12-31"),
+            (today.as_str(), "262142-12-31"),
+        ] {
+            let months = calendar_month_difference(
+                day_of_text(start).expect("a start"),
+                day_of_text(end).expect("an end"),
+            );
+            let got = symbols(&HashMap::new(), random_id, start, &months.to_string(), end);
+            assert_eq!(
+                got,
+                Symbols {
+                    months: Some("ym".to_string()),
+                    end: None
+                },
+                "{start} -> {end} on {day}"
+            );
+            checked += 1;
+        }
+        day = day.next_day().expect("a next day");
+    }
+    // 4,018 days x (8 created + 5 issued + 4 far shapes): the loop ran over all of them
+    assert_eq!(checked, 4_018 * (8 + 5 + 4), "the days the proof covers");
+}
+
+/// The licences of the seed (fixed ids) are never rewritten, whatever their dates are on the day: their offsets are the world's.
+#[test]
+fn the_seeds_keep_their_offsets_on_a_day_their_end_is_the_arithmetic_end() {
+    let days = HashMap::from([("2027-01-01".to_string(), 1)]);
+    // seed licence 3: start D+1, 12 months, end D+366: on a day when D+1 + 12 months is D+366 it must not become `start+12mo`
+    let got = symbols(&days, &lid(3), "2027-01-01", "12", "2028-01-01");
+    assert_eq!(got, Symbols::default());
 }

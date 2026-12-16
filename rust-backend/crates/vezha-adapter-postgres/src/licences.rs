@@ -42,6 +42,13 @@
 //! (five columns), and the route answers an empty list on a database without it (the old `to_regclass` probe, kept as a statement of the
 //! port: a probe that FAILS is an error, never "no table").
 //!
+//! **Bounds and steps (VEZHA-29 S-RAW-11b, F-6 and F-8 of the S-RAW-11 QA).** Every read of the port is held to the pool's client-side
+//! statement bound (`within_statement_bound`, S-RAW-13c) and every unit to twice that (`unit_bound`: several statements, each held by the
+//! SERVER to its own bound): a call that is not answered is `Unavailable::Unanswered` and its connection is thrown away. The units are
+//! `unit!` blocks that note in a [`Progress`] that they began and, when they end in a failure at a step, which step: diesel-async answers a
+//! failed closure whose `ROLLBACK` then fails (a session lost under a statement) with the ROLLBACK's error, and the closure's error, which
+//! carried the step, used to be lost: the failure read as a failed `COMMIT`.
+//!
 //! **Pool.** The licence writes are on the FAVOURITES pool (the class whose writes may wait for a lock: they take advisory locks and rows
 //! that an attach, a cancel and a server delete also take); the reads share it (administrators' routes, a handful a minute).
 

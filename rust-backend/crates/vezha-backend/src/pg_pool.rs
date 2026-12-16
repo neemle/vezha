@@ -78,6 +78,20 @@ pub(crate) const DB_POOL_MAX_SIZE_ENV: &str = "DB_POOL_MAX_SIZE";
 #[cfg(test)]
 pub(crate) const TEST_POOL_MAX_SIZE: usize = 4;
 
+/// VEZHA-29 S-RAW-11b (F-4 of the S-RAW-11 QA): the size of the in-tree pool of a test process for the LABS that measure a whole request.
+/// Every test process has a pool of [`TEST_POOL_MAX_SIZE`] (4), and the test harness builds every adapter class from that size
+/// (`class.min(in_tree)`), so a lab run through `TestApp` measures a business-api replica whose in-tree pool is four and whose account class
+/// is `min(4, size)`: the in-tree pool of the process is ten (`default_max_size`), and a change of the account class's size above four was
+/// invisible to the crowd lab of the S-RAW-11 QA (the "size six" arm measured four). `SRAW11B_LAB_BUSINESS_POOL=10` gives the lab the
+/// production composition. Read ONLY by the labs, which set it; no test that does not set it can see it, and it is a test-build seam only.
+#[cfg(test)]
+fn lab_pool_size() -> Option<usize> {
+    std::env::var("SRAW11B_LAB_BUSINESS_POOL")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|size| *size >= 1)
+}
+
 /// The size and lifetime of one pool.
 #[derive(Debug, Clone)]
 pub(crate) struct PoolConfig {
@@ -152,7 +166,7 @@ impl PoolConfig {
 
     #[cfg(test)]
     pub(crate) fn process_default(_label: &str) -> Self {
-        Self::new(TEST_POOL_MAX_SIZE)
+        Self::new(lab_pool_size().unwrap_or(TEST_POOL_MAX_SIZE))
     }
 }
 
