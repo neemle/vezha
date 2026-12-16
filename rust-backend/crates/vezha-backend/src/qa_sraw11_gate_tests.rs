@@ -99,9 +99,8 @@ async fn qa_a_lock_on_the_accounts_table_refuses_the_request_and_never_lets_anyo
     let newcomer = app
         .stub
         .mint(&TokenSpec::user("newcomer@gate.test").sub(uuid::Uuid::new_v4()));
-    for (s, b) in [get_me(&app, &ok).await] {
-        assert_eq!(s, StatusCode::OK, "{b}");
-    }
+    let (s, b) = get_me(&app, &ok).await;
+    assert_eq!(s, StatusCode::OK, "{b}");
     let locker = connect_postgres(&url, "qa-sraw11-gate-locker")
         .await
         .expect("locker");

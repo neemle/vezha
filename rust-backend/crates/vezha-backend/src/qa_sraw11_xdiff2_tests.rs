@@ -126,6 +126,7 @@ fn user_row(n: u32, email: &str, admin: bool, blocked: &str, deleted: &str) -> S
 
 const SNAP_ACCOUNTS: &str = "SELECT id::text, email, is_admin::text, blocked_at::text, deleted_at::text FROM app_users ORDER BY email, id";
 
+#[allow(clippy::vec_init_then_push)]
 fn situations() -> Vec<Situation> {
     let mut all = Vec::new();
 
