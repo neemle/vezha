@@ -1372,6 +1372,40 @@ const BLIND: &[(&str, &str)] = &[
         "a method called `transaction` of something that is no connection",
         "async fn f(l: &mut Log, c: &mut C) { l.transaction(|c2| { update(t::table).set(a).returning(i).get_result::<i64>(c2) }); }",
     ),
+    // S-RAW-12d QA (QF-7 .. QF-10): measured by the QA with the real clippy configuration and this scan on the same planted functions: the compiler
+    // layer reports each of them in the configurations that compile them; under a cfg that no configuration satisfies NEITHER layer does
+    (
+        "QA: a turbofish on the constructor (`has_word(.., \"delete\", '(')` does not match `delete::<_>(`)",
+        "async fn f(c: &mut C) { let r = diesel::delete::<_>(t::table.find(1)).get_result::<(i64, i64)>(c).await?; }",
+    ),
+    (
+        "QA: an alias of the constructor imported at module level (the function text holds no write word)",
+        "use diesel::delete as del;\nasync fn f(c: &mut C) { let r = del(t::table.find(1)).get_result::<(i64, i64)>(c).await?; }",
+    ),
+    (
+        "QA: a helper that returns the builder under a TYPE ALIAS (its signature names no builder type)",
+        "type Stmt = diesel::dsl::delete<diesel::dsl::Find<t::table, i64>>;\nfn mk() -> Stmt { diesel::delete(t::table.find(1)) }\nasync fn f(c: &mut C) { let r = mk().get_result::<(i64, i64)>(c).await?; }",
+    ),
+    (
+        "QA: a user trait that carries the builder bounds, named in the signature (`Q: MyQuery`)",
+        "async fn f<Q: MyQuery>(q: Q, c: &mut C) { let r = q.get_result::<(i64, i64)>(c).await?; }",
+    ),
+    (
+        "QA: the builder bounds on the IMPL block, the method signature names nothing",
+        "impl<Q> Ext for Q where Q: LoadQuery<'static, C, R> + RunQueryDsl<C> + Send { async fn go(self, c: &mut C) -> QueryResult<R> { self.get_result::<R>(c).await } }",
+    ),
+    (
+        "QA: the reader's NAME passed to a macro as an `ident` (`.$m::<R>(..)`; the call site has `get_result` after a comma)",
+        "macro_rules! rd { ($q:expr, $c:expr, $m:ident) => { $q.$m::<R>($c) } }\nasync fn f(c: &mut C) { rd!(update(t::table).set(a).returning(i), c, get_result).await?; }",
+    ),
+    (
+        "QA: a raw identifier (`.r#get_result(..)` is `.get_result(..)` to the compiler; the scan looks for the word after a `.`)",
+        "async fn f(c: &mut C) { delete(t::table).returning(i).r#get_result::<i64>(c).await?; }",
+    ),
+    (
+        "QA: a raw BYTE string ending in a backslash (`br\"\\\"`): the blanker does not take it for a raw string and swallows the code up to the next quote",
+        "async fn f(c: &mut C) { let _x = br\"\\\"; delete(t::table).returning(i).get_result::<i64>(c).await?; let _y = \"z\"; }",
+    ),
 ];
 
 // ---- the function-level rule (S-RAW-12c: the rule the S-RAW-12b QA proposed as `strong_sites`, now THE rule of `scan`) ----
@@ -1445,6 +1479,63 @@ fn qa_the_blind_spots_are_a_recorded_list() {
         seen.is_empty(),
         "the scan now sees these: move each to FLAGGED: {seen:?}"
     );
+}
+
+// ---- S-RAW-12d QA: the lexer (`blank`) and the body finder (`fn_items`), held by tests. The QA's own mutants of them survived the 12d suite: a raw string
+// (`r#"x"y"#`), a backslash in a string, a char literal that is a quote (`'"'`), a nested block comment and a brace inside a bracket of a signature could
+// each be broken with every test green (QA mutants 101 to 104 and 107). Each test below is a source on which the broken lexer hides the reader or loses the
+// function, and the real one names it.
+
+#[test]
+fn qa_a_raw_string_with_a_quote_inside_is_blanked_whole() {
+    let src = r##"async fn f(c: &mut C) { let s = r#"x"y"#; delete(t::table).returning(i).get_result::<i64>(c).await?; }"##;
+    assert_eq!(
+        exposed(src),
+        1,
+        "a raw string holding a quote hid the reader after it"
+    );
+}
+
+#[test]
+fn qa_an_escaped_quote_does_not_end_a_string() {
+    let src = r#"async fn f(c: &mut C) { let s = "a\"b"; delete(t::table).returning(i).get_result::<i64>(c).await?; }"#;
+    assert_eq!(
+        exposed(src),
+        1,
+        "an escaped quote ended the string and the rest was read as one"
+    );
+}
+
+#[test]
+fn qa_a_char_literal_of_a_double_quote_does_not_start_a_string() {
+    let src = r#"async fn f(c: &mut C) { let q = '"'; delete(t::table).returning(i).get_result::<i64>(c).await?; }"#;
+    assert_eq!(
+        exposed(src),
+        1,
+        "a char literal `'\"'` started a string that swallowed the reader"
+    );
+}
+
+#[test]
+fn qa_a_nested_block_comment_is_one_comment() {
+    let src = "async fn f(c: &mut C) { /* outer /* inner */ y.get_result::<i64>(c) */ let _ = 1; }";
+    assert!(
+        plant(src).is_empty(),
+        "the text after the inner `*/` of a nested comment was read as code: {:?}",
+        plant(src)
+    );
+}
+
+#[test]
+fn qa_a_brace_inside_a_bracket_of_the_signature_is_not_the_body() {
+    let src = "async fn f(x: [u8; { 3 }], c: &mut C) { delete(t::table).returning(i).get_result::<i64>(c).await?; }";
+    let sites = plant(src);
+    assert_eq!(sites.len(), 1);
+    assert_eq!(
+        sites[0].function, "f",
+        "the `{{ 3 }}` of an array length was taken for the body and the real body is outside every function"
+    );
+    assert!(sites[0].exposed());
 }
 
 #[test]

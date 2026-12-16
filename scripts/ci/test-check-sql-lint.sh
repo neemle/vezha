@@ -507,9 +507,17 @@ printf 'zz99 - quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
 run
 check "PLANTED S-RAW-12d: a row of the table has no block in the corpus source" 1 'zz99: a row of the table has no block in the corpus source'
 build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s20 +)([^ ]+)#\1manual:\2#'
+run
+check "PLANTED S-RAW-12d QA: a manual: row names a shape that HAS a block in the corpus source (QA mutant 203: a hand-measured claim would hide a shape the run compiles)" 1 's20: a `manual:` row has a block in the corpus source'
+build_tree
 tedit ci/sql-lint/corpus-adapter.rs.in 's#^// SHAPE s29 #// SHAPE s29x #'
 run
 check "PLANTED S-RAW-12d: a marker is renamed (its row has no block, its block has no row)" 1 's29: a row of the table has no block in the corpus source'
+build_tree
+tedit ci/sql-lint/corpus-adapter.rs.in 's#^// SHAPE s29 #// SHAPE s22b #'
+run
+check "PLANTED S-RAW-12d QA: the same marker is in the corpus source twice (QA mutant 202: the duplicate check was never exercised)" 1 'the marker `// SHAPE s22b` is in the corpus source twice'
 build_tree
 tedit ci/sql-lint/corpus.txt 's#^(s22 +)[^ ]+ +named#\1- quiet#'
 run
@@ -519,9 +527,17 @@ tedit ci/sql-lint/corpus.txt 's#^(c07 +)- +named#\1- quiet#'
 run
 check "PLANTED S-RAW-12d: the helper-builder shape under an uncompiled cfg is recorded as quiet in the text layer too" 1 'c07: NEITHER layer catches this shape'
 build_tree
+tedit ci/sql-lint/corpus.txt 's#^(c01 +)- +named#\1cfg:diesel_async::RunQueryDsl::get_result quiet#'
+run
+check "PLANTED S-RAW-12d QA: a shape behind a cfg that this run does not compile (a cfg: row) is recorded as quiet in the text layer (the NEITHER rule must read cfg rows too; QA mutant 201)" 1 'c01: NEITHER layer catches this shape'
+build_tree
 tedit ci/sql-lint/corpus.txt 's#^(s22 +)[^ ]+#\1diesel_async::RunQueryDsl::get_resul#'
 run
 check "PLANTED S-RAW-12d: a row names a path that is not in the reader class of the config" 2 'is not a path of the reader class of the config'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s01 +[^ ]+ +)named#\1maybe#'
+run
+check "PLANTED S-RAW-12d QA: the text column of a row is none of named, quiet, control (QA mutant 205: an unknown word would be read as quiet or named by the text layer)" 2 'the text column is `named`, `quiet` or `control`'
 build_tree
 tedit ci/sql-lint/corpus.txt 's#^(s16 +)- +control#\1diesel_async::RunQueryDsl::get_result control#'
 run
