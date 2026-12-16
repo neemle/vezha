@@ -726,18 +726,39 @@ fn crate_texts() -> Vec<(String, String)> {
         "the workspace has {} crates with a src/: the listing lost them",
         labels.len()
     );
-    let missing: Vec<&String> = labels
-        .iter()
-        .filter(|label| {
-            let prefix = format!("{label}/");
-            !texts.iter().any(|(f, _)| f.starts_with(&prefix))
-        })
-        .collect();
+    let missing = crates_missing_from_the_scan(&labels, &texts);
     assert!(
         missing.is_empty(),
         "these crates have a src/ and no file in the scan: {missing:?}"
     );
     texts
+}
+
+/// The crates of `labels` that have no file in `texts` (a scan that reads fewer crates than the workspace has).
+fn crates_missing_from_the_scan(labels: &[String], texts: &[(String, String)]) -> Vec<String> {
+    labels
+        .iter()
+        .filter(|label| {
+            let prefix = format!("{label}/");
+            !texts.iter().any(|(f, _)| f.starts_with(&prefix))
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn a_crate_with_no_file_in_the_scan_is_reported() {
+    let labels = vec!["a".to_string(), "b".to_string()];
+    let only_a = vec![("a/lib.rs".to_string(), String::new())];
+    assert_eq!(crates_missing_from_the_scan(&labels, &only_a), vec!["b"]);
+    let both = vec![
+        ("a/lib.rs".to_string(), String::new()),
+        ("b/x.rs".to_string(), String::new()),
+    ];
+    assert!(crates_missing_from_the_scan(&labels, &both).is_empty());
+    // a crate whose name only STARTS like another is not that crate
+    let ab = vec![("ab/lib.rs".to_string(), String::new())];
+    assert_eq!(crates_missing_from_the_scan(&labels, &ab), vec!["a", "b"]);
 }
 
 /// Every site of every file under `src/`, the definitions (write macros, builder functions) being the crates' own.
@@ -1631,6 +1652,8 @@ fn a_signature_that_names_no_builder_does_not_taint_a_read() {
     // a function that RETURNS a builder is a builder helper, and a call of it is a write wherever it stands
     let helper = "fn pick() -> impl RunQueryDsl<C> { t::table.select(t::n) }\nasync fn go(c: &mut C) { let r = pick().get_result::<i64>(c).await?; }";
     assert_eq!(exposed(helper), 1);
+    // ... in the CHAIN of the call (the rule of the chain, not only the text of the function: the site says `write`)
+    assert!(plant(helper)[0].write, "{:?}", plant(helper));
     // a bound of the `where` clause is not the return type (`FirstRow::first_row` returns a future and has `where Self: LoadQuery`)
     let bound = "fn first_row<U>(self, c: &mut C) -> impl Future<Output = QueryResult<U>> + Send where Self: LoadQuery<'static, C, U> { go() }\nasync fn go(c: &mut C) { let r = t::table.count().first_row(c).await?; let n = t::table.count().get_result::<i64>(c).await?; }";
     assert_eq!(exposed(bound), 0);
@@ -1754,7 +1777,7 @@ fn the_evasion_corpus_is_answered_by_the_text_layer_as_its_table_says() {
             .iter()
             .any(|s| s.exposed() && s.line >= *first && s.line <= *last)
     };
-    let mut wrong = Vec::new();
+    let (mut expected_named, mut actual_named): (Vec<&str>, Vec<&str>) = (Vec::new(), Vec::new());
     let (mut named_n, mut quiet_n, mut neither) = (0, 0, Vec::new());
     for (id, compiler, text) in &rows {
         if compiler.starts_with("manual:") {
@@ -1765,11 +1788,11 @@ fn the_evasion_corpus_is_answered_by_the_text_layer_as_its_table_says() {
             "quiet" | "control" => false,
             other => panic!("{id}: the text column is named, quiet or control, not {other}"),
         };
-        if named(id) != want {
-            wrong.push(format!(
-                "{id}: the scan {} it, the table says {text}",
-                if named(id) { "names" } else { "does not name" }
-            ));
+        if want {
+            expected_named.push(id.as_str());
+        }
+        if named(id) {
+            actual_named.push(id.as_str());
         }
         if want {
             named_n += 1;
@@ -1785,10 +1808,9 @@ fn the_evasion_corpus_is_answered_by_the_text_layer_as_its_table_says() {
         "corpus: {} shapes in the source, the scan names {named_n} and leaves {quiet_n}",
         blocks.len()
     );
-    assert!(
-        wrong.is_empty(),
-        "the text layer and the corpus table disagree:\n{}",
-        wrong.join("\n")
+    assert_eq!(
+        actual_named, expected_named,
+        "the shapes that the scan names (left) and the shapes that the table says it names (right) differ"
     );
     assert!(neither.is_empty(), "NEITHER layer catches: {neither:?}");
     // the shapes that this slice exists for are in the table and are caught by both layers

@@ -71,12 +71,12 @@ add 16 "a call of a function that returns a builder is not a write in the chain 
   ".any(|name| has_word(chain, name, Some(b'(')))" ".any(|_| false)"
 add 17 "a reader outside every function body is not exposed (the macro body shape)" \
   "None => true," "None => false,"
-add 18 "the corpus table is not compared with the scan" \
-  "if named(id) != want {" "if false {"
-add 19 "the crates that have a src/ are not required to be in the scan" \
-  "missing.is_empty()," "true,"
-add 20 "the planted trap of each crate is not required to be named" \
-  'problems.iter().any(|p| p.starts_with(&planted)),' 'true,'
+add 18 "a corpus block is named by ANY site in it, exposed or not (the controls would be named)" \
+  ".any(|s| s.exposed() && s.line >= *first && s.line <= *last)" ".any(|s| s.line >= *first && s.line <= *last)"
+add 19 "a crate with no file in the scan is not reported as missing" \
+  "!texts.iter().any(|(f, _)| f.starts_with(&prefix))" "false"
+add 20 "the trap is not planted in the crates (the real test judges the sources alone, as before QF-3)" \
+  'judged.push((format!("{label}/zz_planted.rs"), PLANTED_TRAP.to_string()));' 'let _ = &label;'
 
 subst() { # subst <old> <new>: replace the first occurrence in the scan; the target gone is an error
   python3 -I - "$scan" "$work/original.rs" "$1" "$2" <<'PY'
