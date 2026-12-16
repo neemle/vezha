@@ -195,7 +195,8 @@ async fn into_a_hole(name: &str, unit: bool, on_account_pool: bool, make: &Call)
     for _ in 0..3 {
         let attempt = tokio::time::timeout(
             Duration::from_secs(30),
-            accounts.by_id(Uuid::new_v4()),
+            // (`by_email` and `log`, not the calls of the cases: a mutant of one of those must not fail the heal of every other case)
+            accounts.by_email("heal@x.test"),
         )
         .await
         .expect("the account pool must not wait on a cut connection");
@@ -209,7 +210,7 @@ async fn into_a_hole(name: &str, unit: bool, on_account_pool: bool, make: &Call)
     for _ in 0..3 {
         let attempt = tokio::time::timeout(
             Duration::from_secs(30),
-            licences.cancellation_state(Uuid::new_v4()),
+            licences.log(Uuid::new_v4(), None, None),
         )
         .await
         .expect("the favourites pool must not wait on a cut connection");

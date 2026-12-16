@@ -269,6 +269,7 @@ enum Case {
     Legacy,
     Assignments,
     CancellationState,
+    Log,
 }
 
 const CASES: &[Case] = &[
@@ -288,6 +289,7 @@ const CASES: &[Case] = &[
     Case::Legacy,
     Case::Assignments,
     Case::CancellationState,
+    Case::Log,
 ];
 
 fn new_user(email: &str) -> User {
@@ -468,6 +470,13 @@ async fn once(
             .await
             .map(|s| format!("ok:{}", s.is_some()))
             .unwrap_or_else(|e| format!("err:{e}")),
+        // (the legacy daily log: the probe of the table and, when it is there, the rows; on the baseline the table is absent and the
+        // answer is the empty list, so a probe that is cut must NOT read as "no table")
+        Case::Log => licences
+            .log(server.server, None, None)
+            .await
+            .map(|rows| format!("ok:{}", rows.len()))
+            .unwrap_or_else(|e| format!("err:{e}")),
     };
     let fired = cutter.fired();
     cutter.disarm();
@@ -493,7 +502,16 @@ async fn qb_a_session_cut_at_every_round_trip_of_every_call_is_an_error_and_atom
     conn.batch_execute(LEGACY_TABLES).await.expect("legacy");
     let mut total_cuts = 0usize;
     let mut failures: Vec<String> = Vec::new();
+    // QB_CASES=Log,Issue runs only those cases (the plants of the QA run the one they need); unset: all
+    let only: Option<Vec<String>> = std::env::var("QB_CASES")
+        .ok()
+        .map(|v| v.split(',').map(|s| s.trim().to_string()).collect());
     for case in CASES {
+        if let Some(only) = &only {
+            if !only.contains(&format!("{case:?}")) {
+                continue;
+            }
+        }
         // the control: the untouched call, and the shape it leaves
         let (control_answer, _, _, success_delta, fired) = once(&db, *case, None).await;
         assert!(!fired);
