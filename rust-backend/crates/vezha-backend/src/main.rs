@@ -532,6 +532,10 @@ mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
 #[cfg(test)]
+mod qa_sraw11b_lab_tests;
+#[cfg(test)]
+mod qa_sraw11b_tests;
+#[cfg(test)]
 mod sraw11b_lab_tests;
 #[cfg(test)]
 mod sraw11b_tests;
