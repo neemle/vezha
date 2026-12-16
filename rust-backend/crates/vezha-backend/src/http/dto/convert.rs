@@ -123,54 +123,6 @@ pub(crate) fn notification_channel_from_row(row: &tokio_postgres::Row) -> Notifi
     }
 }
 
-/// The licence response of a `licenses` row selected with `license_is_active_today!()`: the
-/// `is_active` label is the database's (its `CURRENT_DATE`), not the application's UTC date.
-pub(crate) fn license_response_from_row(row: &tokio_postgres::Row) -> LicenseResponse {
-    let start_date: Day = row.get("start_date");
-    let end_date: Day = row.get("end_date");
-    let paused_at: Option<Timestamp> = row.get("paused_at");
-    let cancelled_at: Option<Timestamp> = row.get("cancelled_at");
-    let deleted_at: Option<Timestamp> = row.get("deleted_at");
-    let is_active: bool = row.get("is_active_today");
-
-    LicenseResponse {
-        id: row.get::<_, Uuid>("id").to_string(),
-        customer_id: row.get::<_, Uuid>("customer_id").to_string(),
-        level: row.get("level"),
-        start_date: datetime::day_to_string(start_date),
-        duration_months: row.get("duration_months"),
-        end_date: datetime::day_to_string(end_date),
-        paused_at: paused_at.map(to_rfc3339),
-        pause_reason: row.get("pause_reason"),
-        created_by_user_id: row.get::<_, Uuid>("created_by_user_id").to_string(),
-        created_at: to_rfc3339(row.get("created_at")),
-        is_active,
-        cancelled_at: cancelled_at.map(to_rfc3339),
-        cancel_reason: row.get("cancel_reason"),
-        cancel_comment: row.get("cancel_comment"),
-        deleted_at: deleted_at.map(to_rfc3339),
-    }
-}
-
-/// The assignment response of a row selected with `assignment_is_pending_today!()`: the
-/// `is_pending` label is the database's (its `CURRENT_DATE`), not the application's UTC date.
-pub(crate) fn assignment_response_from_row(
-    row: &tokio_postgres::Row,
-) -> ServerLicenseAssignmentResponse {
-    let deactivated_at = row.get::<_, Option<Day>>("deactivated_at");
-    ServerLicenseAssignmentResponse {
-        id: row.get::<_, Uuid>("id").to_string(),
-        server_id: row.get::<_, Uuid>("server_id").to_string(),
-        license_id: row.get::<_, Uuid>("license_id").to_string(),
-        activates_at: datetime::day_to_string(row.get::<_, Day>("activates_at")),
-        deactivated_at: deactivated_at.map(datetime::day_to_string),
-        is_pending: row.get("is_pending_today"),
-        level: row.get("level"),
-        duration_months: row.get("duration_months"),
-        end_date: datetime::day_to_string(row.get::<_, Day>("end_date")),
-    }
-}
-
 pub(crate) fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     ClusterResponse {
         id: cluster.id.to_string(),

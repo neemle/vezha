@@ -17,6 +17,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod accounts;
 pub mod agent_directory;
 pub mod agent_runtime;
 pub mod audit_log;
@@ -35,6 +36,7 @@ pub mod favorites;
 pub mod gateway;
 pub mod identity;
 pub mod incident_reads;
+pub mod licences;
 pub mod mail_guard;
 pub mod mailer;
 pub mod mcp_store;
@@ -54,6 +56,7 @@ pub mod server_registry;
 pub mod subjects;
 mod unwired;
 
+pub use accounts::Accounts;
 pub use agent_directory::{AgentDirectory, OnDemandFeature, TelemetryViewers};
 pub use agent_runtime::{AgentRuntime, BootstrapGrant, CaRow, HelloRecord, PolicyRow};
 pub use audit_log::{
@@ -94,6 +97,7 @@ pub use identity::{
     UserProfile,
 };
 pub use incident_reads::{IncidentReads, LegacyIncident};
+pub use licences::Licences;
 pub use mail_guard::MailGuard;
 pub use mailer::{Mail, MailError, MailFailureClass, MailLimits, MailStage, Mailer};
 pub use mcp_store::McpStore;
@@ -130,6 +134,8 @@ pub use subjects::{
 pub mod testing;
 
 #[cfg(test)]
+mod accounts_tests;
+#[cfg(test)]
 mod agent_directory_tests;
 #[cfg(test)]
 mod agent_runtime_tests;
@@ -163,6 +169,8 @@ mod favorites_tests;
 mod gateway_tests;
 #[cfg(test)]
 mod identity_tests;
+#[cfg(test)]
+mod licences_tests;
 #[cfg(test)]
 mod mail_guard_tests;
 #[cfg(test)]

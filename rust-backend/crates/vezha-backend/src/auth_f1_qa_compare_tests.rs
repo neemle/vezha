@@ -324,6 +324,14 @@ async fn db_statements_per_authenticated_request_are_counted_on_the_wire() {
     for _ in 0..3 {
         call(&app, "GET", "/api/auth/me", &viewer, None).await;
     }
+    // VEZHA-29 S-RAW-11 (701.1; the property and every number below are unchanged): the first request of a new user writes its account
+    // through the accounts port, on a connection of the favourites pool, which no request of a KNOWN user ever opens (the lookups are on the
+    // account pool). That connection is new at the first first-sign-in of a process and its session setup is two more statements on the wire
+    // (6 instead of 4 measured for the line below, once per connection and never per request); the old tree's write ran on a warm in-tree
+    // connection. One first request of ANOTHER person warms it, so the line below is what it always was: the four statements of a first
+    // sign-in.
+    let warming = app.stub.mint(&TokenSpec::user("warming-up@vezha.test"));
+    call(&app, "GET", "/api/auth/me", &warming, None).await;
     let mut seen: Vec<String> = Vec::new();
     for (what, route, token, runs) in [
         ("me (known user)", "/api/auth/me", &viewer, 10usize),

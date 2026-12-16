@@ -3928,73 +3928,85 @@ async fn a_platform_admin_may_attach_a_licence_of_another_customer() {
 /// Every assignment row of server web (licence, state), so "nothing changed" is byte for byte.
 const ALL_ASSIGNMENT_ROWS_OF_WEB: &str = "SELECT coalesce(string_agg(license_id::text || '/' || coalesce(deactivated_at::text, 'active') || '/' || activates_at::text, ',' ORDER BY license_id::text, id::text), '') FROM server_license_assignments WHERE server_id = '{server_id}'";
 
-/// The plain tier, no database: the writes of the assignment are ONE statement (a `WITH` of the
-/// insert and the deactivation: no `BEGIN`, no second statement), the licence's existence is
-/// checked in it (the insert reads FROM `licenses`), and the handler runs it once, with no
-/// other write or read of the assignment around it.
+/// The plain tier, no database: the writes of the assignment are ONE unit of the `Licences` port (the insert and the deactivation, in one
+/// transaction under the server's and the licence's locks), the licence's existence is checked in it (the insert reads FROM `licenses`),
+/// and the handler calls it once, with no other write or read of the assignment around it.
+///
+/// VEZHA-29 S-RAW-11 (701.1): this test pinned the TEXT of `ASSIGN_LICENSE_SQL` (a `WITH` of the insert and the deactivation,
+/// `FROM licenses l WHERE l.id = $2`, `AND EXISTS (SELECT 1 FROM new_assignment)`) and the handler's `begin / lock_server_licenses /
+/// statement / commit`. The statement is the adapter's `assign` now; its structure is scanned here (the licence read in the insert, the
+/// release after it and only for a licence in force today, never the row just inserted, the two locks and the server's row lock before
+/// the writes), and exercised against Postgres by the contract, the atomicity and the race tests of the adapter.
 #[test]
-fn the_assignment_is_one_statement_and_the_handler_has_no_second_write() {
-    let sql = crate::ASSIGN_LICENSE_SQL;
-    assert!(sql.starts_with("WITH "), "{sql}");
-    assert!(!sql.contains(';'), "one statement only: {sql}");
+fn the_assignment_is_one_unit_and_the_handler_has_no_second_write() {
+    let adapter_text = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let adapter = crate::source_corpus::squashed(adapter_text);
+    let start = adapter_text.find("async fn assign(").unwrap();
+    let unit = &adapter_text[start..];
+    let unit = crate::source_corpus::squashed(&unit[..unit.find("\n}\n").unwrap()]);
     assert_eq!(
-        sql.matches("INSERT INTO server_license_assignments")
+        unit.matches("conn.transaction").count(),
+        1,
+        "one transaction"
+    );
+    assert_eq!(
+        unit.matches("diesel::insert_into(server_license_assignments::table)")
             .count(),
         1
     );
     assert_eq!(
-        sql.matches("UPDATE server_license_assignments SET deactivated_at = CURRENT_DATE")
+        unit.matches("diesel::update(server_license_assignments::table")
             .count(),
-        1
+        1,
+        "ONE release"
     );
     assert!(
-        sql.contains("FROM licenses l WHERE l.id = $2"),
-        "the insert reads the licence's row, so an unknown id inserts nothing: {sql}"
+        unit.contains("licenses::table.filter(licenses::id.eq(request.licence_id))"),
+        "the insert reads the licence's row, so an unknown id inserts nothing"
     );
     assert!(
-        sql.contains("AND EXISTS (SELECT 1 FROM new_assignment)"),
-        "the current assignment is closed only when the new one was inserted: {sql}"
+        unit.contains("server_license_assignments::id.ne(request.assignment_id)"),
+        "the release never touches the row just inserted (the old statement's snapshot did not see it)"
     );
-    assert!(!sql.to_uppercase().contains("BEGIN"));
+    assert!(
+        unit.contains(".filter(in_force_today!())"),
+        "the current assignment is released only when the new licence is in force today"
+    );
+    let order = [
+        "lock_server(tx,request.server_id)",
+        "lock_licence(tx,request.licence_id)",
+        ".for_key_share()",
+        "diesel::insert_into(server_license_assignments::table)",
+        "diesel::update(",
+        "audit(",
+    ];
+    let mut at = 0;
+    for step in order {
+        at += unit[at..].find(step).unwrap_or_else(|| panic!("`{step}`")) + step.len();
+    }
 
     let source = crate::source_corpus::MAIN;
     let start = source.find("async fn assign_license_to_server(").unwrap();
     let body = &source[start..];
     let body = &body[..body.find("\n}\n").unwrap()];
-    assert_eq!(body.matches("ASSIGN_LICENSE_SQL").count(), 1);
+    assert_eq!(body.matches(".assign(").count(), 1);
     assert_eq!(body.matches(".execute(").count(), 0, "no second write");
     assert_eq!(body.matches("INSERT").count(), 0, "no second write");
     assert_eq!(body.matches("UPDATE").count(), 0, "no second write");
-    // FLIPPED (VEZHA-33 S1, D3, the owner-delegated decision): the pin said "no transaction" for
-    // the shared single connection. The statement is still ONE statement (asserted above), but two
-    // attaches to one server on two pooled connections left two active assignments
-    // (`parallel_assignments_to_one_server_leave_one_active_assignment`), so the handler runs it in
-    // a transaction that first takes the server's advisory lock and the licence's (the trial rule).
-    assert_eq!(body.matches(".begin()").count(), 1, "one transaction");
-    assert_eq!(body.matches(".commit()").count(), 1, "committed once");
     assert_eq!(
-        body.matches("lock_server_licenses(&tx, server_id, Some(license_id))")
-            .count(),
-        1,
-        "the server's and the licence's advisory locks, taken in the transaction"
-    );
-    assert!(
-        body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
-            && body.find("lock_server_licenses(").unwrap()
-                < body.find("ASSIGN_LICENSE_SQL").unwrap()
-            && body.find("ASSIGN_LICENSE_SQL").unwrap() < body.find(".commit()").unwrap(),
-        "BEGIN, then the locks, then the statement, then COMMIT"
-    );
-    assert!(
-        crate::LICENSE_LOCK_SQL.contains("pg_advisory_xact_lock(")
-            && crate::LICENSE_LOCK_SQL.contains("'vezha:license:' || $1::uuid::text"),
-        "{}",
-        crate::LICENSE_LOCK_SQL
+        body.matches(".begin()").count(),
+        0,
+        "the transaction is the adapter's"
     );
     assert!(
         body.contains("0x00080039"),
-        "no row from the statement is the licence's 404"
+        "no row from the unit is the licence's 404"
     );
+    // the keys of the two locks are the old statements': `vezha:license:<id>`, `vezha:license-server:<id>`
+    assert!(adapter.contains("format!(\"vezha:{family}:{id}\")"));
+    assert!(adapter.contains("lock(tx,\"license\",id)"));
+    assert!(adapter.contains("lock(tx,\"license-server\",id)"));
+    assert!(adapter.contains("pg_advisory_xact_lock(hashtextextended("));
 }
 
 #[tokio::test]
@@ -4417,21 +4429,35 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
 /// assignment: no gap day"). The plain tier: the new assignment activates on the database's
 /// today and not the day after, and the old ones are still closed with the same date, so the
 /// two dates agree (the resolver reads `deactivated_at IS NOT NULL` with no date comparison).
+///
+/// VEZHA-29 S-RAW-11 (701.1): this test read `ASSIGN_LICENSE_SQL` (`SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE FROM licenses l`,
+/// `SET deactivated_at = CURRENT_DATE`); the statement is the adapter's now, where both dates are the typed `today` (diesel's
+/// `CURRENT_DATE`) and the unit judges it in the DATABASE's zone (the first statement of every unit resets the session's UTC).
 #[test]
 fn the_new_assignment_activates_today_and_the_old_ones_close_today() {
-    let sql = crate::ASSIGN_LICENSE_SQL;
+    let adapter_text = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let start = adapter_text.find("async fn assign(").unwrap();
+    let unit = &adapter_text[start..];
+    let unit = crate::source_corpus::squashed(&unit[..unit.find("\n}\n").unwrap()]);
     assert!(
-        sql.contains("SELECT $3::uuid, $1::uuid, l.id, CURRENT_DATE FROM licenses l"),
-        "the new assignment starts on the database's today: {sql}"
+        unit.contains("licenses::id,today,"),
+        "the new assignment starts on the database's today"
     );
     assert!(
-        !sql.contains("CURRENT_DATE + 1") && !sql.contains("CURRENT_DATE+1"),
-        "no day after: that was the one-day gap: {sql}"
+        !unit.contains("next_day") && !unit.contains("tomorrow"),
+        "no day after: that was the one-day gap"
     );
     assert!(
-        sql.contains("SET deactivated_at = CURRENT_DATE"),
-        "the old assignments close with the same date: {sql}"
+        unit.contains("set(server_license_assignments::deactivated_at.eq(today.nullable()))"),
+        "the old assignments close with the same date"
     );
+    // the date is the database's own: every unit resets the session's zone to the database's before its first read of a day
+    let open = adapter_text.find("async fn open(").unwrap();
+    let open = crate::source_corpus::squashed(
+        &adapter_text[open..][..adapter_text[open..].find("\n}\n").unwrap()],
+    );
+    assert!(open.contains("set_config(\"TimeZone\",None::<String>,true)"));
+    assert!(unit.contains("open(tx).await?"));
 }
 
 /// VEZHA-76. The day boundary, on DATABASE dates only (no wall clock: every date is read from or

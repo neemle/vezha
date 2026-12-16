@@ -329,12 +329,21 @@ pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 6;
 /// The most connections the ACCOUNT pool may open (VEZHA-35 PG2c-4, F-4 of the PG2c-3 QA): the pool of the account standing alone
 /// (`ClusterAccess::account_standing`: the first read of every authenticated request, of the sign-in family and of the session
 /// watchdog's tick). One statement by the primary key of `app_users`, which never waits for the lock a gate read waits for (the member
-/// rows), on connections no gate read can hold. Two: the read lasts a millisecond, and the QA measured 120 of 120 sign-ins answered
-/// beside a lock held on the member rows with a pool of exactly this size (99 of 120 without it, 84 in PG2c-3's own measurement).
-pub(crate) const ACCOUNT_POOL_MAX_SIZE: usize = 2;
+/// rows), on connections no gate read can hold. Two connections served that alone: the read lasts a millisecond, and the QA measured 120
+/// of 120 sign-ins answered beside a lock held on the member rows with a pool of exactly that size (99 of 120 without it, 84 in PG2c-3's own
+/// measurement).
+///
+/// **Four since VEZHA-29 S-RAW-11 (D9, measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-11`, section 5).** The user lookup of every
+/// authenticated request (`Accounts::by_email`, the FIRST statement of the request, which ran on the in-tree pool of ten) joined the standing
+/// read on this class, so one request now asks this pool for two statements, not one, and a pool of two answered them at a p95 +10 % to
+/// +58 % above the old path's from 8 callers on (the acceptance is +10 %; 150,000 accounts, alternating rounds, three runs, the production
+/// composition). Three connections were measured too and are borderline (+3 % and +10 % in the two-statement model), four are 0.58 to 0.96 of
+/// the old p95 in every cell and six 0.46 to 0.70: the smallest size that meets D9 with a margin, no class is added, and the lookup stays on
+/// the pool no writer and no gate read can hold (the directory pool, which has the room, is the one a lock on the member rows fills).
+pub(crate) const ACCOUNT_POOL_MAX_SIZE: usize = 4;
 
 /// The hold-off of the ACCOUNT pool after a failed connect (VEZHA-35 PG2c-4): the pool's own, 1 s (the other repositories' pools hold
-/// off 3 s, `DEFAULT_RECONNECT_BACKOFF`). The pool has two connections and its attempts are single-flight, so a database that is down
+/// off 3 s, `DEFAULT_RECONNECT_BACKOFF`). The pool has few connections and its attempts are single-flight, so a database that is down
 /// is asked once a second per replica, not once per sign-in; and a connect that failed on a starved host (the QA's measurement: one slow
 /// connect of a lazy pool arms the window for everybody) turns away the sign-ins of one second, not three.
 pub(crate) const ACCOUNT_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
@@ -842,6 +851,11 @@ pub(crate) struct PgPorts {
     /// What the platform administrator's lists read (VEZHA-29 S-RAW-9), on the SAME pool as the cluster directory: it only reads. Concrete,
     /// not a trait object: [`assemble_app_state_with`] gives it the pool of the metrics database when the process has one.
     pub(crate) admin_read: vezha_adapter_postgres::PgPlatformAdminRead,
+    /// The accounts (VEZHA-29 S-RAW-11): the lookups on the ACCOUNT pool, the provisioning, the admin-flag sync and the invitations on the
+    /// FAVOURITES pool (see `PgRepositories::accounts`).
+    pub(crate) accounts: Arc<dyn vezha_application::Accounts>,
+    /// The licence lifecycle (VEZHA-29 S-RAW-11), on the FAVOURITES pool (see `PgRepositories::licences`).
+    pub(crate) licences: Arc<dyn vezha_application::Licences>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
@@ -1191,6 +1205,8 @@ fn open_pg_adapters_on(
         audit_log: Arc::new(audit_log_policy(audit_repositories.audit)),
         audit_retention: Arc::new(audit_retention),
         admin_read: repositories.admin_read,
+        accounts: Arc::new(repositories.accounts),
+        licences: Arc::new(repositories.licences),
         channels,
     })
 }
@@ -1385,6 +1401,8 @@ pub(crate) async fn assemble_app_state_with(
         audit_log,
         audit_retention,
         admin_read,
+        accounts,
+        licences,
         channels,
     } = repositories;
     let platform_admin_read = platform_admin_read_port(
@@ -1404,6 +1422,8 @@ pub(crate) async fn assemble_app_state_with(
         audit_log,
         audit_retention,
         platform_admin_read,
+        accounts,
+        licences,
         identity,
         cache,
         mailer,

@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::ports::Ports;
 
+pub mod accounts;
 pub mod agent_runtime;
 pub mod audit_log;
 pub mod audit_retention;
@@ -18,6 +19,7 @@ pub mod channel_repo;
 pub mod clock;
 pub mod clusters;
 pub mod contract;
+pub mod contract_accounts;
 pub mod contract_agent_runtime;
 pub mod contract_audit_log;
 pub mod contract_audit_retention;
@@ -28,6 +30,7 @@ pub mod contract_directory;
 pub mod contract_favorites;
 pub mod contract_gateway;
 pub mod contract_kinds;
+pub mod contract_licences;
 pub mod contract_mail_guard;
 pub mod contract_mcp_store;
 pub mod contract_mcp_store_qa;
@@ -44,6 +47,7 @@ pub mod exec;
 pub mod favorites;
 pub mod gateway;
 pub mod identity;
+pub mod licences;
 pub mod mail_guard;
 pub mod mailer;
 pub mod mcp_store;
@@ -55,6 +59,7 @@ pub mod queue;
 pub mod secret_cipher;
 pub mod server_registry;
 
+pub use accounts::InMemoryAccounts;
 pub use agent_runtime::InMemoryAgentRuntime;
 pub use audit_log::InMemoryAuditLog;
 pub use audit_retention::InMemoryAuditRetention;
@@ -69,6 +74,9 @@ pub use contract::{
     port_contract_agent_gateway_tunnel_count, port_contract_cache, port_contract_clock,
     port_contract_event_bus, port_contract_identity_admin, port_contract_mailer,
     port_contract_token_verifier,
+};
+pub use contract_accounts::{
+    AccountFixture, AccountSpec, LegacyUser, StoredAccount, port_contract_accounts,
 };
 pub use contract_agent_runtime::{AccountMark, AgentFixture, Marks, port_contract_agent_runtime};
 pub use contract_audit_log::{AuditFixture, StoredAudit, compact, port_contract_audit_log};
@@ -93,6 +101,10 @@ pub use contract_gateway::{
     port_contract_agent_gateway_commands, port_contract_agent_gateway_session,
 };
 pub use contract_kinds::port_contract_event_bus_kinds;
+pub use contract_licences::{
+    AuditEntry as LicenceAuditEntry, HeldAssignment, LicenceFixture, LicenceMarks,
+    LicenceSpec as LifecycleLicenceSpec, ServerRef as LicenceServerRef, port_contract_licences,
+};
 pub use contract_mail_guard::{
     MailGuardFixture, base_instant as mail_guard_base_instant,
     contract_a_failing_store_is_an_error as contract_mail_guard_failing_store_is_an_error,
@@ -136,6 +148,7 @@ pub use exec::{block_on, is_pending, join_all, join2, run_alongside, yield_now};
 pub use favorites::InMemoryFavorites;
 pub use gateway::{AgentEnd, InMemoryAgents};
 pub use identity::InMemoryIdentity;
+pub use licences::InMemoryLicences;
 pub use mail_guard::{InMemoryMailGuard, MailFlaw};
 pub use mailer::RecordingMailer;
 pub use mcp_store::InMemoryMcpStore;
@@ -182,6 +195,10 @@ pub struct Doubles {
     pub audit_retention: Arc<InMemoryAuditRetention>,
     /// What the platform administrator's lists read (Persistence), its own small database.
     pub platform_admin_read: Arc<InMemoryPlatformAdminRead>,
+    /// The accounts (Persistence): its own small database.
+    pub accounts: Arc<InMemoryAccounts>,
+    /// The licences (Persistence): its own small database.
+    pub licences: Arc<InMemoryLicences>,
 }
 
 impl Doubles {
@@ -205,6 +222,8 @@ impl Doubles {
             audit_log: Arc::new(InMemoryAuditLog::new(clock.clone())),
             audit_retention: Arc::new(InMemoryAuditRetention::new(clock.clone())),
             platform_admin_read: Arc::new(InMemoryPlatformAdminRead::new(clock.clone())),
+            accounts: Arc::new(InMemoryAccounts::new(clock.clone())),
+            licences: Arc::new(InMemoryLicences::new(clock.clone())),
             clusters,
             clock,
         }
@@ -233,6 +252,8 @@ impl Doubles {
             audit_log: self.audit_log.clone(),
             audit_retention: self.audit_retention.clone(),
             platform_admin_read: self.platform_admin_read.clone(),
+            accounts: self.accounts.clone(),
+            licences: self.licences.clone(),
         }
     }
 }

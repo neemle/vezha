@@ -1,0 +1,4 @@
+8782c8782
+< no audit table | admin | assign trial to a second server | 500 | {"code":"0x00FF0002","error":"failed to create license assignment"}
+---
+> no audit table | admin | assign trial to a second server | 404 | {"code":"0x00080039","error":"license not found"}

@@ -10,19 +10,12 @@ use axum::http::StatusCode;
 
 use super::oidc_stub::SeedUser;
 use super::pg_test_harness::TestDb;
-use super::{
-    ApiError, connect_postgres, geo_block_insert_error, is_valid_geo_code, license_insert_error,
-};
+use super::{ApiError, connect_postgres, geo_block_insert_error, is_valid_geo_code};
 
 fn shape(error: &ApiError) -> (StatusCode, u64, &str) {
     (error.status, error.code, error.message.as_str())
 }
 
-const INTERNAL_LICENSE: (StatusCode, u64, &str) = (
-    StatusCode::INTERNAL_SERVER_ERROR,
-    0x00FF0002,
-    "failed to create license",
-);
 const INTERNAL_GEO: (StatusCode, u64, &str) = (
     StatusCode::INTERNAL_SERVER_ERROR,
     0x00FF0002,
@@ -46,6 +39,11 @@ fn the_geo_code_rule_accepts_exactly_what_the_table_says() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_licence_insert_maps_only_the_customer_foreign_key() {
+    // VEZHA-29 S-RAW-11 (701.1): this test ran the insert itself and mapped the driver's error with `license_insert_error`. The insert is the
+    // `Licences` port's now, which answers the same classification as a value: the foreign key of `customer_id` (and only that one) is
+    // `CreateOutcome::CustomerNotFound` (the route's 400), the SQLSTATE 22008 of a start the database cannot store is `StartOutOfRange`, and
+    // every other failure (the other foreign key, the primary key) is an error of the `Write` step, the 500 of `step_message`.
+    use vezha_application::licences::{CreateOutcome, NewLicence, Step};
     let db = TestDb::create().await.expect("test database");
     let client = connect_postgres(db.url(), "vezha92-mapping")
         .await
@@ -54,73 +52,67 @@ async fn a_licence_insert_maps_only_the_customer_foreign_key() {
     admin.insert(&client).await;
     let customer = SeedUser::new("customer92@vezha.test");
     customer.insert(&client).await;
-    let insert = "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, \
-                  end_date, created_by_user_id) \
-                  VALUES ($1, $2, 'Total', DATE '2030-01-01', 12, DATE '2031-01-01', $3)";
+    let licences = crate::startup_tests::licences_over(db.url());
     let unknown = uuid::Uuid::new_v4();
+    let new = |id: uuid::Uuid, customer: uuid::Uuid, created_by: uuid::Uuid| NewLicence {
+        customer,
+        level: "Total".to_string(),
+        start: crate::datetime::parse_day("2030-01-01"),
+        duration_months: 12,
+        created_by,
+        id,
+    };
 
     // the foreign key of customer_id: the 400 of the route, a fixed text
-    let err = client
-        .execute(insert, &[&uuid::Uuid::new_v4(), &unknown, &admin.id])
-        .await
-        .expect_err("an unknown customer");
-    let mapped = license_insert_error(err);
     assert_eq!(
-        shape(&mapped),
-        (
-            StatusCode::BAD_REQUEST,
-            0x00080092,
-            "customer for license was not found"
-        )
+        licences
+            .create(&new(uuid::Uuid::new_v4(), unknown, admin.id))
+            .await
+            .expect("a refusal is a value"),
+        CreateOutcome::CustomerNotFound
     );
 
-    // the OTHER foreign key of the table (the calling admin) is the server's own inconsistency
-    let err = client
-        .execute(insert, &[&uuid::Uuid::new_v4(), &customer.id, &unknown])
+    // the OTHER foreign key of the table (the calling admin) is the server's own inconsistency: the 500 of the write step
+    let failed = licences
+        .create(&new(uuid::Uuid::new_v4(), customer.id, unknown))
         .await
         .expect_err("an unknown creator");
-    assert_eq!(
-        err.code(),
-        Some(&tokio_postgres::error::SqlState::FOREIGN_KEY_VIOLATION)
+    assert_eq!(failed.step, Step::Write);
+    assert!(
+        matches!(failed.error, vezha_application::RepoError::Reference { .. }),
+        "{failed}"
     );
-    assert_eq!(shape(&license_insert_error(err)), INTERNAL_LICENSE);
+    assert_eq!(
+        crate::step_message(crate::LicenceOp::Create, failed.step),
+        "failed to create license"
+    );
 
     // a unique violation (the primary key) is not a refusal of the licence route
     let id = uuid::Uuid::new_v4();
-    client
-        .execute(insert, &[&id, &customer.id, &admin.id])
-        .await
-        .expect("a licence");
-    let err = client
-        .execute(insert, &[&id, &customer.id, &admin.id])
+    assert!(matches!(
+        licences
+            .create(&new(id, customer.id, admin.id))
+            .await
+            .expect("a licence"),
+        CreateOutcome::Created(_)
+    ));
+    let failed = licences
+        .create(&new(id, customer.id, admin.id))
         .await
         .expect_err("the same primary key");
-    assert_eq!(
-        err.code(),
-        Some(&tokio_postgres::error::SqlState::UNIQUE_VIOLATION)
+    assert_eq!(failed.step, Step::Write);
+    assert!(
+        matches!(failed.error, vezha_application::RepoError::Conflict { .. }),
+        "{failed}"
     );
-    assert_eq!(shape(&license_insert_error(err)), INTERNAL_LICENSE);
 
-    // a NOT NULL violation and a malformed value stay 500
-    let err = client
-        .execute(
-            "INSERT INTO licenses (id, customer_id, level, start_date, duration_months, \
-             end_date, created_by_user_id) \
-             VALUES ($1, NULL, 'Total', DATE '2030-01-01', 12, DATE '2031-01-01', $2)",
-            &[&uuid::Uuid::new_v4(), &admin.id],
-        )
-        .await
-        .expect_err("no customer");
+    // a start the database cannot store is the route's own 400, nothing written
+    let mut early = new(uuid::Uuid::new_v4(), customer.id, admin.id);
+    early.start = crate::datetime::parse_day("-4713-11-23");
     assert_eq!(
-        err.code(),
-        Some(&tokio_postgres::error::SqlState::NOT_NULL_VIOLATION)
+        licences.create(&early).await.expect("a refusal is a value"),
+        CreateOutcome::StartOutOfRange
     );
-    assert_eq!(shape(&license_insert_error(err)), INTERNAL_LICENSE);
-    let err = client
-        .query("SELECT 'not-a-date'::date", &[])
-        .await
-        .expect_err("a malformed value");
-    assert_eq!(shape(&license_insert_error(err)), INTERNAL_LICENSE);
 }
 
 #[tokio::test]

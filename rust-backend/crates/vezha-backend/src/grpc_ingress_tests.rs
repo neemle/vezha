@@ -3609,8 +3609,8 @@ async fn the_loser_of_a_trial_race_enrols_without_a_trial_and_never_errors() {
 #[tokio::test]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_holds_it() {
-    // VEZHA-164: the trial is bound to ONE server. The attach statement of the web route
-    // (`ASSIGN_LICENSE_SQL`) refuses a held trial for another server like an unknown licence,
+    // VEZHA-164: the trial is bound to ONE server. The attach of the web route (the `Licences` port's `assign`, VEZHA-29 S-RAW-11: this test
+    // ran the statement `ASSIGN_LICENSE_SQL` itself, 701.1) refuses a held trial for another server like an unknown licence,
     // accepts the same server again, and an ordinary licence is attached to any number of servers.
     let world = World::create().await;
     let enrollment = Enrollment::start(&world.app.state).await;
@@ -3632,15 +3632,22 @@ async fn a_trial_licence_cannot_be_attached_to_a_second_server_while_the_first_h
         .expect("the trial's id");
     let other = world.id("s_total");
     let attach = |server: Uuid, licence: Uuid| {
-        let db = &world.db;
+        let ports = world.app.state.ports.clone();
         async move {
-            db.query_opt(
-                crate::ASSIGN_LICENSE_SQL,
-                &[&server, &licence, &Uuid::new_v4(), &owner, &"127.0.0.1"],
+            matches!(
+                ports
+                    .licences
+                    .assign(&vezha_application::licences::AssignLicence {
+                        server_id: server,
+                        licence_id: licence,
+                        assignment_id: Uuid::new_v4(),
+                        caller: owner,
+                        ip: Some("127.0.0.1".to_string()),
+                    })
+                    .await
+                    .expect("the attach"),
+                vezha_application::licences::AssignOutcome::Assigned(_)
             )
-            .await
-            .expect("the attach statement")
-            .is_some()
         }
     };
     assert!(

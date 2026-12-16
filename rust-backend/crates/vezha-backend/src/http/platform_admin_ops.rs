@@ -125,6 +125,10 @@ pub(crate) async fn admin_set_ip_stick_mode(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /api/platform-admin/licenses/{id}/cancel`. The cancel and the release of the licence's assignments are ONE unit of the `Licences`
+/// port under the licence's advisory lock (VEZHA-33 D3, the S1 licence protocol, QA N9; VEZHA-29 S-RAW-11 moved it behind the port with the
+/// other licence routes): an attach that is running either committed before this one starts, so its assignment is released, or starts after
+/// the commit and judges the cancelled licence. A failing second statement leaves the licence NOT cancelled.
 pub(crate) async fn cancel_license(
     State(state): State<Arc<AppState>>,
     headers: HeaderMap,
@@ -133,13 +137,6 @@ pub(crate) async fn cancel_license(
 ) -> Result<Json<LicenseResponse>, ApiError> {
     let _ = require_admin(&headers, &state).await?;
     let license_id = parse_uuid(&license_id)?;
-
-    // VEZHA-33 D3: the pool's 503 without a business database (it was the 400 "cancel requires
-    // database mode" of VEZHA-95)
-    let pool = &state.business_db;
-
-    let mut _pool_guard = pool.get().await?;
-    let client: &tokio_postgres::Client = &*_pool_guard;
 
     let reason = payload
         .reason
@@ -153,91 +150,30 @@ pub(crate) async fn cancel_license(
     // licence that is still to be cancelled stays the 500 it always was, nothing is written).
     // Plain input never takes this branch, and it writes nothing, so it opens no race.
     if reason.contains('\0') || comment.as_deref().is_some_and(|c| c.contains('\0')) {
-        let existing = client
-            .query_opt(
-                "SELECT cancelled_at FROM licenses WHERE id = $1 AND deleted_at IS NULL",
-                &[&license_id],
-            )
+        match state
+            .ports
+            .licences
+            .cancellation_state(license_id)
             .await
-            .map_err(|e| db_error("failed to look up license", e))?
-            .ok_or_else(|| ApiError::not_found(0x00080008, "license not found"))?;
-        let already: Option<Timestamp> = existing.try_get("cancelled_at").ok().flatten();
-        if already.is_some() {
-            return Err(ApiError::conflict(0x00080009, "license already cancelled"));
+            .map_err(|e| repo_api_error("failed to look up license", e))?
+        {
+            None => return Err(ApiError::not_found(0x00080008, "license not found")),
+            Some(true) => return Err(ApiError::conflict(0x00080009, "license already cancelled")),
+            Some(false) => {}
         }
     }
 
-    // VEZHA-33 D3 (the S1 licence protocol, QA N9): the cancel and the release of the licence's
-    // assignments are ONE transaction under the licence's advisory lock (`lock_license`), the lock
-    // the attach takes (`lock_server_licenses`): an attach that is running either committed before
-    // this one starts, so its assignment is released below, or starts after the commit and judges
-    // the cancelled licence. A failing second statement leaves the licence NOT cancelled.
-    let tx = _pool_guard
-        .begin()
+    // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the UPDATE itself, so there is no gap between a read
+    // and the write in which a second cancel could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the WHERE
+    // against the row the first one committed, matches nothing and answers 409: the time and the reason of the FIRST cancellation are
+    // never overwritten.
+    let cancelled = state
+        .ports
+        .licences
+        .cancel(license_id, &reason, comment.as_deref())
         .await
-        .map_err(|e| db_error("failed to begin the license cancel", e))?;
-    lock_license(&tx, license_id)
-        .await
-        .map_err(|e| db_error("failed to lock the license for the cancel", e))?;
-
-    // One conditional statement (VEZHA-98): the guard `cancelled_at IS NULL` is part of the
-    // UPDATE itself, so there is no gap between a read and the write in which a second cancel
-    // could pass the same check. A concurrent cancel waits on the row lock, re-evaluates the
-    // WHERE against the row the first one committed, matches nothing and answers 409: the time
-    // and the reason of the FIRST cancellation are never overwritten.
-    let cancelled = tx
-        .query_opt(
-            concat!(
-                "UPDATE licenses \
-                 SET cancelled_at = NOW(), \
-                     cancel_reason = $2, \
-                     cancel_comment = $3, \
-                     is_active = false \
-                 WHERE id = $1 \
-                   AND deleted_at IS NULL \
-                   AND cancelled_at IS NULL \
-                 RETURNING *, ",
-                license_is_active_today!()
-            ),
-            &[&license_id, &reason, &comment],
-        )
-        .await
-        .map_err(|e| db_error("failed to cancel license", e))?;
-
-    let Some(row) = cancelled else {
-        // Nothing was written. Tell an unknown (or deleted) licence from one that is already
-        // cancelled; a licence is never un-cancelled, so a row that is still there was cancelled.
-        let known = tx
-            .query_opt(
-                "SELECT 1 FROM licenses WHERE id = $1 AND deleted_at IS NULL",
-                &[&license_id],
-            )
-            .await
-            .map_err(|e| db_error("failed to look up license", e))?;
-        // nothing was written: the transaction ends at once and the connection goes back
-        tx.rollback()
-            .await
-            .map_err(|e| db_error("failed to end the license cancel", e))?;
-        if known.is_none() {
-            return Err(ApiError::not_found(0x00080008, "license not found"));
-        }
-        return Err(ApiError::conflict(0x00080009, "license already cancelled"));
-    };
-
-    tx.execute(
-        "UPDATE server_license_assignments \
-         SET deactivated_at = CURRENT_DATE \
-         WHERE license_id = $1 \
-           AND deactivated_at IS NULL",
-        &[&license_id],
-    )
-    .await
-    .map_err(|e| db_error("failed to deactivate assignments", e))?;
-    tx.commit()
-        .await
-        .map_err(|e| db_error("failed to commit the license cancel", e))?;
-
-    Ok(Json(license_response_from_row(&row)))
+        .map_err(|failed| licence_step_error(LicenceOp::Cancel, failed))?;
+    cancel_outcome_response(cancelled)
 }
 
 pub(crate) async fn create_geo_block_by_user(
@@ -267,7 +203,7 @@ pub(crate) async fn create_geo_block_by_user(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
 
-    ensure_legacy_user_row(client, user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), user_id).await?;
     let block = GeoBlock {
         id: Uuid::new_v4(),
         customer_id: user_id,
@@ -453,7 +389,7 @@ pub(crate) async fn update_user_license(
         return Err(ApiError::not_found(0x00080016, "user not found"));
     };
     let user = user_from_row(&row);
-    ensure_legacy_user_row(client, user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), user_id).await?;
     drop(_pool_guard);
 
     Ok(Json(admin_user_to_response(&user)))
@@ -487,7 +423,7 @@ pub(crate) async fn update_user_pause(
         return Err(ApiError::not_found(0x00080018, "user not found"));
     };
     let user = user_from_row(&row);
-    ensure_legacy_user_row(client, user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), user_id).await?;
     drop(_pool_guard);
 
     Ok(Json(admin_user_to_response(&user)))
@@ -528,7 +464,7 @@ pub(crate) async fn update_user_ip_policy(
         return Err(ApiError::not_found(0x0008001B, "user not found"));
     };
     let user = user_from_row(&row);
-    ensure_legacy_user_row(client, user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), user_id).await?;
     drop(_pool_guard);
 
     Ok(Json(admin_user_to_response(&user)))

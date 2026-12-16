@@ -441,3 +441,10 @@ mod corpus_guard_tests {
 
 #[cfg(test)]
 mod grpc_modes_tests;
+
+/// `text` with every whitespace character removed: what a scan of an ADAPTER source reads, so that a line break or an indent that
+/// `cargo fmt` chooses does not turn a test red (VEZHA-29 S-RAW-11: the licence statements moved to the adapter, whose layout is rustfmt's).
+#[cfg(test)]
+pub(crate) fn squashed(text: &str) -> String {
+    text.split_whitespace().collect()
+}

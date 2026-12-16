@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::accounts::Accounts;
 use crate::agent_directory::{AgentDirectory, TelemetryViewers};
 use crate::agent_runtime::AgentRuntime;
 use crate::audit_log::AuditLog;
@@ -16,6 +17,7 @@ use crate::event_bus::EventBus;
 use crate::favorites::ProcessFavorites;
 use crate::gateway::AgentGateway;
 use crate::identity::{IdentityAdmin, TokenVerifier};
+use crate::licences::Licences;
 use crate::mail_guard::MailGuard;
 use crate::mailer::Mailer;
 use crate::mcp_store::McpStore;
@@ -78,6 +80,11 @@ pub struct Ports {
     /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
     /// reconciliation read (Postgres, VEZHA-29 S-RAW-9).
     pub platform_admin_read: Arc<dyn PlatformAdminRead>,
+    /// The accounts of the platform: the user lookups of every authenticated request, the provisioning, the admin-flag sync, the legacy
+    /// identity tables and the acceptance of invitations (Postgres, VEZHA-29 S-RAW-11).
+    pub accounts: Arc<dyn Accounts>,
+    /// The licence lifecycle and its assignments to servers (Postgres, VEZHA-29 S-RAW-11).
+    pub licences: Arc<dyn Licences>,
 }
 
 impl Ports {
@@ -110,7 +117,9 @@ impl Ports {
             agent_runtime: unwired.clone(),
             audit_log: unwired.clone(),
             audit_retention: unwired.clone(),
-            platform_admin_read: unwired,
+            platform_admin_read: unwired.clone(),
+            accounts: unwired.clone(),
+            licences: unwired,
         }
     }
 }

@@ -473,7 +473,7 @@ pub(crate) async fn create_alert_rule(
     let pool = &state.business_db;
     let mut _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
-    ensure_legacy_user_row(client, auth.user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), auth.user_id).await?;
     let target_user_id = payload
         .target_user_id
         .as_deref()

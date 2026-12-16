@@ -93,7 +93,9 @@ async fn qa_the_issue_still_holds_its_servers_advisory_lock_while_its_statement_
     let (answer, free) = probe_the_locks_while_the_statement_waits(
         &built,
         &format!("SELECT 1 FROM servers WHERE id = '{server}' FOR UPDATE"),
-        "WITH locked AS",
+        // VEZHA-29 S-RAW-11 (701.1): the issue is the licence port's unit now; the statement that waits for the server's row is the activation of ingestion, the
+        // unit's first write (it was the `locked` CTE of the old single statement)
+        "UPDATE \"servers\" SET \"ingest_mode\"",
         &[format!("vezha:license-server:{server}")],
         call(&built, Some(Who::Admin), "POST", ISSUE_B, Some(ISSUE_BODY)),
     )
@@ -132,7 +134,9 @@ async fn qa_the_attach_still_holds_both_advisory_locks_while_its_statement_waits
             "SELECT 1 FROM server_license_assignments WHERE server_id = '{server}' \
              AND deactivated_at IS NULL FOR UPDATE"
         ),
-        "WITH new_assignment AS",
+        // VEZHA-29 S-RAW-11 (701.1): the attach is the licence port's unit now; the statement that waits for the active assignment's row is the unit's release of
+        // the server's assignments (it was the `released` CTE of the old single statement)
+        "UPDATE \"server_license_assignments\" SET \"deactivated_at\"",
         &[
             format!("vezha:license-server:{server}"),
             format!("vezha:license:{spare}"),

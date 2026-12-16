@@ -25,7 +25,7 @@ pub(crate) async fn create_cluster(
         created_at: datetime::now(),
     };
 
-    ensure_legacy_user_row(client, auth.user_id).await?;
+    ensure_legacy_user_row(client, state.ports.accounts.as_ref(), auth.user_id).await?;
     client
         .execute(
             "INSERT INTO clusters (id, owner_id, name, offline_threshold_seconds, created_at) \
@@ -618,7 +618,7 @@ pub(crate) async fn update_member_role(
         .ok_or_else(|| ApiError::not_found(0x0002002C, "cluster member not found"))?;
     let member_id: Uuid = row.get("user_id");
 
-    let user = load_user_by_id(client, member_id)
+    let user = load_user_by_id(state.ports.accounts.as_ref(), member_id)
         .await?
         .ok_or_else(|| ApiError::internal(0x0002002D, "member user missing"))?;
 
@@ -939,7 +939,7 @@ pub(crate) async fn list_cluster_members(
     let _pool_guard = pool.get().await?;
     let client: &tokio_postgres::Client = &*_pool_guard;
     let mut members = Vec::new();
-    let owner = load_user_by_id(client, owner_id).await?;
+    let owner = load_user_by_id(state.ports.accounts.as_ref(), owner_id).await?;
     if let Some(owner) = owner {
         members.push(ClusterMemberResponse {
             user_id: owner.id.to_string(),

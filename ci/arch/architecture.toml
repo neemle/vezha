@@ -593,6 +593,16 @@ layer = "adapters"
 note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/accounts.rs"
+layer = "adapters"
+note = "PgAccounts: the application's Accounts port on diesel (VEZHA-29 S-RAW-11): the six statements of the backend's auth_support.rs (the user lookups of every authenticated request on the account pool, the OIDC provisioning upsert with its one retry, the admin-flag sync, the legacy users / customers read over two private declarations with the undefined-table answer, the acceptance of pending invitations as four statements in one transaction that consumes exactly what it read) in the typed DSL; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/licences.rs"
+layer = "adapters"
+note = "PgLicences: the application's Licences port on diesel (VEZHA-29 S-RAW-11): the sixteen statements of the backend's licences.rs and the four of the cancel route (create, pause, unpause, cancel, delete, the issue and the attach as ordered statements of one transaction under the advisory locks of the old statements, the assignment list, the optional legacy day log over a private declaration), the labels and releases judged on the database's day; no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/personal_channels.rs"
 layer = "adapters"
 note = "PgPersonalChannels: the application's PersonalChannels port on diesel (VEZHA-29 S-RAW-12, decision D8): the legacy per-user Email / Telegram channels, their verification codes and attempt counters, the Telegram link tokens and the dead letters of the notification worker in the typed DSL; the create, the delete, the verification and the link redemption are named units whose transaction is here; no raw SQL, no migration-defined function"

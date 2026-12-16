@@ -579,6 +579,9 @@ fn the_typed_inserts_into_the_audit_table_of_the_adapter_are_counted_per_file() 
         ("audit_log.rs", 1),
         ("channels.rs", 3),
         ("favorites.rs", 2),
+        // VEZHA-29 S-RAW-11: the licence port's one writer (the `LicenseIssue` and `LicenseAssign` rows of `PgLicences`, metadata of ids
+        // and the validated level; read for unbounded text in `audit_retention_qa_tests`), on the favourites pool like the port's other units
+        ("licences.rs", 1),
         ("mcp_store.rs", 2),
     ]
     .into_iter()

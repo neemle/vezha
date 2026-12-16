@@ -727,32 +727,35 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
         budget, PINNED_BUDGET,
         "the budget moved: the owner's decision, in the doc of REPOSITORY_POOL_MAX_SIZE and TESTING.md"
     );
+    // (VEZHA-29 S-RAW-11b, 701.1: these four assertions typed 31, 26, 20, 36 and 77 beside the pin; they read the pin now, so the
+    // owner's figures are written in ONE place and cannot be left stale by a class that grows: the account class 2 -> 4 of S-RAW-11)
     assert_eq!(
-        budget.in_tree_all_modes, 31,
+        budget.in_tree_all_modes, PINNED_BUDGET.in_tree_all_modes,
         "the in-tree pools of the eight modes"
     );
     assert_eq!(
-        budget.business_api_adapter_pools, 26,
-        "the business API's adapter pools: 6 + 2 + 2 + 2 + 8 + 6 (20 before the agent pool, 24 with the pool of four of S-RAW-7)"
+        budget.business_api_adapter_pools, PINNED_BUDGET.business_api_adapter_pools,
+        "the business API's adapter pools: directory + account + favourites + notification + audit + agent"
     );
     assert_eq!(
-        budget.standalone_pools, 20,
+        budget.standalone_pools, PINNED_BUDGET.standalone_pools,
         "ingress 8, enrolment 6, alert evaluator 4 (S-RAW-7b) and the notification worker 2 (S-RAW-12, counted since S-RAW-13f)"
     );
     assert_eq!(
-        budget.replica, 36,
-        "what one more business-api replica adds (30 before the agent pool)"
+        budget.replica, PINNED_BUDGET.replica,
+        "what one more business-api replica adds"
     );
     assert_eq!(
-        budget.one_per_mode, 77,
+        budget.one_per_mode, PINNED_BUDGET.one_per_mode,
         "one container per mode, every pool full"
     );
     let extra_replicas = (DEFAULT_SERVER_USABLE - budget.one_per_mode) / budget.replica;
     assert_eq!(
         extra_replicas, 0,
         "a default server (max_connections 100) carries the stack ONCE with every pool full; a second business-api replica needs \
-         max_connections of at least 116 or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
-         pools were counted: (100 - 3 - 51) / 30)"
+         max_connections of at least {} or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
+         pools were counted)",
+        budget.one_per_mode + budget.replica + 3
     );
 }
 

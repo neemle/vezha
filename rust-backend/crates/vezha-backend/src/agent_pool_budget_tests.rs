@@ -17,11 +17,15 @@ use crate::bootstrap::config::{
 /// The in-tree pool's size in business-api (`PoolConfig::default_max_size` of the mode).
 const IN_TREE_POOL: usize = 10;
 
-/// The size of the agent pool (`AGENT_POOL_MAX_SIZE`) as the owner reads it: the replica's budget is 30 + this.
+/// The size of the agent pool (`AGENT_POOL_MAX_SIZE`) as the owner reads it.
 const AGENT: usize = 6;
 
+/// (VEZHA-29 S-RAW-11b, 701.1: this test was `a_business_api_replica_holds_at_most_36_connections_with_the_agent_pool` and typed 36, `30 +
+/// agent` and "= **36**" in its own lines; the merge of the account class's growth (2 -> 4) was merged SILENTLY here, with no conflict
+/// marker, and was wrong (38 against 36). It reads the typed pin of the budget, `PINNED_BUDGET`, the one place the figure is written, and
+/// the doc is looked up by the derived figure.)
 #[test]
-fn a_business_api_replica_holds_at_most_36_connections_with_the_agent_pool() {
+fn a_business_api_replica_holds_at_most_the_pinned_connections_with_the_agent_pool() {
     let agent = vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
     assert_eq!(
         agent, AGENT,
@@ -34,19 +38,20 @@ fn a_business_api_replica_holds_at_most_36_connections_with_the_agent_pool() {
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
         + AUDIT_POOL_MAX_SIZE
         + agent;
+    let pinned = crate::sraw13d_tests::PINNED_BUDGET.replica;
     assert_eq!(
-        total, 36,
+        total, pinned,
         "the per-replica budget changed: say so in the doc of REPOSITORY_POOL_MAX_SIZE and in TESTING.md"
     );
     assert_eq!(
         total,
-        30 + agent,
-        "30 before the agent pool (main: audit pool of 8 included)"
+        crate::sraw13d_tests::connection_budget().replica,
+        "the classes summed here are the classes of ADAPTER_POOL_CLASSES"
     );
     let doc = include_str!("bootstrap/config.rs");
     assert!(
-        doc.contains("= **36** connections"),
-        "the doc of the pool budget says 38 connections"
+        doc.contains(&format!("= **{pinned}** connections")),
+        "the doc of the pool budget must say {pinned} connections"
     );
 }
 

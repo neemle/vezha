@@ -1576,10 +1576,11 @@ async fn qac_db_the_end_of_a_session_in_a_black_hole_is_held_by_the_drain_and_th
 // QF-1 on a real server: every adapter class of the composition root saturated at once
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The directory (6), account (2), favourites (2) and audit (8) classes of `open_pg_adapters` are driven past their sizes AT ONCE (the
-/// notification class, 2, has no port that is cheap to saturate here and is counted in the budget by its constant): the sessions of the
-/// database, sampled every 5 ms, never exceed the sum of those four sizes (18), which with the in-tree pool (10) and the notification
-/// class (2) is the 30 of a business-api replica. A slow trigger keeps the audit inserts in flight.
+/// The directory, account, favourites and audit classes of `open_pg_adapters` are driven past their sizes AT ONCE (the notification
+/// class has no port that is cheap to saturate here and is counted in the budget by its constant; the agent class is not driven by this
+/// crowd): the sessions of the database, sampled every 5 ms, never exceed the sum of those four sizes (their constants', no figure is typed
+/// here: VEZHA-29 S-RAW-11b), which with the in-tree pool and the notification class is a business-api replica less its agent class. A slow
+/// trigger keeps the audit inserts in flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qac_db_every_adapter_class_saturated_at_once_stays_inside_the_budget() {
