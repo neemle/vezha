@@ -1271,7 +1271,7 @@ have no query method (they Deref to the connection). diesel 2.4.0: `RunQueryDsl:
 `RowStream`, `SimpleQueryStream` or `CopyOutStream` takes SQL text and is listed already (`Client` / `Transaction` / `GenericClient` `query_raw`, `query_typed_raw`,
 `simple_query_raw`, `copy_out`); `Transaction::query_portal` needs a `Portal`, which only the listed `bind` / `bind_raw` make. deadpool 0.13.1: no statement. This crate's own
 `call` module: `FirstRow::first_row` only, and no function of `vezha-adapter-postgres` returns a row stream. The corpus of evasion shapes (`ci/sql-lint/corpus-adapter.rs.in` with
-its table `ci/sql-lint/corpus.txt`: 49 shapes of the S-RAW-12c QA and of this slice, each a block of real Rust) is compiled by the adapter canary's clippy run, and
+its table `ci/sql-lint/corpus.txt`: 50 shapes: the 45 of the S-RAW-12c QA, their controls and the shapes of this slice, each a block of real Rust) is compiled by the adapter canary's clippy run, and
 `sql_lint.py corpus` requires each block to be reported with the path of its row (or not at all, for a control); the plain-tier scan reads the same two files for its own
 column; a shape that NEITHER layer catches is a failure of both. The text scan takes the function by brace matching (a nested `fn` no longer cuts it), names a reader in a
 function whose signature takes or returns a builder, a call of a function that returns one, and a reader outside every function body (a macro body). Its own file is guard
@@ -1407,8 +1407,8 @@ bound in `functions.rs` (one declaration, S-RAW-0f; it was `tx.rs` and the migra
 (typed, bound arguments): it can change any setting of the session, which is why it is reviewed in `rust-backend/TESTING.md`, pinned by name in
 `ci/baselines/sql-library.txt` and not on the deny-list.
 
-`bash scripts/ci/test-check-sql-lint.sh` (183 cases, 147 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 3 to 4 min),
-`bash scripts/ci/test-check-sql-lint-mutants.sh` (116 mutants of the guard: the 51 of S-RAW-0c / 0d, the 30 of the third QA round, 30 of S-RAW-0e and the 5 of S-RAW-12c, each must turn
+`bash scripts/ci/test-check-sql-lint.sh` (217 cases, 177 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 3 to 4 min),
+`bash scripts/ci/test-check-sql-lint-mutants.sh` (130 mutants of the guard: the 51 of S-RAW-0c / 0d, the 30 of the third QA round, 30 of S-RAW-0e, the 5 of S-RAW-12c and the 14 of S-RAW-12d, each must turn
 the self-test red; by hand, about 4 minutes each) and
 `bash scripts/ci/test-evasion-acceptance.sh` (the 456 evasion shapes of `tools/arch-check/qa`, each judged by the compiler guard, the scan or a
 documented limit; by hand, it compiles two generated crates) run it down.
