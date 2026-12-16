@@ -751,7 +751,8 @@ fn qab_the_replicas_a_default_postgres_carries_are_pinned() {
     );
     let extra_replicas = (DEFAULT_SERVER_USABLE - budget.one_per_mode) / budget.replica;
     assert_eq!(
-        extra_replicas, 0,
+        extra_replicas,
+        0,
         "a default server (max_connections 100) carries the stack ONCE with every pool full; a second business-api replica needs \
          max_connections of at least {} or a lower DB_POOL_MAX_SIZE (it was one extra replica before the agent pool and the processes' \
          pools were counted)",
