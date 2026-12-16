@@ -1377,9 +1377,9 @@ bound in `functions.rs` (one declaration, S-RAW-0f; it was `tx.rs` and the migra
 (typed, bound arguments): it can change any setting of the session, which is why it is reviewed in `rust-backend/TESTING.md`, pinned by name in
 `ci/baselines/sql-library.txt` and not on the deny-list.
 
-`bash scripts/ci/test-check-sql-lint.sh` (158 cases, 124 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 1 to 2 min),
-`bash scripts/ci/test-check-sql-lint-mutants.sh` (111 mutants of the guard: the 51 of S-RAW-0c / 0d, the 30 of the third QA round and 30 of S-RAW-0e, each must turn
-the self-test red; by hand, about 2 minutes each) and
+`bash scripts/ci/test-check-sql-lint.sh` (183 cases, 147 of them planted failures, against a fake cargo and fabricated clippy output: no compile, about 3 to 4 min),
+`bash scripts/ci/test-check-sql-lint-mutants.sh` (116 mutants of the guard: the 51 of S-RAW-0c / 0d, the 30 of the third QA round, 30 of S-RAW-0e and the 5 of S-RAW-12c, each must turn
+the self-test red; by hand, about 4 minutes each) and
 `bash scripts/ci/test-evasion-acceptance.sh` (the 456 evasion shapes of `tools/arch-check/qa`, each judged by the compiler guard, the scan or a
 documented limit; by hand, it compiles two generated crates) run it down.
 

@@ -1268,7 +1268,10 @@ async fn writes_again(c: &mut C) { insert_into(t::table).values(x).execute(c).aw
     let sites = plant(src);
     assert_eq!(sites.len(), 1);
     assert_eq!(sites[0].function, "reads");
-    assert!(!sites[0].write && !sites[0].tainted && !sites[0].exposed(), "{sites:?}");
+    assert!(
+        !sites[0].write && !sites[0].tainted && !sites[0].exposed(),
+        "{sites:?}"
+    );
     // the same read in the function that writes IS named: it is read with `first_row` there
     let tainted = "async fn both(c: &mut C) { update(t::table).set(a).execute(c).await?; let n: i64 = t::table.count().get_result(c).await?; }";
     let sites = plant(tainted);
@@ -1293,7 +1296,8 @@ mod tests {
 }
 
 #[test]
-fn a_reader_that_stands_in_a_macro_body_is_found_by_the_function_level_rule_of_the_function_that_uses_it() {
+fn a_reader_that_stands_in_a_macro_body_is_found_by_the_function_level_rule_of_the_function_that_uses_it()
+ {
     // a write macro used in a function taints that function: its reader outside a transaction is named even though the builder's text is in
     // the macro (the chain rule alone names it only when the call chain itself mentions the macro)
     let src = r#"
