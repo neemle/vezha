@@ -45,6 +45,7 @@
 //! **Pool.** The licence writes are on the FAVOURITES pool (the class whose writes may wait for a lock: they take advisory locks and rows
 //! that an attach, a cancel and a server delete also take); the reads share it (administrators' routes, a handful a minute).
 
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use async_trait::async_trait;
@@ -64,8 +65,8 @@ use vezha_application::licences::{
 use vezha_domain::datetime::Day;
 use vezha_domain::license_duration;
 
-use crate::call::{checkout, finish};
-use crate::error::RepoError;
+use crate::call::{checkout, finish, within_statement_bound};
+use crate::error::{RepoError, Unavailable};
 use crate::favorites::to_timestamp;
 use crate::functions::{hashtextextended, pg_advisory_xact_lock, set_config, to_regclass};
 use crate::pool::{Conn, PgPool, PooledConn};
@@ -335,23 +336,101 @@ fn failed(step: Step, error: RepoError) -> Failure {
     Failure { step, error }
 }
 
+/// What a unit has done, as far as the unit's end needs to know (VEZHA-29 S-RAW-11b, F-6 of the S-RAW-11 QA).
+///
+/// `started`: the transaction's closure ran (`BEGIN` was answered). `failed_at`: the step of the failure the closure ENDED with, noted by
+/// [`unit!`] before the closure returns. The transaction manager of diesel-async answers a failed closure with the closure's own error
+/// when the rollback succeeds, and with the ROLLBACK's error when it does not (a connection lost under a statement cannot roll back): the
+/// closure's error, and the step it carried, are then gone, and the failure used to read as a failed `COMMIT` ([`Step::Commit`]: 24 of 24
+/// kills of the QA's test). The step noted here is the one that ran.
+#[derive(Default)]
+struct Progress {
+    started: AtomicBool,
+    failed_at: Mutex<Option<Step>>,
+}
+
+impl Progress {
+    fn begin(&self) {
+        self.started.store(true, Ordering::SeqCst);
+    }
+
+    /// Notes the step a closure ended with when it ended in a failure at one (a refusal is not a failure: nothing failed).
+    fn note<R>(&self, result: &Result<R, Abort<R>>) {
+        if let Err(Abort::Failed(Failure { step, .. })) = result {
+            *self
+                .failed_at
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(*step);
+        }
+    }
+
+    fn step_of_a_manager_failure(&self, cause: &RepoError) -> Step {
+        let noted = *self
+            .failed_at
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match noted {
+            // the closure failed at a step and the rollback failed after it: the step that failed
+            Some(step) => step,
+            // the call was cut at its bound before any statement failed: the unit was waiting in a statement that is not tracked
+            // (a black hole is met by the first statement of a unit, which is `BEGIN`: the usual cause), reported as the unit's start
+            None if matches!(cause, RepoError::Unavailable(Unavailable::Unanswered)) => Step::Begin,
+            // the closure ended well (or with a refusal) and the transaction manager failed after it: the commit (or the rollback of a
+            // refusal), a real failure of the end of the unit
+            None if self.started.load(Ordering::SeqCst) => Step::Commit,
+            None => Step::Begin,
+        }
+    }
+}
+
+/// One unit: `$conn.transaction` whose closure notes in `$progress` that it began and the step it ended with when it failed (see
+/// [`Progress`]). The body is the closure's body (`?` and `return Err(..)` as before, they end the body, not the closure).
+macro_rules! unit {
+    ($conn:expr, $progress:expr, $outcome:ty, |$tx:ident| $body:block) => {{
+        let progress: &Progress = $progress;
+        $conn
+            .transaction::<$outcome, Abort<$outcome>, _>(async |$tx: &mut AsyncPgConnection| {
+                progress.begin();
+                let result: Result<$outcome, Abort<$outcome>> = async { $body }.await;
+                progress.note(&result);
+                result
+            })
+            .await
+    }};
+}
+
+/// The client-side bound of a whole unit (VEZHA-29 S-RAW-11b, F-8 of the S-RAW-11 QA): a unit into a network black hole inside the verify
+/// window of its connection waited for the kernel's guard (`tcp_user_timeout`, 30 s) or, behind a proxy that does not trigger it, for ever.
+/// A unit is several statements, each held by the SERVER to the pool's `statement_timeout` and its locks to `lock_timeout`, so the bound of
+/// the whole is twice the pool's statement bound ([`PgPool::statement_bound`]: 15 s and the grace): a unit that waits at its locks and then
+/// runs its statements, healthy, is not cut. A unit that is cut is [`Unavailable::Unanswered`], never retried (it may have committed), and
+/// its connection is thrown away.
+fn unit_bound(pool: &PgPool) -> std::time::Duration {
+    pool.statement_bound().saturating_mul(2)
+}
+
+async fn bounded<R>(
+    pool: &PgPool,
+    unit: impl std::future::Future<Output = Result<R, Abort<R>>>,
+) -> Result<R, Abort<R>> {
+    match tokio::time::timeout(unit_bound(pool), unit).await {
+        Ok(result) => result,
+        Err(_) => Err(Abort::Manager(RepoError::Unavailable(
+            Unavailable::Unanswered,
+        ))),
+    }
+}
+
 /// The unit's end: a connection the error says is unusable is thrown away, any other is given back; the refusal is a value.
 fn end_unit<R>(
     mut conn: PooledConn,
-    started: &AtomicBool,
+    progress: &Progress,
     result: Result<R, Abort<R>>,
 ) -> Result<R, StepError> {
     let outcome = match result {
         Ok(value) | Err(Abort::Refused(value)) => Ok(value),
         Err(Abort::Failed(Failure { step, error })) => Err((step, error)),
-        Err(Abort::Manager(error)) => Err((
-            if started.load(Ordering::SeqCst) {
-                Step::Commit
-            } else {
-                Step::Begin
-            },
-            error,
-        )),
+        Err(Abort::Manager(error)) => Err((progress.step_of_a_manager_failure(&error), error)),
     };
     match outcome {
         Ok(value) => {
@@ -441,89 +520,84 @@ fn is_unknown_customer(error: &DieselError) -> bool {
 async fn create(
     conn: &mut Conn,
     licence: &NewLicence,
-    started: &AtomicBool,
+    progress: &Progress,
 ) -> Result<CreateOutcome, Abort<CreateOutcome>> {
-    conn.transaction::<CreateOutcome, Abort<CreateOutcome>, _>(
-        async |tx: &mut AsyncPgConnection| {
-            started.store(true, Ordering::SeqCst);
-            open(tx).await?;
-            // the day AFTER the database's today unless the caller gave one
-            let start = match licence.start {
-                Some(start) => start,
-                None => {
-                    let db_today = diesel::select(today)
-                        .get_result::<Date>(tx)
-                        .await
-                        .map_err(at(Step::Date))?;
-                    db_today
-                        .next_day()
-                        .and_then(Day::from_date)
-                        .ok_or_else(|| {
-                            failed(
-                                Step::Date,
-                                RepoError::Internal(
-                                    "the day after the database's today is out of range".into(),
-                                ),
-                            )
-                        })?
-                }
-            };
-            let end = match license_duration::end_date(start, licence.duration_months) {
-                Ok(end) => end,
-                Err(refusal) => return Err(Abort::Refused(CreateOutcome::EndRefused(refusal))),
-            };
-            let inserted = diesel::insert_into(licenses::table)
-                .values((
-                    licenses::id.eq(licence.id),
-                    licenses::customer_id.eq(licence.customer),
-                    licenses::level.eq(&licence.level),
-                    licenses::start_date.eq(start.as_date()),
-                    licenses::duration_months.eq(licence.duration_months),
-                    licenses::end_date.eq(end.as_date()),
-                    licenses::created_by_user_id.eq(licence.created_by),
-                ))
-                .execute(tx)
-                .await;
-            match inserted {
-                Ok(_) => {}
-                Err(error) if is_unknown_customer(&error) => {
-                    return Err(Abort::Refused(CreateOutcome::CustomerNotFound));
-                }
-                Err(error) if is_overflow(&error) => {
-                    return Err(Abort::Refused(CreateOutcome::StartOutOfRange));
-                }
-                Err(error) => return Err(at(Step::Write)(error).into()),
+    unit!(conn, progress, CreateOutcome, |tx| {
+        open(tx).await?;
+        // the day AFTER the database's today unless the caller gave one
+        let start = match licence.start {
+            Some(start) => start,
+            None => {
+                let db_today = diesel::select(today)
+                    .get_result::<Date>(tx)
+                    .await
+                    .map_err(at(Step::Date))?;
+                db_today
+                    .next_day()
+                    .and_then(Day::from_date)
+                    .ok_or_else(|| {
+                        failed(
+                            Step::Date,
+                            RepoError::Internal(
+                                "the day after the database's today is out of range".into(),
+                            ),
+                        )
+                    })?
             }
-            let row = licenses::table
-                .filter(licenses::id.eq(licence.id))
-                .select(licence_columns!())
-                .get_results::<LicenceDb>(tx)
-                .await
-                .map_err(at(Step::ReadBack))?
-                .into_iter()
-                .next()
-                .ok_or_else(|| {
-                    failed(
-                        Step::ReadBack,
-                        RepoError::Internal("the licence just stored is not there".into()),
-                    )
-                })?;
-            Ok(CreateOutcome::Created(Box::new(
-                licence_row(row).map_err(|e| failed(Step::ReadBack, e))?,
-            )))
-        },
-    )
-    .await
+        };
+        let end = match license_duration::end_date(start, licence.duration_months) {
+            Ok(end) => end,
+            Err(refusal) => return Err(Abort::Refused(CreateOutcome::EndRefused(refusal))),
+        };
+        let inserted = diesel::insert_into(licenses::table)
+            .values((
+                licenses::id.eq(licence.id),
+                licenses::customer_id.eq(licence.customer),
+                licenses::level.eq(&licence.level),
+                licenses::start_date.eq(start.as_date()),
+                licenses::duration_months.eq(licence.duration_months),
+                licenses::end_date.eq(end.as_date()),
+                licenses::created_by_user_id.eq(licence.created_by),
+            ))
+            .execute(tx)
+            .await;
+        match inserted {
+            Ok(_) => {}
+            Err(error) if is_unknown_customer(&error) => {
+                return Err(Abort::Refused(CreateOutcome::CustomerNotFound));
+            }
+            Err(error) if is_overflow(&error) => {
+                return Err(Abort::Refused(CreateOutcome::StartOutOfRange));
+            }
+            Err(error) => return Err(at(Step::Write)(error).into()),
+        }
+        let row = licenses::table
+            .filter(licenses::id.eq(licence.id))
+            .select(licence_columns!())
+            .get_results::<LicenceDb>(tx)
+            .await
+            .map_err(at(Step::ReadBack))?
+            .into_iter()
+            .next()
+            .ok_or_else(|| {
+                failed(
+                    Step::ReadBack,
+                    RepoError::Internal("the licence just stored is not there".into()),
+                )
+            })?;
+        Ok(CreateOutcome::Created(Box::new(
+            licence_row(row).map_err(|e| failed(Step::ReadBack, e))?,
+        )))
+    })
 }
 
 async fn pause(
     conn: &mut Conn,
     id: Uuid,
     reason: &str,
-    started: &AtomicBool,
+    progress: &Progress,
 ) -> Result<PauseOutcome, Abort<PauseOutcome>> {
-    conn.transaction::<PauseOutcome, Abort<PauseOutcome>, _>(async |tx: &mut AsyncPgConnection| {
-        started.store(true, Ordering::SeqCst);
+    unit!(conn, progress, PauseOutcome, |tx| {
         open(tx).await?;
         // the licence's advisory lock first: the pause does not overtake an attach or a cancel of the same licence that is running
         lock_licence(tx, id).await?;
@@ -565,108 +639,101 @@ async fn pause(
             licence_row(row).map_err(|e| failed(Step::Write, e))?,
         )))
     })
-    .await
 }
 
 async fn unpause(
     conn: &mut Conn,
     id: Uuid,
-    started: &AtomicBool,
-) -> Result<Option<Box<LicenceRow>>, Abort<Option<Box<LicenceRow>>>> {
-    conn.transaction::<Option<Box<LicenceRow>>, Abort<Option<Box<LicenceRow>>>, _>(
-        async |tx: &mut AsyncPgConnection| {
-            started.store(true, Ordering::SeqCst);
-            open(tx).await?;
-            lock_licence(tx, id).await?;
-            let row = diesel::update(
-                licenses::table
-                    .filter(licenses::id.eq(id))
-                    .filter(licenses::paused_at.is_not_null())
-                    .filter(licenses::deleted_at.is_null()),
-            )
-            .set((
-                licenses::paused_at.eq(None::<OffsetDateTime>),
-                licenses::pause_reason.eq(None::<String>),
-            ))
-            .returning(licence_columns!())
-            .get_results::<LicenceDb>(tx)
-            .await
-            .map_err(at(Step::Write))?
-            .into_iter()
-            .next();
-            let Some(row) = row else {
-                return Err(Abort::Refused(None));
-            };
-            Ok(Some(Box::new(
-                licence_row(row).map_err(|e| failed(Step::Write, e))?,
-            )))
-        },
-    )
-    .await
+    progress: &Progress,
+) -> Result<Unpaused, Abort<Unpaused>> {
+    unit!(conn, progress, Unpaused, |tx| {
+        open(tx).await?;
+        lock_licence(tx, id).await?;
+        let row = diesel::update(
+            licenses::table
+                .filter(licenses::id.eq(id))
+                .filter(licenses::paused_at.is_not_null())
+                .filter(licenses::deleted_at.is_null()),
+        )
+        .set((
+            licenses::paused_at.eq(None::<OffsetDateTime>),
+            licenses::pause_reason.eq(None::<String>),
+        ))
+        .returning(licence_columns!())
+        .get_results::<LicenceDb>(tx)
+        .await
+        .map_err(at(Step::Write))?
+        .into_iter()
+        .next();
+        let Some(row) = row else {
+            return Err(Abort::Refused(None));
+        };
+        Ok(Some(Box::new(
+            licence_row(row).map_err(|e| failed(Step::Write, e))?,
+        )))
+    })
 }
+
+/// What an unpause answers: the licence, or none (an unknown, deleted or not paused one).
+type Unpaused = Option<Box<LicenceRow>>;
 
 async fn cancel(
     conn: &mut Conn,
     id: Uuid,
     reason: &str,
     comment: Option<&str>,
-    started: &AtomicBool,
+    progress: &Progress,
 ) -> Result<CancelOutcome, Abort<CancelOutcome>> {
-    conn.transaction::<CancelOutcome, Abort<CancelOutcome>, _>(
-        async |tx: &mut AsyncPgConnection| {
-            started.store(true, Ordering::SeqCst);
-            open(tx).await?;
-            // the cancel and the release of the licence's assignments are ONE unit under the licence's lock, the lock the attach takes
-            lock_licence(tx, id).await?;
-            // One conditional statement: the guard `cancelled_at IS NULL` is part of the UPDATE itself, so there is no gap between a read and
-            // the write in which a second cancel could pass the same check; the time and the reason of the FIRST cancellation are never
-            // overwritten.
-            let cancelled = diesel::update(
-                licenses::table
-                    .filter(licenses::id.eq(id))
-                    .filter(licenses::deleted_at.is_null())
-                    .filter(licenses::cancelled_at.is_null()),
-            )
-            .set((
-                licenses::cancelled_at.eq(clock!().nullable()),
-                licenses::cancel_reason.eq(reason),
-                licenses::cancel_comment.eq(comment),
-                licenses::is_active.eq(false),
-            ))
-            .returning(licence_columns!())
-            .get_results::<LicenceDb>(tx)
-            .await
-            .map_err(at(Step::Write))?
-            .into_iter()
-            .next();
-            let Some(row) = cancelled else {
-                // Nothing was written. Tell an unknown (or deleted) licence from one that is already cancelled; a licence is never
-                // un-cancelled, so a row that is still there was cancelled.
-                let known = licenses::table
-                    .filter(licenses::id.eq(id))
-                    .filter(licenses::deleted_at.is_null())
-                    .select(licenses::id)
-                    .get_results::<Uuid>(tx)
-                    .await
-                    .map_err(at(Step::Lookup))?;
-                return Err(Abort::Refused(if known.is_empty() {
-                    CancelOutcome::NotFound
-                } else {
-                    CancelOutcome::AlreadyCancelled
-                }));
-            };
-            release_licence(tx, id).await?;
-            Ok(CancelOutcome::Cancelled(Box::new(
-                licence_row(row).map_err(|e| failed(Step::Write, e))?,
-            )))
-        },
-    )
-    .await
+    unit!(conn, progress, CancelOutcome, |tx| {
+        open(tx).await?;
+        // the cancel and the release of the licence's assignments are ONE unit under the licence's lock, the lock the attach takes
+        lock_licence(tx, id).await?;
+        // One conditional statement: the guard `cancelled_at IS NULL` is part of the UPDATE itself, so there is no gap between a read and
+        // the write in which a second cancel could pass the same check; the time and the reason of the FIRST cancellation are never
+        // overwritten.
+        let cancelled = diesel::update(
+            licenses::table
+                .filter(licenses::id.eq(id))
+                .filter(licenses::deleted_at.is_null())
+                .filter(licenses::cancelled_at.is_null()),
+        )
+        .set((
+            licenses::cancelled_at.eq(clock!().nullable()),
+            licenses::cancel_reason.eq(reason),
+            licenses::cancel_comment.eq(comment),
+            licenses::is_active.eq(false),
+        ))
+        .returning(licence_columns!())
+        .get_results::<LicenceDb>(tx)
+        .await
+        .map_err(at(Step::Write))?
+        .into_iter()
+        .next();
+        let Some(row) = cancelled else {
+            // Nothing was written. Tell an unknown (or deleted) licence from one that is already cancelled; a licence is never
+            // un-cancelled, so a row that is still there was cancelled.
+            let known = licenses::table
+                .filter(licenses::id.eq(id))
+                .filter(licenses::deleted_at.is_null())
+                .select(licenses::id)
+                .get_results::<Uuid>(tx)
+                .await
+                .map_err(at(Step::Lookup))?;
+            return Err(Abort::Refused(if known.is_empty() {
+                CancelOutcome::NotFound
+            } else {
+                CancelOutcome::AlreadyCancelled
+            }));
+        };
+        release_licence(tx, id).await?;
+        Ok(CancelOutcome::Cancelled(Box::new(
+            licence_row(row).map_err(|e| failed(Step::Write, e))?,
+        )))
+    })
 }
 
-async fn delete(conn: &mut Conn, id: Uuid, started: &AtomicBool) -> Result<bool, Abort<bool>> {
-    conn.transaction::<bool, Abort<bool>, _>(async |tx: &mut AsyncPgConnection| {
-        started.store(true, Ordering::SeqCst);
+async fn delete(conn: &mut Conn, id: Uuid, progress: &Progress) -> Result<bool, Abort<bool>> {
+    unit!(conn, progress, bool, |tx| {
         open(tx).await?;
         // The statement takes its snapshot when it starts and only then waits for the rows, so an attach that is running (it holds the
         // lock) would otherwise leave its new assignment active under a deleted licence.
@@ -687,7 +754,6 @@ async fn delete(conn: &mut Conn, id: Uuid, started: &AtomicBool) -> Result<bool,
         release_licence(tx, id).await?;
         Ok(true)
     })
-    .await
 }
 
 /// The audit row of an issue or an attach, under the server's cluster.
@@ -719,10 +785,9 @@ async fn audit(
 async fn issue(
     conn: &mut Conn,
     request: &IssueLicence,
-    started: &AtomicBool,
+    progress: &Progress,
 ) -> Result<IssueOutcome, Abort<IssueOutcome>> {
-    conn.transaction::<IssueOutcome, Abort<IssueOutcome>, _>(async |tx: &mut AsyncPgConnection| {
-        started.store(true, Ordering::SeqCst);
+    unit!(conn, progress, IssueOutcome, |tx| {
         open(tx).await?;
         // two issues for one server on two pooled connections serialise here: the second one's statements start after the first
         // committed and see (and release) its assignment
@@ -816,109 +881,104 @@ async fn issue(
             licence_row(row).map_err(|e| failed(Step::Write, e))?,
         )))
     })
-    .await
 }
 
 async fn assign(
     conn: &mut Conn,
     request: &AssignLicence,
-    started: &AtomicBool,
+    progress: &Progress,
 ) -> Result<AssignOutcome, Abort<AssignOutcome>> {
-    conn.transaction::<AssignOutcome, Abort<AssignOutcome>, _>(
-        async |tx: &mut AsyncPgConnection| {
-            started.store(true, Ordering::SeqCst);
-            open(tx).await?;
-            // the server's lock, then the licence's (the order of the issue: there is no cycle): a trial is bound to one server, and two
-            // attaches of it to two servers must not both pass its "held elsewhere" check
-            lock_server(tx, request.server_id).await?;
-            lock_licence(tx, request.licence_id).await?;
-            // the server's row FOR KEY SHARE BEFORE the writes: the attach then takes its locks in the order of `delete_server` (the
-            // server's row first, the assignments after), and a server that is being deleted is the not-found, not a deadlock
-            let cluster = servers::table
-                .filter(servers::id.eq(request.server_id))
-                .select(servers::cluster_id)
-                .for_key_share()
-                .get_results::<Uuid>(tx)
-                .await
-                .map_err(at(Step::LockServerRow))?
-                .into_iter()
-                .next();
-            let Some(cluster) = cluster else {
-                return Err(Abort::Refused(AssignOutcome::ServerNotFound));
-            };
-            // `new_assignment`: inserted FROM the licence's row, so a licence id that does not exist inserts nothing; it activates on the
-            // DATABASE's today. A trial held by ANOTHER server is refused like an unknown licence.
-            let inserted = diesel::insert_into(server_license_assignments::table)
-                .values(
-                    licenses::table
-                        .filter(licenses::id.eq(request.licence_id))
-                        .filter(
-                            licenses::is_trial.eq(false).or(not(exists(
-                                server_license_assignments::table
-                                    .filter(server_license_assignments::license_id.eq(licenses::id))
-                                    .filter(server_license_assignments::deactivated_at.is_null())
-                                    .filter(
-                                        server_license_assignments::server_id.ne(request.server_id),
-                                    ),
-                            ))),
-                        )
-                        .select((
-                            request.assignment_id.into_sql::<SqlUuid>(),
-                            request.server_id.into_sql::<SqlUuid>(),
-                            licenses::id,
-                            today,
-                        )),
-                )
-                .into_columns((
-                    server_license_assignments::id,
-                    server_license_assignments::server_id,
-                    server_license_assignments::license_id,
-                    server_license_assignments::activates_at,
-                ))
-                .returning(server_license_assignments::id)
-                .get_results::<Uuid>(tx)
-                .await
-                .map_err(at(Step::Write))?;
-            if inserted.is_empty() {
-                return Err(Abort::Refused(AssignOutcome::LicenceNotFound));
-            }
-            // `released`: only when the new licence is in force today (a licence that does not license the server today would leave it
-            // with no licence at all: the original VEZHA-76 bug), and never the row just inserted (the old statement's snapshot did not
-            // see it)
-            diesel::update(
-                server_license_assignments::table
-                    .filter(server_license_assignments::server_id.eq(request.server_id))
-                    .filter(server_license_assignments::deactivated_at.is_null())
-                    .filter(server_license_assignments::id.ne(request.assignment_id))
-                    .filter(exists(
-                        licenses::table
-                            .filter(licenses::id.eq(request.licence_id))
-                            .filter(in_force_today!()),
+    unit!(conn, progress, AssignOutcome, |tx| {
+        open(tx).await?;
+        // the server's lock, then the licence's (the order of the issue: there is no cycle): a trial is bound to one server, and two
+        // attaches of it to two servers must not both pass its "held elsewhere" check
+        lock_server(tx, request.server_id).await?;
+        lock_licence(tx, request.licence_id).await?;
+        // the server's row FOR KEY SHARE BEFORE the writes: the attach then takes its locks in the order of `delete_server` (the
+        // server's row first, the assignments after), and a server that is being deleted is the not-found, not a deadlock
+        let cluster = servers::table
+            .filter(servers::id.eq(request.server_id))
+            .select(servers::cluster_id)
+            .for_key_share()
+            .get_results::<Uuid>(tx)
+            .await
+            .map_err(at(Step::LockServerRow))?
+            .into_iter()
+            .next();
+        let Some(cluster) = cluster else {
+            return Err(Abort::Refused(AssignOutcome::ServerNotFound));
+        };
+        // `new_assignment`: inserted FROM the licence's row, so a licence id that does not exist inserts nothing; it activates on the
+        // DATABASE's today. A trial held by ANOTHER server is refused like an unknown licence.
+        let inserted = diesel::insert_into(server_license_assignments::table)
+            .values(
+                licenses::table
+                    .filter(licenses::id.eq(request.licence_id))
+                    .filter(
+                        licenses::is_trial.eq(false).or(not(exists(
+                            server_license_assignments::table
+                                .filter(server_license_assignments::license_id.eq(licenses::id))
+                                .filter(server_license_assignments::deactivated_at.is_null())
+                                .filter(
+                                    server_license_assignments::server_id.ne(request.server_id),
+                                ),
+                        ))),
+                    )
+                    .select((
+                        request.assignment_id.into_sql::<SqlUuid>(),
+                        request.server_id.into_sql::<SqlUuid>(),
+                        licenses::id,
+                        today,
                     )),
             )
-            .set(server_license_assignments::deactivated_at.eq(today.nullable()))
-            .execute(tx)
+            .into_columns((
+                server_license_assignments::id,
+                server_license_assignments::server_id,
+                server_license_assignments::license_id,
+                server_license_assignments::activates_at,
+            ))
+            .returning(server_license_assignments::id)
+            .get_results::<Uuid>(tx)
             .await
-            .map_err(at(Step::Release))?;
-            // `audit` (VEZHA-82, VEZHA-194): the one `LicenseAssign` row of EVERY successful attach
-            audit(
-                tx,
-                cluster,
-                request.caller,
-                "LicenseAssign",
-                request.server_id,
-                serde_json::json!({
-                    "license_id": request.licence_id.to_string(),
-                    "assignment_id": request.assignment_id.to_string(),
-                }),
-                request.ip.as_deref(),
-            )
-            .await?;
-            let row = assignments_row(tx, request.assignment_id).await?;
-            Ok(AssignOutcome::Assigned(Box::new(row)))
-        },
-    )
-    .await
+            .map_err(at(Step::Write))?;
+        if inserted.is_empty() {
+            return Err(Abort::Refused(AssignOutcome::LicenceNotFound));
+        }
+        // `released`: only when the new licence is in force today (a licence that does not license the server today would leave it
+        // with no licence at all: the original VEZHA-76 bug), and never the row just inserted (the old statement's snapshot did not
+        // see it)
+        diesel::update(
+            server_license_assignments::table
+                .filter(server_license_assignments::server_id.eq(request.server_id))
+                .filter(server_license_assignments::deactivated_at.is_null())
+                .filter(server_license_assignments::id.ne(request.assignment_id))
+                .filter(exists(
+                    licenses::table
+                        .filter(licenses::id.eq(request.licence_id))
+                        .filter(in_force_today!()),
+                )),
+        )
+        .set(server_license_assignments::deactivated_at.eq(today.nullable()))
+        .execute(tx)
+        .await
+        .map_err(at(Step::Release))?;
+        // `audit` (VEZHA-82, VEZHA-194): the one `LicenseAssign` row of EVERY successful attach
+        audit(
+            tx,
+            cluster,
+            request.caller,
+            "LicenseAssign",
+            request.server_id,
+            serde_json::json!({
+                "license_id": request.licence_id.to_string(),
+                "assignment_id": request.assignment_id.to_string(),
+            }),
+            request.ip.as_deref(),
+        )
+        .await?;
+        let row = assignments_row(tx, request.assignment_id).await?;
+        Ok(AssignOutcome::Assigned(Box::new(row)))
+    })
 }
 
 /// The assignment the attach just made, as the response shows it.
@@ -1017,28 +1077,29 @@ async fn log_rows(
 impl Licences for PgLicences {
     async fn create(&self, licence: &NewLicence) -> Result<CreateOutcome, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = create(&mut conn, licence, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(&self.pool, create(&mut conn, licence, &progress)).await;
+        end_unit(conn, &progress, result)
     }
 
     async fn pause(&self, id: Uuid, reason: &str) -> Result<PauseOutcome, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = pause(&mut conn, id, reason, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(&self.pool, pause(&mut conn, id, reason, &progress)).await;
+        end_unit(conn, &progress, result)
     }
 
     async fn unpause(&self, id: Uuid) -> Result<Option<LicenceRow>, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = unpause(&mut conn, id, &started).await;
-        end_unit(conn, &started, result).map(|row| row.map(|boxed| *boxed))
+        let progress = Progress::default();
+        let result = bounded(&self.pool, unpause(&mut conn, id, &progress)).await;
+        end_unit(conn, &progress, result).map(|row| row.map(|boxed| *boxed))
     }
 
     async fn cancellation_state(&self, id: Uuid) -> Result<Option<bool>, PortError> {
         let mut conn = checkout(&self.pool).await?;
-        let result: Result<Option<bool>, RepoError> = async {
+        // (VEZHA-29 S-RAW-11b, F-8: every read of the port is held to the pool's statement bound)
+        let result: Result<Option<bool>, RepoError> = within_statement_bound(&self.pool, async {
             Ok(licenses::table
                 .filter(licenses::id.eq(id))
                 .filter(licenses::deleted_at.is_null())
@@ -1046,7 +1107,7 @@ impl Licences for PgLicences {
                 .get_result::<bool>(&mut conn)
                 .await
                 .optional()?)
-        }
+        })
         .await;
         finish(conn, result)
     }
@@ -1058,35 +1119,39 @@ impl Licences for PgLicences {
         comment: Option<&str>,
     ) -> Result<CancelOutcome, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = cancel(&mut conn, id, reason, comment, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(
+            &self.pool,
+            cancel(&mut conn, id, reason, comment, &progress),
+        )
+        .await;
+        end_unit(conn, &progress, result)
     }
 
     async fn delete(&self, id: Uuid) -> Result<bool, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = delete(&mut conn, id, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(&self.pool, delete(&mut conn, id, &progress)).await;
+        end_unit(conn, &progress, result)
     }
 
     async fn issue(&self, request: &IssueLicence) -> Result<IssueOutcome, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = issue(&mut conn, request, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(&self.pool, issue(&mut conn, request, &progress)).await;
+        end_unit(conn, &progress, result)
     }
 
     async fn assign(&self, request: &AssignLicence) -> Result<AssignOutcome, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let started = AtomicBool::new(false);
-        let result = assign(&mut conn, request, &started).await;
-        end_unit(conn, &started, result)
+        let progress = Progress::default();
+        let result = bounded(&self.pool, assign(&mut conn, request, &progress)).await;
+        end_unit(conn, &progress, result)
     }
 
     async fn assignments(&self, server_id: Uuid) -> Result<Vec<AssignmentRow>, PortError> {
         let mut conn = checkout(&self.pool).await?;
-        let result = assignments(&mut conn, server_id).await;
+        let result = within_statement_bound(&self.pool, assignments(&mut conn, server_id)).await;
         finish(conn, result)
     }
 
@@ -1097,7 +1162,7 @@ impl Licences for PgLicences {
         to: Option<Day>,
     ) -> Result<Vec<LogRow>, StepError> {
         let mut conn = unit_connection(&self.pool).await?;
-        let present = match log_table_exists(&mut conn).await {
+        let present = match within_statement_bound(&self.pool, log_table_exists(&mut conn)).await {
             Ok(present) => present,
             Err(error) => {
                 return finish::<Vec<LogRow>>(conn, Err(error)).map_err(|error| StepError {
@@ -1112,7 +1177,8 @@ impl Licences for PgLicences {
                 error,
             });
         }
-        let result = log_rows(&mut conn, server_id, from, to).await;
+        let result =
+            within_statement_bound(&self.pool, log_rows(&mut conn, server_id, from, to)).await;
         finish(conn, result).map_err(|error| StepError {
             step: Step::ReadBack,
             error,

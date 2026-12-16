@@ -235,11 +235,12 @@ pub struct PgRepositories {
     /// The server registry (VEZHA-29 S-RAW-7): the servers of the clusters. Its READS are on the directory pool (the access reads every cluster route
     /// makes), its WRITES (update, pause, delete: a row lock a reconnect mint waits on) on the favourites pool.
     pub servers: PgServerRegistry,
-    /// The accounts (VEZHA-29 S-RAW-11): the user lookups of EVERY authenticated request and the legacy identity read on the ACCOUNT pool
-    /// (`app_users` alone, the class of `account_standing`: no writer holds a connection of it), the provisioning upsert, the admin-flag sync
-    /// and the acceptance of pending invitations on the FAVOURITES pool (writes that may wait for a lock). No pool is added to a process; the
-    /// ACCOUNT pool grew from two connections to four because the lookup of every request joined the standing read on it (D9, measured:
-    /// `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-11`, section 5).
+    /// The accounts (VEZHA-29 S-RAW-11): the user lookups of EVERY authenticated request on the ACCOUNT pool (`app_users` alone, the class of
+    /// `account_standing`: no writer holds a connection of it), the legacy identity read (VEZHA-29 S-RAW-11b: a sequential scan of the legacy
+    /// tables, it must not hold a connection of the pool every request reads on), the provisioning upsert, the admin-flag sync and the
+    /// acceptance of pending invitations on the FAVOURITES pool (reads and writes that may wait). No pool is added to a process; the ACCOUNT
+    /// pool grew because the lookup of every request joined the standing read on it (D9, measured: `rust-backend/TESTING.md`,
+    /// `## VEZHA-29 S-RAW-11` section 5 and `## VEZHA-29 S-RAW-11b`).
     pub accounts: PgAccounts,
     /// The licences (VEZHA-29 S-RAW-11): the lifecycle of a licence and its assignments, on the FAVOURITES pool (the writes take advisory
     /// locks and rows an attach, a cancel and a server delete also take). No connection is added to a process.

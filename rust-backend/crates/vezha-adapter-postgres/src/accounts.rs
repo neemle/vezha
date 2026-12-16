@@ -27,9 +27,17 @@
 //! same order: the second waits for the first and finds the invitations gone (a DELETE of a row another transaction deleted is a no-op),
 //! and nothing deadlocks. Two accepts of one invitation leave one membership and no invitation.
 //!
-//! **Pools.** The reads are on the ACCOUNT pool (`app_users` alone, never behind a lock the member rows take: the class of
-//! `account_standing`), the writes (provision, the flag, the acceptance) on the FAVOURITES pool, the existing class whose writes may wait
-//! for a lock (the bulkhead rule of PG2b: no writer holds a connection of a pool the sign-in reads on). No pool is added to a process.
+//! **Pools.** The lookups (`by_email`, `by_id`) and the first read of the acceptance are on the ACCOUNT pool (`app_users` alone, never behind
+//! a lock the member rows take: the class of `account_standing`), the writes (provision, the flag, the acceptance) on the FAVOURITES pool,
+//! the existing class whose writes may wait for a lock (the bulkhead rule of PG2b: no writer holds a connection of a pool the sign-in reads
+//! on). **The legacy read is on the FAVOURITES pool too** (VEZHA-29 S-RAW-11b, F-1 of the S-RAW-11 QA): it is a sequential scan of the legacy
+//! tables (no index on `lower(users.email)`), held for as long as it runs, and it sat on the pool every request's lookup and standing read
+//! share: four first sign-ins in flight moved the lookup's p95 from 6.8 to 181 ms. It has a server-side bound of its own
+//! ([`LEGACY_READ_STATEMENT_BOUND`]). No pool is added to a process.
+//!
+//! **Bounds.** Every call is held to the pool's client-side statement bound ([`within_statement_bound`], S-RAW-13c: a statement into a black
+//! hole inside the 5 s verify window of its connection waited unboundedly, F-8 of the S-RAW-11 QA); a call that is not answered is
+//! `Unavailable::Unanswered` and its connection is thrown away.
 //!
 //! **Fail closed.** No method turns a failure into an answer: the lookups return the error, `None` is a row that is not there. The one
 //! absence-by-error is the legacy read's `42P01`, which the old code meant (a deployment that never had the legacy tables). A failed
@@ -52,7 +60,7 @@ use vezha_application::accounts::{
 use vezha_domain::datetime::{self, Timestamp};
 use vezha_domain::entities::User;
 
-use crate::call::{checkout, finish};
+use crate::call::{checkout, finish, within_statement_bound};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::lower_text;
@@ -92,10 +100,12 @@ mod legacy {
 /// The accounts on Postgres.
 #[derive(Clone)]
 pub struct PgAccounts {
-    /// The ACCOUNT pool: the reads.
+    /// The ACCOUNT pool: the lookups.
     read_pool: PgPool,
-    /// The FAVOURITES pool: the writes.
+    /// The FAVOURITES pool: the writes and the legacy read.
     write_pool: PgPool,
+    /// The server-side bound of the legacy read ([`LEGACY_READ_STATEMENT_BOUND`]).
+    legacy_bound: std::time::Duration,
 }
 
 impl PgAccounts {
@@ -105,7 +115,16 @@ impl PgAccounts {
         Self {
             read_pool,
             write_pool,
+            legacy_bound: LEGACY_READ_STATEMENT_BOUND,
         }
+    }
+
+    /// The legacy read with another server-side bound (the tests make a statement that outlasts it without waiting five seconds).
+    #[doc(hidden)]
+    #[must_use]
+    pub fn with_legacy_read_bound(mut self, bound: std::time::Duration) -> Self {
+        self.legacy_bound = bound;
+        self
     }
 }
 
@@ -245,25 +264,52 @@ type LegacyRow = (
     bool,
 );
 
-async fn legacy_by_email(conn: &mut Conn, email: &str) -> Result<Option<User>, RepoError> {
+/// The server-side bound of the legacy read, `statement_timeout` of its transaction (VEZHA-29 S-RAW-11b, F-1 of the S-RAW-11 QA). The read is
+/// a join over `lower(users.email)`, which the legacy schema does not index: a sequential scan (121 to 152 ms over 300,000 legacy users, QA
+/// lab), and it runs on the FAVOURITES pool beside the writes since the same slice. Five seconds is two orders of magnitude over a scan of a
+/// legacy table of the size a deployment can have, and a third of the pool's 15 s: a legacy table so large that the scan does not end here
+/// fails the sign-in (a 500, fail closed, as every failed read) instead of holding one of the favourites pool's connections for the pool's
+/// whole bound.
+const LEGACY_READ_STATEMENT_BOUND: std::time::Duration = std::time::Duration::from_secs(5);
+
+async fn legacy_by_email(
+    conn: &mut Conn,
+    email: &str,
+    bound: std::time::Duration,
+) -> Result<Option<User>, RepoError> {
     use legacy::{customers, users};
-    let rows = match users::table
-        .inner_join(customers::table)
-        .filter(lower_text(users::email.nullable()).eq(lower_text(Some(email))))
-        .select((
-            users::id,
-            lower_text(users::email.nullable()),
-            users::password_hash,
-            users::name,
-            users::is_platform_admin,
-            users::created_at,
-            customers::license_level,
-            customers::license_expires_at,
-            customers::platform_paused,
-        ))
-        // two rows are an error, as `query_opt` made them: one more than a person can be is enough to know
-        .limit(2)
-        .load::<LegacyRow>(conn)
+    // ONE transaction so that the bound is the server's (`SET LOCAL`): it holds when this future is dropped. An undefined table fails in the
+    // parse and ends the transaction with the error, which rolls back and is answered as "no such user" below, as before.
+    let rows = match conn
+        .transaction::<Vec<LegacyRow>, DieselError, _>(async |tx: &mut AsyncPgConnection| {
+            set_local_timeouts(
+                tx,
+                TxOptions {
+                    statement_timeout: bound,
+                    ..TxOptions::default()
+                },
+            )
+            .await
+            .map_err(|_| DieselError::BrokenTransactionManager)?;
+            users::table
+                .inner_join(customers::table)
+                .filter(lower_text(users::email.nullable()).eq(lower_text(Some(email))))
+                .select((
+                    users::id,
+                    lower_text(users::email.nullable()),
+                    users::password_hash,
+                    users::name,
+                    users::is_platform_admin,
+                    users::created_at,
+                    customers::license_level,
+                    customers::license_expires_at,
+                    customers::platform_paused,
+                ))
+                // two rows are an error, as `query_opt` made them: one more than a person can be is enough to know
+                .limit(2)
+                .load::<LegacyRow>(tx)
+                .await
+        })
         .await
     {
         Ok(rows) => rows,
@@ -484,25 +530,37 @@ fn sqlstate_of(error: &DieselError) -> Option<String> {
 impl Accounts for PgAccounts {
     async fn by_email(&self, email: &str) -> Result<Option<User>, PortError> {
         let mut conn = checkout(&self.read_pool).await?;
-        let result = by_email(&mut conn, email).await;
+        // VEZHA-29 S-RAW-11b (F-8 of the S-RAW-11 QA): the statement's ANSWER is waited for at the pool's statement bound, not unboundedly:
+        // inside the 5 s verify window of a connection a black hole is first met by the statement itself
+        let result = within_statement_bound(&self.read_pool, by_email(&mut conn, email)).await;
         finish(conn, result)
     }
 
     async fn by_id(&self, id: Uuid) -> Result<Option<User>, PortError> {
         let mut conn = checkout(&self.read_pool).await?;
-        let result = by_id(&mut conn, id).await;
+        let result = within_statement_bound(&self.read_pool, by_id(&mut conn, id)).await;
         finish(conn, result)
     }
 
+    /// The legacy read is on the FAVOURITES pool, not the account pool (VEZHA-29 S-RAW-11b, F-1 of the S-RAW-11 QA): the account pool carries
+    /// the lookup and the standing read of EVERY request, and this read is a sequential scan over the legacy tables of a deployment that has
+    /// them, held for as long as it runs (121 to 152 ms at 300,000 legacy users; four first sign-ins at once moved the lookup's p95 from
+    /// 6.8 to 181 ms, twelve the p50 from 3.9 to 547 ms). The pool of the writes is the one whose callers may wait; the first sign-in that
+    /// meets it writes there next (the provisioning). The read has its own server-side bound ([`LEGACY_READ_STATEMENT_BOUND`]).
     async fn legacy_by_email(&self, email: &str) -> Result<Option<User>, PortError> {
-        let mut conn = checkout(&self.read_pool).await?;
-        let result = legacy_by_email(&mut conn, email).await;
+        let mut conn = checkout(&self.write_pool).await?;
+        let result = within_statement_bound(
+            &self.write_pool,
+            legacy_by_email(&mut conn, email, self.legacy_bound),
+        )
+        .await;
         finish(conn, result)
     }
 
     async fn set_admin_flag(&self, id: Uuid, is_admin: bool) -> Result<(), PortError> {
         let mut conn = checkout(&self.write_pool).await?;
-        let result = set_admin_flag(&mut conn, id, is_admin).await;
+        let result =
+            within_statement_bound(&self.write_pool, set_admin_flag(&mut conn, id, is_admin)).await;
         finish(conn, result)
     }
 
@@ -511,20 +569,28 @@ impl Accounts for PgAccounts {
         let mut conn = checkout(&self.write_pool)
             .await
             .map_err(at(ProvisionStep::Upsert))?;
-        let result = async {
-            let mut stored = upsert(&mut conn, user).await;
-            if let Err(RepoError::UniqueViolation { .. }) = &stored {
-                stored = upsert(&mut conn, user).await;
+        // the upsert, its one retry and the read-back are held to ONE bound together (the same statement bound the single statements have)
+        let result = within_statement_bound(&self.write_pool, async {
+            Ok(async {
+                let mut stored = upsert(&mut conn, user).await;
+                if let Err(RepoError::UniqueViolation { .. }) = &stored {
+                    stored = upsert(&mut conn, user).await;
+                }
+                stored.map_err(|error| (ProvisionStep::Upsert, error))?;
+                by_email(&mut conn, &user.email)
+                    .await
+                    .map_err(|error| (ProvisionStep::Load, error))
             }
-            stored.map_err(|error| (ProvisionStep::Upsert, error))?;
-            by_email(&mut conn, &user.email)
-                .await
-                .map_err(|error| (ProvisionStep::Load, error))
-        }
+            .await)
+        })
         .await;
         match result {
-            Ok(row) => finish(conn, Ok(row)).map_err(at(ProvisionStep::Load)),
-            Err((step, error)) => finish::<Option<User>>(conn, Err(error)).map_err(at(step)),
+            Ok(Ok(row)) => finish(conn, Ok(row)).map_err(at(ProvisionStep::Load)),
+            Ok(Err((step, error))) => finish::<Option<User>>(conn, Err(error)).map_err(at(step)),
+            // not answered within the bound: the call may still be in flight on its socket, so the connection is thrown away
+            Err(error) => {
+                finish::<Option<User>>(conn, Err(error)).map_err(at(ProvisionStep::Upsert))
+            }
         }
     }
 
@@ -537,9 +603,20 @@ impl Accounts for PgAccounts {
         let mut conn = checkout(&self.read_pool)
             .await
             .map_err(|_| AcceptFailure { sqlstate: None })?;
-        let result = something_to_accept(&mut conn, user, email).await;
-        let sqlstate = result.as_ref().err().and_then(sqlstate_of);
-        match finish(conn, result.map_err(RepoError::from)) {
+        // (VEZHA-29 S-RAW-11b, F-8: held to the statement bound; the SQLSTATE of a failure is kept INSIDE the bounded future, a call that is
+        // not answered has none)
+        let result = within_statement_bound(&self.read_pool, async {
+            Ok(something_to_accept(&mut conn, user, email)
+                .await
+                .map_err(|error| (sqlstate_of(&error), RepoError::from(error))))
+        })
+        .await;
+        let (outcome, sqlstate) = match result {
+            Ok(Ok(found)) => (Ok(found), None),
+            Ok(Err((sqlstate, error))) => (Err(error), sqlstate),
+            Err(error) => (Err(error), None),
+        };
+        match finish(conn, outcome) {
             Ok(false) => return Ok(Vec::new()),
             Ok(true) => {}
             Err(_) => return Err(AcceptFailure { sqlstate }),
@@ -548,9 +625,18 @@ impl Accounts for PgAccounts {
         let mut conn = checkout(&self.write_pool)
             .await
             .map_err(|_| AcceptFailure { sqlstate: None })?;
-        let result = accept(&mut conn, user, email).await;
-        let sqlstate = result.as_ref().err().and_then(sqlstate_of);
-        match finish(conn, result.map_err(RepoError::from)) {
+        let result = within_statement_bound(&self.write_pool, async {
+            Ok(accept(&mut conn, user, email)
+                .await
+                .map_err(|error| (sqlstate_of(&error), RepoError::from(error))))
+        })
+        .await;
+        let (outcome, sqlstate) = match result {
+            Ok(Ok(granted)) => (Ok(granted), None),
+            Ok(Err((sqlstate, error))) => (Err(error), sqlstate),
+            Err(error) => (Err(error), None),
+        };
+        match finish(conn, outcome) {
             Ok(granted) => Ok(granted),
             Err(_) => Err(AcceptFailure { sqlstate }),
         }

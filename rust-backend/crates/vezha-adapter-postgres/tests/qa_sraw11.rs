@@ -300,6 +300,37 @@ async fn qa_a_session_killed_at_any_statement_of_a_licence_unit_is_an_error_and_
                 before, after,
                 "{unit:?} killed at {when} on {table}: the database changed although the call failed"
             );
+            // VEZHA-29 S-RAW-11b (F-6 of the S-RAW-11 QA, 701.1: an assertion ADDED, none relaxed): the step a failure is reported at is the
+            // step that ran. A session killed under a statement used to read as a failed COMMIT (24 of 24 of this matrix: diesel-async
+            // answers a failed closure with the ROLLBACK's error when the rollback cannot run on a dead connection, and the closure's
+            // error was lost); only the kill AT commit is a commit.
+            let message = outcome.as_ref().expect_err("an error");
+            if *when == "COMMIT" {
+                assert!(
+                    message.starts_with("Commit:"),
+                    "{unit:?} killed at COMMIT: the step is the commit: {message}"
+                );
+            } else {
+                let name = format!("{unit:?}");
+                let expected = match (name.as_str(), *table) {
+                    (_, "audit_log") => "Audit:",
+                    ("Create" | "Pause" | "Unpause", _) => "Write:",
+                    ("Cancel" | "Delete" | "Issue" | "Assign", "server_license_assignments")
+                        if *when == "BEFORE UPDATE" =>
+                    {
+                        "Release:"
+                    }
+                    _ => "",
+                };
+                assert!(
+                    !message.starts_with("Commit:") && !message.starts_with("Begin:"),
+                    "{unit:?} killed at {when} on {table}: reported at the wrong step: {message}"
+                );
+                assert!(
+                    message.starts_with(expected),
+                    "{unit:?} killed at {when} on {table}: the step is {expected}: {message}"
+                );
+            }
         }
         // the pool recovers: the next call is served (a dead connection may cost one error, never more than the pool's size)
         let mut served = false;
