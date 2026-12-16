@@ -95,7 +95,7 @@ for i in "${!ids[@]}"; do
   case " ${SCAN_MUTANTS:-${ids[$i]}} " in *" ${ids[$i]} "*) ;; *) continue ;; esac
   subst "${olds[$i]}" "${news[$i]}" || { echo "test-get-result-scan-mutants: mutant ${ids[$i]}: the target text is gone" >&2; exit 2; }
   out=$(cd "$root/rust-backend" && cargo test --locked -p vezha-adapter-postgres --test get_result_on_writes 2>&1) || true
-  if printf '%s\n' "$out" | grep -qE '^error(\[E[0-9]+\])?:'; then
+  if printf '%s\n' "$out" | grep -qE '^error(\[E[0-9]+\]|: could not compile)'; then
     echo "test-get-result-scan-mutants: mutant ${ids[$i]} does not compile (a stale mutant is an error)" >&2
     printf '%s\n' "$out" | grep -E '^error' | head -3 >&2
     exit 2
