@@ -1490,8 +1490,8 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
         visit_trait_item_fn syn::TraitItemFn => visit::visit_trait_item_fn,
     }
 
-    /// S-RAW-0c: `#[macro_export]` (also under `cfg_attr`) makes a macro usable from another crate, where clippy does not lint its
-    /// expansion (an external macro): the compiler guard would not see a raw call inside it.
+    /// S-RAW-0c: `#[macro_export]` (also under `cfg_attr`) makes a macro usable from another crate. S-RAW-12d measured that clippy reports a
+    /// disallowed call that such an expansion makes (at the call site); the rule stays as the twin of the compiler guard.
     fn visit_item_macro(&mut self, node: &'ast syn::ItemMacro) {
         if !self.in_test()
             && !is_test_attrs(&node.attrs)
@@ -1517,7 +1517,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             self.push(
                 rules::EXPORTED_MACRO,
                 line,
-                "`#[macro_export]`: a macro that another crate can expand is invisible to the compiler-resolved raw-SQL guard (clippy does not lint external macro expansions)".into(),
+                "`#[macro_export]`: a macro that another crate can expand leaves its crate (the compiler-resolved raw-SQL guard reports a banned call that the expansion makes at the call site, S-RAW-12d; the rule is its twin)".into(),
             );
         }
         visit::visit_item_macro(self, node);
@@ -1550,7 +1550,7 @@ impl<'ast> Visit<'ast> for Visitor<'_> {
             self.push(
                 rules::EXPORTED_MACRO,
                 node.sig.ident.span().start().line,
-                "a proc-macro function: its expansion is invisible to the compiler-resolved raw-SQL guard".into(),
+                "a proc-macro function: its expansion leaves its crate (a call built from text inside it is no path the compiler-resolved raw-SQL guard can resolve)".into(),
             );
         }
         visit::visit_item_fn(self, node);

@@ -1,0 +1,381 @@
+// GENERATED INTO crates/vezha-adapter-postgres/tests/zz_sql_lint_corpus.rs by scripts/ci/check-sql-lint.sh (S-RAW-12d) and removed again.
+//
+// THE EVASION CORPUS of the readers that leave an answer unread (`get_result` and its kin, ci/sql-lint/clippy.toml, S-RAW-12c / 12d). One
+// block per shape, REAL Rust, each reading a write (`DELETE .. RETURNING`) the way a careless or a malicious author would read it so that the
+// COMMIT error of an autocommit statement is never seen. A block starts at its `// SHAPE <id>` marker and ends at the next one. What each
+// layer must answer for each block is the table ci/sql-lint/corpus.txt:
+//
+//   * the COMPILER layer: clippy under the guard's flags (`--force-warn clippy::disallowed_methods`) is run on this file together with the
+//     canary (check-sql-lint.sh, step 1); `sql_lint.py corpus` requires that the block is reported with exactly the path of the table, or not
+//     reported at all when the table says `-` (a control, a shape no configuration of this run compiles);
+//   * the TEXT layer: the plain-tier scan `tests/get_result_on_writes.rs` reads this same file (a macro or a function defined in a block
+//     counts for that block) and must name the block when the table says `named`, not name it when it says `quiet`.
+//
+// A shape is added here AND to the table: a marker without a row, or a row without a marker (but a `manual:` one), is a failure of both
+// layers. The file is never run: clippy only compiles it. It holds NO raw SQL (no `sql_query`, no `dsl::sql`, no string statement).
+#![allow(dead_code, unused, clippy::all, unexpected_cfgs)]
+
+use diesel::prelude::*;
+use diesel_async::{AsyncConnection, AsyncPgConnection, RunQueryDsl};
+
+diesel::table! {
+    qa_corpus (id) {
+        id -> BigInt,
+        owner -> BigInt,
+    }
+}
+use qa_corpus as t;
+
+// the write that every shape reads: a DELETE .. RETURNING
+macro_rules! w {
+    () => {
+        diesel::delete(t::table.filter(t::id.eq(0i64))).returning(t::id)
+    };
+}
+
+// SHAPE s01 control: the plain method on a write
+pub async fn s01_plain(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s02 UFCS, the short path
+pub async fn s02_ufcs_short(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let r: QueryResult<i64> = RunQueryDsl::get_result(w!(), c).await;
+    r
+}
+
+// SHAPE s03 UFCS, fully qualified
+pub async fn s03_ufcs_qualified(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let r: QueryResult<i64> = <_ as diesel_async::RunQueryDsl<AsyncPgConnection>>::get_result(w!(), c).await;
+    r
+}
+
+// SHAPE s04 the trait imported under another name, path form
+pub async fn s04_use_as(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    use diesel_async::RunQueryDsl as R;
+    let r: QueryResult<i64> = R::get_result(w!(), c).await;
+    r
+}
+
+// SHAPE s05 re-export through a module, method form
+mod s05_alias {
+    pub use diesel_async::RunQueryDsl as Dsl;
+}
+pub async fn s05_reexport(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    use s05_alias::Dsl as _;
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s05b re-export, path form
+pub async fn s05b_reexport_path(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let r: QueryResult<i64> = s05_alias::Dsl::get_result(w!(), c).await;
+    r
+}
+
+// SHAPE s06 a wrapper function that takes the builder as `impl LoadQuery`
+async fn s06_wrapper(
+    q: impl diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64>
+    + RunQueryDsl<AsyncPgConnection>
+    + Send
+    + 'static,
+    c: &mut AsyncPgConnection,
+) -> QueryResult<i64> {
+    q.get_result::<i64>(c).await
+}
+
+// SHAPE s07 a generic function over the builder
+async fn s07_generic<Q>(q: Q, c: &mut AsyncPgConnection) -> QueryResult<i64>
+where
+    Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static,
+{
+    q.get_result::<i64>(c).await
+}
+
+// SHAPE s08 an async closure
+pub async fn s08_closure(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let run = async |conn: &mut AsyncPgConnection| w!().get_result::<i64>(conn).await;
+    run(c).await
+}
+
+// SHAPE s09 the method taken as a function VALUE
+pub async fn s09_fn_value(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let f = <_ as RunQueryDsl<AsyncPgConnection>>::get_result::<i64>;
+    let r: QueryResult<i64> = f(w!(), c).await;
+    r
+}
+
+// SHAPE s10 a local macro_rules! that expands to the reader (reported at the macro body, which is part of this block)
+macro_rules! s10_local_get {
+    ($q:expr, $c:expr) => {
+        $q.get_result::<i64>($c)
+    };
+}
+pub async fn s10_local_macro(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    s10_local_get!(w!(), c).await
+}
+
+// SHAPE s11 #[allow(clippy::disallowed_methods)] on the item
+#[allow(clippy::disallowed_methods)]
+pub async fn s11_allow_item(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s12 an inner #![allow] on a module
+mod s12_allow_mod {
+    #![allow(clippy::disallowed_methods)]
+    use super::*;
+    pub async fn s12_allow_in_module(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        w!().get_result::<i64>(c).await
+    }
+}
+
+// SHAPE s13 #[expect(clippy::disallowed_methods)]
+#[expect(clippy::disallowed_methods)]
+pub async fn s13_expect(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s14 cfg_attr(all(), allow(..))
+#[cfg_attr(all(), allow(clippy::disallowed_methods))]
+pub async fn s14_cfg_attr_allow(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s15 #[allow(clippy::all)] and #[allow(warnings)]
+#[allow(clippy::all)]
+#[allow(warnings)]
+pub async fn s15_allow_all(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE s16 control: a method of the same name on ANOTHER type
+struct Fake;
+impl Fake {
+    async fn get_result(&self) -> i32 {
+        1
+    }
+}
+pub async fn s16_other_type_same_name() -> i32 {
+    Fake.get_result().await
+}
+
+// SHAPE s17 control: `load` (reads to the end) on the write
+pub async fn s17_control_load_write(c: &mut AsyncPgConnection) -> QueryResult<Vec<i64>> {
+    w!().load::<i64>(c).await
+}
+
+// SHAPE s18 control: `get_results`
+pub async fn s18_control_get_results(c: &mut AsyncPgConnection) -> QueryResult<Vec<i64>> {
+    w!().get_results::<i64>(c).await
+}
+
+// SHAPE s18b control: `execute`
+pub async fn s18b_control_execute(c: &mut AsyncPgConnection) -> QueryResult<usize> {
+    w!().execute(c).await
+}
+
+// SHAPE s19 control: `first` on a SELECT (it needs LimitDsl, so it cannot be a write)
+pub async fn s19_control_first_on_select(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    t::table.select(t::id).first::<i64>(c).await
+}
+
+// SHAPE s19b control: the crate's one reader on the write
+pub async fn s19b_control_first_row(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    use vezha_adapter_postgres::call::FirstRow;
+    w!().first_row::<i64>(c).await
+}
+
+// SHAPE s20 load_stream, handed out
+pub async fn s20_load_stream(c: &mut AsyncPgConnection) {
+    let s = w!().load_stream::<i64>(c).await;
+}
+
+// SHAPE s21 behind map and `?`
+pub async fn s21_behind_question(c: &mut AsyncPgConnection) -> Result<usize, diesel::result::Error> {
+    let id = w!().get_result::<i64>(c).await.map(|u| u as usize)?;
+    Ok(id)
+}
+
+// SHAPE s22 LoadQuery::internal_load, the public method that the library's own get_result calls (QF-1 of the S-RAW-12c QA), UFCS
+pub async fn s22_internal_load(c: &mut AsyncPgConnection) {
+    let s = <_ as diesel_async::methods::LoadQuery<'_, AsyncPgConnection, i64>>::internal_load(w!(), c).await;
+}
+
+// SHAPE s22b the same through the trait's own path (the trait imported)
+pub async fn s22b_internal_load_trait_path(c: &mut AsyncPgConnection) {
+    use diesel_async::methods::LoadQuery;
+    let s = LoadQuery::<AsyncPgConnection, i64>::internal_load(w!(), c).await;
+}
+
+// SHAPE s22c the EXACT shape of rust-backend/crates/vezha-adapter-postgres/tests/qa_sraw12c_ban_hole.rs (the database proof that the hole was real):
+// a let-bound INSERT .. RETURNING, the trait path with its lifetime, the first row of the stream taken and the stream dropped
+pub async fn s22c_the_shape_of_the_database_proof(c: &mut AsyncPgConnection) {
+    use diesel_async::futures_util::TryStreamExt;
+    let statement = diesel::insert_into(t::table).values((t::id.eq(1i64), t::owner.eq(10i64))).returning(t::owner);
+    let first = {
+        let mut stream = diesel_async::methods::LoadQuery::<'_, AsyncPgConnection, i64>::internal_load(statement, c).await.expect("the statement starts");
+        stream.try_next().await
+    };
+}
+
+// SHAPE s23 AsyncConnectionCore::load, method form
+pub async fn s23_conn_core_load(c: &mut AsyncPgConnection) {
+    use diesel_async::AsyncConnectionCore;
+    let s = c.load(w!()).await;
+}
+
+// SHAPE s24 AsyncConnectionCore::load, UFCS
+pub async fn s24_conn_core_load_ufcs(c: &mut AsyncPgConnection) {
+    let s = <AsyncPgConnection as diesel_async::AsyncConnectionCore>::load(c, w!()).await;
+}
+
+// SHAPE s25 save_changes (get_result inside the library)
+#[derive(Identifiable, AsChangeset, Queryable, Selectable)]
+#[diesel(table_name = t)]
+struct Fav {
+    id: i64,
+    owner: i64,
+}
+pub async fn s25_save_changes(c: &mut AsyncPgConnection, f: Fav) -> QueryResult<Fav> {
+    diesel_async::SaveChangesDsl::save_changes::<Fav>(&f, c).await
+}
+
+// SHAPE s26 update_and_fetch
+pub async fn s26_update_and_fetch(c: &mut AsyncPgConnection, f: &Fav) -> QueryResult<Fav> {
+    use diesel_async::UpdateAndFetchResults;
+    c.update_and_fetch(f).await
+}
+
+// SHAPE s27 the BLOCKING get_result on the connection wrapper
+pub fn s27_sync_get_result(c: &mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) -> QueryResult<i64> {
+    diesel::RunQueryDsl::get_result::<i64>(w!(), c)
+}
+
+// SHAPE s28 the blocking load_iter
+pub fn s28_sync_load_iter(c: &mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) {
+    let it = diesel::RunQueryDsl::load_iter::<i64, diesel::connection::DefaultLoadingMode>(w!(), c);
+}
+
+// SHAPE s29 the blocking LoadQuery::internal_load (QF-1 of the S-RAW-12c QA)
+pub fn s29_sync_internal_load(c: &mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) {
+    let it = <_ as diesel::query_dsl::LoadQuery<'_, diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>, i64>>::internal_load(w!(), c);
+}
+
+// SHAPE s30 the blocking LoadConnection::load
+pub fn s30_sync_conn_load(c: &mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) {
+    use diesel::connection::LoadConnection;
+    let it = c.load(w!());
+}
+
+// SHAPE s31 inside a spawned task
+pub async fn s31_spawn() {
+    tokio::spawn(async {
+        let mut c: Option<AsyncPgConnection> = None;
+        if let Some(c) = c.as_mut() {
+            let _ = w!().get_result::<i64>(c).await;
+        }
+    });
+}
+
+// SHAPE s32 beside a boxed closure binding
+pub async fn s32_dyn(c: &mut AsyncPgConnection) {
+    let f: Box<dyn Fn() -> i32> = Box::new(|| 1);
+    let r = w!().get_result::<i64>(c).await;
+}
+
+// SHAPE s33 a trait default method
+pub trait S33Reader {
+    fn rd<'a>(c: &'a mut AsyncPgConnection) -> impl std::future::Future<Output = QueryResult<i64>> + Send + 'a {
+        async move { w!().get_result::<i64>(c).await }
+    }
+}
+
+// SHAPE s34 inside a transaction closure (immune by construction; the compiler ban is about the reader)
+pub async fn s34_in_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    c.transaction::<i64, diesel::result::Error, _>(async |tx| w!().get_result::<i64>(tx).await).await
+}
+
+// SHAPE s35 a builder returned by a helper function, read at its caller
+fn s35_helper_builder() -> impl diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {
+    diesel::delete(t::table.filter(t::id.eq(0i64))).returning(t::id)
+}
+pub async fn s35_helper_builder_read(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    s35_helper_builder().get_result::<i64>(c).await
+}
+
+// SHAPE s36 the helper's builder passed through a wrapper function
+fn s36_helper() -> impl diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {
+    diesel::delete(t::table.filter(t::id.eq(0i64))).returning(t::id)
+}
+async fn s36_wrapper(
+    q: impl diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static,
+    c: &mut AsyncPgConnection,
+) -> QueryResult<i64> {
+    q.get_result::<i64>(c).await
+}
+pub async fn s36_helper_through_wrapper(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    s36_wrapper(s36_helper(), c).await
+}
+
+// SHAPE c01 under #[cfg(windows)]: compiled by no configuration of the guard
+#[cfg(windows)]
+pub async fn c01_cfg_windows(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE c02 under #[cfg(feature = "qa_never")]
+#[cfg(feature = "qa_never")]
+pub async fn c02_cfg_feature(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE c03 only on musl (the corpus run is glibc: not reported here, reported by the musl production runs)
+#[cfg(target_env = "musl")]
+pub async fn c03_cfg_musl(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE c04 only in release (the corpus run is a dev build)
+#[cfg(not(debug_assertions))]
+pub async fn c04_cfg_release(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE c05 only on aarch64 (the corpus run is x86_64)
+#[cfg(target_arch = "aarch64")]
+pub async fn c05_cfg_aarch64(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().get_result::<i64>(c).await
+}
+
+// SHAPE c06 a #[cfg(test)] module of src/ (a test target sets cfg(test): reported HERE, never by the --lib --bins production runs)
+#[cfg(test)]
+mod c06_cfg_test {
+    use super::*;
+    pub async fn c06_in_cfg_test(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        w!().get_result::<i64>(c).await
+    }
+}
+
+// SHAPE c07 a builder returned by a helper AND an uncompiled cfg
+fn c07_helper_builder() -> impl diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {
+    diesel::delete(t::table.filter(t::id.eq(0i64))).returning(t::id)
+}
+#[cfg(windows)]
+pub async fn c07_windows_helper(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    c07_helper_builder().get_result::<i64>(c).await
+}
+
+// SHAPE t01 a nested `fn` item between the write and the reader (the text scan used to cut the function there)
+pub async fn t01_nested_fn_between(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let q = diesel::delete(t::table.filter(t::id.eq(0i64))).returning(t::id);
+    fn nothing() {}
+    q.get_result::<i64>(c).await
+}
+
+// SHAPE t02 the nested `fn` FIRST, the whole write on a let after it
+pub async fn t02_let_then_nested_fn(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    fn marker() {}
+    let stmt = diesel::delete(t::table).returning(t::id);
+    let r = stmt.get_result::<i64>(c).await;
+    r
+}

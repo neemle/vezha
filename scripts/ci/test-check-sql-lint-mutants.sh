@@ -312,6 +312,40 @@ add 165 "S-RAW-12c: the adapter canary uses a neighbour of the blocking get_resu
 add 166 "S-RAW-12c: the pin holds a get_result site (the zero of the class is no longer pinned)" ci/baselines/sql-lint.txt \
   '1 rustc::unsafe_code rust-backend/crates/mock-agent/build.rs' '1 diesel_async::RunQueryDsl::get_result rust-backend/crates/vezha-adapter-postgres/src/mcp_store.rs
 1 rustc::unsafe_code rust-backend/crates/mock-agent/build.rs'
+# S-RAW-12d: LoadQuery::internal_load (QF-1 of the S-RAW-12c QA), and the evasion corpus
+add 167 "S-RAW-12d: the config lists a typo of diesel_async's LoadQuery::internal_load (the method that every reader calls goes unreported: the hole of QF-1)" $T \
+  'path = "diesel_async::methods::LoadQuery::internal_load"' 'path = "diesel_async::methods::LoadQuery::internal_loa"'
+add 168 "S-RAW-12d: the config lists a typo of the blocking LoadQuery::internal_load" $T \
+  'path = "diesel::query_dsl::LoadQuery::internal_load"' 'path = "diesel::query_dsl::LoadQuery::internal_loa"'
+add 169 "S-RAW-12d: the async internal_load is not a required path of the script (the three copies of the list stop being equal)" $P \
+  'diesel_async::methods::LoadQuery::internal_load diesel::query_dsl::LoadQuery::internal_load' 'diesel::query_dsl::LoadQuery::internal_load'
+add 170 "S-RAW-12d: the adapter canary no longer uses the async internal_load (a path that no longer resolves would go unnoticed)" ci/sql-lint/canary-adapter.rs.in \
+  "    let _ = <_ as diesel_async::methods::LoadQuery<'_, AsyncPgConnection, bool>>::internal_load(diesel::select(true.into_sql::<Bool>()), c);
+" ''
+add 171 "S-RAW-12d: the adapter canary uses a neighbour of the blocking internal_load instead of it" ci/sql-lint/canary-adapter.rs.in \
+  "<_ as diesel::query_dsl::LoadQuery<'_, C, bool>>::internal_load(" "<_ as diesel::query_dsl::LoadQuery<'_, C, bool>>::internal_loa("
+add 172 "S-RAW-12d: the corpus check is skipped (a shape that the compiler no longer reports is not noticed)" $G \
+  'lint corpus "$conf/corpus.txt"' ': lint corpus "$conf/corpus.txt"'
+add 173 "S-RAW-12d: the corpus is not compiled with the adapter canary" $G \
+  '--test zz_sql_lint_canary --test zz_sql_lint_corpus' '--test zz_sql_lint_canary'
+add 174 "S-RAW-12d: the corpus file is not removed when the script ends (a failed run leaves it behind)" $G \
+  'rm -f "$canary_backend" "$canary_adapter" "$corpus_adapter"
+  for d in' 'rm -f "$canary_backend" "$canary_adapter"
+  for d in'
+add 175 "S-RAW-12d: a corpus file that exists before the run is not refused" $G \
+  'for f in "$canary_backend" "$canary_adapter" "$corpus_adapter"; do' 'for f in "$canary_backend" "$canary_adapter"; do'
+add 176 "S-RAW-12d: a shape that NEITHER layer catches is accepted in the table" $P \
+  'if kind in ("none", "cfg") and text == "quiet":' 'if False:'
+add 177 "S-RAW-12d: a corpus shape that must be quiet (a control) may be reported" $P \
+  '        if got != want:' '        if want and got != want:'
+add 178 "S-RAW-12d: a report outside every block of the corpus is ignored" $P \
+  'problems.append(f"{file}:{line}: a report of {name} outside every block of the corpus")' 'pass'
+add 179 "S-RAW-12d: a block of the corpus source without a row in the table is accepted" $P \
+  '        if shape not in table:
+            problems.append(f"{shape}: a block of the corpus source has no row in the table")' '        if False:
+            problems.append(f"{shape}: a block of the corpus source has no row in the table")'
+add 180 "S-RAW-12d: a row of the table without a block in the corpus source is accepted" $P \
+  '        if kind != "manual" and shape not in marked:' '        if False:'
 
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'

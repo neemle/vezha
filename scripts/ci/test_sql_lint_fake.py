@@ -40,6 +40,12 @@ S-RAW-0e (the production runs are made in several configurations; FAKE_CARGO_ARG
   FAKE_KIND_MISMATCH=1         a disallowed_types report whose message says "disallowed method"
   FAKE_CONFIG_FILE_REPORT=1    a disallowed-* report on ci/sql-lint/clippy.toml itself
   FAKE_CANARY_FILE=<name>      the canary reports come from this file name instead of zz_sql_lint_canary.rs
+S-RAW-12d (the evasion corpus, compiled by the adapter canary's run; the fake reports every shape as ci/sql-lint/corpus.txt says):
+  FAKE_CORPUS_OMIT=<id>        that shape is not reported (a shape the compiler guard no longer sees)
+  FAKE_CORPUS_EXTRA=<id>       a get_result is reported in that block (a control that is reported, a cfg shape that is compiled)
+  FAKE_CORPUS_WRONG=<id>       another reader path is reported in that block
+  FAKE_CORPUS_STRAY=1          a reader is reported outside every block of the corpus source
+  FAKE_CORPUS_FILE=<name>      the corpus reports come from this file name instead of zz_sql_lint_corpus.rs
 """
 import json
 import os
@@ -61,7 +67,8 @@ def run_name(args):
     return f"{profile}-gnu"
 
 
-RUN = run_name(os.environ.get("FAKE_CARGO_ARGS", ""))
+CARGO_ARGS = os.environ.get("FAKE_CARGO_ARGS", "")  # read before FAKE_ONLY removes the knobs that do not apply to this mode
+RUN = run_name(CARGO_ARGS)
 REGISTRY = "/cargo/registry/src/index.crates.io-1949cf8c6b5b557f"
 OPERATORS = f"{REGISTRY}/diesel-2.4.0/src/expression/operators.rs"
 DERIVES = f"{REGISTRY}/diesel_derives-2.4.0/src/lib.rs"
@@ -122,6 +129,35 @@ if mode.startswith("canary"):
             diag(kind, path, "crates/x/tests/" + os.environ.get("FAKE_CANARY_FILE", "zz_sql_lint_canary.rs"), n)
     if os.environ.get("FAKE_NO_UNSAFE") != "1":
         unsafe_diag("crates/x/tests/" + os.environ.get("FAKE_CANARY_FILE", "zz_sql_lint_canary.rs"), 3)
+    if mode == "canary-adapter" and "--test zz_sql_lint_corpus" in CARGO_ARGS:
+        # S-RAW-12d: the evasion corpus compiled by the same run (only when the call names its test target, as cargo would need it to). Every shape of ci/sql-lint/corpus.txt is reported as its row says, in the
+        # lines of its block of ci/sql-lint/corpus-adapter.rs.in (the line after its marker). The knobs: FAKE_CORPUS_OMIT=<id> reports nothing
+        # for that shape, FAKE_CORPUS_EXTRA=<id> reports a get_result in that block, FAKE_CORPUS_WRONG=<id> reports another reader path there,
+        # FAKE_CORPUS_STRAY=1 reports one outside every block (line 1), FAKE_CORPUS_FILE=<name> the file the corpus reports come from.
+        corpus_rows = {}
+        with open(os.path.join(repo, "ci", "sql-lint", "corpus.txt"), encoding="utf-8") as handle:
+            for raw in handle:
+                parts = raw.split("#", 1)[0].split()
+                if len(parts) == 3:
+                    corpus_rows[parts[0]] = parts[1]
+        corpus_file = "crates/x/tests/" + os.environ.get("FAKE_CORPUS_FILE", "zz_sql_lint_corpus.rs")
+        with open(os.path.join(repo, "ci", "sql-lint", "corpus-adapter.rs.in"), encoding="utf-8") as handle:
+            for number, raw in enumerate(handle, 1):
+                if not raw.startswith("// SHAPE "):
+                    continue
+                shape = raw.split()[2]
+                compiler = corpus_rows.get(shape, "-")
+                reported = compiler.removeprefix("test:") if (compiler != "-" and not compiler.startswith(("cfg:", "manual:"))) else None
+                if shape == os.environ.get("FAKE_CORPUS_OMIT"):
+                    reported = None
+                if shape == os.environ.get("FAKE_CORPUS_EXTRA") and reported is None:
+                    reported = "diesel_async::RunQueryDsl::get_result"
+                if shape == os.environ.get("FAKE_CORPUS_WRONG"):
+                    reported = "diesel_async::RunQueryDsl::load_stream" if reported != "diesel_async::RunQueryDsl::load_stream" else "diesel_async::RunQueryDsl::get_result"
+                if reported:
+                    diag("method", reported, corpus_file, number + 1)
+        if os.environ.get("FAKE_CORPUS_STRAY"):
+            diag("method", "diesel_async::RunQueryDsl::get_result", corpus_file, 1)
     if os.environ.get("FAKE_CONFIG_REPORT"):
         emit({"reason": "compiler-message", "package_id": "x", "target": {"name": "t"},
               "message": {"level": "warning", "code": {"code": "clippy::disallowed_methods", "explanation": None},

@@ -7,6 +7,13 @@
 //! with the hand-rolled reader in place of `get_result`; the test pins the FACT (the hole exists on this tree). When the ban is extended to
 //! `internal_load` this test stays green (it is test code, informational for the guard) and the compiler guard reports the call.
 //! Database tier.
+//!
+//! S-RAW-12d: the ban is extended (`diesel_async::methods::LoadQuery::internal_load` and the blocking `diesel::query_dsl::LoadQuery::internal_load`
+//! are `disallowed-methods`, canaried, and `internal_load` is a reader of the text scan). This file keeps the DATABASE proof that the hole was
+//! real (`Ok(Some(10))`, 0 rows stored, while `get_results` of the same statement errors); the COMPILER-level proof that this exact shape no longer
+//! passes the guard is the corpus block `s22c` of `ci/sql-lint/corpus-adapter.rs.in` (a let-bound INSERT .. RETURNING, the trait path with its lifetime,
+//! the first row of the stream taken, the stream dropped), which `scripts/ci/check-sql-lint.sh` holds against `ci/sql-lint/corpus.txt` (the row says
+//! `diesel_async::methods::LoadQuery::internal_load`). The call below is test code: the guard counts it as informational, as it does every test.
 mod common;
 
 use common::NEEDS_DATABASE;

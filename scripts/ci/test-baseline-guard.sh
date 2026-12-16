@@ -150,6 +150,12 @@ printf '%s\n' 'print("lint")' >"$tmp/pristine/scripts/ci/sql_lint.py"
 printf '%s\n' '#!/usr/bin/env bash' 'echo gate' >"$tmp/pristine/scripts/ci/clippy-gate.sh"
 printf '%s\n' 'fn main() {}' >"$tmp/pristine/tools/arch-check/src/dbgraph.rs"
 printf '%s\n' '// canary' >"$tmp/pristine/ci/sql-lint/canary-backend.rs.in"
+# S-RAW-12d (QF-3 of the S-RAW-12c QA): the plain-tier scan of the readers that leave an answer unread, and the evasion corpus it reads, are guard code
+printf '%s\n' '// shape' >"$tmp/pristine/ci/sql-lint/corpus-adapter.rs.in"
+printf '%s\n' 's01 - control' >"$tmp/pristine/ci/sql-lint/corpus.txt"
+mkdir -p "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests"
+printf '%s\n' '#[test] fn scan() {}' >"$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs"
+printf '%s\n' '#[test] fn first_row() {}' >"$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs"
 mkdir -p "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations"
 cp "$root/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt" "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt"
 (
@@ -1628,7 +1634,8 @@ gcommit_edit() { # gcommit_edit RELATIVE-PATH: append a line to a file of the co
   commit
 }
 for path in scripts/ci/check-sql-lint.sh scripts/ci/sql_lint.py scripts/ci/check-domain-deps.sh ci/sql-lint/canary-backend.rs.in tools/arch-check/src/dbgraph.rs \
-            scripts/ci/baseline_guard.py; do
+            scripts/ci/baseline_guard.py ci/sql-lint/corpus-adapter.rs.in ci/sql-lint/corpus.txt \
+            rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs; do
   fresh
   gcommit_edit "$path"
   guard

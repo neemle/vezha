@@ -1642,7 +1642,7 @@ setcfg s0c5e "$GRAPH"
 tool "$work/s0c5e" --mode report
 expect_rc 2 "S-RAW-0c planted (fail closed): no cargo metadata and no Cargo.lock: the graph cannot be read, which is not a pass"
 
-# (d) a macro that leaves its crate is invisible to the compiler guard (clippy does not lint external macro expansions)
+# (d) a macro that leaves its crate (S-RAW-12d measured that the compiler guard reports a banned call that the expansion makes at the call site; the rule is its twin)
 plant_rs s0c6 crates/core-domain/src/pure.rs '#[macro_export] macro_rules! qa_raw { ($c:expr) => { $c.batch_execute("x") }; }'
 hit s0c6 crates/core-domain/src/pure.rs exported-macro "S-RAW-0c planted: #[macro_export] in production code is a finding (a raw call inside would be invisible to the clippy guard)"
 fresh s0c7 ok

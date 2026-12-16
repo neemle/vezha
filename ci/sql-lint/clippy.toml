@@ -40,14 +40,17 @@
 # S-RAW-12c (a SECOND class of entry, the readers that leave an answer unread; not SQL text): diesel-async's `get_result` is `LoadNext`,
 # it takes the FIRST row and DROPS the stream, and the COMMIT of an autocommit statement arrives after the rows, so a deferred constraint
 # trigger that raises at COMMIT leaves `get_result` (and `get_result(..).optional()`) answering Ok for a write the server rolled back
-# (rust-backend/TESTING.md `S-RAW-12 QA` F-1, `S-RAW-12b`, `S-RAW-7b`, `S-RAW-12c`). The ten entries that follow `begin_transaction_sql`
-# (`get_result`, the stream / cursor handers `load_stream` and `load_iter` and the connections' own doc-hidden `load`, `save_changes` and
-# `update_and_fetch` that call it inside the library), async and blocking forms, are resolved by the compiler like every other; the ONE
+# (rust-backend/TESTING.md `S-RAW-12 QA` F-1, `S-RAW-12b`, `S-RAW-7b`, `S-RAW-12c`, `S-RAW-12d`). The twelve entries that follow
+# `begin_transaction_sql` (`get_result`, the stream / cursor handers `load_stream` and `load_iter`, the connections' own doc-hidden `load`,
+# `LoadQuery::internal_load` (the one method that every reader above calls, S-RAW-12d), and `save_changes` and `update_and_fetch` that call
+# it inside the library), async and blocking forms, are resolved by the compiler like every other; the ONE
 # reader of this crate is `crate::call::FirstRow::first_row` (the
 # whole answer, its first row, `NotFound` for none). The pin of the sites is ci/baselines/sql-lint.txt (EMPTY for these paths today: any
 # new call is a new line, which the PR guard refuses without the owner's label). Not listed, on purpose: `first` (it needs `LimitDsl`,
 # which no INSERT / UPDATE / DELETE statement has, so it cannot be a write: the compiler refuses it on one), `get_results` / `load` /
-# `execute` (they read to the end of the answer).
+# `execute` (they read to the end of the answer). The surface that was checked for ANOTHER way to hand out a row stream is listed in
+# ci/README.md ("S-RAW-12d: the dependency surface") and in rust-backend/TESTING.md `S-RAW-12d`; the corpus of evasion shapes that this
+# list is held against is ci/sql-lint/corpus-adapter.rs.in with its table ci/sql-lint/corpus.txt.
 
 disallowed-methods = [
     { path = "tokio_postgres::Client::prepare", allow-invalid = true, reason = "raw SQL text through tokio-postgres: remove it with the S-RAW slice that owns this module (typed diesel DSL in vezha-adapter-postgres); a new call is a REJECT" },
@@ -134,6 +137,8 @@ disallowed-methods = [
     { path = "diesel::query_dsl::UpdateAndFetchResults::update_and_fetch", allow-invalid = true, reason = "an UPDATE .. RETURNING read by get_result inside the library (S-RAW-12c), blocking form: the engine of save_changes" },
     { path = "diesel_async::AsyncConnectionCore::load", allow-invalid = true, reason = "the connection's own (doc-hidden) load hands the row stream to the caller, like load_stream (S-RAW-12c): `RunQueryDsl::load` / `get_results` read the whole answer" },
     { path = "diesel::connection::LoadConnection::load", allow-invalid = true, reason = "the blocking connection's own load hands the row cursor to the caller, like load_iter (S-RAW-12c): `RunQueryDsl::load` reads the whole answer" },
+    { path = "diesel_async::methods::LoadQuery::internal_load", allow-invalid = true, reason = "the public, documented method that the library's own get_result, load and load_stream call: it hands out the row stream, and a caller that takes the first row and drops the stream hides a late COMMIT error exactly like get_result (S-RAW-12d, QF-1 of the S-RAW-12c QA): `RunQueryDsl::load` / `get_results` read the whole answer" },
+    { path = "diesel::query_dsl::LoadQuery::internal_load", allow-invalid = true, reason = "the blocking form of LoadQuery::internal_load: hands out the row cursor, which the library's own get_result and load_iter call (S-RAW-12d, QF-1 of the S-RAW-12c QA): `RunQueryDsl::load` reads the whole answer" },
     { path = "std::process::Command::new", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
     { path = "tokio::process::Command::new", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },
     { path = "std::os::unix::process::CommandExt::exec", allow-invalid = true, reason = "a process spawned by the application can run SQL (psql, pg_dump, sh -c ..) without any SQL text in the code: no production module spawns one (S-RAW-0b rule unknown-db-sink is the scan's twin)" },

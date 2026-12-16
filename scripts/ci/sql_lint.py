@@ -9,6 +9,8 @@ looks at the source text. Commands (each prints its findings and exits 1, or exi
   check-config CONFIG            the config is exactly the three REQUIRED lists (no path missing, none extra, every entry has a
                                  reason and allow-invalid = true)
   canary CONFIG JSON...          every REQUIRED path (but the NOT_CANARIED ones) is REPORTED by the canary run
+  corpus TABLE SOURCE JSON...   the evasion corpus (S-RAW-12d): every shape of SOURCE (ci/sql-lint/corpus-adapter.rs.in) is reported by the
+                                 compiler run with exactly the path of TABLE (ci/sql-lint/corpus.txt), or not reported when the table says so
   sites ROOT PREFIX ARCH JSON... > counted
                                  the production run reduced to `<count> <path> <file>`; the typed-binding macros of the files of
                                  settings.sql_library_files of ARCH (ci/arch/architecture.toml) are counted as zero (S-RAW-0d)
@@ -61,6 +63,7 @@ diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream die
 diesel_async::UpdateAndFetchResults::update_and_fetch diesel::RunQueryDsl::get_result diesel::RunQueryDsl::load_iter
 diesel::SaveChangesDsl::save_changes diesel::query_dsl::UpdateAndFetchResults::update_and_fetch
 diesel_async::AsyncConnectionCore::load diesel::connection::LoadConnection::load
+diesel_async::methods::LoadQuery::internal_load diesel::query_dsl::LoadQuery::internal_load
 std::process::Command::new tokio::process::Command::new std::os::unix::process::CommandExt::exec nix::unistd::execv
 nix::unistd::execve nix::unistd::execvp nix::unistd::execvpe nix::unistd::fexecve nix::unistd::execveat duct::cmd xshell::Shell::cmd
 """.split()
@@ -106,6 +109,7 @@ KINDS = {"methods": REQUIRED_METHODS, "types": REQUIRED_TYPES, "macros": REQUIRE
 LINT_KIND = {"clippy::disallowed_methods": "method", "clippy::disallowed_types": "type", "clippy::disallowed_macros": "macro"}
 MESSAGE = re.compile(r"^use of a disallowed (method|type|macro) `([^`]+)`")
 CANARY_FILE = "zz_sql_lint_canary.rs"
+CORPUS_FILE = "zz_sql_lint_corpus.rs"
 UNSAFE_PATH = "rustc::unsafe_code"
 # diesel's OWN macros expand to calls of the listed functions (`table!` writes `push_identifier`): a hit whose innermost
 # expansion is defined in the source tree of diesel is the macro's implementation and not a call of the code under review. The
@@ -334,6 +338,116 @@ def cmd_canary(argv):
         fail([f"NOT_CANARIED names {p}, which the config does not list" for p in stale])
     print(f"sql-lint: canary OK: {len(wanted) - len(NOT_CANARIED)} of {len(wanted)} listed paths reported from {CANARY_FILE} "
           f"({len(NOT_CANARIED)} cannot be named from a workspace crate: NOT_CANARIED says why; `inventory` pins the ones of the SQL crates)")
+
+
+# S-RAW-12d: the class of the readers that leave an answer unread (the entries that follow `begin_transaction_sql` in the config): the corpus is about
+# these paths and no other (a `table!` of the corpus is reported for `push_identifier`, which is not the corpus's business)
+READER_NAMES = ("get_result", "load_stream", "load_iter", "save_changes", "update_and_fetch", "load", "internal_load")
+READER_CLASS = frozenset(path for path in REQUIRED_METHODS if path.startswith("diesel") and path.rsplit("::", 1)[1] in READER_NAMES)
+CORPUS_MARKER = re.compile(r"^// SHAPE (\S+)")
+CORPUS_KINDS = ("cfg:", "test:", "manual:")
+
+
+def corpus_table(path):
+    """{id: (kind, compiler path or None, text)} of ci/sql-lint/corpus.txt; kind is one of path, none, cfg, test, manual."""
+    rows = {}
+    try:
+        handle = open(path, encoding="utf-8")
+    except OSError as error:
+        die(f"{path}: {error}")
+    with handle:
+        for number, raw in enumerate(handle, 1):
+            line = raw.split("#", 1)[0].strip()
+            if not line:
+                continue
+            parts = line.split()
+            if len(parts) != 3:
+                die(f"{path}:{number}: a row is `<id> <compiler> <text>`, not {line!r}")
+            shape, compiler, text = parts
+            if text not in ("named", "quiet", "control"):
+                die(f"{path}:{number}: the text column is `named`, `quiet` or `control`, not {text!r}")
+            if (text == "control") != (compiler == "-" and text == "control"):
+                die(f"{path}:{number}: a `control` row has `-` in the compiler column")
+            if shape in rows:
+                die(f"{path}:{number}: the shape {shape} is listed twice")
+            if compiler == "-":
+                rows[shape] = ("none", None, text)
+            else:
+                kind = next((k[:-1] for k in CORPUS_KINDS if compiler.startswith(k)), "path")
+                target = compiler.split(":", 1)[1] if kind != "path" else compiler
+                if target not in READER_CLASS:
+                    die(f"{path}:{number}: {target} is not a path of the reader class of the config")
+                rows[shape] = (kind, target, text)
+    return rows
+
+
+def corpus_blocks(path):
+    """[(id, first line, last line)] of the `// SHAPE <id>` blocks of the corpus source."""
+    try:
+        with open(path, encoding="utf-8") as handle:
+            lines = handle.read().splitlines()
+    except OSError as error:
+        die(f"{path}: {error}")
+    marks = [(CORPUS_MARKER.match(l).group(1), n) for n, l in enumerate(lines, 1) if CORPUS_MARKER.match(l)]
+    blocks = []
+    for index, (shape, first) in enumerate(marks):
+        last = marks[index + 1][1] - 1 if index + 1 < len(marks) else len(lines)
+        blocks.append((shape, first, last))
+    return blocks
+
+
+def cmd_corpus(argv):
+    if len(argv) < 3:
+        die("usage: sql_lint.py corpus TABLE SOURCE JSON...")
+    table = corpus_table(argv[0])
+    blocks = corpus_blocks(argv[1])
+    problems = []
+    marked = [b[0] for b in blocks]
+    for shape in sorted({m for m in marked if marked.count(m) > 1}):
+        problems.append(f"the marker `// SHAPE {shape}` is in the corpus source twice")
+    for shape in marked:
+        if shape not in table:
+            problems.append(f"{shape}: a block of the corpus source has no row in the table")
+    for shape, (kind, _, _) in table.items():
+        if kind != "manual" and shape not in marked:
+            problems.append(f"{shape}: a row of the table has no block in the corpus source")
+        if kind == "manual" and shape in marked:
+            problems.append(f"{shape}: a `manual:` row has a block in the corpus source (it is measured by hand, not run)")
+    reported = collections.defaultdict(set)
+    for path in argv[2:]:
+        run = Run(path)
+        for kind, name, file, line, inner, outer in run.hits():
+            if os.path.basename(file) != CORPUS_FILE or name not in READER_CLASS:
+                continue
+            owner = next((b[0] for b in blocks if b[1] <= line <= b[2]), None)
+            if owner is None:
+                problems.append(f"{file}:{line}: a report of {name} outside every block of the corpus")
+            else:
+                reported[owner].add(name)
+    # S-RAW-12d: a shape that NEITHER layer catches is a hole, not a row of a table: only a control (a shape that is not a trap) may be quiet in both
+    for shape, (kind, _, text) in table.items():
+        if kind in ("none", "cfg") and text == "quiet":
+            problems.append(f"{shape}: NEITHER layer catches this shape (the compiler column is {kind}, the text column is quiet): close the hole, "
+                            "do not record it")
+    caught = quiet = 0
+    for shape, first, last in blocks:
+        if shape not in table:
+            continue
+        kind, target, _ = table[shape]
+        want = {target} if kind in ("path", "test") else set()
+        got = reported.get(shape, set())
+        if got != want:
+            problems.append(f"{shape} (lines {first}-{last}): the compiler layer reports {sorted(got) or 'nothing'}, the table says "
+                            f"{sorted(want) or 'nothing'} ({kind})")
+        elif want:
+            caught += 1
+        else:
+            quiet += 1
+    if problems:
+        fail(problems)
+    manual = sum(1 for v in table.values() if v[0] == "manual")
+    print(f"sql-lint: corpus OK: {len(blocks)} shapes compiled, {caught} reported as the table says, {quiet} quiet as the table says, "
+          f"{manual} measured by hand (listed in the table, not run)")
 
 
 LIBRARY_EXEMPT_MACROS = ("diesel::define_sql_function", "diesel::declare_sql_function", "diesel::infix_operator", "diesel::postfix_operator",
@@ -1309,6 +1423,7 @@ def cmd_library(argv):
 COMMANDS = {
     "check-config": cmd_check_config,
     "canary": cmd_canary,
+    "corpus": cmd_corpus,
     "sites": cmd_sites,
     "library": cmd_library,
     "compiled": cmd_compiled,

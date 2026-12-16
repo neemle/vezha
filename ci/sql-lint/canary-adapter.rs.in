@@ -40,12 +40,16 @@ async fn the_readers_that_drop_the_stream(c: &mut AsyncPgConnection) {
     let _ = diesel_async::RunQueryDsl::get_result::<bool>(diesel::select(true.into_sql::<Bool>()), c);
     let _ = diesel_async::RunQueryDsl::load_stream::<bool>(diesel::select(true.into_sql::<Bool>()), c);
     let _ = diesel_async::AsyncConnectionCore::load(c, diesel::select(true.into_sql::<Bool>()));
+    // S-RAW-12d (QF-1 of the S-RAW-12c QA): the method that all of them call, public and documented
+    let _ = <_ as diesel_async::methods::LoadQuery<'_, AsyncPgConnection, bool>>::internal_load(diesel::select(true.into_sql::<Bool>()), c);
 }
 
 fn the_blocking_readers_that_drop_the_cursor<C: diesel::connection::LoadConnection<Backend = Pg>>(c: &mut C) {
     let _ = diesel::RunQueryDsl::get_result::<bool>(diesel::select(true.into_sql::<Bool>()), c);
     let _ = diesel::RunQueryDsl::load_iter::<bool, diesel::connection::DefaultLoadingMode>(diesel::select(true.into_sql::<Bool>()), c);
     let _ = diesel::connection::LoadConnection::load(c, diesel::select(true.into_sql::<Bool>()));
+    // S-RAW-12d (QF-1 of the S-RAW-12c QA): the blocking method that get_result and load_iter call
+    let _ = <_ as diesel::query_dsl::LoadQuery<'_, C, bool>>::internal_load(diesel::select(true.into_sql::<Bool>()), c);
 }
 
 async fn the_saving_writers<C, R, O>(c: &mut C, row: R, again: R)

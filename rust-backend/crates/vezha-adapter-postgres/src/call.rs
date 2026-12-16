@@ -29,6 +29,12 @@ use crate::pool::{PgPool, PooledConn};
 /// line the PR guard refuses): this method reads `get_results` (the whole answer: a COMMIT that fails afterwards is an error) and takes
 /// its first row. A multi-row answer yields its first row, as `get_result` did (the rest is read and dropped).
 ///
+/// **It COLLECTS the whole answer into a `Vec` before it takes the first row** (S-RAW-12d, QF-5 of the S-RAW-12c QA): `get_result` read one
+/// row, this reads them all. Every site of the crate answers at most one row (a `LIMIT 1`, a primary key, a single-row aggregate, a one-row
+/// `INSERT`), so nothing is buffered today; a FUTURE `first_row` on an unbounded `SELECT` would buffer every row, so bound the statement in SQL
+/// (`.limit(1)`) rather than here. The stream cannot be consumed item by item instead: `load_stream` and `LoadQuery::internal_load`, the two
+/// ways to get it, are `disallowed-methods` of the compiler guard on purpose (the stream is exactly what a caller drops half read).
+///
 /// `.optional()` of the result is `None` for the empty answer, as before. Inside a transaction the COMMIT is a statement of its own and
 /// every reader is immune; the method is used there too, so there is one reader and no per-site judgement of "is this a transaction".
 pub trait FirstRow: RunQueryDsl<AsyncPgConnection> + Sized {

@@ -1,6 +1,6 @@
-//! VEZHA-29 S-RAW-12b / S-RAW-12c: a permanent source scan, the BACKSTOP of the compiler guard. A reader that takes one row of an answer and
-//! drops the rest (`get_result`, `load_stream`, `load_iter`, `save_changes`, `update_and_fetch`) on a statement that is, or may be, a WRITE
-//! outside an explicit transaction is refused.
+//! VEZHA-29 S-RAW-12b / S-RAW-12c / S-RAW-12d: a permanent source scan, the BACKSTOP of the compiler guard. A reader that takes one row of an
+//! answer and drops the rest (`get_result`, `load_stream`, `load_iter`, `save_changes`, `update_and_fetch`, `internal_load`) on a statement
+//! that is, or may be, a WRITE outside an explicit transaction is refused.
 //!
 //! Why. diesel-async's `get_result` is `LoadNext`: it takes the FIRST row of the answer and DROPS the stream. What the server sends after
 //! the rows of a `RETURNING` statement is read by nobody, and for an AUTOCOMMIT statement that includes the COMMIT: a deferred constraint
@@ -24,11 +24,21 @@
 //!   `.on_conflict(`, or invokes a crate macro whose body does (the chain rule of S-RAW-12b), or
 //! * **the function that holds it mentions any write word** (S-RAW-12c, the function-level rule that the S-RAW-12b QA, finding QF-1,
 //!   measured at zero false positives): a builder bound to a `let` and read on a later line (the style of `take_day_slot`), an alias of the
-//!   constructor, a path call, `save_changes` all end here.
+//!   constructor, a path call, `save_changes` all end here. S-RAW-12d (QF-2 of the S-RAW-12c QA): the function is the ITEM, its text taken
+//!   by BRACE MATCHING from its `fn` to the `}` of its body (the outermost function item that holds the call, nested `fn` items inside it
+//!   included), not "up to the next `fn `": a nested `fn` between the write and the reader no longer cuts the function in two. A function is
+//!   also a write function for the reader in it when its SIGNATURE takes or returns a query builder (`impl LoadQuery`, `Q: RunQueryDsl`,
+//!   `QueryFragment`, `InsertStatement` ..: a wrapper or generic function whose builder is the caller's), when its text calls a crate
+//!   function whose return type is a builder (a helper that returns the statement), and a reader that stands OUTSIDE every function body
+//!   (the body of a `macro_rules!`, whose builder is the caller's) is exposed whatever the macro holds.
 //!
-//! **Limits, written down (the compiler guard has none of them):** a builder made in ANOTHER function (a helper that returns it, a macro that
-//! takes it), a write on a second connection inside a transaction closure, and a function that is called `transaction` and is none are not
-//! seen: they are about what a transaction IS, and the [`BLIND`] table records them. No wall-clock threshold; plain tier (no database).
+//! **Limits, written down (the compiler guard has none of them):** a builder held in a struct field or a box and read through `self`
+//! (the signature names no builder type), the connection's own `load` (its name is the safe reader's, so it is not text-checkable), a
+//! macro of ANOTHER crate that expands to a reader (the scan sees the reader in the macro's own crate, where the macro body is judged, and
+//! a function-like proc macro that builds the call from a string is invisible), a write on a second connection inside a transaction closure
+//! and a function that is called `transaction` and is none are not seen: the [`BLIND`] table records them. The shapes that both layers
+//! are held against are the corpus `ci/sql-lint/corpus-adapter.rs.in` with its table `ci/sql-lint/corpus.txt` (the compiler layer reads
+//! the same files in `scripts/ci/check-sql-lint.sh`). No wall-clock threshold; plain tier (no database).
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -40,6 +50,8 @@ const READERS: &[&str] = &[
     "load_iter",
     "save_changes",
     "update_and_fetch",
+    // S-RAW-12d (QF-1 of the S-RAW-12c QA): the one method that all of the above call
+    "internal_load",
 ];
 
 // There is NO allow-list (S-RAW-12c). S-RAW-12b had one for three helpers (`insert_token`, `bump_policy`, `bump_version`) that take a
@@ -210,14 +222,93 @@ fn has_word(text: &str, word: &str, next: Option<u8>) -> bool {
     false
 }
 
-/// Whether a builder chain is a write statement (`macros` are the crate's macros whose body is one).
-fn is_write(chain: &str, macros: &[String]) -> bool {
+/// What the sources define that makes a call a write: the `macro_rules!` whose body is a write builder, and the functions whose RETURN type
+/// is a query builder (S-RAW-12d: a helper that returns the statement, read at its caller).
+#[derive(Debug, Default, Clone)]
+struct Defs {
+    macros: Vec<String>,
+    builders: Vec<String>,
+}
+
+impl Defs {
+    /// The definitions of one text (blanked).
+    fn of(code: &str) -> Defs {
+        let builders = fn_items(code)
+            .iter()
+            .filter(|f| returns_a_builder(&code[f.start..f.open]))
+            .map(|f| f.name.clone())
+            .collect();
+        Defs {
+            macros: write_macros(code),
+            builders,
+        }
+    }
+
+    /// The definitions of many texts, each blanked here.
+    fn of_all(texts: &[(String, String)]) -> Defs {
+        let mut all = Defs::default();
+        for (_, text) in texts {
+            let one = Defs::of(&blank(text));
+            all.macros.extend(one.macros);
+            all.builders.extend(one.builders);
+        }
+        all.macros.sort();
+        all.macros.dedup();
+        all.builders.sort();
+        all.builders.dedup();
+        all
+    }
+}
+
+/// The type names that make a signature "a query builder is passed or returned here" (the types of diesel's statements and the traits that
+/// the readers are called through).
+const BUILDER_TYPES: &[&str] = &[
+    "LoadQuery",
+    "RunQueryDsl",
+    "QueryFragment",
+    "AsQuery",
+    "InsertStatement",
+    "UpdateStatement",
+    "DeleteStatement",
+    "IncompleteInsertStatement",
+];
+
+/// Whether a signature (`fn name .. ->  ret`) names a builder type anywhere (a parameter that takes one, a bound, or the return type).
+fn signature_names_a_builder(signature: &str) -> bool {
+    BUILDER_TYPES.iter().any(|ty| has_word(signature, ty, None))
+}
+
+/// Whether a signature RETURNS a builder: a builder type after its `->` and before its `where` clause (a bound on `Self` is not the return type:
+/// `FirstRow::first_row` returns a future and has `where Self: LoadQuery`).
+fn returns_a_builder(signature: &str) -> bool {
+    signature.split_once("->").is_some_and(|(_, ret)| {
+        let b = ret.as_bytes();
+        let end = ret
+            .match_indices("where")
+            .find(|(i, w)| {
+                (*i == 0 || !is_word_byte(b[i - 1]))
+                    && b.get(i + w.len()).is_none_or(|c| !is_word_byte(*c))
+            })
+            .map_or(ret.len(), |(i, _)| i);
+        signature_names_a_builder(&ret[..end])
+    })
+}
+
+/// Whether a builder chain is a write statement (`defs` hold the crate's macros whose body is one and its functions that return one).
+fn is_write(chain: &str, defs: &Defs) -> bool {
     has_word(chain, "insert_into", Some(b'('))
         || has_word(chain, "update", Some(b'('))
         || has_word(chain, "delete", Some(b'('))
         || has_word(chain, "returning", Some(b'('))
         || has_word(chain, "on_conflict", Some(b'('))
-        || macros.iter().any(|name| has_word(chain, name, Some(b'!')))
+        || defs
+            .macros
+            .iter()
+            .any(|name| has_word(chain, name, Some(b'!')))
+        || defs
+            .builders
+            .iter()
+            .any(|name| has_word(chain, name, Some(b'(')))
 }
 
 /// The names of the `macro_rules!` of `code` whose body holds a write builder.
@@ -260,7 +351,7 @@ fn write_macros(code: &str) -> Vec<String> {
                 }
             }
         }
-        if is_write(&code[k..end], &[]) && !name.is_empty() {
+        if is_write(&code[k..end], &Defs::default()) && !name.is_empty() {
             names.push(name.to_string());
         }
     }
@@ -365,32 +456,6 @@ fn in_transaction(code: &str, at: usize) -> bool {
     false
 }
 
-/// The function whose text holds `at` (the nearest `fn name` before it).
-fn enclosing_fn(code: &str, at: usize) -> String {
-    let mut best = String::from("<none>");
-    let b = code.as_bytes();
-    let mut from = 0;
-    while let Some(found) = code[from..at].find("fn ") {
-        let start = from + found;
-        from = start + 3;
-        if start > 0 && is_word_byte(b[start - 1]) {
-            continue;
-        }
-        let mut k = start + 3;
-        while k < b.len() && b[k].is_ascii_whitespace() {
-            k += 1;
-        }
-        let name_start = k;
-        while k < b.len() && is_word_byte(b[k]) {
-            k += 1;
-        }
-        if k > name_start {
-            best = code[name_start..k].to_string();
-        }
-    }
-    best
-}
-
 /// The words that make a function a WRITE function for the function-level rule (a text `has_word` match, followed by `(` where given).
 const WRITE_WORDS: &[(&str, Option<u8>)] = &[
     ("insert_into", Some(b'(')),
@@ -404,37 +469,107 @@ const WRITE_WORDS: &[(&str, Option<u8>)] = &[
     ("sql_query", Some(b'(')),
 ];
 
-/// The span `[start, end)` of the text of the function that holds `at`: from the nearest `fn ` before it to the next `fn ` after it.
-fn fn_span(code: &str, at: usize) -> (usize, usize) {
+/// One function item of a blanked text: from its `fn` keyword, through its signature, to the `{` that opens its body and the `}` that closes it.
+#[derive(Debug, Clone)]
+struct FnItem {
+    name: String,
+    /// the `fn` keyword
+    start: usize,
+    /// the `{` of the body (the signature is `start..open`)
+    open: usize,
+    /// the matching `}`
+    close: usize,
+}
+
+/// The index of the `}` that matches the `{` at `open` (the text is blanked, so strings and comments hold no brace); the last byte of the
+/// text when it never closes.
+fn matching_brace(b: &[u8], open: usize) -> usize {
+    let mut depth = 0usize;
+    for (n, &c) in b[open..].iter().enumerate() {
+        match c {
+            b'{' => depth += 1,
+            b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return open + n;
+                }
+            }
+            _ => {}
+        }
+    }
+    b.len().saturating_sub(1)
+}
+
+/// Every function item that has a body, nested ones included (S-RAW-12d, QF-2: the span of a function is found by brace matching, so a
+/// nested `fn` item in the middle of a function does not end it). A declaration without a body (a trait method) ends at its `;` and is skipped.
+fn fn_items(code: &str) -> Vec<FnItem> {
     let b = code.as_bytes();
-    let mut start = 0;
+    let mut items = Vec::new();
     let mut from = 0;
-    while let Some(found) = code[from..at].find("fn ") {
-        let s = from + found;
-        from = s + 3;
-        if s > 0 && is_word_byte(b[s - 1]) {
-            continue;
-        }
-        start = s;
-    }
-    let mut end = code.len();
-    let mut from = at;
     while let Some(found) = code[from..].find("fn ") {
-        let s = from + found;
-        from = s + 3;
-        if s > 0 && is_word_byte(b[s - 1]) {
+        let start = from + found;
+        from = start + 3;
+        if start > 0 && is_word_byte(b[start - 1]) {
             continue;
         }
-        end = s;
-        break;
+        let mut k = start + 3;
+        while k < b.len() && b[k].is_ascii_whitespace() {
+            k += 1;
+        }
+        let name_start = k;
+        while k < b.len() && is_word_byte(b[k]) {
+            k += 1;
+        }
+        if k == name_start {
+            continue; // `fn(` of a function pointer type
+        }
+        // the body: the first `{` at bracket depth 0 that comes before a `;` at depth 0 (`[u8; 4]` and `(A, B)` hold semicolons and commas)
+        let mut depth = 0usize;
+        let mut open = None;
+        let mut j = k;
+        while j < b.len() {
+            match b[j] {
+                b'(' | b'[' => depth += 1,
+                b')' | b']' => depth = depth.saturating_sub(1),
+                b'{' if depth == 0 => {
+                    open = Some(j);
+                    break;
+                }
+                b';' if depth == 0 => break,
+                _ => {}
+            }
+            j += 1;
+        }
+        if let Some(open) = open {
+            items.push(FnItem {
+                name: code[name_start..k].to_string(),
+                start,
+                open,
+                close: matching_brace(b, open),
+            });
+        }
     }
-    (start, end)
+    items
+}
+
+/// The (outermost, innermost) function items whose body holds `at`: the outermost gives the TEXT that the function-level rule judges, the
+/// innermost gives the NAME that the report shows.
+fn enclosing(items: &[FnItem], at: usize) -> (Option<&FnItem>, Option<&FnItem>) {
+    let holding: Vec<&FnItem> = items
+        .iter()
+        .filter(|f| f.open < at && at < f.close)
+        .collect();
+    (
+        holding.iter().min_by_key(|f| f.start).copied(),
+        holding.iter().max_by_key(|f| f.start).copied(),
+    )
 }
 
 /// Every call of a [`READERS`] method in `src` (a method `.reader(..)` or a path `X::reader(..)`; never the definition `fn reader`).
-fn scan(file: &str, src: &str, macros: &[String]) -> Vec<Site> {
+fn scan(file: &str, src: &str, defs: &Defs) -> Vec<Site> {
     let code = blank(src);
     let b = code.as_bytes();
+    let items = fn_items(&code);
     let mut sites = Vec::new();
     for &reader in READERS {
         let mut from = 0;
@@ -457,17 +592,32 @@ fn scan(file: &str, src: &str, macros: &[String]) -> Vec<Site> {
                 continue;
             }
             let anchor = if method { k - 1 } else { k - 2 };
-            let write = method && is_write(&code[chain_start(&code, anchor)..anchor], macros);
-            let (s, e) = fn_span(&code, start);
-            let body = &code[s..e];
-            let tainted = WRITE_WORDS
-                .iter()
-                .any(|(word, next)| has_word(body, word, *next))
-                || macros.iter().any(|name| has_word(body, name, Some(b'!')));
+            let write = method && is_write(&code[chain_start(&code, anchor)..anchor], defs);
+            let (outer, inner) = enclosing(&items, start);
+            let tainted = match outer {
+                // the function-level rule: the ITEM's text (nested items included), its signature included
+                Some(f) => {
+                    let text = &code[f.start..=f.close.min(code.len() - 1)];
+                    signature_names_a_builder(&code[f.start..f.open])
+                        || WRITE_WORDS
+                            .iter()
+                            .any(|(word, next)| has_word(text, word, *next))
+                        || defs
+                            .macros
+                            .iter()
+                            .any(|name| has_word(text, name, Some(b'!')))
+                        || defs
+                            .builders
+                            .iter()
+                            .any(|name| has_word(text, name, Some(b'(')))
+                }
+                // a reader outside every function body (a `macro_rules!` body, an item initialiser): its builder is somebody else's
+                None => true,
+            };
             sites.push(Site {
                 file: file.to_string(),
                 line: code[..start].bytes().filter(|&c| c == b'\n').count() + 1,
-                function: enclosing_fn(&code, start),
+                function: inner.map_or_else(|| String::from("<none>"), |f| f.name.clone()),
                 reader,
                 write,
                 tainted,
@@ -533,6 +683,28 @@ fn texts_of(dir: &str) -> Vec<(String, String)> {
     texts
 }
 
+/// The crates of the workspace that have a `src/`, by their directory under `crates/`: listed here, independently of [`texts_of`], so that a scan
+/// that silently reads fewer crates is a failure (QF-3 of the S-RAW-12c QA: the scope of the scan was restricted by a mutant and every test stayed green).
+fn crates_with_sources() -> Vec<String> {
+    let crates_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .expect("the crates directory")
+        .to_path_buf();
+    let mut labels: Vec<String> = fs::read_dir(&crates_dir)
+        .expect("the crates directory")
+        .map(|e| e.expect("a directory entry").path())
+        .filter(|p| p.join("src").is_dir())
+        .map(|p| {
+            p.file_name()
+                .expect("a crate directory")
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    labels.sort();
+    labels
+}
+
 /// The sources of every crate of the workspace (what the guard judges).
 fn crate_texts() -> Vec<(String, String)> {
     let texts = texts_of("src");
@@ -547,20 +719,33 @@ fn crate_texts() -> Vec<(String, String)> {
             .any(|(f, _)| f == "vezha-adapter-postgres/mcp_store.rs"),
         "the adapter is in the scan"
     );
+    // every crate that has a `src/` has at least one file in the scan (S-RAW-12d, QF-3: M12 narrowed `texts_of("src")` to two crates)
+    let labels = crates_with_sources();
+    assert!(
+        labels.len() >= 10,
+        "the workspace has {} crates with a src/: the listing lost them",
+        labels.len()
+    );
+    let missing: Vec<&String> = labels
+        .iter()
+        .filter(|label| {
+            let prefix = format!("{label}/");
+            !texts.iter().any(|(f, _)| f.starts_with(&prefix))
+        })
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "these crates have a src/ and no file in the scan: {missing:?}"
+    );
     texts
 }
 
-/// Every site of every file under `src/`, the macros being the crate's own.
+/// Every site of every file under `src/`, the definitions (write macros, builder functions) being the crates' own.
 fn crate_sites(texts: &[(String, String)]) -> Vec<Site> {
-    let mut macros: Vec<String> = Vec::new();
-    for (_, text) in texts {
-        macros.extend(write_macros(&blank(text)));
-    }
-    macros.sort();
-    macros.dedup();
+    let defs = Defs::of_all(texts);
     texts
         .iter()
-        .flat_map(|(name, text)| scan(name, text, &macros))
+        .flat_map(|(name, text)| scan(name, text, &defs))
         .collect()
 }
 
@@ -579,6 +764,9 @@ fn problems_of(texts: &[(String, String)]) -> Vec<String> {
         .collect()
 }
 
+/// A write read by a one-row reader outside a transaction: what the real test plants in EVERY crate to prove that the judgement reaches it.
+const PLANTED_TRAP: &str = "async fn zz_planted(c: &mut Conn) { diesel::update(t::table).set(a).returning(i).get_result::<i64>(c).await; }";
+
 #[test]
 fn no_write_is_read_with_a_reader_that_drops_the_stream_outside_a_transaction() {
     // the scan's EYES: the integration tests of this crate are full of `get_result` calls, writes among them; a scan that finds none of them
@@ -591,16 +779,42 @@ fn no_write_is_read_with_a_reader_that_drops_the_stream_outside_a_transaction() 
         seen.len(),
         seen_writes
     );
-    // the judgement: nothing in any crate's `src/` is exposed
-    let problems = problems_of(&crate_texts());
-    assert!(problems.is_empty(), "{}", problems.join("\n"));
+    // the judgement: nothing in any crate's `src/` is exposed. ONE call judges the real sources and a trap planted in EVERY crate together (S-RAW-12d,
+    // QF-3: M11 restricted the judgement to the adapter and the real test stayed green, because no source holds a site): the trap of each crate
+    // must be named, and nothing else may be
+    let texts = crate_texts();
+    let mut judged = texts.clone();
+    let labels = crates_with_sources();
+    for label in &labels {
+        judged.push((format!("{label}/zz_planted.rs"), PLANTED_TRAP.to_string()));
+    }
+    let problems = problems_of(&judged);
+    for label in &labels {
+        let planted = format!("{label}/zz_planted.rs:1 ");
+        assert!(
+            problems.iter().any(|p| p.starts_with(&planted)),
+            "a trap planted in {label} is not named: the judgement does not reach that crate"
+        );
+    }
+    let real: Vec<&String> = problems
+        .iter()
+        .filter(|p| !p.contains("/zz_planted.rs:"))
+        .collect();
+    assert!(
+        real.is_empty(),
+        "{}",
+        real.iter()
+            .map(|p| p.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    );
 }
 
 // ---- the scan itself, on planted texts (a guard that cannot fail is no guard) ----
 
 fn plant(src: &str) -> Vec<Site> {
-    let macros = write_macros(&blank(src));
-    scan("plant.rs", src, &macros)
+    let defs = Defs::of(&blank(src));
+    scan("plant.rs", src, &defs)
 }
 
 /// How many sites of `src` the guard names.
@@ -841,6 +1055,7 @@ fn the_readers_are_the_class_of_the_compiler_guard() {
                 "RunQueryDsl::load_iter",
                 "SaveChangesDsl::save_changes",
                 "UpdateAndFetchResults::update_and_fetch",
+                "LoadQuery::internal_load",
             ]
             .iter()
             .any(|tail| p.ends_with(tail))
@@ -1058,18 +1273,71 @@ const PROMOTED: &[(&str, &str)] = &[
         "insert_call_row re-planted: the let-bound insert read by get_result",
         "async fn insert_call_row(c: &mut C) { let stmt = diesel::insert_into(audit_log::table).values(&row).returning(audit_log::id);\n let id = stmt.get_result::<Uuid>(c).await?; }",
     ),
+    // ---- S-RAW-12d: QF-1 (the reader that all the others call) and QF-2 / QF-6 of the S-RAW-12c QA (what the function span and the builder helpers hid)
+    (
+        "LoadQuery::internal_load by path on a write, the first row taken and the stream dropped (QF-1)",
+        "async fn f(c: &mut C) { let s = <_ as LoadQuery<'_, C, i64>>::internal_load(update(t::table).set(a).returning(i), c).await?; }",
+    ),
+    (
+        "LoadQuery::internal_load, the method form of a let-bound write (QF-1)",
+        "async fn f(c: &mut C) { let q = insert_into(t::table).values(x).returning(i);\n let s = q.internal_load(c).await?; }",
+    ),
+    (
+        "a nested fn item between the write and the reader (QF-2, t01)",
+        "async fn f(c: &mut C) { let q = delete(t::table.filter(a)).returning(i);\n fn nothing() {}\n q.get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a nested fn FIRST, the write bound to a let after it (QF-2, t02)",
+        "async fn f(c: &mut C) { fn marker() {}\n let stmt = diesel::delete(t::table).returning(i);\n let r = stmt.get_result::<i64>(c).await; r }",
+    ),
+    (
+        "a nested fn with a body and a where clause between the write and the reader (QF-2)",
+        "async fn f(c: &mut C) { let q = delete(t::table).returning(i);\n fn helper<T>(x: [u8; 4]) -> T where T: Default { T::default() }\n q.get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a wrapper function that takes the builder as `impl LoadQuery` (QF-2, s06)",
+        "async fn wrapper(q: impl LoadQuery<'static, C, i64> + RunQueryDsl<C> + Send + 'static, c: &mut C) -> QueryResult<i64> { q.get_result::<i64>(c).await }",
+    ),
+    (
+        "a generic function over the builder (QF-2, s07)",
+        "async fn generic<Q>(q: Q, c: &mut C) -> QueryResult<i64> where Q: LoadQuery<'static, C, i64> + RunQueryDsl<C> + Send + 'static { q.get_result::<i64>(c).await }",
+    ),
+    (
+        "a helper function that returns the builder, read at its caller (QF-2, s35, the old B03)",
+        "fn q() -> impl LoadQuery<'static, C, i64> + RunQueryDsl<C> { update(t::table).set(a).returning(i) }\nasync fn f(c: &mut C) { let r = q().get_result::<i64>(c).await?; }",
+    ),
+    (
+        "the same helper bound to a let first (QF-2)",
+        "fn q() -> impl LoadQuery<'static, C, i64> { update(t::table).set(a).returning(i) }\nasync fn f(c: &mut C) { let st = q();\n let r = st.get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a helper that returns the builder under #[cfg(windows)] (QF-6, c07)",
+        "fn q() -> impl LoadQuery<'static, C, i64> { update(t::table).set(a).returning(i) }\n#[cfg(windows)]\nasync fn f(c: &mut C) { q().get_result::<i64>(c).await?; }",
+    ),
+    (
+        "a macro that takes the builder as an argument: the reader stands in a macro body (the old B06)",
+        "macro_rules! one { ($q:expr, $c:expr) => { $q.get_result::<i64>($c).await } }\nasync fn f(c: &mut C) { let r = one!(update(t::table).set(a).returning(i), c)?; }",
+    ),
+    (
+        "a macro of another crate that reads (its body is judged where it is defined) (x01)",
+        "#[macro_export]\nmacro_rules! ext_get { ($q:expr, $c:expr) => { diesel_async::RunQueryDsl::get_result::<uuid::Uuid>($q, $c) }; }",
+    ),
 ];
 
 /// What the scan does NOT see (a real trap, or a real transaction it takes for none). Each entry is a recorded blind spot, and each is seen by
 /// the compiler guard (`get_result` anywhere is a line of the pin, whatever the builder or the transaction looks like).
 const BLIND: &[(&str, &str)] = &[
     (
-        "a helper function that returns the builder",
-        "fn q() -> impl LoadQuery { update(t::table).set(a).returning(i) }\nasync fn f(c: &mut C) { let r = q().get_result::<i64>(c).await?; }",
+        "a builder held in a struct field and read through self (no builder type in the signature)",
+        "struct S { q: Box<dyn Run> }\nimpl S { async fn go(self, c: &mut C) { let r = self.q.get_result::<i64>(c).await?; } }",
     ),
     (
-        "a macro that takes the builder as an argument",
-        "macro_rules! one { ($q:expr, $c:expr) => { $q.get_result::<i64>($c).await } }\nasync fn f(c: &mut C) { let r = one!(update(t::table).set(a).returning(i), c)?; }",
+        "the connection's own `load` (its name is the safe reader's: not text-checkable)",
+        "async fn f(c: &mut C) { let s = c.load(update(t::table).set(a).returning(i)).await?; }",
+    ),
+    (
+        "a function-like proc macro that builds the call from a string",
+        "async fn f(c: &mut C) { let r = qa_get!().await?; }",
     ),
     (
         "an autocommit write on ANOTHER connection inside a transaction closure",
@@ -1311,4 +1579,234 @@ async fn f(c: &mut C) {
     assert_eq!(sites.len(), 1);
     assert!(!sites[0].write, "the chain is the bare name: {sites:?}");
     assert!(sites[0].tainted && sites[0].exposed(), "{sites:?}");
+}
+
+// ---- S-RAW-12d: the function item by brace matching (QF-2 of the S-RAW-12c QA) ----
+
+#[test]
+fn the_function_span_is_found_by_brace_matching_not_by_the_next_fn() {
+    let code = blank(
+        "pub async fn outer(c: &mut C, a: [u8; 4]) -> R where F: Fn(i32) -> i32 {\n let q = x;\n fn inner() { let z = 1; }\n q.go(c)\n}\ntrait T { fn declared(&self); fn with_default(&self) { } }\nlet p: fn(i32) -> i32 = f;\n",
+    );
+    let items = fn_items(&code);
+    let names: Vec<&str> = items.iter().map(|f| f.name.as_str()).collect();
+    // `fn(i32)` (a pointer type) and `fn declared(&self);` (no body) are not items
+    assert_eq!(names, vec!["outer", "inner", "with_default"]);
+    let outer = &items[0];
+    let go = code.find("q.go").expect("the call");
+    let (outermost, innermost) = enclosing(&items, go);
+    // the call is after the nested fn: its function is `outer`, and `outer`'s text still holds the nested one
+    assert_eq!(outermost.map(|f| f.name.as_str()), Some("outer"));
+    assert_eq!(innermost.map(|f| f.name.as_str()), Some("outer"));
+    assert!(
+        outer.close > items[1].close,
+        "the outer function ends after the nested one"
+    );
+    let inside = code.find("let z").expect("inside the nested fn");
+    let (outermost, innermost) = enclosing(&items, inside);
+    assert_eq!(outermost.map(|f| f.name.as_str()), Some("outer"));
+    assert_eq!(innermost.map(|f| f.name.as_str()), Some("inner"));
+}
+
+#[test]
+fn a_reader_outside_every_function_body_is_exposed() {
+    // an item initialiser or a macro body: the builder is somebody else's, so the reader is named whatever the text around it holds
+    let src = "static GO: fn() = || { let r = q.get_result::<i64>(c); };\nmacro_rules! m { ($q:expr) => { $q.load_stream::<i64>(c) } }\n";
+    let sites = plant(src);
+    assert_eq!(sites.len(), 2, "{sites:?}");
+    assert!(sites.iter().all(|s| s.tainted && s.exposed()), "{sites:?}");
+    assert!(sites.iter().all(|s| s.function == "<none>"), "{sites:?}");
+}
+
+#[test]
+fn a_signature_that_names_no_builder_does_not_taint_a_read() {
+    // the signature rule costs a read nothing: a function that takes a plain connection and a key
+    let src = "async fn read(c: &mut C, id: Uuid) -> QueryResult<i64> { t::table.select(t::n).get_result::<i64>(c).await }";
+    let sites = plant(src);
+    assert_eq!(sites.len(), 1);
+    assert!(!sites[0].exposed(), "{sites:?}");
+    // the same function with a builder parameter is named
+    let wrapper = "async fn read(c: &mut C, q: impl LoadQuery<'static, C, i64> + Send) -> QueryResult<i64> { q.get_result::<i64>(c).await }";
+    assert_eq!(exposed(wrapper), 1);
+    // a function that RETURNS a builder is a builder helper, and a call of it is a write wherever it stands
+    let helper = "fn pick() -> impl RunQueryDsl<C> { t::table.select(t::n) }\nasync fn go(c: &mut C) { let r = pick().get_result::<i64>(c).await?; }";
+    assert_eq!(exposed(helper), 1);
+    // a bound of the `where` clause is not the return type (`FirstRow::first_row` returns a future and has `where Self: LoadQuery`)
+    let bound = "fn first_row<U>(self, c: &mut C) -> impl Future<Output = QueryResult<U>> + Send where Self: LoadQuery<'static, C, U> { go() }\nasync fn go(c: &mut C) { let r = t::table.count().first_row(c).await?; let n = t::table.count().get_result::<i64>(c).await?; }";
+    assert_eq!(exposed(bound), 0);
+    // a function that has a builder type in a PARAMETER only is no helper
+    let not_helper = "fn pick(q: impl RunQueryDsl<C>) -> i64 { 1 }\nasync fn go(c: &mut C) { let r = pick(x).get_result::<i64>(c).await?; }";
+    assert_eq!(exposed(not_helper), 0);
+}
+
+#[test]
+fn the_real_tree_has_no_builder_helper_and_no_builder_signature_that_a_reader_could_hide_in() {
+    // the sources hold no reader at all (the compiler pin is zero), so the two new rules cost nothing; this records what they would apply to
+    let texts = crate_texts();
+    let defs = Defs::of_all(&texts);
+    eprintln!(
+        "{} write macro(s) and {} builder-returning function(s) in the sources",
+        defs.macros.len(),
+        defs.builders.len()
+    );
+    assert!(
+        defs.builders.is_empty(),
+        "a function that returns a query builder now exists: its callers' readers are judged as writes: {:?}",
+        defs.builders
+    );
+}
+
+// ---- S-RAW-12d: the evasion corpus held against the text layer ----
+
+/// A file of `ci/sql-lint/` (None for a tree without it, the standalone export).
+fn ci_sql_lint(file: &str) -> Option<String> {
+    fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../ci/sql-lint")
+            .join(file),
+    )
+    .ok()
+}
+
+/// The rows of `ci/sql-lint/corpus.txt`: (id, compiler column, text column).
+fn corpus_rows(table: &str) -> Vec<(String, String, String)> {
+    table
+        .lines()
+        .filter_map(|line| {
+            let line = line.split('#').next().unwrap_or("").trim();
+            let parts: Vec<&str> = line.split_whitespace().collect();
+            (!parts.is_empty()).then(|| {
+                assert_eq!(
+                    parts.len(),
+                    3,
+                    "a corpus row is `<id> <compiler> <text>`: {line:?}"
+                );
+                (
+                    parts[0].to_string(),
+                    parts[1].to_string(),
+                    parts[2].to_string(),
+                )
+            })
+        })
+        .collect()
+}
+
+/// `(id, first line, last line)` of the `// SHAPE <id>` blocks of the corpus source.
+fn corpus_blocks(source: &str) -> Vec<(String, usize, usize)> {
+    let lines: Vec<&str> = source.lines().collect();
+    let marks: Vec<(String, usize)> = lines
+        .iter()
+        .enumerate()
+        .filter_map(|(n, l)| {
+            l.strip_prefix("// SHAPE ")
+                .and_then(|rest| rest.split_whitespace().next())
+                .map(|id| (id.to_string(), n + 1))
+        })
+        .collect();
+    marks
+        .iter()
+        .enumerate()
+        .map(|(i, (id, first))| {
+            let last = marks.get(i + 1).map_or(lines.len(), |(_, next)| next - 1);
+            (id.clone(), *first, last)
+        })
+        .collect()
+}
+
+#[test]
+fn the_evasion_corpus_is_answered_by_the_text_layer_as_its_table_says() {
+    let (source, table) = (
+        ci_sql_lint("corpus-adapter.rs.in"),
+        ci_sql_lint("corpus.txt"),
+    );
+    let (Some(source), Some(table)) = (source, table) else {
+        // only a tree without ci/sql-lint (the standalone export) may skip: a tree that HAS the directory must have both files
+        assert!(
+            ci_sql_lint("clippy.toml").is_none(),
+            "ci/sql-lint exists and the corpus files are missing"
+        );
+        return;
+    };
+    let rows = corpus_rows(&table);
+    let blocks = corpus_blocks(&source);
+    // the two files describe the same shapes (a `manual:` row has no block: it needs a crate of its own)
+    let mut marked: Vec<&str> = blocks.iter().map(|(id, _, _)| id.as_str()).collect();
+    marked.sort_unstable();
+    let mut listed: Vec<&str> = rows
+        .iter()
+        .filter(|(_, compiler, _)| !compiler.starts_with("manual:"))
+        .map(|(id, _, _)| id.as_str())
+        .collect();
+    listed.sort_unstable();
+    assert_eq!(
+        marked, listed,
+        "the markers of the corpus source and the rows of the table must be the same shapes"
+    );
+    assert!(
+        marked.windows(2).all(|w| w[0] != w[1]),
+        "a shape is listed twice"
+    );
+    // the scan of the whole corpus text, as the crate's sources are scanned
+    let sites = plant(&source);
+    let named = |id: &str| -> bool {
+        let (_, first, last) = blocks.iter().find(|(b, _, _)| b == id).expect("a block");
+        sites
+            .iter()
+            .any(|s| s.exposed() && s.line >= *first && s.line <= *last)
+    };
+    let mut wrong = Vec::new();
+    let (mut named_n, mut quiet_n, mut neither) = (0, 0, Vec::new());
+    for (id, compiler, text) in &rows {
+        if compiler.starts_with("manual:") {
+            continue;
+        }
+        let want = match text.as_str() {
+            "named" => true,
+            "quiet" | "control" => false,
+            other => panic!("{id}: the text column is named, quiet or control, not {other}"),
+        };
+        if named(id) != want {
+            wrong.push(format!(
+                "{id}: the scan {} it, the table says {text}",
+                if named(id) { "names" } else { "does not name" }
+            ));
+        }
+        if want {
+            named_n += 1;
+        } else {
+            quiet_n += 1;
+        }
+        // a hole: neither layer catches it, and it is no control
+        if (compiler == "-" || compiler.starts_with("cfg:")) && text == "quiet" {
+            neither.push(id.as_str());
+        }
+    }
+    eprintln!(
+        "corpus: {} shapes in the source, the scan names {named_n} and leaves {quiet_n}",
+        blocks.len()
+    );
+    assert!(
+        wrong.is_empty(),
+        "the text layer and the corpus table disagree:\n{}",
+        wrong.join("\n")
+    );
+    assert!(neither.is_empty(), "NEITHER layer catches: {neither:?}");
+    // the shapes that this slice exists for are in the table and are caught by both layers
+    for id in [
+        "s22", "s22b", "s22c", "s29", "t01", "t02", "c07", "s35", "s36", "s06", "s07", "s10",
+    ] {
+        let row = rows
+            .iter()
+            .find(|(r, _, _)| r == id)
+            .unwrap_or_else(|| panic!("{id} is not in the corpus table"));
+        assert_eq!(row.2, "named", "{id}");
+        assert!(named(id), "{id}");
+    }
+    for id in ["s22", "s22b", "s22c", "s29"] {
+        let row = rows.iter().find(|(r, _, _)| r == id).expect("a row");
+        assert!(
+            row.1.ends_with("LoadQuery::internal_load"),
+            "{id}: the compiler column must name internal_load"
+        );
+    }
 }

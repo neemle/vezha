@@ -75,7 +75,7 @@ pub fn check(root: &Path, config: &Config, universe: &[String], findings: &mut V
                 rule: rules::EXPORTED_MACRO,
                 file: (*manifest).to_string(),
                 line: 0,
-                message: "`[lib] proc-macro = true`: a proc-macro crate expands inside other crates, where clippy does not lint it (invisible to the compiler-resolved raw-SQL guard)".into(),
+                message: "`[lib] proc-macro = true`: a proc-macro crate expands inside other crates: the compiler-resolved raw-SQL guard reports a banned call that its expansion makes at the call site (measured, S-RAW-12d), but a call built from text inside the macro is not a path the compiler can resolve, so no macro of the workspace may leave its crate".into(),
             });
         }
     }

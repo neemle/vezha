@@ -147,6 +147,9 @@ guard_specs=(
   'scripts/ci/check-*' scripts/ci/sql_lint.py scripts/ci/test_sql_lint_fake.py 'scripts/ci/test-check-sql-lint*' scripts/ci/baseline.py
   scripts/ci/baseline_guard.py scripts/ci/baseline-guard.sh scripts/ci/test-baseline-guard.sh scripts/ci/arch-gate.sh 'scripts/ci/test-arch-gate*'
   ci/sql-lint tools/arch-check/src tools/arch-check/Cargo.toml tools/arch-check/Cargo.lock
+  # S-RAW-12d (QF-3 of the S-RAW-12c QA): the plain-tier scan of the readers that leave an answer unread (the text layer of the guard) and the
+  # contract test of the one reader are guard code too: gutting them leaves the number of tests unchanged and every other gate green
+  rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs
 )
 : >"$work/base/guard-paths.txt"
 { git diff --name-only "$base" -- "${guard_specs[@]}"; git ls-files --others --exclude-standard -- "${guard_specs[@]}"; } | sort -u >"$work/head/guard-paths.txt"

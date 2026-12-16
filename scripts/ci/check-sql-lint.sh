@@ -56,10 +56,18 @@
 # not rebuilt; only the workspace members are checked again under the new configuration). See rust-backend/TESTING.md `S-RAW-0c`.
 #
 # NOT COVERED (also in ci/README.md, section "NOT PROVEN"): code under a cfg that none of the six configurations satisfies (`cfg(windows)`,
-# a macOS target, a feature: the arch scan gives a raw-SQL finding there a twin finding `raw-sql-under-uncompiled-cfg`), a macro defined in
-# ANOTHER crate (clippy does not lint external-macro expansions: arch-check rule `exported-macro` refuses `#[macro_export]` and a
-# proc-macro crate), a call through `dyn` text that is not a listed path (a different driver: the dependency-graph check), the agent
-# (no database access, no database crate in agent/Cargo.lock: judged by the graph check), test code (informational: counted below).
+# a macOS target, a feature: the arch scan gives a raw-SQL finding there a twin finding `raw-sql-under-uncompiled-cfg`; for the readers
+# that leave an answer unread (S-RAW-12c / 12d) the plain-tier text scan tests/get_result_on_writes.rs is the second judge), a call through
+# `dyn` text that is not a listed path (a different driver: the dependency-graph check), the agent (no database access, no database crate in
+# agent/Cargo.lock: judged by the graph check), test code (informational: counted below).
+# A macro defined in ANOTHER crate IS linted (S-RAW-12d, QF-4 of the S-RAW-12c QA: measured, a `macro_rules!` of another workspace crate and
+# a function-like proc macro of another crate that expand to `get_result` are both REPORTED, at the call site in the linted crate: clippy
+# lints the tokens that the call site's crate compiles); the arch-check rule `exported-macro` (it refuses `#[macro_export]` and a
+# proc-macro crate) stays as the twin.
+#
+# 1b. THE CORPUS (S-RAW-12d): ci/sql-lint/corpus-adapter.rs.in, one block per evasion shape of the readers that leave an answer unread, is
+# compiled in the same run as the adapter canary, and `sql_lint.py corpus` holds every block against ci/sql-lint/corpus.txt (the path that
+# clippy must report for it, or nothing for a control). The plain-tier scan reads the same two files for its own column.
 [ -n "${BASH_VERSION:-}" ] || { echo "$0: this script needs bash (run it as: bash $0)" >&2; exit 2; }
 set -euo pipefail
 
@@ -93,9 +101,10 @@ lint() { python3 -I "$tool" "$@"; }
 work=$(mktemp -d)
 canary_backend="$root/$ws/crates/vezha-backend/tests/zz_sql_lint_canary.rs"
 canary_adapter="$root/$ws/crates/vezha-adapter-postgres/tests/zz_sql_lint_canary.rs"
+corpus_adapter="$root/$ws/crates/vezha-adapter-postgres/tests/zz_sql_lint_corpus.rs"
 made_dirs=()
 cleanup() {
-  rm -f "$canary_backend" "$canary_adapter"
+  rm -f "$canary_backend" "$canary_adapter" "$corpus_adapter"
   for d in ${made_dirs[@]+"${made_dirs[@]}"}; do rmdir "$d" 2>/dev/null || true; done
   rm -r "$work"
 }
@@ -125,7 +134,7 @@ sysroot=$(rustc --print sysroot) || fail "rustc --print sysroot failed"
 for target in x86_64-unknown-linux-musl aarch64-unknown-linux-musl; do
   [ -d "$sysroot/lib/rustlib/$target" ] || fail "the std of $target is not installed (rustup target add $target): the production configurations cannot be type-checked, so the guard would say nothing about them"
 done
-for f in "$canary_backend" "$canary_adapter"; do
+for f in "$canary_backend" "$canary_adapter" "$corpus_adapter"; do
   [ ! -e "$f" ] || fail "$f exists before the run (a leftover of an interrupted run, or a file of that name that someone committed): remove it"
 done
 (cd "$ws" && cargo fetch --locked >/dev/null 2>&1) || fail "cargo fetch --locked failed in $ws: the pinned sources cannot be read, so the inventory cannot be checked"
@@ -153,10 +162,14 @@ for d in "$root/$ws/crates/vezha-backend/tests" "$root/$ws/crates/vezha-adapter-
 done
 cp "$conf/canary-backend.rs.in" "$canary_backend"
 cp "$conf/canary-adapter.rs.in" "$canary_adapter"
+cp "$conf/corpus-adapter.rs.in" "$corpus_adapter"
 run_clippy "$work/canary-backend.json" -p vezha-backend --test zz_sql_lint_canary
-run_clippy "$work/canary-adapter.json" -p vezha-adapter-postgres --test zz_sql_lint_canary
-rm -f "$canary_backend" "$canary_adapter"
+# S-RAW-12d: the evasion corpus is compiled by the same run as the adapter canary (one more test target, the same flags)
+run_clippy "$work/canary-adapter.json" -p vezha-adapter-postgres --test zz_sql_lint_canary --test zz_sql_lint_corpus
+rm -f "$canary_backend" "$canary_adapter" "$corpus_adapter"
 lint canary "$conf/clippy.toml" "$work/canary-backend.json" "$work/canary-adapter.json"
+# ... and every shape of it answers what ci/sql-lint/corpus.txt says (a reader that no layer saw is a hole, not a pass)
+lint corpus "$conf/corpus.txt" "$conf/corpus-adapter.rs.in" "$work/canary-adapter.json"
 
 # 2. the production runs against the pin. S-RAW-0e (QA finding 1 of round 3): the guard compiled ONE configuration (dev profile, glibc,
 # x86_64, default features); production is `cargo build --release --target <x86_64|aarch64>-unknown-linux-musl` (Dockerfile.production), so a

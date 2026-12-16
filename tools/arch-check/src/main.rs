@@ -72,9 +72,10 @@ pub mod rules {
     /// S-RAW-0b: a Rust file of the repository that no module tree reaches (dead, or hidden), or an `include!` whose file the
     /// checker cannot locate.
     pub const UNREACHABLE_RUST: &str = "unreachable-rust-file";
-    /// S-RAW-0c: a macro that crosses a crate border (`#[macro_export]`, a proc-macro crate). clippy does not lint the expansion of a
-    /// macro defined in ANOTHER crate (external macro), so a raw call inside one is invisible to the compiler-resolved guard
-    /// (scripts/ci/check-sql-lint.sh); no macro of the workspace may leave its crate.
+    /// S-RAW-0c: a macro that crosses a crate border (`#[macro_export]`, a proc-macro crate). S-RAW-12d measured that clippy DOES report a
+    /// disallowed call that the expansion of a macro of ANOTHER crate makes (at the call site), so the compiler-resolved guard
+    /// (scripts/ci/check-sql-lint.sh) is not blind to it; the rule stays as its twin (a call that a proc macro builds from text is no path
+    /// the compiler can resolve), and no macro of the workspace may leave its crate.
     pub const EXPORTED_MACRO: &str = "exported-macro";
     /// S-RAW-0b: a dependency on a database driver / ORM crate that no `[[db_crate_allow]]` entry of the manifest allows.
     pub const DB_DEPENDENCY: &str = "db-dependency-not-allowed";
@@ -207,7 +208,7 @@ pub const RULES: &[(&str, &str)] = &[
     ),
     (
         rules::EXPORTED_MACRO,
-        "a macro that leaves its crate (#[macro_export], a proc-macro crate or function): clippy does not lint its expansion in the crate that uses it, so the compiler-resolved raw-SQL guard cannot see inside",
+        "a macro that leaves its crate (#[macro_export], a proc-macro crate or function): the compiler-resolved raw-SQL guard reports a banned call that its expansion makes (at the call site), but not one built from text inside it, so no macro of the workspace may leave its crate",
     ),
     (
         rules::DEPENDENCY_SOURCE,

@@ -58,6 +58,12 @@ case "${1:-}" in
   clippy) printf '%s %s\n' "${CC_x86_64_unknown_linux_musl:-}" "${CC_aarch64_unknown_linux_musl:-}" >>"$FAKE_CARGO_LOG.cc" ;;
   *) exit 0 ;;
 esac
+case " $* " in
+  # S-RAW-12d: cargo would refuse a test target that is not a file of the crate
+  *" --test zz_sql_lint_corpus "*)
+    [ -f "$FAKE_REPO/rust-backend/crates/vezha-adapter-postgres/tests/zz_sql_lint_corpus.rs" ] || { echo "error: no test target named \`zz_sql_lint_corpus\` (fake cargo)" >&2; exit 101; }
+    ;;
+esac
 mode=
 case " $* " in
   *" -p vezha-backend --test zz_sql_lint_canary "*) mode=canary-backend ;;
@@ -171,7 +177,8 @@ tedit() { # tedit FILE-IN-THE-COPY SED-EXPRESSION: must change the file
   fi
 }
 no_canary_left() { # a run, passed or failed, leaves no generated canary and no tests directory it made
-  [ ! -e "$tmp/t/rust-backend/crates/vezha-backend/tests/zz_sql_lint_canary.rs" ] && [ ! -e "$tmp/t/rust-backend/crates/vezha-adapter-postgres/tests/zz_sql_lint_canary.rs" ]
+  [ ! -e "$tmp/t/rust-backend/crates/vezha-backend/tests/zz_sql_lint_canary.rs" ] && [ ! -e "$tmp/t/rust-backend/crates/vezha-adapter-postgres/tests/zz_sql_lint_canary.rs" ] \
+    && [ ! -e "$tmp/t/rust-backend/crates/vezha-adapter-postgres/tests/zz_sql_lint_corpus.rs" ]
 }
 
 # the three paths of the real config used by the cases
@@ -426,7 +433,7 @@ check "PLANTED the config is emptied" 1 'disallowed-methods is missing or empty'
 # diesel-async's `get_result` takes the first row and DROPS the stream, so the COMMIT of an autocommit write that the server refuses afterwards
 # is never read (rust-backend/TESTING.md S-RAW-12 QA F-1, S-RAW-12b, S-RAW-7b, S-RAW-12c). The paths of that class are in the config like every
 # other, canaried, and PINNED at ZERO sites in ci/baselines/sql-lint.txt: a new call anywhere is a new line, which the PR guard refuses.
-S12C_PATHS="diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream diesel_async::SaveChangesDsl::save_changes diesel_async::UpdateAndFetchResults::update_and_fetch diesel::RunQueryDsl::get_result diesel::RunQueryDsl::load_iter diesel::SaveChangesDsl::save_changes diesel::query_dsl::UpdateAndFetchResults::update_and_fetch diesel_async::AsyncConnectionCore::load diesel::connection::LoadConnection::load"
+S12C_PATHS="diesel_async::RunQueryDsl::get_result diesel_async::RunQueryDsl::load_stream diesel_async::SaveChangesDsl::save_changes diesel_async::UpdateAndFetchResults::update_and_fetch diesel::RunQueryDsl::get_result diesel::RunQueryDsl::load_iter diesel::SaveChangesDsl::save_changes diesel::query_dsl::UpdateAndFetchResults::update_and_fetch diesel_async::AsyncConnectionCore::load diesel::connection::LoadConnection::load diesel_async::methods::LoadQuery::internal_load diesel::query_dsl::LoadQuery::internal_load"
 for p in $S12C_PATHS; do
   build_tree
   tedit ci/sql-lint/clippy.toml "/path = \"$p\"/d"
@@ -447,7 +454,7 @@ run FAKE_EXTRA_SITE="diesel::RunQueryDsl::get_result rust-backend/crates/vezha-a
 check "PLANTED S-RAW-12c: the blocking get_result (the migrator's connection wrapper) put back" 1 'migrator.rs'
 # the committed pin holds NO site of the class, and the canary names every path of it (a canary line deleted would leave the path unreported only
 # in the real run, which this fake cannot do: so the text of the canary is read here)
-s12c_in_pin=$(grep -c -E 'RunQueryDsl::(get_result|load_stream|load_iter)|SaveChangesDsl::save_changes|UpdateAndFetchResults::update_and_fetch|AsyncConnectionCore::load|LoadConnection::load' "$root/ci/baselines/sql-lint.txt" || true)
+s12c_in_pin=$(grep -c -E 'RunQueryDsl::(get_result|load_stream|load_iter)|SaveChangesDsl::save_changes|UpdateAndFetchResults::update_and_fetch|AsyncConnectionCore::load|LoadQuery::internal_load|LoadConnection::load' "$root/ci/baselines/sql-lint.txt" || true)
 if [ "$s12c_in_pin" = 0 ]; then
   cases=$((cases + 1)); echo "ok: the pin holds no get_result / load_stream / load_iter / save_changes / update_and_fetch site (S-RAW-12c: every reader is first_row)"
 else
@@ -462,6 +469,88 @@ if [ -z "$s12c_uncanaried" ]; then
   cases=$((cases + 1)); echo "ok: the adapter canary uses every path of the S-RAW-12c class"
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the adapter canary does not use:$s12c_uncanaried"
+fi
+
+# -------------------------------------------------------------------------- S-RAW-12d: the evasion corpus (ci/sql-lint/corpus*.{txt,rs.in})
+# One block per evasion shape of the readers that leave an answer unread, compiled by the run of the adapter canary and held against a table
+# (the path clippy must report in the block, or nothing for a control). The fake cargo reports every shape as the table says; each case changes ONE
+# thing. The table itself is guard code (the PR guard names an edit of it), and the checks below read it as data: the shapes this slice exists for
+# are required rows, and no shape may be caught by neither layer.
+build_tree
+run
+check "PASS S-RAW-12d: the corpus run answers every row of the table (the shapes compiled, reported or quiet as the table says)" 0 'sql-lint: corpus OK: [0-9]+ shapes compiled, [0-9]+ reported as the table says, [0-9]+ quiet as the table says'
+for shape in s22 s22b s29 s01 s20 s34 s35 s06; do
+  build_tree
+  run FAKE_CORPUS_OMIT="$shape" FAKE_ONLY=canary
+  check "PLANTED S-RAW-12d: the compiler stops reporting the corpus shape $shape (a hole in the ban, QF-1 of the S-RAW-12c QA was exactly this)" 1 "$shape \\(lines [0-9]+-[0-9]+\\): the compiler layer reports nothing"
+done
+for shape in s16 s19b c01 c03 c07; do
+  build_tree
+  run FAKE_CORPUS_EXTRA="$shape" FAKE_ONLY=canary
+  check "PLANTED S-RAW-12d: the corpus shape $shape (a control, or a shape that this run does not compile) is reported" 1 "$shape \\(lines [0-9]+-[0-9]+\\): the compiler layer reports \\['diesel_async::RunQueryDsl::get_result'\\], the table says nothing"
+done
+build_tree
+run FAKE_CORPUS_WRONG=s22 FAKE_ONLY=canary
+check "PLANTED S-RAW-12d: a corpus shape is reported under ANOTHER path of the class (the ban of internal_load is the wrong path)" 1 's22 \(lines [0-9]+-[0-9]+\): the compiler layer reports'
+build_tree
+run FAKE_CORPUS_STRAY=1 FAKE_ONLY=canary
+check "PLANTED S-RAW-12d: a reader is reported outside every block of the corpus" 1 'outside every block of the corpus'
+build_tree
+run FAKE_CORPUS_FILE=zz_other_file.rs FAKE_ONLY=canary
+check "PLANTED S-RAW-12d: the corpus is not compiled at all (no report comes from its file): every shape that must be reported is missing" 1 'the compiler layer reports nothing'
+build_tree
+tedit ci/sql-lint/corpus.txt '/^s22b /d'
+run
+check "PLANTED S-RAW-12d: a block of the corpus source has no row in the table" 1 's22b: a block of the corpus source has no row in the table'
+build_tree
+printf 'zz99 - quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run
+check "PLANTED S-RAW-12d: a row of the table has no block in the corpus source" 1 'zz99: a row of the table has no block in the corpus source'
+build_tree
+tedit ci/sql-lint/corpus-adapter.rs.in 's#^// SHAPE s29 #// SHAPE s29x #'
+run
+check "PLANTED S-RAW-12d: a marker is renamed (its row has no block, its block has no row)" 1 's29: a row of the table has no block in the corpus source'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s22 +)[^ ]+ +named#\1- quiet#'
+run
+check "PLANTED S-RAW-12d: a shape is recorded as caught by NEITHER layer (a hole written into the table is not a pass)" 1 's22: NEITHER layer catches this shape'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(c07 +)- +named#\1- quiet#'
+run
+check "PLANTED S-RAW-12d: the helper-builder shape under an uncompiled cfg is recorded as quiet in the text layer too" 1 'c07: NEITHER layer catches this shape'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s22 +)[^ ]+#\1diesel_async::RunQueryDsl::get_resul#'
+run
+check "PLANTED S-RAW-12d: a row names a path that is not in the reader class of the config" 2 'is not a path of the reader class of the config'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s16 +)- +control#\1diesel_async::RunQueryDsl::get_result control#'
+run
+check "PLANTED S-RAW-12d: a control row that names a compiler path" 2 'a `control` row has `-` in the compiler column'
+build_tree
+rm "$tmp/t/ci/sql-lint/corpus-adapter.rs.in"
+run
+check "PLANTED S-RAW-12d: the corpus source is gone (the guard stops, it does not compile nothing)" 1 'corpus-adapter.rs.in'
+# the table, read as data: the shapes of this slice are rows, the three internal_load rows name the path, the controls are controls
+s12d_rows_ok=1
+for id in s22 s22b s22c s29 s35 s36 s06 s07 t01 t02 c07 x01 x02; do
+  grep -q -E "^$id +" "$root/ci/sql-lint/corpus.txt" || { s12d_rows_ok=0; echo "FAIL: corpus.txt has no row for $id"; }
+done
+grep -q -E '^s22 +diesel_async::methods::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
+grep -q -E '^s22b +diesel_async::methods::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
+grep -q -E '^s29 +diesel::query_dsl::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
+for id in s16 s17 s18 s18b s19 s19b; do
+  grep -q -E "^$id +- +control" "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
+done
+if [ "$s12d_rows_ok" = 1 ]; then
+  cases=$((cases + 1)); echo "ok: corpus.txt holds the rows of S-RAW-12d (the internal_load shapes name their path, the controls are controls)"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: corpus.txt lost a row that S-RAW-12d requires"
+fi
+s12d_shapes=$(grep -c -E '^// SHAPE ' "$root/ci/sql-lint/corpus-adapter.rs.in")
+if [ "$s12d_shapes" -ge 50 ]; then
+  cases=$((cases + 1)); echo "ok: the corpus source holds $s12d_shapes shapes (50 at S-RAW-12d: the 45 evasion shapes of the S-RAW-12c QA with their controls and the shapes of this slice)"
+else
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the corpus source holds $s12d_shapes shapes, fewer than the 50 of S-RAW-12d (a shape was deleted from the permanent suite)"
 fi
 
 # ----------------------------------------------------------------------------------------------- PLANTED: the canary
@@ -598,6 +687,16 @@ mkdir -p "$tmp/t/rust-backend/crates/vezha-backend/tests"
 echo "fn main() {}" >"$tmp/t/rust-backend/crates/vezha-backend/tests/zz_sql_lint_canary.rs"
 run
 check "PLANTED a canary file that exists before the run (a committed file of that name would shadow the generated one)" 1 'exists before the run'
+
+build_tree
+mkdir -p "$tmp/t/rust-backend/crates/vezha-adapter-postgres/tests"
+echo "fn main() {}" >"$tmp/t/rust-backend/crates/vezha-adapter-postgres/tests/zz_sql_lint_corpus.rs"
+run
+check "PLANTED S-RAW-12d: a corpus file that exists before the run (a committed file of that name would shadow the generated one)" 1 'exists before the run'
+build_tree
+run FAKE_RC_MODE=canary
+check "PLANTED S-RAW-12d: a canary run that fails leaves no corpus file behind" 1 'did not finish'
+no_canary_left && { cases=$((cases + 1)); echo "ok: a failed canary run leaves no corpus file behind"; } || { failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the corpus file was left after a failed canary run"; }
 
 # ---------------------------------------------------------------------------------------- PLANTED: the inventory of the crates
 build_tree

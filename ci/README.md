@@ -1243,8 +1243,8 @@ carriers of a raw fragment (types), the typed-binding macros, and the process an
 **The readers that leave an answer unread (S-RAW-12c; not SQL text, the same machinery).** diesel-async's `get_result` takes the FIRST row of an
 answer and DROPS the stream, and the COMMIT of an autocommit statement arrives after the rows, so a deferred constraint trigger that raises at
 COMMIT leaves `get_result` (and `get_result(..).optional()`) answering `Ok` for a write the server rolled back (the write-ahead audit row of an
-MCP call, S-RAW-12; five more sites, S-RAW-7b). Ten more paths are therefore in `ci/sql-lint/clippy.toml`, `sql_lint.py REQUIRED_METHODS` and
-the adapter canary: `diesel_async::RunQueryDsl::{get_result, load_stream}`, `diesel_async::SaveChangesDsl::save_changes` and
+MCP call, S-RAW-12; five more sites, S-RAW-7b). Twelve more paths are therefore in `ci/sql-lint/clippy.toml`, `sql_lint.py REQUIRED_METHODS` and
+the adapter canary (ten of S-RAW-12c and the two `LoadQuery::internal_load` of S-RAW-12d, below): `diesel_async::RunQueryDsl::{get_result, load_stream}`, `diesel_async::SaveChangesDsl::save_changes` and
 `diesel_async::UpdateAndFetchResults::update_and_fetch` (the last two call `get_result` inside the library), the connection's own
 doc-hidden `diesel_async::AsyncConnectionCore::load`, and the blocking forms `diesel::RunQueryDsl::{get_result, load_iter}`,
 `diesel::SaveChangesDsl::save_changes`, `diesel::query_dsl::UpdateAndFetchResults::update_and_fetch`, `diesel::connection::LoadConnection::load`.
@@ -1255,6 +1255,30 @@ second connection in a transaction closure all end at the same definition), and 
 `load` and `execute` are not listed: `first` needs `LimitDsl`, which no INSERT / UPDATE / DELETE has (the compiler refuses it on a write), and the
 others read to the end of the answer. The plain-tier text scan `rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs` stays as
 the backstop (every crate's `src/`, the function-level rule, no allow-list).
+
+**S-RAW-12d (the ban closed, the evasion corpus, the dependency surface).** The S-RAW-12c QA found the ban open (QF-1): `diesel_async::methods::LoadQuery::internal_load`
+(public and documented: the method that the library's own `get_result`, `load` and `load_stream` call) and the blocking `diesel::query_dsl::LoadQuery::internal_load`
+hand out the row stream too, and a caller that takes the first row and drops the stream answered `Ok` for a rolled-back write (`tests/qa_sraw12c_ban_hole.rs`).
+Both are now `disallowed-methods` (the twelve paths above), canaried, required by the script, and `internal_load` is a reader of the text scan. The surface that was
+checked for ANOTHER way to hand out a row stream (S-RAW-12d, the pinned sources of Cargo.lock): diesel-async 0.10.0: `RunQueryDsl::{execute, load, get_results, first}`
+read to the end (or need `LimitDsl`), `{get_result, load_stream}` are listed; `methods::LoadQuery::internal_load` now listed; `AsyncConnectionCore::{load}` listed,
+`execute_returning_count` reads to the end; `AsyncConnection::*` and `AsyncPgConnection::{build_transaction, try_from, cancel_token}` hand out no rows;
+`AsyncPgConnection::notifications_stream` is a stream of LISTEN notifications, not of the rows of a statement (and LISTEN needs a raw statement, which is listed);
+`async_connection_wrapper` / `sync_connection_wrapper` / `deref_connection` implement the listed traits (the call resolves to the trait path); `pooled_connection::{deadpool, bb8, mobc}`
+have no query method (they Deref to the connection). diesel 2.4.0: `RunQueryDsl::{load, get_results, first, execute}` read to the end, `{get_result, load_iter}`, `LoadQuery::internal_load`,
+`LoadConnection::load`, `SaveChangesDsl`, `UpdateAndFetchResults` listed; `pg::query_builder::copy::CopyToQuery::load` and `PgConnection::notifications_iter` are `feature = "postgres"`
+(libpq: not in this build, read-only anyway: no COMMIT to hide); the sqlite and mysql `internal_load` impls are not compiled. tokio-postgres 0.7.18: every method that returns a
+`RowStream`, `SimpleQueryStream` or `CopyOutStream` takes SQL text and is listed already (`Client` / `Transaction` / `GenericClient` `query_raw`, `query_typed_raw`,
+`simple_query_raw`, `copy_out`); `Transaction::query_portal` needs a `Portal`, which only the listed `bind` / `bind_raw` make. deadpool 0.13.1: no statement. This crate's own
+`call` module: `FirstRow::first_row` only, and no function of `vezha-adapter-postgres` returns a row stream. The corpus of evasion shapes (`ci/sql-lint/corpus-adapter.rs.in` with
+its table `ci/sql-lint/corpus.txt`: 49 shapes of the S-RAW-12c QA and of this slice, each a block of real Rust) is compiled by the adapter canary's clippy run, and
+`sql_lint.py corpus` requires each block to be reported with the path of its row (or not at all, for a control); the plain-tier scan reads the same two files for its own
+column; a shape that NEITHER layer catches is a failure of both. The text scan takes the function by brace matching (a nested `fn` no longer cuts it), names a reader in a
+function whose signature takes or returns a builder, a call of a function that returns one, and a reader outside every function body (a macro body). Its own file is guard
+code now: `baseline-guard.sh` lists `tests/get_result_on_writes.rs` and `tests/first_row_contract.rs` in `guard_specs`, and `scripts/ci/test-get-result-scan-mutants.sh` kills the
+mutants of the scan (M11 and M12 of the QA among them). Residuals of the text scan (the compiler layer sees each of them): a builder held in a struct field and read through
+`self`, the connection's own `load` (the safe reader's name), a proc macro that builds the call from a string. A shape in none of the two layers: none today; the
+only place where the pair can still be blind is a reader behind a cfg that no configuration satisfies AND one of those three residuals at once (`cfg(windows)` + a builder held in a field).
 
 It FAILS CLOSED on a run that did not finish, output that is not JSON, a build that compiled nothing, a report that is not a use of a
 listed item (a config problem) and a missing source or dep-info. The ordinary clippy gate is untouched: it reads `rust-backend/clippy.toml`
@@ -1352,7 +1376,11 @@ production code that these gates read; it is not a proof that no SQL reaches the
 5. *Third-party crates.* The graph rules judge the EDGES from the repository's packages to crates that are database-capable by name, `links` or description, and where a
    package comes from. A crates.io crate that speaks the wire protocol itself (no edge to a known driver), vendors a driver, or whose behaviour changes in a version, is not read.
    There is no cargo-deny run for `rust-backend` (decision point: add `[sources]` / `[bans]` for it in the workflow; the lock rule above covers sources without a registry).
-6. *Configurations the guard does not compile* (see the first item above: `windows`, a macOS target, a feature) are read by the scan only.
+6. *Configurations the guard does not compile* (see the first item above: `windows`, a macOS target, a feature) are read by the scan only. For the readers that leave an
+   answer unread (S-RAW-12c / 12d) the plain-tier text scan is the second judge of such code, and since S-RAW-12d it also names the helper-returned builder
+   (the QA's shape c07, `#[cfg(windows)] fn f(c) { helper().get_result(c) }`). What stays blind in BOTH layers is the product of two conditions: a reader under a cfg that
+   no configuration satisfies AND a builder that the text cannot see (held in a struct field and read through `self`, a proc macro that builds the call from a string).
+   It is not exploitable without a deliberate act; the arch scan's rule `raw-sql-under-uncompiled-cfg` does not name a reader (it names raw SQL).
 7. *SQL in migrations* (by design, decision D1; the files of `migrations/**` are embedded by `embed_migrations!` and run by `diesel_migrations`' harness, which is a
    third-party dependency: the adapter has no call of `batch_execute` of its own, the arch scan and the compiler guard would report one, and
    `tests/sraw0f_provenance.rs` states in words that the text comes only from the three embedded directories and that `migrate_up_with`, the one generic entry that takes
@@ -1361,9 +1389,11 @@ production code that these gates read; it is not a proof that no SQL reaches the
 8. *The guards are text and clippy.* A bug in clippy's `disallowed_*` resolution, in `rustc`'s expansion info or in the lexer of `sql_lint.py` is a bug in the proof; the
    canary proves that every listed path is still reported, the mutants prove that each rule can fail, neither proves the absence of a shape nobody tried.
 
-What it does NOT cover: code that a Linux build does not compile (`cfg(windows)`, `cfg(not(unix))`: the scan reads it); a macro defined in
-ANOTHER crate (clippy does not lint the expansion of an external macro: measured; so the scan refuses `#[macro_export]`, a proc-macro crate
-and a proc-macro function, rule `exported-macro`, none exist); a driver whose paths are not in the list (the dependency graph is the control
+What it does NOT cover: code that a Linux build does not compile (`cfg(windows)`, `cfg(not(unix))`: the scan reads it); a macro that leaves its
+crate (S-RAW-12d, QF-4 of the S-RAW-12c QA, corrected: the compiler guard DOES report a banned call that the expansion of a `macro_rules!` of
+ANOTHER crate or of a function-like proc macro of another crate makes, at the call site in the linted crate: measured twice, S-RAW-12c QA
+shapes x01 / x02, and again by S-RAW-12d; what it cannot resolve is a call that a proc macro builds from TEXT, so the scan still refuses
+`#[macro_export]`, a proc-macro crate and a proc-macro function, rule `exported-macro`, none exist, as the twin); a driver whose paths are not in the list (the dependency graph is the control
 for that: `db-dependency-not-allowed` judges the RESOLVED graph of every manifest of `settings.db_graph_manifests` with
 `cargo metadata --offline --locked` or, when cargo cannot resolve, `Cargo.lock`; a database package in the closure of a workspace member needs
 a `[[db_graph_allow]]` entry; a stale entry stops the run; it cannot see a database over HTTP or a queue, or a vendored driver whose name,
