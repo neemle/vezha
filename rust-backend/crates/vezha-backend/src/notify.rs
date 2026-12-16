@@ -39,13 +39,11 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
-use tokio_postgres::Client as PgClient;
 use tracing::{error, info, warn};
 use uuid::Uuid;
+use vezha_application::PersonalChannels;
 
 use vezha_application::{MailError, MailLimits, Mailer};
-
-use crate::PgPool;
 
 pub(crate) mod incident_link;
 pub(crate) mod retry;
@@ -165,7 +163,7 @@ struct Shared {
     stats: Arc<DeliveryStats>,
     sleeper: Sleeper,
     /// Where the dead letters go; `None` writes the log line only.
-    dead_letters: Option<PgPool>,
+    dead_letters: Option<Arc<dyn PersonalChannels>>,
     /// The attempts running at the same time; a waiting delivery does not hold one.
     permits: Arc<Semaphore>,
     /// The deliveries waiting for their next attempt at the same time.
@@ -174,7 +172,7 @@ struct Shared {
 
 /// Main notification dispatcher — runs forever.
 pub async fn run(
-    business_pool: PgPool,
+    channels: Arc<dyn PersonalChannels>,
     nats: crate::nats_calls::SharedBus,
     mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
@@ -183,7 +181,7 @@ pub async fn run(
         RUN_LIMITS,
         Arc::new(DeliveryStats::default()),
         Sleeper::tokio(),
-        Some(business_pool),
+        Some(channels),
         nats,
         mailer,
         telegram_bot_token,
@@ -219,7 +217,7 @@ pub(crate) async fn run_with_deps(
     limits: DeliveryLimits,
     stats: Arc<DeliveryStats>,
     sleeper: Sleeper,
-    dead_letters: Option<PgPool>,
+    dead_letters: Option<Arc<dyn PersonalChannels>>,
     nats: crate::nats_calls::SharedBus,
     mailer: Arc<dyn Mailer>,
     telegram_bot_token: Option<String>,
@@ -432,8 +430,10 @@ async fn deliver(shared: &Shared, job: Job, first_permit: tokio::sync::OwnedSema
         error_class: failure.class.as_str(),
     };
     match &shared.dead_letters {
-        Some(pool) => {
-            match retry::record_dead_letter(pool, job.user_id, &job.config_json, &letter).await {
+        Some(store) => {
+            match retry::record_dead_letter(store.as_ref(), job.user_id, &job.config_json, &letter)
+                .await
+            {
                 Ok(()) => {
                     shared.stats.dead_lettered.fetch_add(1, Ordering::Relaxed);
                 }
@@ -929,14 +929,17 @@ fn telegram_error_text(e: reqwest::Error, bot_token: &str) -> String {
 }
 
 /// Telegram bot long-poller — handles `/link <token>` commands.
-pub async fn telegram_poll(business_pool: PgPool, telegram_bot_token: Option<String>) {
-    telegram_poll_with(POLL_LIMITS, business_pool, telegram_bot_token).await;
+pub async fn telegram_poll(
+    channels: Arc<dyn PersonalChannels>,
+    telegram_bot_token: Option<String>,
+) {
+    telegram_poll_with(POLL_LIMITS, channels, telegram_bot_token).await;
 }
 
 /// [`telegram_poll`] with explicit bounds (the tests use short ones).
 pub(crate) async fn telegram_poll_with(
     limits: PollLimits,
-    business_pool: PgPool,
+    channels: Arc<dyn PersonalChannels>,
     telegram_bot_token: Option<String>,
 ) {
     let Some(bot_token) = telegram_bot_token else {
@@ -1021,15 +1024,8 @@ pub(crate) async fn telegram_poll_with(
                 .unwrap_or(0);
             offset = update_id + 1;
 
-            match business_pool.get().await {
-                Ok(db) => {
-                    if let Err(e) = handle_telegram_update(&db, update).await {
-                        warn!(%e, %update_id, "failed to handle telegram update");
-                    }
-                }
-                Err(e) => {
-                    warn!(?e, %update_id, "telegram poll: DB unavailable");
-                }
+            if let Err(e) = handle_telegram_update(channels.as_ref(), update).await {
+                warn!(%e, %update_id, "failed to handle telegram update");
             }
         }
     }
@@ -1062,7 +1058,7 @@ pub(crate) fn link_token_hash(token: &str) -> String {
 }
 
 async fn handle_telegram_update(
-    db: &PgClient,
+    channels: &dyn PersonalChannels,
     update: &serde_json::Value,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
     let message = update.get("message").ok_or("no message")?;
@@ -1085,10 +1081,11 @@ async fn handle_telegram_update(
         return Ok(());
     }
 
-    // VEZHA-33 D1 QA fix (finding 3): the redemption is ONE statement. The token is consumed
+    // VEZHA-33 D1 QA fix (finding 3): the redemption is ONE UNIT (VEZHA-29 S-RAW-12: the port's
+    // `redeem_telegram_link`, one transaction; it was one statement). The token is consumed
     // (`used_at IS NULL` is part of the UPDATE's own WHERE, so two overlapping redemptions of one
     // token serialise on the row and the second re-checks it and finds nothing) and the channel
-    // is inserted FROM what the UPDATE returned, in the same statement: a failed insert leaves the
+    // is inserted FROM what the UPDATE returned, in the same unit: a failed insert leaves the
     // token unused, and a consumed token always has its channel. The table holds the SHA-256 of
     // the token (`link_token_hash`). A row minted by the previous release holds the token itself
     // (32 hex characters, 15 minutes of life), so the lookup also accepts that spelling, and only
@@ -1100,26 +1097,15 @@ async fn handle_telegram_update(
     if token.len() == 32 {
         spellings.push(token.to_string());
     }
-    let linked = db
-        .query_opt(
-            "WITH used AS ( \
-               UPDATE telegram_link_tokens SET used_at = NOW() \
-               WHERE token = ANY($1::text[]) AND used_at IS NULL AND expires_at > NOW() \
-               RETURNING user_id \
-             ) \
-             INSERT INTO notification_channels \
-               (id, user_id, type, config_json, verified, created_at) \
-             SELECT $2::uuid, user_id, 'Telegram', $3::text, true, NOW() FROM used \
-             RETURNING user_id",
-            &[&spellings, &channel_id, &config_json],
-        )
+    // (the token is consumed and its channel created in ONE unit of the port: `redeem_telegram_link`)
+    let linked = channels
+        .redeem_telegram_link(&spellings, channel_id, &config_json)
         .await?;
 
-    let Some(linked) = linked else {
+    let Some(user_id) = linked else {
         info!(%chat_id, "invalid telegram link token");
         return Ok(());
     };
-    let user_id: Uuid = linked.get("user_id");
 
     info!(
         %user_id, %chat_id, %channel_id,

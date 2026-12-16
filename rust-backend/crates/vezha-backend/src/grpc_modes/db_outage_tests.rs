@@ -81,13 +81,19 @@ async fn dead_pool() -> (FaultyPostgres, PgPool) {
 }
 
 fn runtime_over(app: &TestApp, pool: PgPool) -> Arc<GrpcRuntimeState> {
-    Arc::new(GrpcRuntimeState::new(
-        pool,
-        app.state.agent_hub.clone(),
-        None,
-        crate::redis_stub::disabled_cache(),
-        None,
-    ))
+    let runtime = crate::bootstrap::config::open_agent_runtime(&pool.conn_str, 4)
+        .expect("the agent runtime over the pool's database");
+    Arc::new(
+        GrpcRuntimeState::new(
+            pool,
+            app.state.agent_hub.clone(),
+            None,
+            crate::redis_stub::disabled_cache(),
+            None,
+        )
+        // (VEZHA-29 S-RAW-7: the CA is the agent runtime's, the one of the app under test)
+        .with_agent_runtime(runtime),
+    )
 }
 
 /// `db()` itself, and `ca()` which goes through it: the fixed text, nothing of the pool error.
@@ -438,7 +444,21 @@ async fn a_failing_ca_initialisation_answers_a_fixed_text_and_logs_the_error() {
     let fake = FaultyPostgres::answering_every_query_with_an_error().await;
     let pool = PgPool::new(fake.url(), "vezha182-ca").await.unwrap();
     let app = TestApp::unconnected().await;
-    let runtime = runtime_over(&app, pool);
+    // (VEZHA-29 S-RAW-7: the CA is the agent runtime's; a live connection whose statements all fail is a runtime whose calls all fail with a
+    // statement error: the adapter's own connect would not survive an endpoint that answers every statement with an error)
+    let failing = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
+    failing.fail_with(Some(vezha_application::RepoError::Internal(
+        "SQLSTATE 57014, constraint fault_check_name".to_string(),
+    )));
+    let runtime = Arc::new(
+        (*runtime_over(&app, pool))
+            .clone()
+            .with_agent_runtime(failing),
+    );
     let marker = Uuid::new_v4();
 
     let status = async { runtime.ca().await.err() }

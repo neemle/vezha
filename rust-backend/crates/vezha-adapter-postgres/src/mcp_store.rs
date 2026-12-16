@@ -430,9 +430,13 @@ fn metadata_value(text: &str) -> Result<serde_json::Value, RepoError> {
         .map_err(|_| RepoError::Internal("the audit metadata is not a JSON text".into()))
 }
 
+/// The write-ahead row of a call, on an AUTOCOMMIT connection. Read with `get_results` (the WHOLE answer), never `get_result`: `get_result`
+/// takes the first row and drops the stream, so a COMMIT the server refuses AFTER that row (a deferred constraint trigger that raises) was
+/// answered `Ok(id)` for a row that was never stored, and the call ran with no audit row (S-RAW-12 QA, F-1; fixed in S-RAW-12b, pinned by
+/// `mcp_store_contract` and by the source scan `tests/get_result_on_writes.rs`).
 async fn insert_call_row(conn: &mut Conn, row: &AuditRow<'_>) -> Result<Uuid, RepoError> {
     let metadata = metadata_value(row.metadata_json)?;
-    Ok(diesel::insert_into(audit_log::table)
+    let ids = diesel::insert_into(audit_log::table)
         .values(&NewAudit {
             cluster_id: row.cluster_id,
             actor_type: Some("McpToken"),
@@ -444,8 +448,11 @@ async fn insert_call_row(conn: &mut Conn, row: &AuditRow<'_>) -> Result<Uuid, Re
             ip: row.ip,
         })
         .returning(audit_log::id)
-        .get_result::<Uuid>(conn)
-        .await?)
+        .get_results::<Uuid>(conn)
+        .await?;
+    ids.into_iter().next().ok_or_else(|| {
+        RepoError::Internal("the audit row of a call was inserted and no id came back".into())
+    })
 }
 
 async fn finish_call_row(conn: &mut Conn, id: Uuid, patch_json: &str) -> Result<u64, RepoError> {

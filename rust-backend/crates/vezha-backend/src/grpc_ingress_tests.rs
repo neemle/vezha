@@ -83,8 +83,12 @@ mod policy_refresh_tests;
 mod qa_d34d2_lookup_tests;
 mod qa_d34d2_trace_tests;
 mod qa_eux1_tests;
+mod qa_sraw7_agent_xdiff_tests;
+mod qa_sraw7_http_xdiff_tests;
 mod qa_vezha161;
 mod qa_vezha164;
+mod sraw7_agent_xdiff_tests;
+mod sraw7_http_xdiff_tests;
 mod telemetry_ingest_tests;
 mod vezha33_d3_qa_tests;
 
@@ -679,6 +683,11 @@ impl World {
             .find(|(n, _)| n == name)
             .map(|(_, id)| *id)
             .unwrap_or_else(|| panic!("no id named `{name}`"))
+    }
+
+    /// The agent runtime of the app under test (VEZHA-29 S-RAW-7: the policy, the licence and the pin of a hello are the port's now).
+    fn runtime(&self) -> &dyn vezha_application::AgentRuntime {
+        &*self.app.state.ports.agent_runtime
     }
 
     /// The normaliser that shows every named id as `<name-with-dashes>`.
@@ -12552,7 +12561,7 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
     assert!(w.ignore_reasons.is_empty(), "{w:?}");
     assert_eq!(w.effective_license, grpc::LicenseLevel::Total as i32);
     assert_eq!(
-        crate::grpc_modes::compute_license_days(&world.db, server).await,
+        crate::grpc_modes::compute_license_days(world.runtime(), server).await,
         30.0,
         "30 days left on the database's calendar"
     );
@@ -12576,7 +12585,7 @@ async fn the_database_time_zone_decides_which_licences_count_today() {
             );
         }
         assert_eq!(
-            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            crate::grpc_modes::compute_license_days(world.runtime(), server).await,
             expected_days,
             "days left of a licence ending at `{end}` in {zone}"
         );
@@ -12693,7 +12702,7 @@ async fn a_fresh_enrolment_is_active_under_its_trial_in_every_database_time_zone
             "{context}"
         );
         assert_eq!(
-            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            crate::grpc_modes::compute_license_days(world.runtime(), server).await,
             30.0,
             "{context}: days until the trial ends"
         );
@@ -12745,7 +12754,7 @@ async fn the_licence_check_and_the_day_count_agree_at_the_day_boundary_in_every_
                 "zone {zone}: `{end}`: {w:?}"
             );
             assert_eq!(
-                crate::grpc_modes::compute_license_days(&world.db, server).await,
+                crate::grpc_modes::compute_license_days(world.runtime(), server).await,
                 days,
                 "zone {zone}: days left of a licence ending at `{end}`"
             );
@@ -15546,7 +15555,7 @@ async fn the_licence_boundaries_are_the_databases_calendar_in_every_zone() {
                 wrong.push(format!("{label}: told {told}, expected {expected}"));
             }
             let days =
-                crate::grpc_modes::compute_license_days(&world.db, world.id("s_nolic")).await;
+                crate::grpc_modes::compute_license_days(world.runtime(), world.id("s_nolic")).await;
             if days != oracle_days(&[*lic]) {
                 wrong.push(format!(
                     "{label}: the metric says {days}, expected {}",
@@ -15608,7 +15617,7 @@ async fn fifty_assignments_of_mixed_levels_and_dates_are_resolved_like_the_oracl
             let expected = oracle_line(&lics);
             assert_eq!(told, expected, "zone {zone} seed {seed}");
             assert_eq!(
-                crate::grpc_modes::compute_license_days(&world.db, world.id("s_nolic")).await,
+                crate::grpc_modes::compute_license_days(world.runtime(), world.id("s_nolic")).await,
                 oracle_days(&lics),
                 "the metric, zone {zone} seed {seed}"
             );
@@ -15969,7 +15978,7 @@ async fn the_total_gate_the_shown_level_and_the_metric_follow_the_handshake_reso
     let mut wrong = Vec::new();
     for (label, lics, shown, gate_passes) in cases {
         give_licences(&world, "s_nolic", &lics).await;
-        let level = crate::try_effective_license_level(&world.db, server)
+        let level = crate::licence_level_through_port(&world.app.state, server)
             .await
             .expect("the lookup works");
         let gate = crate::require_total_license(&world.app.state, server).await;
@@ -15983,7 +15992,7 @@ async fn the_total_gate_the_shown_level_and_the_metric_follow_the_handshake_reso
                 if gate_passes { "pass" } else { "refuse" }
             ));
         }
-        let days = crate::grpc_modes::compute_license_days(&world.db, server).await;
+        let days = crate::grpc_modes::compute_license_days(world.runtime(), server).await;
         if days != oracle_days(&lics) {
             wrong.push(format!(
                 "{label}: the metric says {days}, expected {}",
@@ -16064,7 +16073,7 @@ async fn the_metric_counts_only_licences_that_licence_the_server() {
     for (label, lics, expected) in cases {
         give_licences(&world, "s_nolic", &lics).await;
         assert_eq!(
-            crate::grpc_modes::compute_license_days(&world.db, server).await,
+            crate::grpc_modes::compute_license_days(world.runtime(), server).await,
             expected,
             "{label}"
         );

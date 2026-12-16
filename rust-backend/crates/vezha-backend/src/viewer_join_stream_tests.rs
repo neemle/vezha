@@ -577,6 +577,8 @@ fn the_composition_of_the_ports_names_every_port_and_has_no_placeholder_tail() {
         "telemetry_viewers",
         "cluster_access",
         "mcp_store",
+        "server_registry",
+        "agent_runtime",
     ] {
         assert!(
             fields.iter().any(|f| f == must),

@@ -1555,7 +1555,7 @@
         }
       }
     },
-    "/api/audit/cluster/{cluster_id}": {
+    "/api/clusters/{cluster_id}/audit": {
       "get": {
         "summary": "Get paginated audit logs for cluster",
         "tags": ["Audit"],

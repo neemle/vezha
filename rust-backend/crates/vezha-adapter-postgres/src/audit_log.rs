@@ -194,6 +194,26 @@ impl PgAuditLog {
     fn read_pool(&self) -> &PgPool {
         self.read_pool.as_ref().unwrap_or(&self.pool)
     }
+
+    /// What the call of [`AuditLog::append`] ends as, from what [`answered_within`] saw of the task of its insert (VEZHA-29 S-RAW-13f,
+    /// QE-F7 of the S-RAW-13e QA: the mapping was inline in `append`, where no test could reach a task that ends without an answer on a
+    /// real server, so the plants "a task that ended without an answer is told STORED" and "a failed write is told stored" survived the
+    /// tests that were written for it; it is the same code, a method, and `tests` below runs every arm): the task's own outcome is the
+    /// call's (a failed write is the port's error, never `Ok`), a write cut at the caller's bound is counted once and is
+    /// `Unanswered`, and a task that ended without an answer is an ERROR, never a stored row.
+    fn appended(&self, answered: Answered<Result<(), PortError>>) -> Result<(), PortError> {
+        match answered {
+            Answered::In(outcome) => outcome,
+            Answered::Cut => {
+                self.cut_writes
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Err(RepoError::Unavailable(Unavailable::Unanswered).into())
+            }
+            Answered::TaskEnded => Err(PortError::Internal(
+                "the task of the audit write ended without an answer".into(),
+            )),
+        }
+    }
 }
 
 /// The database's instant for the domain's (microseconds survive; the domain's range is inside `timestamptz`'s).
@@ -526,17 +546,7 @@ impl AuditLog for PgAuditLog {
             .await;
             finish(conn, result)
         };
-        match answered_within(self.write_bound(), insert).await {
-            Answered::In(outcome) => outcome,
-            Answered::Cut => {
-                self.cut_writes
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                Err(RepoError::Unavailable(Unavailable::Unanswered).into())
-            }
-            Answered::TaskEnded => Err(PortError::Internal(
-                "the task of the audit write ended without an answer".into(),
-            )),
-        }
+        self.appended(answered_within(self.write_bound(), insert).await)
     }
 
     async fn page(
@@ -662,6 +672,56 @@ mod tests {
             Duration::from_millis(15_100),
             "never above the pool's statement bound"
         );
+    }
+
+    fn a_log_that_dials_nothing() -> PgAuditLog {
+        let config = crate::config::PgConfig::new("postgres://u@127.0.0.1:1/db", 1)
+            .expect("a usable connection string");
+        PgAuditLog::new(PgPool::build(&config).expect("a lazy pool dials nothing"))
+    }
+
+    /// VEZHA-29 S-RAW-13f (QE-F7 of the S-RAW-13e QA), plain tier, no clock, no server: every way the task of a write can end is the call's
+    /// answer. The plants that survived the whole tier of S-RAW-13e die here: **a task that ended without an answer told STORED** (the
+    /// arm `TaskEnded => Ok(())`: a silent loss no row can show) and **a FAILED write told stored** (`In(_) => Ok(())`, which only the
+    /// adapter's older contract binary caught), and a cut write that is not counted, or counted twice, or counted for a task that ended.
+    #[tokio::test]
+    async fn the_task_of_a_write_ends_the_call_as_what_it_answered_never_as_stored_unless_it_stored()
+     {
+        let log = a_log_that_dials_nothing();
+        assert_eq!(log.appended(Answered::In(Ok(()))), Ok(()));
+        let refused = PortError::Internal("the server refused the row".into());
+        assert_eq!(
+            log.appended(Answered::In(Err(refused.clone()))),
+            Err(refused),
+            "a write the server refused is the port's error, not a stored row"
+        );
+        let lost = PortError::ConnectionLost;
+        assert_eq!(
+            log.appended(Answered::In(Err(lost.clone()))),
+            Err(lost),
+            "and so is a connection lost under it"
+        );
+        assert_eq!(log.cut_writes(), 0, "nothing was cut yet");
+        // a task that ended without an answer (it panicked, or its runtime stopped): an error that says so, not a stored row, not a cut
+        let ended = log.appended(Answered::TaskEnded);
+        assert!(
+            matches!(&ended, Err(PortError::Internal(text)) if text.contains("ended without an answer")),
+            "a task that ended without an answer is an error: {ended:?}"
+        );
+        assert_eq!(log.cut_writes(), 0, "a task that ended is not a cut write");
+        // a write cut at the caller's bound: unanswered, which the port reads as a connection lost (what the caller counts as
+        // `insert failed`: the row may still be stored later, an over-count), and counted ONCE
+        assert_eq!(
+            log.appended(Answered::Cut),
+            Err(PortError::ConnectionLost),
+            "a cut write is a connection lost to its caller"
+        );
+        assert_eq!(log.cut_writes(), 1, "counted once");
+        let _ = log.appended(Answered::Cut);
+        assert_eq!(log.cut_writes(), 2, "once for each");
+        // the answers that are not cuts left the count where it was
+        let _ = log.appended(Answered::In(Ok(())));
+        assert_eq!(log.cut_writes(), 2);
     }
 
     /// VEZHA-29 S-RAW-13d (QC-F5 of the S-RAW-13c QA), plain tier, paused clock: a page that finds every place taken is refused as BUSY

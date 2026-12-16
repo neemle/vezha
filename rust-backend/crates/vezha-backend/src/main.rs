@@ -54,6 +54,8 @@ mod agent_gateway_differential_tests;
 mod agent_gateway_golden_tests;
 #[cfg(test)]
 mod agent_hub_tests;
+#[cfg(test)]
+mod agent_pool_budget_tests;
 mod agent_relay;
 #[cfg(test)]
 mod agent_send_qa_tests;
@@ -262,6 +264,18 @@ mod mcp_sraw3_xdiff_tests;
 #[cfg(test)]
 mod mcp_store_tests;
 #[cfg(test)]
+mod qa_sraw7_pool_tests;
+#[cfg(test)]
+mod server_delete_fixtures_tests;
+#[cfg(test)]
+mod sraw7_lab_tests;
+#[cfg(test)]
+mod sraw7b_zone_tests;
+#[cfg(test)]
+pub(crate) use server_delete_fixtures_tests::{
+    DELETE_SERVER_SQL, LEGACY_ENROLLMENT_OTPS_PROBE_SQL,
+};
+#[cfg(test)]
 mod mcp_tl_tests;
 #[cfg(test)]
 mod mcp_unfinished_gauge_tests;
@@ -316,6 +330,8 @@ mod nonce_cache_tests;
 mod notification_channel_kinds_tests;
 #[cfg(test)]
 mod notification_channels_tests;
+#[cfg(test)]
+mod notifications_sraw12_xdiff_tests;
 mod notify;
 #[cfg(test)]
 mod oidc_stub;
@@ -360,6 +376,8 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
+mod qa_sraw12b_mcp_commit_refusal_tests;
+#[cfg(test)]
 mod qa_sraw13_faults_tests;
 #[cfg(test)]
 mod qa_sraw13_latency_tests;
@@ -391,6 +409,10 @@ mod sraw13d_lab_tests;
 mod sraw13d_tests;
 #[cfg(test)]
 mod sraw13e_db_tests;
+#[cfg(test)]
+mod sraw13f_db_tests;
+#[cfg(test)]
+mod sraw13f_tests;
 #[cfg(test)]
 mod vezha33_f2_tests;
 #[cfg(test)]
@@ -499,6 +521,10 @@ mod socket_harness;
 mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
+#[cfg(test)]
+mod sraw12_test_store_tests;
+#[cfg(test)]
+mod sraw12_xdiff_glue;
 #[cfg(test)]
 mod sraw2c_tests;
 mod startup;
@@ -796,9 +822,11 @@ mod tests {
             // VEZHA-33 D1 QA (finding 4): the pool's `0x00090001` is a 503 (`ApiError::pool_unavailable`),
             // for the handler's own pool lookup and for `pool.get()` alike. Swagger documents it as
             // the 503 of the shared `ServiceUnavailable` response and never under 500.
+            // (VEZHA-29 S-RAW-12: the handlers reach the database through the ports, whose `Unavailable` is the same fixed 503 by
+            // `repo_api_error`/`ApiError::pool_unavailable`; the in-tree pool's own checkout is no longer in these two handlers)
             assert!(
-                body.contains("pool.get().await?"),
-                "{route}: the handler is expected to answer the pool's 503 (the checkout of a connection)"
+                body.contains("pool.get().await?") || body.contains("repo_api_error("),
+                "{route}: the handler is expected to answer the pool's 503 (the checkout of a connection, or the port's Unavailable)"
             );
             assert!(
                 source.contains(

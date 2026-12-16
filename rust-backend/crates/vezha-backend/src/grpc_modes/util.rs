@@ -30,9 +30,13 @@ pub(super) fn parse_env_i32(key: &str, default_value: i32) -> i32 {
         .unwrap_or(default_value)
 }
 
+/// The one text of every database failure an unauthenticated peer is told (VEZHA-182), the only place it is spelled: `db_status` (the driver's
+/// error) and `port_status` (the agent runtime port's) both build it from here.
+const DATABASE_OPERATION_FAILED: &str = "[0x000C000D] database operation failed";
+
 pub(super) fn db_status(err: tokio_postgres::Error) -> Status {
     error!(error = %crate::error_chain(&err), "grpc database operation failed");
-    let mut status = fixed(Code::Internal, "[0x000C000D] database operation failed");
+    let mut status = fixed(Code::Internal, DATABASE_OPERATION_FAILED);
     // The class is decided HERE, where the driver's error is still typed (VEZHA-231). The text
     // is one fixed text for every database failure (VEZHA-182) and says nothing about the class;
     // the marker travels in the status's in-process `source`, which tonic never puts on the wire.
@@ -40,6 +44,40 @@ pub(super) fn db_status(err: tokio_postgres::Error) -> Status {
         status.set_source(Arc::new(LostConnection));
     }
     status
+}
+
+/// The answer to a failed call of the AGENT RUNTIME port (VEZHA-29 S-RAW-7), the counterpart of [`db_status`] for the port: the same fixed
+/// texts an unauthenticated peer was always told (VEZHA-182), the cause in the server log. No connection could be had (the pool is held
+/// off, full, the database is down) is `[0x000C0001] database unavailable`, logged at most once per 10 s with the count held back (as
+/// `GrpcRuntimeState::db` did); every other failure is `[0x000C000D] database operation failed`, and a connection cut under the statement
+/// carries the [`LostConnection`] marker, so `retry_once_if_closed` still sees what it always saw.
+pub(super) fn port_status(err: vezha_application::RepoError) -> Status {
+    use vezha_application::RepoError as Failure;
+    // (a test process asks for every line: the gate of a process is shared by all its tests; the interval itself is the product's)
+    static UNAVAILABLE_LOG: crate::log_gate::IntervalGate =
+        crate::log_gate::IntervalGate::new(if cfg!(test) {
+            StdDuration::ZERO
+        } else {
+            StdDuration::from_secs(10)
+        });
+    match err {
+        Failure::Unavailable(_) | Failure::Overloaded => {
+            match UNAVAILABLE_LOG.due(std::time::Instant::now()) {
+                Some(0) => error!(%err, "grpc: business database unavailable"),
+                Some(held_back) => error!(%err, held_back, "grpc: business database unavailable"),
+                None => {}
+            }
+            fixed(Code::Internal, "[0x000C0001] database unavailable")
+        }
+        other => {
+            error!(error = %other, "grpc database operation failed");
+            let mut status = fixed(Code::Internal, DATABASE_OPERATION_FAILED);
+            if matches!(other, Failure::ConnectionLost) {
+                status.set_source(Arc::new(LostConnection));
+            }
+            status
+        }
+    }
 }
 
 /// The class of a database failure that is a connection that was closed or reset, as opposed to

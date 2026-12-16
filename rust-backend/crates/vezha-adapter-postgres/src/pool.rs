@@ -201,10 +201,23 @@ impl PgPool {
             let mut manager_config = ManagerConfig::<Conn>::default();
             manager_config.recycling_method = method;
             let counters = activity.clone();
+            let database_zone = config.database_time_zone;
             manager_config.custom_setup = Box::new(move |url| {
                 let counters = counters.clone();
                 Box::pin(async move {
                     let mut connection = Conn::establish(url).await?;
+                    if database_zone {
+                        // diesel-async has set the session to UTC: a NULL value is the RESET to what the session started with, the
+                        // database's own zone
+                        diesel::select(crate::functions::set_config(
+                            "TimeZone",
+                            None::<String>,
+                            false,
+                        ))
+                        .execute(&mut connection)
+                        .await
+                        .map_err(|e| diesel::ConnectionError::BadConnection(e.to_string()))?;
+                    }
                     connection.set_instrumentation(counters.instrumentation());
                     Ok(connection)
                 })

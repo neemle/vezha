@@ -256,11 +256,40 @@ fn symbolic_instant(world: &World, secs: i64) -> String {
     format!("today 00:00 + {}s", secs - midnight)
 }
 
+/// The probe of the policy read since VEZHA-29 S-RAW-7 (the statements moved behind the `AgentRuntime` port): the adapter's runtime on a
+/// pool of its own, whose own counter of STATEMENTS STARTED (`PoolActivity`, counted by the adapter's connections, nobody else's) is what
+/// `transactions:` shows. Every statement of the old probe ran in a transaction of its own, so for the statements that succeed the
+/// number is the old number; a statement that FAILS used to be a rollback, not a commit, and is counted here (the scenarios with a failing
+/// statement are the lines that moved: TESTING.md `## VEZHA-29 S-RAW-7`).
+struct CountedRuntime {
+    /// Named `client` so that the probes read as they did.
+    client: vezha_adapter_postgres::PgAgentRuntime,
+    activity: Arc<vezha_adapter_postgres::PoolActivity>,
+}
+
+impl CountedRuntime {
+    async fn connect(url: &str) -> CountedRuntime {
+        let config = crate::bootstrap::config::agent_pool_config(url, 4)
+            .expect("the agent pool's configuration");
+        let repositories =
+            vezha_adapter_postgres::PgAgentRepositories::lazy(&config).expect("the agent runtime");
+        CountedRuntime {
+            activity: repositories.pool().activity(),
+            client: repositories.runtime,
+        }
+    }
+
+    /// The statements this runtime's connections started so far.
+    async fn commits(&self) -> i64 {
+        self.activity.counts().statements as i64
+    }
+}
+
 struct Trace {
     out: String,
     overhead: i64,
-    /// The probe's own session: what it commits is what `transactions:` shows.
-    session: Arc<CountedSession>,
+    /// The probe's own runtime: the statements it started are what `transactions:` shows.
+    session: Arc<CountedRuntime>,
     /// Sort the lines of a scenario (the order of two lines is not what most scenarios pin).
     sorted: bool,
 }
@@ -308,7 +337,7 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
     let world = World::create().await;
     let reader = build_geoip(&geo_entries());
     // the probe runs on a session of its own, whose commits are counted by the connection (see the module text)
-    let session = Arc::new(CountedSession::connect(test_db_url(&world)).await);
+    let session = Arc::new(CountedRuntime::connect(test_db_url(&world)).await);
     // what two consecutive `commits()` cost by themselves (the barrier statement of the second read)
     let c0 = session.commits().await;
     let c1 = session.commits().await;
@@ -488,10 +517,16 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
         .await;
     t.run(
         &world,
-        "the owner's IP policy cannot be read: Allow, the policy is complete",
+        // VEZHA-29 S-RAW-7 (the one deliberate change of behaviour of the move): the read of the owner's mismatch policy FAILS CLOSED with
+        // the fixed status; it used to be read as `Allow` and the policy was complete (a gate that read "Allow" from a failed read)
+        "the owner's IP policy cannot be read: the policy fails closed with the fixed status",
         policy("s_pinned_reject", Some("198.51.100.7"), false),
     )
     .await;
+    // (put back, so that the scenarios that follow fail for their own statement and not for this one)
+    world
+        .exec("ALTER TABLE app_users RENAME COLUMN ip_mismatch_policy_x TO ip_mismatch_policy")
+        .await;
     world.exec("DROP TABLE global_geo_blocks").await;
     t.run(
         &world,
@@ -521,7 +556,7 @@ async fn qa_the_policy_read_costs_the_same_statements_and_writes_the_same_log_li
     // one visible change of the split (finding Q3 of the QA review); no line was added, dropped or changed.
     let world2 = World::create().await;
     world2.seed_geo_rules().await;
-    let session2 = Arc::new(CountedSession::connect(test_db_url(&world2)).await);
+    let session2 = Arc::new(CountedRuntime::connect(test_db_url(&world2)).await);
     let mut ordered = Trace {
         out: String::new(),
         overhead: t.overhead,
@@ -561,7 +596,7 @@ fn test_db_url(world: &World) -> &str {
         .url()
 }
 
-async fn policy_of_unknown(session: &CountedSession) -> String {
+async fn policy_of_unknown(session: &CountedRuntime) -> String {
     crate::grpc_modes::resolve_server_policy_probe(
         &session.client,
         Uuid::nil(),

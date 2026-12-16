@@ -620,6 +620,12 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
     let repositories =
         vezha_adapter_postgres::PgRepositories::lazy(&directory, &favorites, &account)
             .expect("the repositories");
+    // (VEZHA-29 S-RAW-7: the agent runtime's pool of its own, as the composition root builds it)
+    let mut agent = crate::bootstrap::config::agent_pool_config(url, size)
+        .expect("the agent pool's configuration");
+    agent.reconnect_backoff = std::time::Duration::ZERO;
+    let agent =
+        vezha_adapter_postgres::PgAgentRepositories::lazy(&agent).expect("the agent runtime");
     let mut owned = (*state).clone();
     owned.ports = Arc::new(vezha_application::Ports {
         favorites: Arc::new(repositories.favorites),
@@ -627,6 +633,10 @@ fn repositories_without_hold_off(state: Arc<AppState>, url: Option<&str>) -> Arc
         cluster_access: Arc::new(repositories.access),
         audit_log: Arc::new(audit.audit),
         mcp_store: Arc::new(repositories.mcp),
+        personal_channels: Arc::new(repositories.personal_channels),
+        mail_guard: Arc::new(repositories.mail_guard),
+        server_registry: Arc::new(repositories.servers),
+        agent_runtime: Arc::new(agent.runtime),
         ..(*owned.ports).clone()
     });
     Arc::new(owned)

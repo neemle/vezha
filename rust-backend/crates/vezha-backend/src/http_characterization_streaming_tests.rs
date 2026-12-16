@@ -15632,6 +15632,16 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
         &dirs,
     )
     .await;
+    // VEZHA-29 S-RAW-7: the agent's refresh used to put a statement on the in-tree pool's connection while the network was down and tell the
+    // pool, which closed the swallowed connection; the refresh is the agent runtime's now (a pool of its own), nothing tells the in-tree
+    // pool, and the close row of the terminal (`write_audit_log_on_pool`) met the swallowed connection idle for less than the 5 s of
+    // REAL time that make the pool verify it. The test asks the pool to verify every connection it hands out (what 5 s of idleness do).
+    built
+        .app
+        .state
+        .business_db
+        .clone()
+        .with_verification(Duration::ZERO, Duration::from_secs(1));
     let (mut terminal, _session) = open_tunnel(&built, Who::ClusterAdmin, TERMINAL_PATH, 8).await;
     let mut stream = open_sse(&built, Who::Viewer, LIVE).await;
     assert_eq!(
@@ -15669,9 +15679,12 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
         .await
         .expect("block the member and the platform admin");
     endpoint.blackhole();
+    // (VEZHA-29 S-RAW-12: the ordinary request of this test is one that holds a connection of the IN-TREE pool, as the channel list did
+    // before it moved to the adapter's pool: `GET /api/alert-rules` is still on the in-tree pool (S-RAW-4 moves it: then this probe
+    // needs another route that is)
     let stuck_before = tokio::spawn({
         let headers = auth(&built, Who::Owner);
-        async move { get_status_line(addr, "/api/notifications/channels", &headers).await }
+        async move { get_status_line(addr, "/api/alert-rules", &headers).await }
     });
 
     // tick 1: its statements go into the hole and wait ... then the bound runs out
@@ -15736,7 +15749,7 @@ async fn db_a_blackhole_cannot_hold_the_real_sessions_of_removed_users_past_the_
     let answered = http_request(
         addr,
         "GET",
-        "/api/notifications/channels",
+        "/api/alert-rules",
         &auth(&built, Who::Owner),
         &[],
     )

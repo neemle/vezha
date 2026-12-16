@@ -26,7 +26,8 @@ use uuid::Uuid;
 use vezha_adapter_postgres::PgMcpStore;
 use vezha_application::RepoError;
 use vezha_application::mcp_store::{
-    AdminAuditRow, McpStore, MintOutcome, MintToken, NewToken, SettingsVerdict, Step, TokenBrief,
+    AdminAuditRow, AuditRow, McpStore, MintOutcome, MintToken, NewToken, SettingsVerdict, Step,
+    TokenBrief,
 };
 use vezha_application::testing::{McpFixture, McpServerSpec, port_contract_mcp_store};
 
@@ -557,4 +558,64 @@ async fn a_unit_waits_behind_the_lock_the_old_statement_took() {
             .unwrap()
             .expect("the unit completes once the lock is free");
     }
+}
+
+const DEFER_AUDIT: &str = "CREATE FUNCTION s12b_raise() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'planted at the commit' USING ERRCODE = 'P0001'; END $$; \
+     CREATE CONSTRAINT TRIGGER s12b_defer_audit AFTER INSERT OR UPDATE ON audit_log DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE FUNCTION s12b_raise();";
+
+/// VEZHA-29 S-RAW-12b (finding F-1 of the S-RAW-12 QA): the write-ahead audit row of an MCP call is an AUTOCOMMIT `INSERT .. RETURNING id`.
+/// diesel-async's `get_result` takes the first row and drops the stream, so a COMMIT the server refuses AFTER that row was answered
+/// `Ok(id)` for a row that was never stored, and the call was performed with no audit row. A DEFERRED constraint trigger that raises fires
+/// at the COMMIT, after the row went out: the insert must be an ERROR and the table must hold nothing; the same statement without the
+/// trigger answers an id and stores the row (the control), and the finish of a row (an `UPDATE`, read by its row count) is an error too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_write_ahead_audit_row_is_an_error_when_the_commit_refuses_it() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let (store, fx) = world(&db).await;
+    let owner = fx.user().await;
+    let cluster = fx.cluster(owner).await;
+    let metadata = r#"{"status":"started","tool":"read_file"}"#;
+    let call = AuditRow {
+        cluster_id: cluster,
+        actor_id: owner,
+        action: "McpCall",
+        resource_type: "Cluster",
+        resource_id: Some(cluster),
+        status: "started",
+        metadata_json: metadata,
+        ip: None,
+    };
+    // the control: without the trigger the row is stored and its id is answered
+    let id = store
+        .insert_audit_row(&call)
+        .await
+        .expect("a row with no trigger");
+    assert_eq!(fx.audit(cluster).await.len(), 1, "the control row");
+
+    plant(&db, DEFER_AUDIT).await;
+    let refused = store.insert_audit_row(&call).await;
+    assert!(
+        refused.is_err(),
+        "an audit row the server rolled back at its COMMIT was answered {refused:?}: the call would run with no audit row"
+    );
+    assert_eq!(
+        fx.audit(cluster).await.len(),
+        1,
+        "the refused row was stored (or the control row went)"
+    );
+    // the finish of a row: an UPDATE read by its row count, refused at the COMMIT too, and the row stays as it was
+    let finished = store.finish_audit_row(id, "ok", r#"{"status":"ok"}"#).await;
+    assert!(
+        finished.is_err(),
+        "the finish of a row the server refused at its COMMIT answered {finished:?}"
+    );
+    let rows = fx.audit(cluster).await;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows[0].status.as_deref(),
+        Some("started"),
+        "the refused finish changed the row"
+    );
 }

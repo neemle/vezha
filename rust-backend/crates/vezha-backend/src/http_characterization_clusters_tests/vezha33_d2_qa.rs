@@ -397,7 +397,7 @@ async fn a_pause_or_an_update_that_loses_its_row_to_the_delete_answers_the_unifo
                     &built,
                     "SELECT count(*)::text FROM pg_stat_activity \
                      WHERE datname = current_database() AND wait_event_type = 'Lock' \
-                       AND query ILIKE 'UPDATE servers SET%'",
+                       AND query ILIKE 'UPDATE \"servers\" SET%'",
                 )
                 .await;
                 if n.parse::<u32>().unwrap_or(0) >= 1 {

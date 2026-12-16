@@ -11,9 +11,7 @@ use super::agent_frames::{
     AgentFrameStats, LAST_SEEN_REFRESH_INTERVAL, LAST_SEEN_UPDATE_BOUND, LastSeenRefresher,
 };
 use super::*;
-use crate::PgPool;
 use crate::db_fault_harness::FaultyPostgres;
-use std::sync::atomic::AtomicU64;
 
 /// The runtime's clock, moved by `by` and resumed at once (the pattern of `jump_clock` of the
 /// ingress suite): a timer of the code fires, real I/O goes on.
@@ -192,18 +190,18 @@ fn the_payload_match_of_the_stream_handler_has_no_catch_all_arm() {
 /// A refresher on a fake database, and the pieces a test reads.
 struct Rig {
     fake: FaultyPostgres,
-    pool: PgPool,
     hub: Arc<AgentHub>,
     refresher: LastSeenRefresher,
 }
 
 async fn rig(fake: FaultyPostgres) -> Rig {
-    let pool = PgPool::new(fake.url(), "vezha173").await.unwrap();
     let hub = AgentHub::new();
-    let refresher = LastSeenRefresher::new(pool.clone(), Uuid::new_v4(), hub.agent_frames.clone());
+    // (VEZHA-29 S-RAW-7: the refresh is the agent runtime's statement, on a pool of the adapter over the same endpoint)
+    let runtime = crate::bootstrap::config::open_agent_runtime(fake.url(), 8)
+        .expect("the agent runtime over the faulty endpoint");
+    let refresher = LastSeenRefresher::new(runtime, Uuid::new_v4(), hub.agent_frames.clone());
     Rig {
         fake,
-        pool,
         hub,
         refresher,
     }
@@ -276,74 +274,64 @@ async fn the_refresh_starts_one_statement_per_window_and_never_waits_for_the_dat
     .await;
 }
 
-/// A statement the database answers with an error is counted and logged, not retried before the
-/// next window, and nothing reaches the caller (it has no way to see it).
+/// The refresher over the DOUBLE of the agent runtime (VEZHA-29 S-RAW-7): the rules of the refresh that belong to the backend (its rate, its
+/// bound, what it counts, that it does not try while the store holds off or retries inside a window) are tested against a runtime whose
+/// behaviour the test scripts; what the adapter's statement does is the contract and the database tier's.
+fn double_rig() -> (
+    Arc<vezha_application::testing::InMemoryAgentRuntime>,
+    Arc<AgentHub>,
+    LastSeenRefresher,
+) {
+    let runtime = Arc::new(vezha_application::testing::InMemoryAgentRuntime::new(
+        Arc::new(vezha_application::testing::ManualClock::at_unix(
+            1_798_761_600,
+        )),
+    ));
+    let hub = AgentHub::new();
+    let refresher =
+        LastSeenRefresher::new(runtime.clone(), Uuid::new_v4(), hub.agent_frames.clone());
+    (runtime, hub, refresher)
+}
+
+/// A refresh the store answers with an error is counted and logged, not retried before the next window, and nothing reaches the caller
+/// (it has no way to see it).
 #[tokio::test]
 async fn a_failed_refresh_is_counted_and_not_retried_inside_the_window() {
-    let mut rig = rig(FaultyPostgres::answering_every_query_with_an_error().await).await;
+    let (runtime, hub, mut refresher) = double_rig();
+    runtime.fail_with(Some(vezha_application::RepoError::ConnectionLost));
     past_the_window().await;
     for _ in 0..1_000 {
-        rig.refresher.alive();
+        refresher.alive();
     }
     poll_until("the failure to be counted", || {
-        rig.hub.agent_frame_stats().last_seen_failed >= 1
+        hub.agent_frame_stats().last_seen_failed >= 1
     })
     .await;
     tokio::time::sleep(StdDuration::from_millis(200)).await;
-    let stats = rig.hub.agent_frame_stats();
+    let stats = hub.agent_frame_stats();
     assert_eq!(
         stats.last_seen_failed, 1,
         "one failure, one statement: {stats:?}"
     );
     assert_eq!(stats.last_seen_written, 0);
+    assert_eq!(runtime.touch_calls(), 1, "not one call per frame");
 }
 
-/// A clock for the pool's hold-off that only the test moves.
-#[derive(Clone)]
-struct ManualClock {
-    base: std::time::Instant,
-    elapsed_ms: Arc<AtomicU64>,
-}
-
-impl ManualClock {
-    fn as_clock(&self) -> crate::BackoffClock {
-        let this = self.clone();
-        Arc::new(move || {
-            this.base + StdDuration::from_millis(this.elapsed_ms.load(Ordering::SeqCst))
-        })
-    }
-}
-
-/// VEZHA-214: a pool in its hold-off after a failed reconnect is not asked: no statement reaches
-/// the database and the skip is counted; once the hold-off is over the next window's refresh
-/// runs.
+/// VEZHA-214: a store in its hold-off after a failed connect is not asked: no call is made and the skip is counted; once the hold-off is
+/// over the next window's refresh runs.
 #[tokio::test]
-async fn no_statement_is_sent_while_the_pool_is_cooling_down() {
-    let fake = FaultyPostgres::never_answering_a_query().await;
-    let clock = ManualClock {
-        base: std::time::Instant::now(),
-        elapsed_ms: Arc::new(AtomicU64::new(0)),
-    };
-    let window = StdDuration::from_secs(60);
-    let pool = PgPool::new(fake.url(), "vezha173")
-        .await
-        .unwrap()
-        .with_reconnect_settings(StdDuration::from_secs(1), window, clock.as_clock());
-    let hub = AgentHub::new();
-    let mut refresher =
-        LastSeenRefresher::new(pool.clone(), Uuid::new_v4(), hub.agent_frames.clone());
-
-    pool.health.backoff.failed();
-    assert!(pool.cooling_down(), "premise: the pool is in its hold-off");
+async fn no_statement_is_sent_while_the_store_is_backing_off() {
+    let (runtime, hub, mut refresher) = double_rig();
+    runtime.set_backing_off(true);
     past_the_window().await;
     for _ in 0..1_000 {
         refresher.alive();
     }
     tokio::time::sleep(StdDuration::from_millis(300)).await;
     assert_eq!(
-        fake.swallowed(),
+        runtime.touch_calls(),
         0,
-        "no statement while the pool is cooling down"
+        "no call while the store backs off"
     );
     let stats = hub.agent_frame_stats();
     assert_eq!(stats.last_seen_skipped_cooling, 1, "{stats:?}");
@@ -353,41 +341,41 @@ async fn no_statement_is_sent_while_the_pool_is_cooling_down() {
         "{stats:?}"
     );
 
-    // the hold-off is over: the next window's refresh is sent
-    clock
-        .elapsed_ms
-        .fetch_add(window.as_millis() as u64 + 1, Ordering::SeqCst);
-    assert!(!pool.cooling_down());
+    // the hold-off is over: the next window's refresh is made
+    runtime.set_backing_off(false);
     past_the_window().await;
     for _ in 0..10 {
         refresher.alive();
     }
-    poll_until("the statement after the hold-off", || fake.swallowed() > 0).await;
+    poll_until("the call after the hold-off", || runtime.touch_calls() == 1).await;
+    poll_until("the refresh to be counted", || {
+        hub.agent_frame_stats().last_seen_written == 1
+    })
+    .await;
 }
 
-/// A refresh never reconnects: a pool whose connection is gone is skipped (counted), the
-/// database is not asked to accept a new connection for it (reconnecting is the work of the
-/// callers that need an answer, the stream's policy loop among them).
+/// A refresh that finds no connection to be had (the store's `Unavailable`: the pool is full or held off) is SKIPPED and counted, not a
+/// failure and not retried inside the window: reconnecting is the work of the callers that need an answer, the stream's policy loop among
+/// them.
 #[tokio::test]
-async fn a_refresh_does_not_reconnect_a_pool_whose_connection_is_gone() {
-    let mut rig = rig(FaultyPostgres::answering_every_query_with_an_error().await).await;
-    rig.fake.cut();
-    poll_until("the connection to close", || {
-        rig.pool.all_connections_closed()
-    })
-    .await;
-    let attempts = rig.fake.accepted();
+async fn a_refresh_that_finds_no_connection_is_skipped_counted_and_not_retried() {
+    let (runtime, hub, mut refresher) = double_rig();
+    runtime.fail_with(Some(vezha_application::RepoError::Unavailable(
+        "no connection".to_string(),
+    )));
     past_the_window().await;
     for _ in 0..100 {
-        rig.refresher.alive();
+        refresher.alive();
     }
     poll_until("the skip to be counted", || {
-        rig.hub.agent_frame_stats().last_seen_skipped_unavailable == 1
+        hub.agent_frame_stats().last_seen_skipped_unavailable == 1
     })
     .await;
-    assert_eq!(rig.fake.accepted(), attempts, "no reconnect attempt");
-    let stats = rig.hub.agent_frame_stats();
+    tokio::time::sleep(StdDuration::from_millis(200)).await;
+    let stats = hub.agent_frame_stats();
     assert_eq!((stats.last_seen_failed, stats.last_seen_written), (0, 0));
+    assert_eq!(stats.last_seen_skipped_unavailable, 1, "{stats:?}");
+    assert_eq!(runtime.touch_calls(), 1, "one call, no retry");
 }
 
 mod qa;

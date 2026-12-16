@@ -788,41 +788,83 @@ async fn qac_db_sixty_four_writers_through_black_hole_flaps_lose_nothing_silentl
 // cancellation at every instant: the call has one outcome, the pool serves the next
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The write is dropped (a `timeout` of a few hundred microseconds to a few milliseconds, which lands at every await point of the checkout,
-/// the prepare, the bind and the answer): a call that returned Ok is stored once; a dropped call is stored zero or one time, never two;
-/// and the pool serves the very next call.
-#[tokio::test]
+/// The write is dropped after a NUMBER OF POLLS (VEZHA-29 S-RAW-13f, QE-F6 of the S-RAW-13e QA: it used to be dropped by a `timeout` of 50
+/// microseconds to 5 milliseconds, which on a loaded host completed none of the 400 and failed "the sweep must cover both sides"; a
+/// threshold in time is a flake by construction). The future is polled `n` times by hand, the task yielding between the polls so that the
+/// connection and the server make progress, and dropped if it has not ended: `n` = 0 drops it before its first poll (a call dropped
+/// unstarted: ALWAYS dropped, never stored), a few polls drop it at one await point after another of the checkout, the prepare, the bind
+/// and the answer, and the rounds that poll to the end are ALWAYS completed, so the sweep covers both sides on any host, by
+/// construction and not by luck. A call that returned Ok is stored once; a dropped call is stored zero or one time, never two (the insert of
+/// a dropped call is a task of its own since S-RAW-13e and may still finish: it is counted at the end, after the pool is quiet); and the
+/// pool serves the very next call.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
 async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_pool_serves_the_next()
 {
+    use std::future::Future;
+    use std::task::Poll;
+    /// Polls `call` at most `polls` times (`None`: to the end), a yield between two polls; `Some(result)` if it ended, `None` if it
+    /// was dropped. The only net is a 60 s `timeout` around the whole call (a call that never ends fails instead of hanging the tier).
+    async fn polled<T>(polls: Option<usize>, call: impl Future<Output = T>) -> Option<T> {
+        let mut call = std::pin::pin!(call);
+        tokio::time::timeout(Duration::from_secs(60), async {
+            let mut polled = 0usize;
+            loop {
+                if polls.is_some_and(|limit| polled >= limit) {
+                    return None;
+                }
+                polled += 1;
+                if let Poll::Ready(result) =
+                    std::future::poll_fn(|cx| Poll::Ready(call.as_mut().poll(cx))).await
+                {
+                    return Some(result);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("a call that was polled to the end never ended")
+    }
+
     let db = TestDb::create().await.expect("a test database");
     let (probe, owner, cluster) = seeded(&db).await;
     let pool = PgPool::build(&audit_pool_config(db.url(), 4).expect("class")).expect("pool");
     let port = PgAuditLog::new(pool.clone());
     let (mut done, mut dropped, mut stored_after_drop) = (0u32, 0u32, 0u32);
-    for round in 0..400u64 {
+    const ROUNDS: usize = 400;
+    for round in 0..ROUNDS {
         let action = format!("QacCancel{round}");
-        let cut = Duration::from_micros(50 + round * 12);
-        let outcome = tokio::time::timeout(cut, port.append(&entry(cluster, owner, &action))).await;
+        // 0 polls (dropped unstarted), 1 to 39 polls, and every 40th round to the end
+        let polls = match round % 40 {
+            39 => None,
+            n => Some(n),
+        };
+        let outcome = polled(polls, port.append(&entry(cluster, owner, &action))).await;
         let present = rows_of(&probe, &action).await;
         match outcome {
-            Ok(Ok(())) => {
+            Some(Ok(())) => {
                 done += 1;
                 assert_eq!(present, 1, "round {round}: told stored");
             }
-            Ok(Err(error)) => panic!("round {round}: {error:?}"),
-            Err(_) => {
+            Some(Err(error)) => panic!("round {round}: {error:?}"),
+            None => {
                 dropped += 1;
                 assert!(
                     present <= 1,
                     "round {round}: dropped but stored {present} times"
                 );
                 stored_after_drop += u32::from(present == 1);
+                if polls == Some(0) {
+                    assert_eq!(
+                        present, 0,
+                        "round {round}: a call dropped before its first poll stored a row"
+                    );
+                }
             }
         }
         // the very next call is served, on whatever connection the pool has
         tokio::time::timeout(
-            Duration::from_secs(10),
+            Duration::from_secs(60),
             port.append(&entry(cluster, owner, &format!("QacCancelNext{round}"))),
         )
         .await
@@ -832,7 +874,27 @@ async fn qac_db_a_write_dropped_at_any_instant_is_stored_at_most_once_and_the_po
     eprintln!(
         "QAC-LAB cancel sweep: completed {done}, dropped {dropped} (of which stored {stored_after_drop})"
     );
-    assert!(done > 0 && dropped > 0, "the sweep must cover both sides");
+    // by construction: 10 rounds poll to the end, 10 are dropped before their first poll
+    assert!(
+        done >= (ROUNDS / 40) as u32 && dropped >= (ROUNDS / 40) as u32,
+        "the sweep must cover both sides"
+    );
+    // the inserts of dropped calls are tasks of their own: once the pool is quiet, no action was stored twice
+    let mut polls = 0;
+    while pool.stats().idle < pool.stats().size {
+        polls += 1;
+        assert!(polls < 1_500, "the pool never went quiet");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let twice: i64 = probe
+        .query_one(
+            "SELECT count(*)::BIGINT FROM (SELECT action FROM audit_log WHERE action LIKE 'QacCancel%' GROUP BY action HAVING count(*) > 1) t",
+            &[],
+        )
+        .await
+        .expect("duplicates")
+        .get(0);
+    assert_eq!(twice, 0, "a row stored twice");
     assert!(pool.stats().size <= 4);
 }
 
@@ -1251,65 +1313,50 @@ async fn qac_db_the_real_network_black_hole_with_iptables() {
 // QF-1: the budget figures are DERIVED (the dev's pin types 31 and 20 as literals)
 // ---------------------------------------------------------------------------------------------------------------------------------
 
-/// The per-replica figure (30), the one-container-per-mode figure (51) and the replicas a default server carries are derived here from the
-/// enum of the modes and the constants, with no number typed: `the_doc_of_the_pool_budget_states_the_budget_the_constants_make` types
-/// `31 + 20`, so a mode whose in-tree default grows (the ingress from 6 to 10) would leave its pin green and its doc wrong.
+/// The per-replica figure, the one-container-per-mode figure and the replicas a default server carries are derived here from the enum of the
+/// modes, the constants and the two registries, with no number typed (VEZHA-29 S-RAW-13f: this test typed 30, 31 and 55 from its own list of
+/// constants, which did not hold the agent pool of S-RAW-7b nor the pools of the standalone containers; it now reads the ONE derivation,
+/// `sraw13d_tests::connection_budget`, and compares it with the pin that sits next to it, `PINNED_BUDGET`). `the_doc_of_the_pool_budget_...`
+/// types no number either, so a mode whose in-tree default grows (the ingress from 6 to 10) cannot leave a pin green and a doc wrong.
 #[test]
 fn qac_the_connection_budget_is_derived_from_the_modes_and_the_constants() {
-    use crate::ServiceMode::{
-        AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
-        Notifications,
-    };
     use crate::bootstrap::config::{
         ACCOUNT_POOL_MAX_SIZE, FAVORITES_POOL_MAX_SIZE, REPOSITORY_POOL_MAX_SIZE,
     };
-    let modes = [
-        BusinessApi,
-        Enrollment,
-        Ingress,
-        LiveView,
-        AlertEvaluator,
-        Notifications,
-        AuditExport,
-        DbMigrator,
-    ];
-    // the list above is every mode: a new mode is a compile error here (the match has no wildcard)
-    for mode in modes {
-        match mode {
-            BusinessApi | Enrollment | Ingress | LiveView | AlertEvaluator | Notifications
-            | AuditExport | DbMigrator => {}
-        }
-    }
-    let in_tree: usize = modes
-        .into_iter()
-        .map(crate::pg_pool::PoolConfig::default_max_size)
-        .sum();
-    let adapter_pools = REPOSITORY_POOL_MAX_SIZE
+    use crate::sraw13d_tests::{DEFAULT_SERVER_USABLE, PINNED_BUDGET, connection_budget, modes};
+    let b = connection_budget();
+    // the pieces are the constants' own: the business API's classes are the registry's six, and a class changed in its constant moves the sum
+    let adapter_pools_by_constant = REPOSITORY_POOL_MAX_SIZE
         + ACCOUNT_POOL_MAX_SIZE
         + FAVORITES_POOL_MAX_SIZE
         + vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE
-        + crate::bootstrap::config::AUDIT_POOL_MAX_SIZE;
-    let replica = crate::pg_pool::PoolConfig::default_max_size(BusinessApi) + adapter_pools;
-    // FLIPPED by S-RAW-13d (QC-F4): the standalone ingress and enrolment containers also build the MCP store, on the favourites class (the
-    // QA found 55, not the 51 this test recorded)
-    let standalone_stores = [Ingress, Enrollment].len() * FAVORITES_POOL_MAX_SIZE;
-    let one_per_mode = in_tree + adapter_pools + standalone_stores;
-    assert_eq!(replica, 30, "per business-api replica (documented as 30)");
-    assert_eq!(in_tree, 31, "the in-tree defaults of the eight modes");
+        + crate::bootstrap::config::AUDIT_POOL_MAX_SIZE
+        + vezha_adapter_postgres::AGENT_POOL_MAX_SIZE;
     assert_eq!(
-        one_per_mode, 55,
-        "one container of every mode (documented as 55)"
+        b.business_api_adapter_pools, adapter_pools_by_constant,
+        "the registry's six classes are the six constants"
+    );
+    assert_eq!(
+        b.in_tree_all_modes,
+        modes()
+            .into_iter()
+            .map(crate::pg_pool::PoolConfig::default_max_size)
+            .sum::<usize>()
+    );
+    assert_eq!(
+        b, PINNED_BUDGET,
+        "the budget the constants make is the one the owner was told"
     );
     // what a default server (100, 3 kept for superusers) carries
-    let replicas_that_fit = 1 + (100 - 3 - one_per_mode) / replica;
+    let replicas_that_fit = 1 + (DEFAULT_SERVER_USABLE - b.one_per_mode) / b.replica;
     assert_eq!(
-        replicas_that_fit, 2,
-        "two business-api replicas fit, the third does not"
+        replicas_that_fit, 1,
+        "ONE business-api replica fits (the stack once, every pool full), the second does not"
     );
     assert!(
-        one_per_mode + 2 * replica > 100 - 3,
-        "three replicas ({}) do not",
-        one_per_mode + 2 * replica
+        b.one_per_mode + b.replica > DEFAULT_SERVER_USABLE,
+        "two replicas ({}) do not",
+        b.one_per_mode + b.replica
     );
 }
 

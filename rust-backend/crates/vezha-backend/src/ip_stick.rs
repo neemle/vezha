@@ -67,20 +67,9 @@ pub(crate) fn pin_wanted(
     )
 }
 
-/// The pin. `$1` server, `$2` the effective address text. It writes only when the row has to
-/// change (so the 30 s refresh of a steady stream writes nothing), and returns the pin and the
-/// mode of the row it wrote (no row: nothing was written, [`READ_PIN_SQL`] says what stands).
-pub(crate) const PIN_SQL: &str = "UPDATE servers SET pinned_ip = $2::text \
-     WHERE id = $1 \
-       AND ((ip_stick_mode AND pinned_ip IS DISTINCT FROM $2::text) \
-            OR (NOT ip_stick_mode AND (pinned_ip IS NULL OR pinned_ip = ''))) \
-     RETURNING COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode";
-
-/// What stands in the row after a pin that wrote nothing: another hello got there first, or the
-/// mode changed since the policy was read. A statement of its own, so its snapshot is taken after
-/// the winner's commit (the [`PIN_SQL`] that lost waited for it).
-pub(crate) const READ_PIN_SQL: &str =
-    "SELECT COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode FROM servers WHERE id = $1";
+// (VEZHA-29 S-RAW-7: the pin statement and the read of what stands after a pin that wrote nothing are `AgentRuntime::pin_address`: it writes
+// only when the row has to change, so the 30 s refresh of a steady stream writes nothing, and answers the pin and the mode that STAND
+// afterwards. The statements are in `vezha-adapter-postgres/src/agent_runtime.rs`.)
 
 // VEZHA-34 D4 QA: the test-only re-export (the tests keep the old path) sits AFTER the production code: the source scans cut a file at its first
 // `#[cfg(test)]`, and one at the top of the file hides everything below it from them.
@@ -244,12 +233,6 @@ mod tests {
             &state("", false),
             Some(addr("198.51.100.9"))
         ));
-    }
-
-    #[test]
-    fn the_pin_statement_returns_what_stands_and_the_read_asks_the_same() {
-        assert!(PIN_SQL.contains("RETURNING COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode"));
-        assert!(READ_PIN_SQL.contains("COALESCE(pinned_ip, '') AS pinned_ip, ip_stick_mode"));
     }
 
     #[test]

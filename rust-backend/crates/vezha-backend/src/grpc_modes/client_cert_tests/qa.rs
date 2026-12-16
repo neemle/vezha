@@ -30,7 +30,7 @@ async fn admit_hello(
         None,
         None,
         &state.hello_replay,
-        state.mcp_store(),
+        (state.mcp_store(), &*rig.runtime),
         cert_headers.as_ref().map(|h| (&**state, h)),
     )
     .await
@@ -154,9 +154,14 @@ async fn client_cert_qa_a_revocation_takes_effect_on_the_next_call() {
     );
     // the serial as the owner will have it: the raw bytes of MintCertResponse.serial in hex
     assert!(
-        revoke(&rig.db, &minted.serial_hex, Some(rig.legacy), "stolen")
-            .await
-            .unwrap()
+        revoke(
+            &*rig.runtime,
+            &minted.serial_hex,
+            Some(rig.legacy),
+            "stolen"
+        )
+        .await
+        .unwrap()
     );
     let (server, welcome) = admit(&rig, &state, rig.legacy, &map).await;
     assert_eq!(server, None);

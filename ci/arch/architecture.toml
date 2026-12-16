@@ -593,6 +593,26 @@ layer = "adapters"
 note = "PgMcpStore: the application's McpStore port on diesel (VEZHA-29 S-RAW-3, the pilot of the repository-port pattern of the raw-SQL removal): the 26 statements of the backend's former mcp/repo.rs (tokens, grants, settings, the audit rows of the calls and of the administration) in the typed DSL; the four atomic operations (mint, revoke, revoke-all, change of settings) are named methods whose transaction is here; no raw SQL"
 
 [[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/personal_channels.rs"
+layer = "adapters"
+note = "PgPersonalChannels: the application's PersonalChannels port on diesel (VEZHA-29 S-RAW-12, decision D8): the legacy per-user Email / Telegram channels, their verification codes and attempt counters, the Telegram link tokens and the dead letters of the notification worker in the typed DSL; the create, the delete, the verification and the link redemption are named units whose transaction is here; no raw SQL, no migration-defined function"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/mail_guard.rs"
+layer = "adapters"
+note = "PgMailGuard: the application's MailGuard port on diesel (VEZHA-29 S-RAW-12): the global day ceiling of the verification mail (one upsert with a WHERE) and the per-address and per-user send logs (a row-locked unit instead of the old unnest pipeline), in the typed DSL; no raw SQL, no migration-defined function"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/server_registry.rs"
+layer = "adapters"
+note = "PgServerRegistry: the application's ServerRegistry port on diesel (VEZHA-29 S-RAW-7): the list, one server, the update (three shapes of the alias), the pause and the delete of the backend's former http/servers.rs and http/server_ops.rs in the typed DSL; the delete is ONE transaction (legacy probe and savepoint, row lock, four deletes); reads on the directory pool, writes on the favourites pool; no raw SQL"
+
+[[module]]
+glob = "rust-backend/crates/vezha-adapter-postgres/src/agent_runtime.rs"
+layer = "adapters"
+note = "PgAgentRuntime: the application's AgentRuntime port on diesel (VEZHA-29 S-RAW-7): the policy row, the licence facts, the geo rules, the pin, the hello's facts, the HOT last_seen_at refresh, the bootstrap tokens, the CA and the revoked certificates of the backend's former grpc_modes/{agent_frames,agent_stream,policy,runtime_state}.rs, ip_stick.rs, client_cert_header.rs and ca.rs in the typed DSL, on a pool of its own (PgAgentRepositories); no raw SQL"
+
+[[module]]
 glob = "rust-backend/crates/vezha-adapter-postgres/src/platform_admin_read.rs"
 layer = "adapters"
 note = "PgPlatformAdminRead: the application's PlatformAdminRead port on diesel (VEZHA-29 S-RAW-9): the 22 statements of the backend's platform_admin_lists.rs, health_docs.rs and integration/keycloak.rs (the admin lists with their filters and six sorts, the customers page, the counts, the geo blocks, the licence labels on the database's CURRENT_DATE) in the typed DSL, boxed queries for the two dynamic ones, the online count on a pool of the metrics database; read-only; no raw SQL"

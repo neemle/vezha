@@ -60,14 +60,14 @@ async fn policy_reason(
 ) -> (Option<&'static str>, String) {
     let fixture = built.fixture.as_ref().expect("a database app");
     let id = fixture.id(server);
-    let client = crate::connect_postgres(
-        built.app.db.as_ref().expect("a database").url(),
-        "qa-eux2-probe",
-    )
-    .await
-    .expect("connect the probe");
     let ip: Option<std::net::IpAddr> = Some("198.51.100.7".parse().expect("an address"));
-    let line = crate::grpc_modes::resolve_server_policy_probe(&client, id, ip, None).await;
+    let line = crate::grpc_modes::resolve_server_policy_probe(
+        &*built.app.state.ports.agent_runtime,
+        id,
+        ip,
+        None,
+    )
+    .await;
     let (mode, reasons, owner) = parse(&line);
     let reason = if owner != "active" {
         Some("ownerBlocked")

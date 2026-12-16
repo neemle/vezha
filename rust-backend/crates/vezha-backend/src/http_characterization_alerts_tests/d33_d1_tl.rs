@@ -540,7 +540,8 @@ async fn two_concurrent_link_mints_over_a_backlog_sweep_different_rows() {
     let probe = probe_of(&built, "tl-mint-probe").await;
     let first = call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK_PATH, None);
     let second = async {
-        wait_parked(&probe, "DELETE FROM telegram_link_tokens").await;
+        // (S-RAW-12: the typed statement spells the table as the diesel builder does, quoted)
+        wait_parked(&probe, "DELETE FROM \"telegram_link_tokens\"").await;
         call(&built, Some(Who::Owner), "POST", TELEGRAM_LINK_PATH, None).await
     };
     let (first, second) = futures_util::future::join(first, second).await;
@@ -586,8 +587,12 @@ fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
         source[start..start + 600].contains("FROM clusters WHERE id = $1 FOR KEY SHARE"),
         "the cluster lock is a key-share lock of the cluster row"
     );
+    // (VEZHA-29 S-RAW-12: the sweep of the link tokens is the adapter's `sweep_query!`, the same statement in the typed DSL)
+    let adapter = include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs");
     assert!(
-        source.contains("LIMIT 100 \\\n               FOR UPDATE SKIP LOCKED)"),
+        adapter.contains(
+            ".limit($limit)\n            .for_update()\n            .skip_locked();\n        diesel::delete(links::table.filter(links::id.eq_any(old)))"
+        ),
         "the sweep of the link tokens skips rows another sweep holds"
     );
 }

@@ -130,6 +130,12 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode, start_up_read: StartUpR
             business_db.incident_reads().context(
                 "AlertEvaluator: the incident reads cannot be configured from the business DB connection string",
             )?;
+            // VEZHA-29 S-RAW-7b (QF-7 of the S-RAW-7 QA): the licence of a server is read through the agent runtime on a lazy pool of the
+            // adapter's own (`PgPool::agent_runtime`), built from the same string; a string the adapter cannot configure ENDS THE START
+            // here too, where it used to make the licence metric -1 for every server without a word at the start
+            business_db.agent_runtime().context(
+                "AlertEvaluator: the agent runtime cannot be configured from the business DB connection string",
+            )?;
             tokio::spawn(alert_eval::run(business_db, metrics_db, nats, adoption));
             info!("AlertEvaluator worker spawned");
         }
@@ -153,13 +159,22 @@ pub(crate) async fn spawn_aux_workers(mode: ServiceMode, start_up_read: StartUpR
             let tg_token = std::env::var("TELEGRAM_BOT_TOKEN").ok();
             let tg_token2 = tg_token.clone();
 
-            // Spawn dispatcher
-            let notify_pool = business_db.clone();
-            tokio::spawn(notify::run(business_db, nats, mailer, tg_token));
+            // VEZHA-29 S-RAW-12: the dead letters and the `/link` redemption are the `PersonalChannels` port's, on the adapter's favourites
+            // pool (lazy, at most 2 connections); the in-tree pool above stays as the START CHECK that the business database answers
+            // (the start of this mode still ends, naming the database, when it does not) and is given back here: nothing of this mode
+            // reads through it any more.
+            let channels = crate::bootstrap::config::open_personal_channels(
+                &business_conn,
+                business_db.stats().max_size,
+            )?;
+            drop(business_db);
 
-            // Spawn Telegram poller (shares the same PgPool)
+            // Spawn dispatcher
+            tokio::spawn(notify::run(channels.clone(), nats, mailer, tg_token));
+
+            // Spawn Telegram poller (shares the same store)
             if tg_token2.is_some() {
-                tokio::spawn(notify::telegram_poll(notify_pool, tg_token2));
+                tokio::spawn(notify::telegram_poll(channels, tg_token2));
             }
             info!("Notifications workers spawned");
         }

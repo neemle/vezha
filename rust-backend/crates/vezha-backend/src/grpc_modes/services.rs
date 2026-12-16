@@ -692,7 +692,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 client_ip,
                 self.state.geoip_reader.as_deref(),
                 &self.state.hello_replay,
-                self.state.mcp_store(),
+                (self.state.mcp_store(), &**self.state.agent_runtime()),
                 cert_headers.as_ref().map(|headers| (&*self.state, headers)),
             )
             .await
@@ -726,7 +726,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
         send_welcome(&tx, admitted).await?;
         if let Some(sid) = server_id {
             let hub = self.state.agent_hub.clone();
-            let db_pool = self.state.business_db.clone();
+            let agent_runtime = self.state.agent_runtime().clone();
             let db_call_limit = self.state.db_call_limit;
             let geo = self.state.geoip_reader.clone();
             let cache = self.state.cache.clone();
@@ -760,7 +760,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 // (an error: the handler was dropped; the stream is read and cleaned up regardless)
                 let _ = registered_tx.send(());
                 let policy_tx = tx.clone();
-                let policy_db = db_pool.clone();
+                let policy_runtime = agent_runtime.clone();
                 let policy_hub = hub.clone();
                 let policy_db_limit = db_call_limit;
                 let cancel = tokio_util::sync::CancellationToken::new();
@@ -770,7 +770,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                 let policy_gate = ingest_gate.clone();
                 let policy_task = tokio::spawn(async move {
                     run_policy_loop(
-                        &policy_db,
+                        &*policy_runtime,
                         &policy_hub,
                         sid,
                         generation,
@@ -794,7 +794,7 @@ impl grpc::agent_control_server::AgentControl for AgentControlGrpcService {
                     tx,
                     cache,
                     nats_for_loop,
-                    db_pool,
+                    agent_runtime,
                 )
                 .await;
                 cancel.cancel();

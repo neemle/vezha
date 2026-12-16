@@ -250,7 +250,7 @@ type LicenceRow = (Date, String, Date, Date, bool, bool, bool, Date, bool);
 /// then the assignment made later first, then by id, each with its licence, and the database's own `CURRENT_DATE` in every row (the
 /// date the licence is judged by is the database's: VEZHA-180). No row is no facts. A date the domain cannot hold (a year beyond its
 /// range) is an `Internal` failure, never a clamped date: a licence judged by a wrong day is a wrong gate.
-async fn licences_of_server(
+pub(crate) async fn licences_of_server(
     conn: &mut Conn,
     server: Uuid,
 ) -> Result<Option<LicenceFacts>, RepoError> {

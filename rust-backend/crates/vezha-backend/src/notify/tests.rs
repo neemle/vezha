@@ -16,12 +16,14 @@ use uuid::Uuid;
 
 use super::*;
 use crate::alert_pipeline::wait_until;
+use crate::connect_postgres;
 use crate::mail_stub::SmtpConfig;
 use crate::mail_stub::{MailMode, SmtpStub};
 use crate::nats_stub::NatsStub;
 use crate::pg_test_harness::TestDb;
+use crate::sraw12_test_store_tests::{StoreClient, adapters};
 use crate::telegram_stub::{TelegramMode, TelegramStub};
-use crate::{PgPool, connect_postgres};
+use vezha_application::PersonalChannels;
 
 // ---------------------------------------------------------------------------
 // Pure logic
@@ -208,10 +210,12 @@ async fn a_telegram_connection_that_drops_is_a_transport_error_and_an_unknown_bo
 // The dispatcher (`run`) and the poller (`telegram_poll`)
 // ---------------------------------------------------------------------------
 
-async fn pool() -> (TestDb, PgPool) {
+/// The database of a test and the personal-channel port over it (S-RAW-12: the worker records its dead letters and redeems the link
+/// tokens through the port; it used to take the in-tree pool).
+async fn pool() -> (TestDb, Arc<dyn PersonalChannels>) {
     let db = TestDb::create().await.expect("create the database");
-    let pool = PgPool::new(db.url(), "notify-tests").await.expect("pool");
-    (db, pool)
+    let store: Arc<dyn PersonalChannels> = adapters(db.url(), 2).0;
+    (db, store)
 }
 
 fn smtp_config(stub: &SmtpStub) -> SmtpConfig {
@@ -1002,11 +1006,10 @@ async fn with_one_permit_the_deliveries_start_in_the_order_the_requests_came() {
 
 // ---- the link flow --------------------------------------------------------
 
-async fn link_world() -> (TestDb, tokio_postgres::Client, Uuid) {
+async fn link_world() -> (TestDb, StoreClient, Uuid) {
     let db = TestDb::create().await.expect("create the database");
-    let client = connect_postgres(db.url(), "notify-link-tests")
-        .await
-        .unwrap();
+    // (S-RAW-12: a client that is also the port, over the real adapter)
+    let client = StoreClient::connect(db.url(), "notify-link-tests").await;
     let user = Uuid::new_v4();
     client
         .execute(
@@ -1165,7 +1168,7 @@ async fn the_poller_clears_the_webhook_then_long_polls_and_links_the_chat_it_hea
         "update_id": 41,
         "message": {"text": "/link tok-poll", "chat": {"id": 777}}
     }));
-    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let pool: Arc<dyn PersonalChannels> = adapters(db.url(), 2).0;
     let task = tokio::spawn(telegram_poll(pool, Some(bot.token.clone())));
 
     // the second getUpdates is only sent after the first update was handled
@@ -1223,7 +1226,7 @@ async fn the_poller_clears_the_webhook_then_long_polls_and_links_the_chat_it_hea
 async fn the_poller_returns_at_once_without_a_token_or_with_an_empty_one() {
     let (db, _client, _user) = link_world().await;
     for token in [None, Some(String::new())] {
-        let pool = PgPool::new(db.url(), "poller").await.unwrap();
+        let pool: Arc<dyn PersonalChannels> = adapters(db.url(), 2).0;
         tokio::time::timeout(Duration::from_secs(5), telegram_poll(pool, token))
             .await
             .expect("returns without polling");
@@ -1541,7 +1544,7 @@ async fn a_poller_whose_peer_never_answers_is_cut_by_its_client_and_polls_again(
     let (db, _client, _user) = link_world().await;
     let bot = TelegramStub::start().await;
     bot.set_mode(TelegramMode::Hang);
-    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let pool: Arc<dyn PersonalChannels> = adapters(db.url(), 2).0;
     let limits = PollLimits {
         connect: Duration::from_millis(300),
         total: Duration::from_millis(300),
@@ -1582,7 +1585,7 @@ async fn a_poller_that_cannot_connect_logs_without_the_token_and_keeps_polling()
     let (db, _client, _user) = link_world().await;
     // no stub is registered for this token: the request goes to a closed loopback port
     let token = format!("555555:POLLREFUSED{}", Uuid::new_v4().simple());
-    let pool = PgPool::new(db.url(), "poller").await.unwrap();
+    let pool: Arc<dyn PersonalChannels> = adapters(db.url(), 2).0;
     let limits = PollLimits {
         connect: Duration::from_millis(300),
         total: Duration::from_millis(300),
@@ -1859,9 +1862,7 @@ fn what_the_create_route_accepts_is_what_the_worker_reads() {
 async fn two_overlapping_redemptions_of_one_token_create_exactly_one_channel() {
     let (db, client, user) = link_world().await;
     insert_token(&client, user, "tok-race", 15).await;
-    let second = connect_postgres(db.url(), "notify-link-race-second")
-        .await
-        .unwrap();
+    let second = StoreClient::connect(db.url(), "notify-link-race-second").await;
     let holder = connect_postgres(db.url(), "notify-link-race-holder")
         .await
         .unwrap();
@@ -1902,11 +1903,8 @@ async fn eight_parallel_redemptions_of_one_token_link_one_chat_in_every_round() 
     let (db, client, user) = link_world().await;
     let mut connections = Vec::new();
     for n in 0..8 {
-        connections.push(
-            connect_postgres(db.url(), &format!("notify-link-parallel-{n}"))
-                .await
-                .unwrap(),
-        );
+        connections
+            .push(StoreClient::connect(db.url(), &format!("notify-link-parallel-{n}")).await);
     }
     for round in 0..20 {
         let token = format!("tok-parallel-{round}");

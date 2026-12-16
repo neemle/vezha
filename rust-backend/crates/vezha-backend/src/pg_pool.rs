@@ -308,6 +308,10 @@ pub(crate) struct PgPool {
     /// The incident reads of the alert evaluator on a pool of the adapter's own (VEZHA-208 E-INC-8), built by the first
     /// call of [`PgPool::incident_reads`] from `conn_str`; shared by the clones of this pool.
     reads: Arc<std::sync::OnceLock<Option<Arc<dyn vezha_application::IncidentReads>>>>,
+    /// The agent runtime on a pool of the adapter's own (VEZHA-29 S-RAW-7), built by the first call of [`PgPool::agent_runtime`] from
+    /// `conn_str`: the alert evaluator's licence read of every telemetry message, the one statement of the agent side that a process
+    /// without the gRPC runtime makes. Shared by the clones of this pool.
+    agent: Arc<std::sync::OnceLock<Option<Arc<dyn vezha_application::AgentRuntime>>>>,
 }
 
 /// The identity of the newest connection a [`PgPool`] has opened, as a number that changes with
@@ -933,6 +937,7 @@ impl PgPool {
             shared,
             health,
             reads: Arc::default(),
+            agent: Arc::default(),
         })
     }
 
@@ -957,6 +962,31 @@ impl PgPool {
                     )
                     .ok()?;
                 Some(Arc::new(reads) as Arc<_>)
+            })
+            .clone()
+    }
+
+    /// The agent runtime of the adapter (VEZHA-29 S-RAW-7) on a lazily built pool of its own over this pool's connection string, at most
+    /// `AGENT_POOL_MAX_SIZE` connections: what a process that has no `GrpcRuntimeState` (the alert evaluator, which reads the licence of
+    /// a server for every telemetry message it evaluates) reads the agent side's rows through. `None` (logged once) when the adapter cannot
+    /// be configured from the string; the callers treat that as a failed read. The same handle for every clone of the pool.
+    pub(crate) fn agent_runtime(&self) -> Option<Arc<dyn vezha_application::AgentRuntime>> {
+        self.agent
+            .get_or_init(|| {
+                let config = crate::bootstrap::config::agent_pool_config(
+                    &self.conn_str,
+                    self.shared.max_size,
+                )
+                .map_err(
+                    |e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"),
+                )
+                .ok()?;
+                let agent = vezha_adapter_postgres::PgAgentRepositories::lazy(&config)
+                    .map_err(
+                        |e| warn!(error = %e, "the agent runtime has no pool: its reads will fail"),
+                    )
+                    .ok()?;
+                Some(Arc::new(agent.runtime) as Arc<_>)
             })
             .clone()
     }
@@ -1032,6 +1062,7 @@ impl PgPool {
             shared: PoolShared::new(&PoolConfig::new(1)),
             health: PoolHealth::new(),
             reads: Arc::default(),
+            agent: Arc::default(),
         }
     }
 
@@ -1076,6 +1107,7 @@ impl PgPool {
             shared: self.shared.clone(),
             health: self.health.clone(),
             reads: Arc::default(),
+            agent: Arc::default(),
         }
     }
 

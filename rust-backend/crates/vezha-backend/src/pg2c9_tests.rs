@@ -360,7 +360,12 @@ fn every_production_start_of_the_repositories_pools_writes_the_warn_before_it_bu
     };
     assert_eq!(
         production(callers("lazy_repositories(", "lazy_repositories")),
-        named(&["open_mcp_store_warning_to", "open_pg_adapters_on"]),
+        named(&[
+            "open_mcp_store_warning_to",
+            "open_pg_adapters_on",
+            // VEZHA-29 S-RAW-12: the notification worker's store of the dead letters and the link tokens (checked below: the WARN first)
+            "open_personal_channels",
+        ]),
         "a production start of the repositories' pools appeared or went: update the list on purpose, with its WARN"
     );
     assert_eq!(
@@ -403,6 +408,19 @@ fn every_production_start_of_the_repositories_pools_writes_the_warn_before_it_bu
         .find("open_pg_adapters_on(")
         .expect("it builds the pools");
     assert!(warned < built, "{adapters}");
+    // VEZHA-29 S-RAW-12: the third start, the notification worker's `PersonalChannels` store: the WARN through the process's gate, then the pools
+    let personal = body("fn open_personal_channels(");
+    let warned = personal
+        .find("warn_repositories_disabled_bounds(")
+        .expect("the worker's store writes the WARN");
+    let built = personal
+        .find("lazy_repositories(")
+        .expect("it builds the pools");
+    assert!(warned < built, "{personal}");
+    assert!(
+        personal.contains("&crate::pg_bounds_warning::PROCESS_GATE"),
+        "the worker's store uses the process's own gate: {personal}"
+    );
     let entry = body("fn open_mcp_store(");
     assert!(
         entry.contains("open_mcp_store_warning_to(")

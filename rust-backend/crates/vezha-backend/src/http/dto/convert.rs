@@ -33,6 +33,8 @@ pub(crate) fn cluster_from_row(row: &tokio_postgres::Row) -> Cluster {
     }
 }
 
+/// (VEZHA-29 S-RAW-7b: only the tests read a server row by hand now; the routes read through the `ServerRegistry` port)
+#[cfg(test)]
 pub(crate) fn server_from_row(row: &tokio_postgres::Row) -> Server {
     Server {
         id: row.get("id"),
@@ -106,6 +108,9 @@ pub(crate) fn incident_from_row(row: &tokio_postgres::Row) -> Incident {
     }
 }
 
+/// The row of the legacy `notification_channels` table as the entity. VEZHA-29 S-RAW-12: nothing of production code reads that row any
+/// more (the `PersonalChannels` port does), so this is kept for `entity_paths_tests`, which pins that the row maps onto the domain's entity.
+#[cfg(test)]
 pub(crate) fn notification_channel_from_row(row: &tokio_postgres::Row) -> NotificationChannel {
     NotificationChannel {
         id: row.get("id"),
@@ -181,23 +186,10 @@ pub(crate) fn cluster_to_response(cluster: &Cluster) -> ClusterResponse {
     }
 }
 
-/// The effective license level of a server: `Ok(None)` when no license is active (the server
-/// is on the Free level), `Err` when the lookup itself FAILED (VEZHA-214: that is not Free).
-/// Decided by the same loader and resolver as the agent handshake (VEZHA-162): a paused, deleted,
-/// not-yet-active, expired or unknown-level licence does not count, the highest level wins, and
-/// the level is told in its one spelling (`360`, `720`, `Total`), whatever spelling the row
-/// stores (`Level720` is `720`: the UI compares the bare form, BUG-002).
-pub(crate) async fn try_effective_license_level(
-    client: &tokio_postgres::Client,
-    server_id: Uuid,
-) -> Result<Option<String>, tokio_postgres::Error> {
-    let held = grpc_modes::load_licence_of_server(client, server_id).await?;
-    Ok(held.licence.map(|l| l.level.canonical().to_string()))
-}
-
-/// The level the loaded facts judge (the same judgement, `vezha_domain::policy::decide_licence`, as [`try_effective_license_level`] and the
-/// agent's handshake): `None` for no assignment and for every licence that does not count (paused, deleted, cancelled, not yet active,
-/// expired, deactivated, of a level nobody knows), the highest level otherwise, in its one spelling.
+/// The level the loaded facts judge (the same judgement, `vezha_domain::policy::decide_licence`, as the agent's handshake, VEZHA-162): `None`
+/// for no assignment and for every licence that does not count (paused, deleted, cancelled, not yet active,
+/// expired, deactivated, of a level nobody knows), the highest level otherwise, in its one spelling (`360`, `720`, `Total`, whatever
+/// spelling the row stores: `Level720` is `720`, the UI compares the bare form, BUG-002).
 pub(crate) fn effective_license_level_of(
     facts: Option<&vezha_domain::policy::LicenceFacts>,
 ) -> Option<String> {
@@ -206,9 +198,10 @@ pub(crate) fn effective_license_level_of(
         .map(|l| l.level.canonical().to_string())
 }
 
-/// [`try_effective_license_level`] through the access port (VEZHA-35 PG2c-2): the facts are read on the directory pool (one checkout,
-/// no connection of the in-tree pool held), the judgement is the domain's. A read that FAILS is an `Err`, which the licence gates answer
-/// with their 503 (VEZHA-214: a failed lookup is not "Free").
+/// The effective licence level of a server: `Ok(None)` when no licence is active (the server is on the Free level), `Err` when the lookup
+/// itself FAILED (VEZHA-214: that is not Free). Through the access port (VEZHA-35 PG2c-2): the facts are read on the directory pool (one
+/// checkout, no connection of the in-tree pool held), the judgement is the domain's. A read that FAILS is an `Err`, which the licence
+/// gates answer with their 503.
 pub(crate) async fn licence_level_through_port(
     state: &AppState,
     server_id: Uuid,
@@ -257,16 +250,17 @@ pub(crate) fn server_to_response(server: &Server) -> ServerResponse {
 ///
 /// VEZHA-33 D2 QA-fix: in TWO steps so that no pooled business connection is held across the
 /// Redis read of the telemetry sample. `server_response_db` is the database half (the row's
-/// fields and the licence level, with the caller's connection); the caller then gives its
-/// connection back (`drop`) and calls `enrich_web_discovery`, whose Redis `GET` is bounded by
-/// [`TELEMETRY_REDIS_TIMEOUT`].
+/// fields and the licence level); the caller then calls `enrich_web_discovery`, whose Redis `GET` is
+/// bounded by [`TELEMETRY_REDIS_TIMEOUT`]. Since VEZHA-29 S-RAW-7 the row comes through the server registry port and the
+/// licence through the access port (one checkout of the directory pool, given back before the call returns), so the route holds no
+/// connection of the in-tree pool at all.
 pub(crate) async fn server_response_db(
-    client: &tokio_postgres::Client,
+    state: &AppState,
     server: &Server,
     owner_may_run_agents: Option<bool>,
 ) -> ServerResponse {
     let mut resp = server_to_response(server);
-    apply_licence_state(&mut resp, client, server, owner_may_run_agents).await;
+    apply_licence_state(&mut resp, state, server, owner_may_run_agents).await;
     resp
 }
 
@@ -283,11 +277,11 @@ pub(crate) async fn server_response_db(
 /// refused, `None` not known.
 pub(crate) async fn apply_licence_state(
     resp: &mut ServerResponse,
-    client: &tokio_postgres::Client,
+    state: &AppState,
     server: &Server,
     owner_may_run_agents: Option<bool>,
 ) {
-    let lookup = try_effective_license_level(client, server.id).await.ok();
+    let lookup = licence_level_through_port(state, server.id).await.ok();
     resp.ingest_blocked_reason = vezha_domain::policy::ingest_block(
         owner_may_run_agents,
         lookup.as_ref().map(|level| level.is_some()),

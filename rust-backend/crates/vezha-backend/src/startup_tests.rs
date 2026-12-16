@@ -958,8 +958,9 @@ async fn eight_first_calls_for_the_ca_on_an_empty_table_end_with_one_ca_everybod
         .map(|_| {
             let url = url.clone();
             tokio::spawn(async move {
-                let client = connect_postgres(&url, "startup-test-ca").await.unwrap();
-                crate::ca::ensure_ca_credentials(&client)
+                let runtime = crate::bootstrap::config::open_agent_runtime(&url, 2)
+                    .expect("the agent runtime");
+                crate::ca::ensure_ca_credentials(&*runtime)
                     .await
                     .map(|material| material.cert_pem)
             })

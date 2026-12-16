@@ -32,7 +32,6 @@ use axum::http::{HeaderMap, HeaderName};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use sha2::{Digest, Sha256};
-use tokio_postgres::Client;
 use tracing::error;
 use uuid::Uuid;
 
@@ -733,37 +732,24 @@ pub(crate) fn normalize_serial(serial_hex: &str) -> String {
 /// `true` when `serial_hex` is in `revoked_agent_certs`. One keyed statement; an error is the
 /// caller's to treat (`enforce` fails closed, `observe` counts nothing).
 pub(crate) async fn is_revoked(
-    db: &Client,
+    runtime: &dyn vezha_application::AgentRuntime,
     serial_hex: &str,
-) -> Result<bool, tokio_postgres::Error> {
-    let serial_hex = normalize_serial(serial_hex);
-    Ok(db
-        .query_opt(
-            "SELECT 1 FROM revoked_agent_certs WHERE serial_hex = $1",
-            &[&serial_hex],
-        )
-        .await?
-        .is_some())
+) -> Result<bool, vezha_application::RepoError> {
+    runtime.cert_revoked(&normalize_serial(serial_hex)).await
 }
 
 /// Revokes one certificate by serial (idempotent; the first reason stays). The route that calls
 /// this for an Admin is a later slice (M4); until then it is called by the tests only.
 #[cfg_attr(not(test), allow(dead_code))]
 pub(crate) async fn revoke(
-    db: &Client,
+    runtime: &dyn vezha_application::AgentRuntime,
     serial_hex: &str,
     server_id: Option<Uuid>,
     reason: &str,
-) -> Result<bool, tokio_postgres::Error> {
-    let serial_hex = normalize_serial(serial_hex);
-    let written = db
-        .execute(
-            "INSERT INTO revoked_agent_certs (serial_hex, server_id, reason) VALUES ($1, $2, $3) \
-             ON CONFLICT (serial_hex) DO NOTHING",
-            &[&serial_hex, &server_id, &reason],
-        )
-        .await?;
-    Ok(written == 1)
+) -> Result<bool, vezha_application::RepoError> {
+    runtime
+        .revoke_cert(&normalize_serial(serial_hex), server_id, reason)
+        .await
 }
 
 // --- the runtime of one process: settings, counter, log gate --------------------------------

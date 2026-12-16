@@ -26,16 +26,20 @@ use std::sync::Arc;
 use vezha_application::{ChannelRegistry, SecretCipher};
 
 use crate::access::PgClusterAccess;
+use crate::agent_runtime::PgAgentRuntime;
 use crate::audit_log::PgAuditLog;
 use crate::channels::PgChannels;
 use crate::clusters::PgClusterDirectory;
 use crate::config::PgConfig;
 use crate::error::RepoError;
 use crate::favorites::PgProcessFavorites;
+use crate::mail_guard::PgMailGuard;
 use crate::mcp_store::PgMcpStore;
+use crate::personal_channels::PgPersonalChannels;
 use crate::platform_admin_read::PgPlatformAdminRead;
 use crate::policy::PgNotificationPolicy;
 use crate::pool::PgPool;
+use crate::server_registry::PgServerRegistry;
 
 /// The connections the notification pool needs: the channel writes and the delivery log (see [`PgNotificationRepositories`]). The sizes
 /// are the composition root's policy; this is the number the accounting of `rust-backend/TESTING.md` (`## VEZHA-208 S7b-1`) counts.
@@ -149,6 +153,52 @@ impl PgAuditRepositories {
     }
 }
 
+/// The connections the agent runtime's pool needs (VEZHA-29 S-RAW-7b, which re-sized the 4 of S-RAW-7): the hello, the policy refresh of every
+/// live stream (4 port calls, 5 statements, per stream per 30 s) and the bounded `last_seen_at` refresh. The sizes are the composition root's policy; this is
+/// the number the accounting of `rust-backend/TESTING.md` (`## VEZHA-29 S-RAW-7b`) counts, measured with the 30 s policy refresh of every
+/// stream and a restart of the whole fleet at 5,000 and 10,000 connected agents: four was too small for 10,000 agents (policy-cycle p95
+/// 39 ms against 6 ms at ten), six holds the old pool's figures at 10,000 and serves a restart of 5,000.
+pub const AGENT_POOL_MAX_SIZE: usize = 6;
+
+/// The agent runtime (VEZHA-29 S-RAW-7) on a pool of ITS OWN. The agent side is the busiest reader and writer of the platform (every hello
+/// reads the policy, the licence, the geo blocks and the mismatch policy and writes the row; every live stream does the same every 30 s;
+/// every stream refreshes `servers.last_seen_at` at most every 30 s), and it must neither queue behind the access reads of a cluster route
+/// (the directory pool: a reconnect storm of 5 000 agents would turn the UI away) nor hold the favourites pool, whose writes may wait for
+/// a lock. A type of its own, like [`PgNotificationRepositories`], so that the constructors of [`PgRepositories`] keep their signatures and
+/// a process that serves no agent builds no pool for it.
+#[derive(Clone)]
+pub struct PgAgentRepositories {
+    /// The agent runtime.
+    pub runtime: PgAgentRuntime,
+    pool: PgPool,
+}
+
+impl PgAgentRepositories {
+    /// The agent repositories over `pool` (the agent pool: not the directory pool, not the favourites pool).
+    pub fn new(pool: PgPool) -> Self {
+        Self {
+            runtime: PgAgentRuntime::new(pool.clone()),
+            pool,
+        }
+    }
+
+    /// The agent repositories on a NEW pool built from `config` (size [`AGENT_POOL_MAX_SIZE`] by the composition root's policy), with its
+    /// first connection open.
+    pub async fn connect(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::connect(config).await?))
+    }
+
+    /// The agent repositories on a new pool built from `config` WITHOUT dialling.
+    pub fn lazy(config: &PgConfig) -> Result<Self, RepoError> {
+        Ok(Self::new(PgPool::build(config)?))
+    }
+
+    /// The agent pool.
+    pub fn pool(&self) -> &PgPool {
+        &self.pool
+    }
+}
+
 /// Every repository of the crate, on three pools (VEZHA-35 PG2c-4: the account standing has a small pool of its own, F-4 of the PG2c-3 QA).
 #[derive(Clone)]
 pub struct PgRepositories {
@@ -164,12 +214,25 @@ pub struct PgRepositories {
     /// rule above it must not share the directory pool the cluster routes read through; the favourites pool is the existing class whose
     /// writes may wait for a lock. No connection is added to a process.
     pub mcp: PgMcpStore,
+    /// The legacy per-user Email / Telegram channels (VEZHA-29 S-RAW-12): the channel writes, the verification codes and their counters, the
+    /// Telegram link tokens, the dead letters. On the FAVOURITES pool: every call WRITES, and a write can wait for a lock (the create unit
+    /// waits for the user's advisory lock, a counter row is locked by the senders of one address); the notification pool is the alert
+    /// DELIVERY path's (a flood of verification requests must not hold its two connections) and it is built by the business API alone,
+    /// while the notification worker, which records the dead letters and redeems the link tokens, builds only the favourites class. No
+    /// connection is added to a process.
+    pub personal_channels: PgPersonalChannels,
+    /// The database side of the verification-mail limits (VEZHA-29 S-RAW-12), on the favourites pool for the same reason: its writes are
+    /// locks on a counter row (the global day total is ONE row every send takes).
+    pub mail_guard: PgMailGuard,
     /// What the platform administrator's lists, the admin dashboard, the health probe, the Prometheus gauges and the identity
     /// reconciliation read (VEZHA-29 S-RAW-9), on the DIRECTORY pool: it only READS (no writer holds a connection of this pool, and the
     /// pool's `lock_timeout` ends a read that waits for a migration's lock), and it is the existing class of the reads the routes make. The
     /// online count is on the METRICS database: the composition root gives it a small pool of its own
     /// ([`PgPlatformAdminRead::with_metrics_pool`]) when the process has one.
     pub admin_read: PgPlatformAdminRead,
+    /// The server registry (VEZHA-29 S-RAW-7): the servers of the clusters. Its READS are on the directory pool (the access reads every cluster route
+    /// makes), its WRITES (update, pause, delete: a row lock a reconnect mint waits on) on the favourites pool.
+    pub servers: PgServerRegistry,
     directory_pool: PgPool,
     favorites_pool: PgPool,
     account_pool: PgPool,
@@ -189,7 +252,10 @@ impl PgRepositories {
             access: PgClusterAccess::new(directory_pool.clone())
                 .with_account_pool(account_pool.clone()),
             mcp: PgMcpStore::new(favorites_pool.clone()),
+            personal_channels: PgPersonalChannels::new(favorites_pool.clone()),
+            mail_guard: PgMailGuard::new(favorites_pool.clone()),
             admin_read: PgPlatformAdminRead::new(directory_pool.clone()),
+            servers: PgServerRegistry::new(directory_pool.clone(), favorites_pool.clone()),
             directory_pool,
             favorites_pool,
             account_pool,
