@@ -61,6 +61,7 @@ async fn sraw13f_db_a_page_that_waited_for_its_connection_has_spent_its_deadline
     let mut config = audit_pool_config_with(db.url(), 1, Duration::from_secs(1)).expect("class");
     assert_eq!(config.max_size, 1);
     // (the wait for the connection is far above the bound the page is held to, so the page is never refused by the pool)
+    // bound-alone: the connection is open (warm) and handed back by the test itself, so the pool's connect bound is not in play
     config.acquire_timeout = Duration::from_secs(30);
     let pool = PgPool::build(&config).expect("pool");
     let bound = pool.statement_bound();
