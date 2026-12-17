@@ -557,6 +557,11 @@ printf 'zz2 - control\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
 run FAKE_ONLY=canary
 check "PLANTED S-RAW-12e QF-5: a hidden shape behind a raw identifier is recorded as a control (the QA's zz2)" 1 'zz2: recorded as a control, and its block holds the reader word `get_result`'
 build_tree
+printf '\n// SHAPE zz3 a control whose block names a reader only in a comment\n// the old call was w!().get_result::<i64>(c)\npub async fn zz3_control(c: &mut AsyncPgConnection) -> QueryResult<usize> {\n    w!().execute(c).await\n}\n' >>"$tmp/t/ci/sql-lint/corpus-adapter.rs.in"
+printf 'zz3 - control\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5 (QA-style mutant 182): a control block that holds the reader word only in a COMMENT is refused (the strict reading)" 1 'zz3: recorded as a control, and its block holds the reader word `get_result` \(even in a comment\)'
+build_tree
 tedit ci/sql-lint/corpus.txt 's#^(s17 +)- +control#\1- named#'
 run FAKE_ONLY=canary
 check "PLANTED S-RAW-12e QF-5: the table says the text scan names a block that holds no reader word" 1 's17: the table says the text scan names it, and its block holds no reader word in code'

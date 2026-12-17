@@ -1396,9 +1396,9 @@ production code that these gates read; it is not a proof that no SQL reaches the
    safe `RunQueryDsl::load`, so only the two trait names can be banned in text, not the method;
    (b) a reader that NO source text names: a function-like proc macro that builds the call from a string (corpus x02), or a macro of a third-party crate that expands to one
    (this repository has neither a proc-macro crate nor a `#[macro_export]`: the arch gate's `exported-macro` rule refuses them);
-   (c) code the text scan cannot reach: a file that `#[path]` / `include!` names outside every `src/` is refused by the scan, but a build-time `include!(concat!(env!("OUT_DIR"), ..))`
-   is refused too (a computed path), so nothing is silently skipped; what is NOT read is a hand lexer's mistake on a construct it does not know (it blanks comments and strings; 37
-   lexer sources and the mutants hold it, a proof it is not). Test code (`tests/`, `examples/`, `benches/`) is informational (item 4).
+   (c) the lexer: the scan blanks comments and strings with a hand-written lexer, and a construct it mis-reads hides the REST of its file (QF-2 was exactly this). 37 lexer sources, run
+   one by one and as one file, and the mutants hold it; that is evidence, not a proof. A file that `#[path]` / `include!` pulls in is read wherever it is (a computed path or a missing
+   file is a failure, nothing is skipped silently). Test code that no source pulls in (`tests/`, `examples/`, `benches/`) is informational (item 4).
    None is exploitable without a deliberate act; the arch scan's rule `raw-sql-under-uncompiled-cfg` does not name a reader (it names raw SQL).
 7. *SQL in migrations* (by design, decision D1; the files of `migrations/**` are embedded by `embed_migrations!` and run by `diesel_migrations`' harness, which is a
    third-party dependency: the adapter has no call of `batch_execute` of its own, the arch scan and the compiler guard would report one, and
