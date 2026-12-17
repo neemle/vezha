@@ -588,7 +588,8 @@ fn the_cluster_row_is_locked_before_the_group_row_in_both_rule_writes() {
         "the cluster lock is a key-share lock of the cluster row"
     );
     // (VEZHA-29 S-RAW-12: the sweep of the link tokens is the adapter's `sweep_query!`, the same statement in the typed DSL)
-    let adapter = include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs");
+    let adapter: &str = &include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs")
+        .replace("\r\n", "\n");
     assert!(
         adapter.contains(
             ".limit($limit)\n            .for_update()\n            .skip_locked();\n        diesel::delete(links::table.filter(links::id.eq_any(old)))"

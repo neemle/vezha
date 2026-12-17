@@ -6909,7 +6909,8 @@ fn the_issue_is_one_unit_and_the_handler_refuses_before_running_it() {
         );
     }
     // the unit takes the server's lock first, transaction-scoped (never a session lock), keyed on the server with the text of the old key
-    let adapter = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let adapter =
+        &include_str!("../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     assert!(adapter.contains("pg_advisory_xact_lock(hashtextextended("));
     assert!(!adapter.contains("pg_advisory_lock("));
     assert!(
@@ -7812,7 +7813,8 @@ async fn the_cluster_list_shows_the_newest_licence_in_force_when_a_server_holds_
 /// exercised by the contract's `contract_delete`).
 #[test]
 fn the_licence_delete_is_one_unit_that_also_deactivates_the_assignments() {
-    let adapter = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let adapter =
+        &include_str!("../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     let start = adapter.find("async fn delete(").unwrap();
     let unit = &adapter[start..];
     let unit = &unit[..unit.find("\n}\n").unwrap()];

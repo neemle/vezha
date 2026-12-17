@@ -616,7 +616,8 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
     // VEZHA-29 S-RAW-11 (701.1): the four handlers' own `begin / lock_license / query_opt / commit` is the adapter's unit now: each of the four
     // units is ONE transaction whose first statements are the timeouts, the database's zone and the licence's advisory lock, BEFORE its first
     // write (scanned in the adapter's source), and each handler calls its unit once.
-    let adapter_text = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    let adapter_text =
+        &include_str!("../../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     for (name, unit, call) in [
         ("cancel_license", "async fn cancel(", ".cancel("),
         ("delete_license", "async fn delete(", ".delete("),

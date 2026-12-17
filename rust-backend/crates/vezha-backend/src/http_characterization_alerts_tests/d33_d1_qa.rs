@@ -1009,7 +1009,8 @@ fn qa_the_channel_pairs_run_inside_one_transaction_each() {
     // the code is now: each unit is ONE `transaction` (diesel-async's, begin and commit are its own) and its statements run inside it in
     // the order below. (The behaviour is run, not only read, by `personal_channels_contract.rs` of the adapter: a planted trigger that
     // refuses the second statement leaves the first rolled back.)
-    let source = include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs");
+    let source: &str = &include_str!("../../../vezha-adapter-postgres/src/personal_channels.rs")
+        .replace("\r\n", "\n");
     for (name, first, second) in [
         ("verify_unit", "nc::verified.eq(true)", "diesel::delete("),
         ("delete_unit", "diesel::delete(nc::table", "diesel::delete("),

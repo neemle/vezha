@@ -35,7 +35,9 @@ fn backend_src() -> PathBuf {
 
 fn read(rel: &str) -> String {
     let path = backend_src().join(rel);
-    fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+    fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+        .replace("\r\n", "\n")
 }
 
 /// The production part of a file: up to an inline test MODULE (`#[cfg(test)]` on the line before `mod`), if it has one. A

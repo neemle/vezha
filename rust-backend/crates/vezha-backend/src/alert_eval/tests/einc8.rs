@@ -12,9 +12,9 @@ use crate::bootstrap::config::{INCIDENT_READS_POOL_MAX_SIZE, incident_reads_pool
 use crate::{adoption_of, read_start_up_indexes};
 
 /// The text of the production part of the evaluator (everything before its tests).
-fn production() -> &'static str {
-    let source = include_str!("../../alert_eval.rs");
-    &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+fn production() -> String {
+    let source = include_str!("../../alert_eval.rs").replace("\r\n", "\n");
+    source[..source.find("#[cfg(test)]").unwrap_or(source.len())].to_owned()
 }
 
 // ---------------------------------------------------------------------------
@@ -75,7 +75,7 @@ fn the_incident_reads_pool_is_small_and_has_the_business_strings_bounds() {
 fn an_unconnected_pool_has_no_incident_reads_and_a_clone_shares_the_handle_of_its_pool() {
     // a pool with no string (the test-only `unconnected`) cannot be configured: `None`, which the callers treat as a failed read
     assert!(PgPool::unconnected().incident_reads().is_none());
-    let modes = include_str!("../../bootstrap/modes.rs");
+    let modes = &include_str!("../../bootstrap/modes.rs").replace("\r\n", "\n");
     let evaluator = modes
         .split("ServiceMode::AlertEvaluator => {")
         .nth(1)

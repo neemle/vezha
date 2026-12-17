@@ -598,14 +598,12 @@ fn a_retry_is_not_a_new_send_for_the_caps_and_the_mail_guards() {
             .collect::<Vec<_>>()
             .join("\n")
     };
-    let worker = include_str!("../notify.rs");
+    let worker = include_str!("../notify.rs").replace("\r\n", "\n");
     let worker = &worker[..worker
         .find("#[cfg(test)]\nmod tests;")
         .expect("the test module marker")];
-    for (name, source) in [
-        ("notify.rs", worker),
-        ("retry.rs", include_str!("retry.rs")),
-    ] {
+    let retry = include_str!("retry.rs").replace("\r\n", "\n");
+    for (name, source) in [("notify.rs", worker), ("retry.rs", retry.as_str())] {
         let source = code(source);
         for forbidden in [
             "verification_mail",
@@ -711,7 +709,7 @@ async fn the_configured_host_reaches_the_link_the_evaluator_writes() {
 #[test]
 fn the_evaluator_builds_no_link_of_its_own() {
     // the host is written in one place; the evaluator only calls it
-    let source = include_str!("../alert_eval.rs");
+    let source = include_str!("../alert_eval.rs").replace("\r\n", "\n");
     let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
     let code: String = source
         .lines()

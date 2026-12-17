@@ -66,7 +66,9 @@ fn source_corpus(manifest_dir: &Path) -> Result<(), Box<dyn std::error::Error>> 
     let main_rs = src.join("main.rs");
     let mut corpus = String::new();
     for file in &files {
-        let text = std::fs::read_to_string(file)?;
+        // LF whatever the checkout holds (`core.autocrlf=true` writes CRLF): the scans cut this text at `\n}\n` and at
+        // `\nasync fn name(`, as the gRPC corpus below already does
+        let text = std::fs::read_to_string(file)?.replace("\r\n", "\n");
         if *file == main_rs {
             corpus.push_str(&text);
         } else {

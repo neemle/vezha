@@ -1040,7 +1040,8 @@ fn body_of<'a>(source: &'a str, function: &str) -> &'a str {
 /// adapter plants that); the handlers call the unit once, after their refusals, and hold no SQL, no transaction and no second write.
 #[test]
 fn the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port() {
-    let adapter = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    let adapter =
+        &include_str!("../../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     for (function, action, steps) in [
         (
             "async fn issue(",
@@ -1136,7 +1137,8 @@ fn the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port() {
 /// VEZHA-29 S-RAW-11 (701.1): this scan read `ASSIGN_LICENSE_SQL` (`$4::uuid, 'LicenseAssign'`); the statement is the port's now.
 #[test]
 fn the_attach_statement_audits_every_caller_not_only_a_platform_admin() {
-    let adapter = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    let adapter =
+        &include_str!("../../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     let unit = body_of(adapter, "async fn assign(");
     assert!(
         // (VEZHA-29 S-RAW-11b, 701.1: whitespace-free, the layout is rustfmt's and the unit is a `unit!` block now)

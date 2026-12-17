@@ -23,6 +23,8 @@ const CONVERT: &str = include_str!("http/dto/convert.rs");
 
 /// The field names of `pub struct NAME { .. }`, in order.
 fn struct_fields(src: &str, name: &str) -> Vec<String> {
+    // (the sources are read as LF: a CRLF checkout holds `}\r\n`, and the markers below are line breaks)
+    let src = &src.replace("\r\n", "\n");
     let head = format!("pub struct {name} {{");
     let start = src
         .find(&head)
@@ -44,6 +46,7 @@ fn struct_fields(src: &str, name: &str) -> Vec<String> {
 
 /// The columns of the evaluator's `SELECT .. FROM alert_rules WHERE cluster_id = $1`, in order.
 fn evaluator_select_columns(src: &str) -> Vec<String> {
+    let src = &src.replace("\r\n", "\n");
     let from = src
         .find("FROM alert_rules WHERE cluster_id = $1")
         .expect("the evaluator's rule SELECT");
@@ -96,7 +99,8 @@ fn literal_pairs(func: &str, literal: &str) -> Vec<(String, String)> {
     pairs
 }
 
-fn function_text<'a>(src: &'a str, signature: &str) -> &'a str {
+fn function_text(src: &str, signature: &str) -> String {
+    let src = &src.replace("\r\n", "\n");
     let start = src
         .find(signature)
         .unwrap_or_else(|| panic!("no `{signature}`"));
@@ -106,7 +110,7 @@ fn function_text<'a>(src: &'a str, signature: &str) -> &'a str {
         .find("\n}\n")
         .map(|e| e + 3)
         .expect("the function is closed");
-    &rest[..end]
+    rest[..end].to_owned()
 }
 
 /// The relation the dev intends: entity = evaluator fields, then `created_at`. `None` when it holds.
@@ -143,7 +147,7 @@ fn qa_the_evaluators_select_names_exactly_the_fields_of_its_rule_in_order() {
     );
     // and the mapper reads every field from the column of its own name, in the declared order
     let load = function_text(ALERT_EVAL, "async fn load_rules(");
-    let pairs = literal_pairs(load, "EvaluatorRule");
+    let pairs = literal_pairs(&load, "EvaluatorRule");
     let fields: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
     assert_eq!(fields, evaluator, "the literal in `load_rules`");
     for (field, col) in &pairs {
@@ -158,7 +162,7 @@ fn qa_the_evaluators_select_names_exactly_the_fields_of_its_rule_in_order() {
 fn qa_the_row_mapper_of_the_stored_rule_reads_every_field_of_the_entity_from_its_column() {
     let entity = struct_fields(ENTITIES, "AlertRule");
     let func = function_text(CONVERT, "pub(crate) fn alert_rule_from_row(");
-    let pairs = literal_pairs(func, "AlertRule");
+    let pairs = literal_pairs(&func, "AlertRule");
     let fields: Vec<String> = pairs.iter().map(|(f, _)| f.clone()).collect();
     assert_eq!(fields, entity, "the literal of `alert_rule_from_row`");
     for (field, col) in &pairs {

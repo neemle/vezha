@@ -39,9 +39,9 @@ fn statements(script: &str) -> Vec<String> {
 }
 
 /// The text of the production part of the evaluator (everything before its tests).
-fn production() -> &'static str {
-    let source = include_str!("../../alert_eval.rs");
-    &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+fn production() -> String {
+    let source = include_str!("../../alert_eval.rs").replace("\r\n", "\n");
+    source[..source.find("#[cfg(test)]").unwrap_or(source.len())].to_owned()
 }
 
 /// The failed checks of one scan, kept and reported TOGETHER (a planted mutation is seen by its own check).
@@ -242,8 +242,8 @@ fn the_start_up_read_passes_its_limit_and_no_pooled_connection_is_put_back_busy(
     // E-INC-6 (701.1, N-1): the read is the schema step's, on that step's own connection, which is dropped when the
     // step ends; the composition root of the evaluator takes no pooled connection for it any more (the discard that
     // stood here is gone with the connection: `modes.rs` holds no start-up read, see `einc6.rs`)
-    let utility = include_str!("../../bootstrap/utility.rs");
-    let modes = include_str!("../../bootstrap/modes.rs");
+    let utility = &include_str!("../../bootstrap/utility.rs").replace("\r\n", "\n");
+    let modes = &include_str!("../../bootstrap/modes.rs").replace("\r\n", "\n");
     // (whitespace collapsed: the formatter may break the call over several lines)
     let read = utility
         .split("fn read_start_up_indexes(")

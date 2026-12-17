@@ -749,7 +749,9 @@ fn qa_e_inc_8_the_adapter_declares_no_sql_text_beyond_plain_names_and_operators(
         "names {names}, operators {operators}"
     );
     assert_eq!(postfix, 1, "one postfix operator, in functions.rs");
-    let library = std::fs::read_to_string(dir.join("functions.rs")).expect("functions.rs");
+    let library = std::fs::read_to_string(dir.join("functions.rs"))
+        .expect("functions.rs")
+        .replace("\r\n", "\n");
     assert!(
         library.contains("diesel::postfix_operator!(\n    TextAsJsonb,\n    \"::jsonb\","),
         "the one postfix operator is the cast to jsonb"

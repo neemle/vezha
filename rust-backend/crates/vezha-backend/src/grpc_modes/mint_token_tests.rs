@@ -274,7 +274,8 @@ fn the_token_is_stored_as_a_hash_and_taken_by_one_statement() {
     );
     // the statements, in the adapter: the take is ONE `DELETE .. RETURNING` keyed by the hash and the server on the database clock; the issue
     // is one transaction (the cleanup, then the insert) with the interval a bound parameter
-    let adapter = include_str!("../../../vezha-adapter-postgres/src/agent_runtime.rs");
+    let adapter =
+        &include_str!("../../../vezha-adapter-postgres/src/agent_runtime.rs").replace("\r\n", "\n");
     let take_statement = &adapter[adapter.find("macro_rules! take_query").expect("the take")..];
     let take_statement = &take_statement[..take_statement.find("\n}\n").expect("its end")];
     assert!(take_statement.contains("bootstrap_tokens::token_hash.eq($hash)"));

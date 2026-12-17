@@ -602,7 +602,7 @@ fn no_handler_reads_an_account_on_the_in_tree_pool() {
 /// the first tick after an outage can be turned away with a failure it never made.
 #[test]
 fn the_session_tick_asks_the_access_port_as_a_session_tick() {
-    let source = include_str!("http/ws_session.rs");
+    let source = include_str!("http/ws_session.rs").replace("\r\n", "\n");
     let at = source
         .find("pub(crate) async fn session_tick_outcome_within(")
         .expect("the tick");

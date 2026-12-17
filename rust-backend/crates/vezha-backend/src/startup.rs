@@ -343,7 +343,7 @@ mod tests {
     /// the suite would notice a change).
     #[test]
     fn the_production_limits_are_the_documented_ones() {
-        let source = include_str!("startup.rs");
+        let source = include_str!("startup.rs").replace("\r\n", "\n");
         for pinned in [
             "#[cfg(not(test))]\nconst STARTUP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);",
             "#[cfg(not(test))]\nconst STARTUP_PHASE_TIMEOUT: Duration = Duration::from_secs(600);",

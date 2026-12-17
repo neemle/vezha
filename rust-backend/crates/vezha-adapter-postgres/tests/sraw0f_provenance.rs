@@ -61,7 +61,9 @@ fn production() -> Vec<(String, Vec<String>)> {
         if in_tests_dir || name.contains("test") {
             continue;
         }
-        let text = std::fs::read_to_string(&path).expect("read");
+        let text = std::fs::read_to_string(&path)
+            .expect("read")
+            .replace("\r\n", "\n");
         let production = match text.find("\n#[cfg(test)]\nmod tests") {
             Some(at) => &text[..at],
             None => &text,
@@ -194,7 +196,8 @@ fn the_adapter_defines_one_simple_connection_that_runs_nothing_and_calls_batch_e
     // the recorder has no connection to run anything on: its one field is the list of the texts it was given
     let migrator =
         std::fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("src/migrator.rs"))
-            .expect("migrator.rs");
+            .expect("migrator.rs")
+            .replace("\r\n", "\n");
     let recorder = &migrator[migrator.find("struct Recorder {").expect("Recorder")..];
     let recorder = &recorder[..recorder.find("}\n").expect("end of struct")];
     assert_eq!(

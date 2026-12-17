@@ -1249,7 +1249,7 @@ mod tests {
             "{refused}"
         );
         // every poll of the lock asks for its backend IN THE SAME STATEMENT and compares it with the one the probe saw
-        let source = include_str!("migrator.rs");
+        let source = include_str!("migrator.rs").replace("\r\n", "\n");
         let poll = &source[source.find("async fn take_lock(").expect("take_lock")
             ..source.find("enum Side {").expect("Side")];
         assert!(poll.contains("pg_try_advisory_lock(hashtextextended(lock_name, 0i64)),\n            pg_backend_pid(),"));
@@ -1263,7 +1263,7 @@ mod tests {
     /// the session settings are made after the proof and before the lock; every way out after them puts them back.
     #[test]
     fn the_run_proves_the_connection_direct_before_it_sets_anything_or_takes_the_lock() {
-        let source = include_str!("migrator.rs");
+        let source = include_str!("migrator.rs").replace("\r\n", "\n");
         let run = &source[source.find("async fn run<S>").expect("run")
             ..source.find("async fn establish(").expect("establish")];
         let at = |needle: &str| {

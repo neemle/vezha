@@ -122,7 +122,7 @@ fn the_catalog_answer_is_the_golden_one() {
     // the golden file is in the canonical form, so a diff of it is a diff of the catalog and nothing else
     assert_eq!(
         format!("{}\n", serde_json::to_string_pretty(&golden).unwrap()),
-        GOLDEN,
+        GOLDEN.replace("\r\n", "\n"),
         "the golden file is the pretty-printed answer, one trailing newline"
     );
 }

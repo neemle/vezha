@@ -685,7 +685,7 @@ mod tests {
     fn the_record_has_no_field_that_could_hold_content() {
         // the struct is the whole of what a row can say: this pins its fields, so a `content`,
         // `output` or `text` field cannot be added without this test (and a reviewer) noticing
-        let source = include_str!("audit.rs");
+        let source = include_str!("audit.rs").replace("\r\n", "\n");
         let body = source
             .split("pub(crate) struct CallRecord<'a> {")
             .nth(1)
@@ -818,10 +818,8 @@ mod tests {
     fn a_permit_is_built_in_one_place_only_and_cannot_be_copied() {
         // TL-A3-01: `Permit { .. }` is written ONLY by `begin_call` (and the test helper above); the
         // fields are private to this module, so no other file can write it at all
-        let production = include_str!("audit.rs")
-            .split("#[cfg(test)]\nmod tests")
-            .next()
-            .unwrap();
+        let own_source = include_str!("audit.rs").replace("\r\n", "\n");
+        let production = own_source.split("#[cfg(test)]\nmod tests").next().unwrap();
         assert_eq!(
             production.matches("Permit {\n").count(),
             1,
@@ -843,7 +841,7 @@ mod tests {
             "{derive_line}"
         );
         // and the other half: `Granted` has only private fields and one constructor, `decide`
-        let authz = include_str!("authz.rs");
+        let authz = include_str!("authz.rs").replace("\r\n", "\n");
         let granted = authz
             .split("pub(crate) struct Granted {")
             .nth(1)
@@ -907,7 +905,7 @@ mod tests {
 
     #[test]
     fn the_outcome_has_no_field_that_could_hold_content() {
-        let source = include_str!("audit.rs");
+        let source = include_str!("audit.rs").replace("\r\n", "\n");
         let body = source
             .split("pub(crate) struct CallOutcome {")
             .nth(1)

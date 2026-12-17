@@ -133,7 +133,12 @@ fn only_the_two_fire_functions_insert_incidents_and_both_ask_the_cooldown_first(
             if !name.ends_with(".rs") || name.contains("test") || name == "cluster_fixture.rs" {
                 continue;
             }
-            out.push((name, std::fs::read_to_string(&path).unwrap()));
+            out.push((
+                name,
+                std::fs::read_to_string(&path)
+                    .unwrap()
+                    .replace("\r\n", "\n"),
+            ));
         }
     }
     let mut files = Vec::new();

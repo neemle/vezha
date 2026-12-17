@@ -1468,7 +1468,7 @@ fn the_daily_ceiling_is_a_setting_with_a_default_and_no_off_switch() {
 /// before the outcome, the outcome last.
 #[test]
 fn a_performed_call_runs_in_the_order_authorise_intent_perform_recheck_outcome() {
-    let tools = include_str!("mcp/tools/mod.rs");
+    let tools = &include_str!("mcp/tools/mod.rs").replace("\r\n", "\n");
     let body = &tools[tools
         .find("pub(crate) async fn performed")
         .expect("performed")..];
@@ -1487,7 +1487,7 @@ fn a_performed_call_runs_in_the_order_authorise_intent_perform_recheck_outcome()
         at("finish_row("),
     ];
     assert!(order.windows(2).all(|w| w[0] < w[1]), "{order:?}");
-    let fs = include_str!("mcp/tools/fs.rs");
+    let fs = &include_str!("mcp/tools/fs.rs").replace("\r\n", "\n");
     for tool in ["list_directory", "stat_path", "read_file"] {
         let from = fs.find(&format!("pub(crate) async fn {tool}")).expect(tool);
         let body = &fs[from..];

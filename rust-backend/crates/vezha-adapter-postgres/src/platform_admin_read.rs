@@ -1476,7 +1476,7 @@ mod wide_read_tests {
     /// Killed by a read that lost its `self.wide().await?` line and by one that gained it.
     #[test]
     fn exactly_the_three_platform_wide_reads_take_a_place_before_their_connection() {
-        let source = include_str!("platform_admin_read.rs");
+        let source = include_str!("platform_admin_read.rs").replace("\r\n", "\n");
         let implementation = &source[source
             .find("impl PlatformAdminRead for PgPlatformAdminRead")
             .expect("the implementation")

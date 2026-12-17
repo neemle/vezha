@@ -896,7 +896,7 @@ fn the_favourite_routes_call_the_port_and_hold_no_sql() {
         }
     }
     // and the file as a whole holds no SQL text at all
-    let file = include_str!("../http/favorites.rs");
+    let file: &str = &include_str!("../http/favorites.rs").replace("\r\n", "\n");
     for forbidden in [
         "INSERT INTO",
         "SELECT ",

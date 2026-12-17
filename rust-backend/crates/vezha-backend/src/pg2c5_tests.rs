@@ -135,7 +135,7 @@ fn the_in_tree_pool_dials_with_the_same_guard_as_the_adapters_pools() {
         effective(&guarded_config(URL).expect("a configuration"))
     );
     // the connect path really uses it (a source pin of the production text: a plain refactor that goes back to `connect(&str)` is red)
-    let source = include_str!("pg_pool.rs");
+    let source = include_str!("pg_pool.rs").replace("\r\n", "\n");
     let connect = source
         .split("pub(crate) async fn connect_postgres_within(")
         .nth(1)
@@ -270,7 +270,7 @@ fn retry_after_is_five_seconds_for_a_busy_database_and_one_for_a_unit_to_run_aga
     );
     // the in-tree pool's production window is 3 s (the test build has none: a source pin of the line)
     assert!(
-        include_str!("pg_pool.rs").contains(
+        include_str!("pg_pool.rs").replace("\r\n", "\n").contains(
             "#[cfg(not(test))]\nconst RECONNECT_BACKOFF: StdDuration = StdDuration::from_secs(3);"
         ),
         "the in-tree pool's production hold-off is 3 s"

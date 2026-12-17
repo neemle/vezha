@@ -55,7 +55,9 @@ fn production_modules(main: &str) -> Vec<String> {
 /// "succeed" over it. It is `#[cfg(test)]`, and no production module of the crate names it.
 #[test]
 fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
-    let pool = std::fs::read_to_string(src_dir().join("pg_pool.rs")).unwrap();
+    let pool = std::fs::read_to_string(src_dir().join("pg_pool.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let at = pool
         .find("pub(crate) fn unconnected()")
         .expect("the test-only constructor");
@@ -70,7 +72,9 @@ fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
         before.contains(&"#[cfg(test)]"),
         "`PgPool::unconnected` lost its #[cfg(test)]: {before:?}"
     );
-    let main = std::fs::read_to_string(src_dir().join("main.rs")).unwrap();
+    let main = std::fs::read_to_string(src_dir().join("main.rs"))
+        .unwrap()
+        .replace("\r\n", "\n");
     let production_main = &main[..main
         .rfind("\n#[cfg(test)]\nmod tests {")
         .expect("tests module")];
@@ -87,6 +91,7 @@ fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
         };
+        let text = text.replace("\r\n", "\n");
         scanned += 1;
         let production = text.split("\n#[cfg(test)]").next().unwrap();
         if module == "pg_pool" {
@@ -121,6 +126,7 @@ fn qa_the_unconnected_pool_is_test_only_and_no_production_module_names_it() {
         let text = std::fs::read_to_string(src_dir().join(relative)).unwrap_or_else(|error| {
             panic!("the corpus names {relative}, which cannot be read: {error}")
         });
+        let text = text.replace("\r\n", "\n");
         walked += 1;
         if relative.contains('/') {
             in_directories += 1;

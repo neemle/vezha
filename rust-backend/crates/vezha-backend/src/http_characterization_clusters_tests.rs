@@ -2020,7 +2020,7 @@ fn the_log_sites_of_a_database_error_use_error_chain_and_never_the_debug_form() 
     // each site is found by its message, the first occurrence of which is the production one
     let grpc = GRPC_MODES_SOURCE;
     // the connection task of every database connection lives in `pg_pool.rs` since VEZHA-33 S1
-    let pool = include_str!("pg_pool.rs");
+    let pool: &str = &include_str!("pg_pool.rs").replace("\r\n", "\n");
     // (VEZHA-35 PG2c-1: the sites "db error looking up server" and "cluster membership lookup failed" were reads of a driver error on
     // the request's connection; both statements moved behind the access port, whose failures are the port's `RepoError` (the SQLSTATE
     // and the driver's kind, never a bound value or a detail): the two assertions below pin how they are logged now)
@@ -3939,7 +3939,8 @@ const ALL_ASSIGNMENT_ROWS_OF_WEB: &str = "SELECT coalesce(string_agg(license_id:
 /// the writes), and exercised against Postgres by the contract, the atomicity and the race tests of the adapter.
 #[test]
 fn the_assignment_is_one_unit_and_the_handler_has_no_second_write() {
-    let adapter_text = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let adapter_text: &str =
+        &include_str!("../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     let adapter = crate::source_corpus::squashed(adapter_text);
     let start = adapter_text.find("async fn assign(").unwrap();
     let unit = &adapter_text[start..];
@@ -4436,7 +4437,8 @@ async fn the_one_statement_keeps_the_dates_history_and_other_servers_of_the_old_
 /// `CURRENT_DATE`) and the unit judges it in the DATABASE's zone (the first statement of every unit resets the session's UTC).
 #[test]
 fn the_new_assignment_activates_today_and_the_old_ones_close_today() {
-    let adapter_text = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    let adapter_text: &str =
+        &include_str!("../../vezha-adapter-postgres/src/licences.rs").replace("\r\n", "\n");
     let start = adapter_text.find("async fn assign(").unwrap();
     let unit = &adapter_text[start..];
     let unit = crate::source_corpus::squashed(&unit[..unit.find("\n}\n").unwrap()]);
@@ -6027,7 +6029,8 @@ fn the_cluster_delete_is_one_statement_and_the_server_delete_is_one_unit_of_the_
     }
     // the unit, in the adapter: one transaction, the legacy cleanup first, the row lock before any delete, then events, incidents, the
     // code and the row, in the order the handler always used
-    let adapter = include_str!("../../vezha-adapter-postgres/src/server_registry.rs");
+    let adapter: &str =
+        &include_str!("../../vezha-adapter-postgres/src/server_registry.rs").replace("\r\n", "\n");
     let unit = &adapter[adapter.find("async fn remove(").expect("the unit")..];
     let unit = &unit[..unit.find("\n}\n").expect("the end of the unit")];
     assert_eq!(

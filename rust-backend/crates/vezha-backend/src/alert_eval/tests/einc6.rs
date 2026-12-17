@@ -24,9 +24,9 @@ const OWNER_SCRIPT: &str = include_str!(concat!(
 ));
 
 /// The text of the production part of the evaluator (everything before its tests).
-fn production() -> &'static str {
-    let source = include_str!("../../alert_eval.rs");
-    &source[..source.find("#[cfg(test)]").unwrap_or(source.len())]
+fn production() -> String {
+    let source = include_str!("../../alert_eval.rs").replace("\r\n", "\n");
+    source[..source.find("#[cfg(test)]").unwrap_or(source.len())].to_owned()
 }
 
 /// The failed checks of one scan, kept and reported TOGETHER (a planted mutation is seen by its own check).
@@ -312,9 +312,9 @@ fn the_owner_run_script_ends_with_a_check_that_the_index_is_valid_and_it_is_one_
 #[test]
 fn the_process_reads_the_start_up_indexes_once_and_the_evaluator_takes_its_flag_from_that_read() {
     // N-1: ONE bounded read (the schema step's), reported and handed back; the evaluator's arm makes no read of its own
-    let utility = include_str!("../../bootstrap/utility.rs");
-    let startup = include_str!("../../startup.rs");
-    let modes = include_str!("../../bootstrap/modes.rs");
+    let utility = &include_str!("../../bootstrap/utility.rs").replace("\r\n", "\n");
+    let startup = &include_str!("../../startup.rs").replace("\r\n", "\n");
+    let modes = &include_str!("../../bootstrap/modes.rs").replace("\r\n", "\n");
     let arm = modes
         .split("ServiceMode::AlertEvaluator => {")
         .nth(1)
@@ -334,7 +334,7 @@ fn the_process_reads_the_start_up_indexes_once_and_the_evaluator_takes_its_flag_
     );
     let calls = |text: &str| text.matches("read_start_up_indexes(").count();
     checks.that(
-        calls(startup) == 0 && calls(modes) == 0 && calls(production()) == 0,
+        calls(startup) == 0 && calls(modes) == 0 && calls(&production()) == 0,
         "no other production file reads the indexes itself",
     );
     checks.that(

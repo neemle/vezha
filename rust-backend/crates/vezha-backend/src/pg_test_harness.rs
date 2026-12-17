@@ -1316,10 +1316,8 @@ mod tests {
     /// with "too many clients" again.
     #[test]
     fn both_ways_to_create_a_test_database_check_the_server_capacity_first() {
-        let production = include_str!("pg_test_harness.rs")
-            .split("#[cfg(test)]")
-            .next()
-            .unwrap();
+        let own_source = include_str!("pg_test_harness.rs").replace("\r\n", "\n");
+        let production = own_source.split("#[cfg(test)]").next().unwrap();
         // The text of a method of `impl TestDb`: from its signature to its closing brace, which is the
         // first line that is just `    }` (nested blocks are indented deeper).
         let method = |signature: &str| -> &str {

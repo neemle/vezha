@@ -282,7 +282,7 @@ fn the_pages_of_the_audit_read_take_a_pinned_part_of_the_class_and_the_writes_ke
         "the test harnesses build the audit log with the adapter's default: it is the product's number"
     );
     // the composition root applies the policy (a source pin: the gate is built on the ports the process runs on)
-    let config = include_str!("bootstrap/config.rs");
+    let config = include_str!("bootstrap/config.rs").replace("\r\n", "\n");
     let composed = config
         .split("fn open_pg_adapters_on(")
         .nth(1)
@@ -490,7 +490,7 @@ fn a_storm_of_lost_rows_is_one_error_line_per_kind_per_window_and_every_row_is_c
 #[test]
 fn the_lines_of_the_production_path_go_through_the_one_gate_of_a_pinned_window() {
     assert_eq!(AUDIT_LOSS_LOG_INTERVAL, Duration::from_secs(10));
-    let source = include_str!("http/audit.rs");
+    let source = include_str!("http/audit.rs").replace("\r\n", "\n");
     assert!(
         source.contains("record_audit_write_failure_gated(&AUDIT_LOSS_LOG_GATE, Instant::now(),")
             && source.contains(

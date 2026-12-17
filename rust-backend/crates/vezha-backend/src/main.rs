@@ -1023,7 +1023,7 @@ mod tests {
         let profile = aux_mode_profile(ServiceMode::AlertEvaluator).expect("profile");
         assert!(!profile.required_env.contains(&"REDIS_CONNECTION"));
         assert_eq!(profile.required_env, &["NATS_URL"]);
-        let source = include_str!("alert_eval.rs");
+        let source = include_str!("alert_eval.rs").replace("\r\n", "\n");
         assert!(
             !source.contains("REDIS_CONNECTION") && !source.contains("connect_redis"),
             "the evaluator does not touch Redis"

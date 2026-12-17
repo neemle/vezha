@@ -343,14 +343,15 @@ async fn a_token_the_provider_refuses_never_reaches_the_verifier() {
 /// handler, never before the profile.
 #[test]
 fn the_order_is_userinfo_then_the_verifier_in_the_source() {
-    let support = include_str!("http/auth_support.rs");
-    let body_of = |text: &'static str, signature: &str| -> &'static str {
+    // (read as LF: the end marker below is a line break)
+    let support = &include_str!("http/auth_support.rs").replace("\r\n", "\n");
+    let body_of = |text: &str, signature: &str| -> String {
         let start = text
             .find(signature)
             .unwrap_or_else(|| panic!("{signature}"));
         let rest = &text[start..];
         let end = rest.find("\n}\n").expect("the end of the function");
-        &rest[..end]
+        rest[..end].to_owned()
     };
     let by_token = body_of(
         support,
@@ -365,7 +366,7 @@ fn the_order_is_userinfo_then_the_verifier_in_the_source() {
         "userinfo before the sync (and so before the verifier)"
     );
     let login = body_of(
-        include_str!("http/auth.rs"),
+        &include_str!("http/auth.rs").replace("\r\n", "\n"),
         "pub(crate) async fn login_oidc(",
     );
     let (profile, sync) = (

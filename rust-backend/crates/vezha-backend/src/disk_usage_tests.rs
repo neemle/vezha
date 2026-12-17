@@ -106,7 +106,9 @@ fn the_vezha_31_note_is_in_the_comment_block_directly_above_the_composite_index(
         "the comment block above the composite index must point at the TESTING.md section {section:?}"
     );
     assert!(
-        include_str!("../../../TESTING.md").contains(&format!("\n## {section}\n")),
+        include_str!("../../../TESTING.md")
+            .replace("\r\n", "\n")
+            .contains(&format!("\n## {section}\n")),
         "rust-backend/TESTING.md has no section {section:?}: the pointer of the index comment dangles"
     );
 }

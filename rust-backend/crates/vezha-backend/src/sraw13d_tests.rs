@@ -164,7 +164,7 @@ fn the_connection_budget_is_what_the_owner_was_told() {
 /// `sraw13c_tests::the_doc_of_the_pool_budget_states_the_budget_the_constants_make`.
 pub(crate) fn the_budget_doc_states_what_the_constants_make() {
     let b = connection_budget();
-    let config = include_str!("bootstrap/config.rs");
+    let config = include_str!("bootstrap/config.rs").replace("\r\n", "\n");
     let doc_start = config
         .find("pub(crate) const REPOSITORY_POOL_MAX_SIZE")
         .expect("the constant");
@@ -208,9 +208,10 @@ pub(crate) fn the_budget_doc_states_what_the_constants_make() {
         assert!(flat.contains(&expected), "the doc must say `{expected}`");
     }
     // the stale sentences are gone, from every place that carried them
+    let pool = include_str!("pg_pool.rs").replace("\r\n", "\n");
     for (name, text) in [
-        ("bootstrap/config.rs", config),
-        ("pg_pool.rs", include_str!("pg_pool.rs")),
+        ("bootstrap/config.rs", config.as_str()),
+        ("pg_pool.rs", pool.as_str()),
     ] {
         for stale in [
             "70 or below",

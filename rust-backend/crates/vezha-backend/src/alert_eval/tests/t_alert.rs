@@ -627,7 +627,7 @@ async fn a_firing_cancelled_while_it_waits_for_the_lock_of_a_holder_leaves_the_h
 
 #[test]
 fn the_evaluator_takes_pools_and_uses_no_session_lock() {
-    let source = include_str!("../../alert_eval.rs");
+    let source = include_str!("../../alert_eval.rs").replace("\r\n", "\n");
     let production = source
         .split("#[cfg(test)]")
         .next()
@@ -671,7 +671,8 @@ fn function_text<'a>(source: &'a str, signature: &str) -> &'a str {
 
 #[test]
 fn a_connection_is_given_back_before_every_publish_of_the_evaluator() {
-    let source = include_str!("../../alert_eval.rs");
+    let owned = include_str!("../../alert_eval.rs").replace("\r\n", "\n");
+    let source = owned.as_str();
     // the firing (VEZHA-208 E-INC): the transaction and its connection live in `open_or_renotify`, which commits and
     // RETURNS before the first publish; the two fire functions hold no connection and open no transaction themselves
     for signature in ["async fn fire_incident(", "async fn fire_group_incident("] {

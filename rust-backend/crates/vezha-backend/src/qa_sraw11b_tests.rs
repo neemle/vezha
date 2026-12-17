@@ -505,7 +505,7 @@ async fn db_a_first_sign_in_beside_a_locked_legacy_table_is_refused_and_creates_
 /// class the budget pins at eight. The variable's name may appear only inside the branch that `cfg!(test)` guards.
 #[test]
 fn the_lab_seam_of_the_account_class_is_read_only_under_cfg_test() {
-    let config = include_str!("bootstrap/config.rs");
+    let config = include_str!("bootstrap/config.rs").replace("\r\n", "\n");
     let start = config
         .find("fn account_class_size()")
         .expect("the size of the account class");

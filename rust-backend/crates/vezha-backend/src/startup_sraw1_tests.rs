@@ -18,6 +18,8 @@ const SCHEMA: &str = include_str!("bootstrap/schema.rs");
 
 /// The code of a source: the `//` comment lines gone, and everything from the first `#[cfg(test)]` of a file that keeps its tests at the end.
 fn code(source: &str) -> String {
+    // (read as LF: the markers below are line breaks, and a CRLF checkout holds `\r\n`)
+    let source = &source.replace("\r\n", "\n");
     let production = source
         .split("\n#[cfg(test)]\nmod tests")
         .next()
@@ -30,13 +32,14 @@ fn code(source: &str) -> String {
 }
 
 /// The body of `name`: from its signature to the next top-level item.
-fn function<'a>(source: &'a str, name: &str) -> &'a str {
+fn function(source: &str, name: &str) -> String {
+    let source = &source.replace("\r\n", "\n");
     let at = source
         .find(&format!("fn {name}("))
         .unwrap_or_else(|| panic!("fn {name}"));
     let rest = &source[at..];
     let end = rest[1..].find("\n}\n").map_or(rest.len(), |e| e + 4);
-    &rest[..end]
+    rest[..end].to_owned()
 }
 
 #[test]
@@ -142,10 +145,13 @@ fn no_production_code_runs_a_schema_text_or_names_the_schema_constants() {
         }
     }
     // the two constants that are left are test builds only, over the baseline migrations
-    assert!(SCHEMA.contains("#[cfg(test)]\npub(crate) const BUSINESS_SCHEMA_SQL"));
-    assert!(SCHEMA.contains("#[cfg(test)]\npub(crate) const METRICS_SCHEMA_SQL"));
+    let schema = SCHEMA.replace("\r\n", "\n");
+    assert!(schema.contains("#[cfg(test)]\npub(crate) const BUSINESS_SCHEMA_SQL"));
+    assert!(schema.contains("#[cfg(test)]\npub(crate) const METRICS_SCHEMA_SQL"));
     assert!(
-        UTILITY.contains("#[cfg(test)]\npub(crate) async fn apply_migration("),
+        UTILITY
+            .replace("\r\n", "\n")
+            .contains("#[cfg(test)]\npub(crate) async fn apply_migration("),
         "the script runner is test-only"
     );
 }

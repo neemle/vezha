@@ -288,8 +288,13 @@ fn qa_a_hash_is_marked_only_where_the_database_has_just_answered() {
 
 /// The production text of a source file: everything before its inline test module (the scans of the tests
 /// cut at the FIRST `#[cfg(test)]`, which in some of these files is a single test-only function early on).
-fn production(text: &str) -> &str {
-    text.split("#[cfg(test)]\nmod tests").next().unwrap_or(text)
+/// The production part of a source file, read as LF (a CRLF checkout holds `#[cfg(test)]\r\nmod tests`).
+fn production(text: &str) -> String {
+    let text = text.replace("\r\n", "\n");
+    text.split("#[cfg(test)]\nmod tests")
+        .next()
+        .unwrap_or(&text)
+        .to_owned()
 }
 
 fn lines_of_the_module(text: &str) -> Vec<&str> {
