@@ -18,6 +18,8 @@ mod process;
 #[cfg(test)]
 mod qa8_tests;
 mod sampling;
+#[cfg(test)]
+mod scan_eol_tests;
 mod service;
 mod terminal;
 mod thread_heap;

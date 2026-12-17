@@ -613,7 +613,8 @@ async fn the_agents_entry_point_uses_the_embedded_key_set() {
 /// the signed hash compared after it, refusal before the swap.
 #[test]
 fn tripwire_the_wiring_of_perform_upgrade_scoped() {
-    let src = include_str!("../../upgrade.rs");
+    // (read as LF: the markers below are line breaks, and a Windows checkout may hold CRLF)
+    let src = include_str!("../../upgrade.rs").replace("\r\n", "\n");
     let function = |signature: &str| -> String {
         let start = src
             .find(signature)

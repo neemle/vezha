@@ -175,7 +175,8 @@ fn the_cap_is_the_largest_whole_sample_chunk_that_fits_with_its_tag() {
 /// after it.
 #[test]
 fn a_message_is_classified_before_the_queue_lock_is_taken() {
-    let text = include_str!("input_queue.rs");
+    // (a checkout with `core.autocrlf=true` holds CRLF: the end marker below is a line break, so the text is read as LF)
+    let text = include_str!("input_queue.rs").replace("\r\n", "\n");
     let body_start = text.find("fn enqueue(").expect("enqueue");
     let body = &text[body_start..];
     let body = &body[..body.find("\n    }\n").expect("end of enqueue")];
@@ -222,7 +223,8 @@ fn classifying_early_changes_nothing_about_what_is_merged() {
 
 #[test]
 fn the_watchdog_ends_a_queue_only_through_the_one_lock_decision() {
-    let text = include_str!("mod.rs");
+    // (read as LF: the end marker below is a line break, and a Windows checkout may hold CRLF)
+    let text = include_str!("mod.rs").replace("\r\n", "\n");
     let start = text.find("async fn watch_input_stall(").expect("watchdog");
     let body = &text[start..];
     let body = &body[..body.find("\n}\n").expect("end of the watchdog")];

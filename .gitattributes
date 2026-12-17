@@ -42,3 +42,12 @@ frontend/public/assets/i18n/*.json text eol=lf
 # The migrations of the Postgres adapter: the baselines are the old schema constants BYTE FOR BYTE (a test compares the hash a test database template is
 # keyed on), so a checkout with core.autocrlf=true must not turn one line ending into another.
 **/migrations/**/*.sql text eol=lf
+
+# Rust sources and SQL files are always LF in a working tree, on every platform. Many tests read the sources as text and cut a
+# function out of one at an end marker that is a line break; the hosted Windows runner checks out with core.autocrlf=true,
+# which made two of them fail on CRLF. The scans also fold CRLF to LF when they read (belt and braces), and a test of the agent
+# checks that this rule is here. Everything under a migrations directory (the SQL, the metadata files and the list of released
+# hashes) is hashed or compared byte for byte, so all of it is LF, not only the SQL.
+*.rs text eol=lf
+*.sql text eol=lf
+**/migrations/** text eol=lf
