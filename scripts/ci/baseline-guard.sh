@@ -150,6 +150,10 @@ guard_specs=(
   # S-RAW-12d (QF-3 of the S-RAW-12c QA): the plain-tier scan of the readers that leave an answer unread (the text layer of the guard) and the
   # contract test of the one reader are guard code too: gutting them leaves the number of tests unchanged and every other gate green
   rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs
+  # S-RAW-12e (QF-3 of the S-RAW-12d QA): the runners that PROVE the scan and the corpus (the mutants of the text scan, the proof of the `manual:` rows of the
+  # corpus) are guard code too: the QA gutted test-get-result-scan-mutants.sh to `exit 0` and the guard answered rc 0 with no finding. Any sibling script
+  # `test-get-result-*` is judged, a new one included
+  'scripts/ci/test-get-result-*'
 )
 : >"$work/base/guard-paths.txt"
 { git diff --name-only "$base" -- "${guard_specs[@]}"; git ls-files --others --exclude-standard -- "${guard_specs[@]}"; } | sort -u >"$work/head/guard-paths.txt"

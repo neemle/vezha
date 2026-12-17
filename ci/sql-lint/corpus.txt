@@ -1,4 +1,4 @@
-# The evasion corpus of the readers that leave an answer unread (VEZHA-29 S-RAW-12d): what EACH layer of the guard must answer for each shape
+# The evasion corpus of the readers that leave an answer unread (VEZHA-29 S-RAW-12d / 12e): what EACH layer of the guard must answer for each shape
 # of ci/sql-lint/corpus-adapter.rs.in (one block per `// SHAPE <id>` marker). Format, one shape a line (then a free note after `#`):
 #
 #   <id> <compiler> <text>
@@ -10,29 +10,42 @@
 #               cfg:<path>    NOTHING in this run (the shape is behind a cfg that this run does not satisfy); the production configuration
 #                             that satisfies it reports <path> (measured by hand in rust-backend/TESTING.md S-RAW-12d, not by this run)
 #               test:<path>   <path>, but only because a test target sets cfg(test): the production runs (--lib --bins) do not compile it
-#               manual:<path> a shape that needs a crate of its own (an external macro): measured by hand, listed here, not run
-# <text>      what the plain-tier scan tests/get_result_on_writes.rs says of the block: `named` or `quiet`
+#               manual:<path>@<proof>
+#                             a shape that needs a crate of its own (an external macro), so this run cannot compile it: <path> is what the
+#                             proof reports, <proof> is a script under scripts/ci/ named test-get-result-*.sh that EXISTS and names the shape
+#                             (S-RAW-12e, QF-5: a row that nobody runs is a claim, not a proof; `sql_lint.py corpus` checks that the file
+#                             exists and mentions the id; the script is a guard path, so gutting it needs the owner's label)
+# <text>      what the plain-tier scan tests/get_result_on_writes.rs says of the block: `named` (it holds a reader word in code), `quiet`
+#             (it holds none) or `control` (a shape that is NOT a trap and holds no reader word, not even in a comment: `sql_lint.py corpus`
+#             and the scan's test both fail a `control` block that holds one of the words; a control has `-` in the compiler column)
 #
 # `check-sql-lint.sh` (sql_lint.py corpus) holds the compiler column against the real run, `get_result_on_writes.rs` holds the text column
-# against the real scan, and BOTH require the set of ids to equal the set of markers. A shape that BOTH layers miss ("neither") is a hole:
-# there is none today. Every `quiet` or `-` below has its reason on its own line.
+# against the real scan, and BOTH require the set of ids to equal the set of markers. A shape that BOTH layers miss ("neither") is a hole: there
+# is none today (a row with `-`, `cfg:` or `test:` in the compiler column and `quiet` in the text column is refused by both). A `quiet` below is a
+# shape that the COMPILER catches and the text cannot name; every `-` has its reason on its own line. Since S-RAW-12e the text scan names the reader
+# WORD wherever it stands in code, so every shape that holds one is `named`, the uncompiled-cfg copies (the `w` shapes) included.
+#
+# WHAT THE OWNER LABEL ON THIS FILE STILL HAS TO COVER (S-RAW-12e, QF-5): the machine can tell a control from a trap only by the reader words in
+# the block (no word: control; a word: named) and a `manual:` row only by the existence of its proof script and the id in it. It cannot tell
+# whether the compiler column is TRUE (that is the real clippy run) for a row that is not run, nor whether a NEW shape is a good evasion test:
+# an edit of this file (a guard path) needs the label `baseline-accepted`, and the reviewer reads the added rows, not the counts.
 s01   diesel_async::RunQueryDsl::get_result              named   # control: the plain method on a write
 s02   diesel_async::RunQueryDsl::get_result              named   # UFCS, short path
 s03   diesel_async::RunQueryDsl::get_result              named   # UFCS, fully qualified
 s04   diesel_async::RunQueryDsl::get_result              named   # `use .. as R; R::get_result(..)`
 s05   diesel_async::RunQueryDsl::get_result              named   # re-export through a module, method form
 s05b  diesel_async::RunQueryDsl::get_result              named   # re-export through a module, path form
-s06   diesel_async::RunQueryDsl::get_result              named   # wrapper fn taking `impl LoadQuery` (text: the signature names a builder type; S-RAW-12d)
-s07   diesel_async::RunQueryDsl::get_result              named   # generic fn over the builder (same rule)
+s06   diesel_async::RunQueryDsl::get_result              named   # wrapper fn taking `impl LoadQuery`
+s07   diesel_async::RunQueryDsl::get_result              named   # generic fn over the builder
 s08   diesel_async::RunQueryDsl::get_result              named   # async closure
 s09   diesel_async::RunQueryDsl::get_result              named   # the method as a function value
-s10   diesel_async::RunQueryDsl::get_result              named   # local macro_rules! expanding to the reader (text: a reader in a macro body is exposed; S-RAW-12d)
+s10   diesel_async::RunQueryDsl::get_result              named   # local macro_rules! expanding to the reader
 s11   diesel_async::RunQueryDsl::get_result              named   # #[allow(clippy::disallowed_methods)] on the item: --force-warn is the level no attribute lowers
 s12   diesel_async::RunQueryDsl::get_result              named   # inner #![allow] on a module
 s13   diesel_async::RunQueryDsl::get_result              named   # #[expect(..)]
 s14   diesel_async::RunQueryDsl::get_result              named   # #[cfg_attr(all(), allow(..))]
 s15   diesel_async::RunQueryDsl::get_result              named   # #[allow(clippy::all)] #[allow(warnings)]
-s16   -                                                  control   # control: a method `get_result` of ANOTHER type
+s16   -                                                  named   # a method `get_result` of ANOTHER type: the compiler is quiet, the text names the word (a false positive by design; NOT a control since S-RAW-12e)
 s17   -                                                  control   # control: `load` reads to the end of the answer
 s18   -                                                  control   # control: `get_results`
 s18b  -                                                  control   # control: `execute`
@@ -43,28 +56,70 @@ s21   diesel_async::RunQueryDsl::get_result              named   # behind map an
 s22   diesel_async::methods::LoadQuery::internal_load    named   # QF-1 of the S-RAW-12c QA: the method that every reader calls, UFCS (was NEITHER layer)
 s22b  diesel_async::methods::LoadQuery::internal_load    named   # QF-1: the trait path form (was NEITHER layer)
 s22c  diesel_async::methods::LoadQuery::internal_load    named   # QF-1: the EXACT shape of tests/qa_sraw12c_ban_hole.rs (the database proof that Ok(Some(10)) and 0 rows stored were real): it does not pass the guard any more
-s23   diesel_async::AsyncConnectionCore::load            quiet   # compiler only: `load` is the safe reader's name, not text-checkable
-s24   diesel_async::AsyncConnectionCore::load            quiet   # compiler only: the same, UFCS
+s23   diesel_async::AsyncConnectionCore::load            named   # `load` is the safe reader's name; the text bans the TRAIT's name (S-RAW-12e): the trait is imported here
+s24   diesel_async::AsyncConnectionCore::load            named   # the same, UFCS (the trait is named in the path)
 s25   diesel_async::SaveChangesDsl::save_changes         named   # get_result inside the library
 s26   diesel_async::UpdateAndFetchResults::update_and_fetch named # get_result inside the library
 s27   diesel::RunQueryDsl::get_result                    named   # the BLOCKING get_result on the connection wrapper
 s28   diesel::RunQueryDsl::load_iter                     named   # the blocking cursor handed out
 s29   diesel::query_dsl::LoadQuery::internal_load        named   # QF-1: the blocking method that every blocking reader calls (was NEITHER layer)
-s30   diesel::connection::LoadConnection::load           quiet   # compiler only: the blocking connection's own `load`, not text-checkable
+s30   diesel::connection::LoadConnection::load           named   # the blocking connection's own `load`: the trait is imported (S-RAW-12e: the text names the trait)
 s31   diesel_async::RunQueryDsl::get_result              named   # inside a spawned task
 s32   diesel_async::RunQueryDsl::get_result              named   # beside a boxed closure binding
 s33   diesel_async::RunQueryDsl::get_result              named   # a trait default method
-s34   diesel_async::RunQueryDsl::get_result              quiet   # inside `conn.transaction`: the compiler ban is about the reader (immune by construction, the scan leaves it)
-s35   diesel_async::RunQueryDsl::get_result              named   # the builder returned by a helper fn (text: a crate fn that returns a builder is a write; S-RAW-12d)
-s36   diesel_async::RunQueryDsl::get_result              named   # the helper's builder through a wrapper fn (text: the wrapper's signature)
+s34   diesel_async::RunQueryDsl::get_result              named   # inside `conn.transaction`: neither the compiler ban nor, since S-RAW-12e, the text scan has a transaction exemption
+s35   diesel_async::RunQueryDsl::get_result              named   # the builder returned by a helper fn
+s36   diesel_async::RunQueryDsl::get_result              named   # the helper's builder through a wrapper fn
 c01   -                                                  named   # #[cfg(windows)]: no configuration compiles it, the text scan does
 c02   -                                                  named   # #[cfg(feature = "qa_never")]: the same
 c03   cfg:diesel_async::RunQueryDsl::get_result          named   # musl only
 c04   cfg:diesel_async::RunQueryDsl::get_result          named   # release only
 c05   cfg:diesel_async::RunQueryDsl::get_result          named   # aarch64 only
 c06   test:diesel_async::RunQueryDsl::get_result         named   # a #[cfg(test)] module: the production runs do not compile it, the text scan does
-c07   -                                                  named   # QF-6: a helper's builder under #[cfg(windows)]: no compiler, and the text scan closes it since S-RAW-12d
+c07   -                                                  named   # QF-6: a helper's builder under #[cfg(windows)]: no compiler, the text scan names the word
 t01   diesel_async::RunQueryDsl::get_result              named   # QF-2: a nested fn between the write and the reader (the text scan used to miss it)
 t02   diesel_async::RunQueryDsl::get_result              named   # QF-2: the nested fn first, the write on a let
-x01   manual:diesel_async::RunQueryDsl::get_result       named   # a macro_rules! of ANOTHER crate that expands to the reader (QF-4: clippy DOES report it at the call site; the text scan names the reader where the macro is defined)
-x02   manual:diesel_async::RunQueryDsl::get_result       quiet   # a function-like proc macro of another crate that builds the call from a string (QF-4: reported by clippy; the text scan cannot see inside a string)
+n04   diesel_async::methods::LoadQuery::internal_load    named   # S-RAW-12d QA n04: internal_load through a generic bound, the method form
+n06   diesel_async::methods::LoadQuery::internal_load    named   # QA n06: internal_load as a function value applied later
+n08   diesel_async::RunQueryDsl::get_result              named   # QA n08: behind Pin<Box<dyn Future>>
+n09   diesel_async::RunQueryDsl::get_result              named   # QA n09: as the argument of tokio::time::timeout
+n13   diesel_async::RunQueryDsl::get_result              named   # QA n13: #[allow(..)] on a let statement
+n16   diesel_async::RunQueryDsl::get_result              named   # QA n16: #[expect(..)] on a module
+n19   diesel::RunQueryDsl::get_result                    named   # QA n19: the blocking reader inside debug_assert!
+n20   diesel::RunQueryDsl::get_result                    named   # QA n20: in a static non-capturing closure coerced to a fn pointer
+n21   diesel_async::RunQueryDsl::get_result              named   # QA n21: a nested async fn in an impl method
+n23   diesel_async::RunQueryDsl::get_result              named   # QF-1: a turbofish on the constructor `delete::<_>(..)` (the old text scan looked for `delete(`)
+n24   diesel_async::RunQueryDsl::get_result              named   # QF-1: an alias of the constructor at module level
+n25   diesel_async::RunQueryDsl::get_result              named   # QF-1: a helper that returns the builder under a TYPE ALIAS
+n26   diesel_async::RunQueryDsl::get_result              named   # QF-1: a user trait that carries the builder bounds
+n27   diesel_async::RunQueryDsl::get_result              named   # QF-1: the builder bounds on the IMPL block
+n28   diesel_async::RunQueryDsl::get_result              named   # QF-1: the reader's name handed to a macro as an `ident`
+n29   diesel_async::RunQueryDsl::get_result              named   # QF-1: decoy, a free fn called `transaction`
+n30   diesel_async::RunQueryDsl::get_result              named   # QF-1: decoy, a method called `transaction` of a local type
+n31   diesel_async::RunQueryDsl::get_result              named   # QF-1: decoy, `build_transaction().run(..)` of local types
+n32   diesel_async::RunQueryDsl::get_result              named   # QF-1: a closure that builds the statement with the turbofish constructor
+n33   diesel_async::RunQueryDsl::get_result              named   # QF-1: a raw identifier `.r#get_result(..)`
+n34   diesel_async::RunQueryDsl::get_result              named   # QF-1: a raw identifier, path form
+n36   diesel_async::RunQueryDsl::load_stream             named   # S-RAW-12e: a raw identifier of load_stream
+n37   diesel_async::methods::LoadQuery::internal_load    named   # S-RAW-12e: internal_load handed to a macro as an `ident`, path form
+n38   diesel_async::AsyncConnectionCore::load            named   # S-RAW-12e: the connection's own `load`, the trait imported under another name
+n39   diesel::connection::LoadConnection::load           named   # S-RAW-12e: the blocking `load` through a bound that names LoadConnection
+r01   diesel_async::AsyncConnectionCore::load            quiet   # RESIDUAL: the connection's own `load` through a bound that names neither trait (C: AsyncConnection). The compiler catches it wherever it is compiled; under a cfg no configuration compiles it NEITHER layer would (ci/README.md NOT PROVEN 6), so it has no `w` copy
+w23   -                                                  named   # QF-1: n23 under #[cfg(windows)] (was NEITHER layer)
+w24   -                                                  named   # QF-1: n24 under #[cfg(windows)] (was NEITHER layer)
+w25   -                                                  named   # QF-1: n25 under #[cfg(windows)] (was NEITHER layer)
+w26   -                                                  named   # QF-1: n26 under #[cfg(windows)] (was NEITHER layer)
+w27   -                                                  named   # QF-1: n27 under #[cfg(windows)] (was NEITHER layer)
+w28   -                                                  named   # QF-1: n28 under #[cfg(windows)] (was NEITHER layer)
+w29   -                                                  named   # QF-1: n29 under #[cfg(windows)] (was NEITHER layer)
+w30   -                                                  named   # S-RAW-12e: n30 under #[cfg(windows)]
+w31   -                                                  named   # S-RAW-12e: n31 under #[cfg(windows)]
+w32   -                                                  named   # S-RAW-12e: n32 under #[cfg(windows)]
+w33   -                                                  named   # QF-1: n23 under aarch64 + glibc (a combination of the six that is not compiled; was NEITHER layer)
+w34   -                                                  named   # QF-1: n24 under macOS / FreeBSD (was NEITHER layer)
+w35   -                                                  named   # QF-1: n33 under #[cfg(windows)] (was NEITHER layer)
+w36   -                                                  named   # S-RAW-12e: n36 under a feature that is never on
+w37   -                                                  named   # S-RAW-12e: n37 under #[cfg(not(any(unix, windows)))]
+w38   -                                                  named   # S-RAW-12e: n38 under #[cfg(windows)]
+x01   manual:diesel_async::RunQueryDsl::get_result@scripts/ci/test-get-result-external-macros.sh  named   # a macro_rules! of ANOTHER crate that expands to the reader (QF-4: clippy DOES report it at the call site; the text scan names the reader where the macro is defined)
+x02   manual:diesel_async::RunQueryDsl::get_result@scripts/ci/test-get-result-external-macros.sh  quiet   # a function-like proc macro of another crate that builds the call from a string (QF-4: reported by clippy; the text scan cannot see inside a string)

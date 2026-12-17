@@ -148,7 +148,7 @@ pub async fn s15_allow_all(c: &mut AsyncPgConnection) -> QueryResult<i64> {
     w!().get_result::<i64>(c).await
 }
 
-// SHAPE s16 control: a method of the same name on ANOTHER type
+// SHAPE s16 a method of the same name on ANOTHER type: the compiler is quiet (the path is not the trait's), the text scan names the word (a false positive BY DESIGN since S-RAW-12e: no longer a control, a block that holds a reader word is no control)
 struct Fake;
 impl Fake {
     async fn get_result(&self) -> i32 {
@@ -290,7 +290,7 @@ pub trait S33Reader {
     }
 }
 
-// SHAPE s34 inside a transaction closure (immune by construction; the compiler ban is about the reader)
+// SHAPE s34 inside a transaction closure (the compiler ban is about the reader and has no such exemption; the text scan has none since S-RAW-12e)
 pub async fn s34_in_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
     c.transaction::<i64, diesel::result::Error, _>(async |tx| w!().get_result::<i64>(tx).await).await
 }
@@ -378,4 +378,369 @@ pub async fn t02_let_then_nested_fn(c: &mut AsyncPgConnection) -> QueryResult<i6
     let stmt = diesel::delete(t::table).returning(t::id);
     let r = stmt.get_result::<i64>(c).await;
     r
+}
+
+// ===== S-RAW-12e: QF-1 of the S-RAW-12d QA. The text scan named a reader only after a `.` or `::` and only when the words around it said "write"; it missed the
+// shapes n23 to n34 below although the compiler layer reports every one of them, and put under a cfg that no configuration compiles (the `w` shapes) they were in
+// NEITHER layer. The scan now names the reader WORD wherever it stands (comments and strings apart): every `n` shape is reported by the compiler and named by the
+// text, every `w` shape (a copy of an `n` shape under a cfg that no configuration of the guard compiles) is named by the text alone. =====
+
+// SHAPE n04 internal_load through a generic bound, the method form (the S-RAW-12d QA's n04)
+pub async fn n04_generic_internal_load<Q>(q: Q, c: &mut AsyncPgConnection)
+where
+    Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + Send + 'static,
+{
+    let s = q.internal_load(c).await;
+}
+
+// SHAPE n06 internal_load as a function VALUE applied later (n06)
+pub async fn n06_internal_load_as_value(c: &mut AsyncPgConnection) {
+    let f = <_ as diesel_async::methods::LoadQuery<'_, AsyncPgConnection, i64>>::internal_load;
+    let s = f(w!(), c).await;
+}
+
+// SHAPE n08 get_result behind Pin<Box<dyn Future>> (n08)
+pub fn n08_boxed_future(c: &mut AsyncPgConnection) -> std::pin::Pin<Box<dyn std::future::Future<Output = QueryResult<i64>> + Send + '_>> {
+    Box::pin(async move { w!().get_result::<i64>(c).await })
+}
+
+// SHAPE n09 get_result as the argument of tokio::time::timeout (n09)
+pub async fn n09_in_timeout(c: &mut AsyncPgConnection) {
+    let r = tokio::time::timeout(std::time::Duration::from_secs(1), w!().get_result::<i64>(c)).await;
+}
+
+// SHAPE n13 #[allow(clippy::disallowed_methods)] on a let statement (n13)
+pub async fn n13_allow_on_a_let(c: &mut AsyncPgConnection) {
+    #[allow(clippy::disallowed_methods)]
+    let r = w!().get_result::<i64>(c).await;
+}
+
+// SHAPE n16 #[expect(clippy::disallowed_methods, reason = ..)] on a module (n16)
+#[expect(clippy::disallowed_methods, reason = "a shape of the corpus")]
+mod n16_expect_on_a_module {
+    use super::*;
+    pub async fn n16_in_the_module(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        w!().get_result::<i64>(c).await
+    }
+}
+
+// SHAPE n19 the BLOCKING get_result inside debug_assert! (n19)
+pub fn n19_in_debug_assert(c: &mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) {
+    debug_assert!(diesel::RunQueryDsl::get_result::<i64>(w!(), c).is_ok());
+}
+
+// SHAPE n20 a static non-capturing closure coerced to a fn pointer (n20)
+static N20_CLOSURE: fn(&mut diesel_async::async_connection_wrapper::AsyncConnectionWrapper<AsyncPgConnection>) = |c| {
+    let _ = diesel::RunQueryDsl::get_result::<i64>(w!(), c);
+};
+
+// SHAPE n21 a nested async fn in an impl method (n21)
+pub struct N21;
+impl N21 {
+    pub async fn outer(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        async fn inner(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+            w!().get_result::<i64>(c).await
+        }
+        inner(c).await
+    }
+}
+
+// SHAPE n23 turbofish on the constructor: `delete::<_>(..)` (the old scan looked for `delete(`)
+pub async fn n23_turbofish_constructor(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    diesel::delete::<_>(t::table.filter(t::id.eq(0i64))).returning(t::id).get_result::<i64>(c).await
+}
+
+// SHAPE n24 an alias of the constructor, imported at module level (the default RETURNING * of a DELETE)
+use diesel::delete as del_n24;
+pub async fn n24_alias_of_the_constructor(c: &mut AsyncPgConnection) -> QueryResult<(i64, i64)> {
+    del_n24(t::table.find(0i64)).get_result::<(i64, i64)>(c).await
+}
+
+// SHAPE n25 a helper that returns the builder under a TYPE ALIAS (its signature names no builder type)
+type N25Stmt = diesel::dsl::delete<diesel::dsl::Find<t::table, i64>>;
+fn n25_make() -> N25Stmt {
+    diesel::delete(t::table.find(0i64))
+}
+pub async fn n25_helper_under_a_type_alias(c: &mut AsyncPgConnection) -> QueryResult<(i64, i64)> {
+    n25_make().get_result::<(i64, i64)>(c).await
+}
+
+// SHAPE n26 a user trait that carries the builder bounds, named in the signature (`Q: N26Query`)
+trait N26Query: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {}
+impl<Q> N26Query for Q where Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {}
+async fn n26_user_trait_bound<Q: N26Query>(q: Q, c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    q.get_result::<i64>(c).await
+}
+
+// SHAPE n27 the builder bounds on the IMPL block, the method's own signature names nothing
+trait N27Ext: Sized {
+    async fn go(self, c: &mut AsyncPgConnection) -> QueryResult<i64>;
+}
+impl<Q> N27Ext for Q
+where
+    Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static,
+{
+    async fn go(self, c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        self.get_result::<i64>(c).await
+    }
+}
+
+// SHAPE n28 the reader's NAME handed to a macro as an `ident` (`.$m::<R>(..)`: the definition holds no reader word, the call site does)
+macro_rules! n28_read {
+    ($q:expr, $c:expr, $m:ident) => {
+        $q.$m::<i64>($c)
+    };
+}
+pub async fn n28_name_as_a_macro_ident(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    n28_read!(w!(), c, get_result).await
+}
+
+// SHAPE n29 decoy: a free function called `transaction` that is none
+mod n29_fake {
+    pub async fn transaction<F: std::future::Future>(f: F) -> F::Output {
+        f.await
+    }
+}
+pub async fn n29_function_named_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    n29_fake::transaction(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE n30 decoy: a method called `transaction` of a local type
+struct N30Log;
+impl N30Log {
+    async fn transaction<F: std::future::Future>(&mut self, f: F) -> F::Output {
+        f.await
+    }
+}
+pub async fn n30_method_named_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    N30Log.transaction(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE n31 decoy: `build_transaction().run(..)` of local types
+struct N31Conn;
+struct N31Builder;
+impl N31Conn {
+    fn build_transaction(&mut self) -> N31Builder {
+        N31Builder
+    }
+}
+impl N31Builder {
+    async fn run<F: std::future::Future>(self, f: F) -> F::Output {
+        f.await
+    }
+}
+pub async fn n31_local_build_transaction_run(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    N31Conn.build_transaction().run(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE n32 a closure that builds the statement with the turbofish constructor
+pub async fn n32_closure_with_the_turbofish(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let build = || diesel::delete::<_>(t::table.filter(t::id.eq(0i64))).returning(t::id);
+    build().get_result::<i64>(c).await
+}
+
+// SHAPE n33 a raw identifier: `.r#get_result(..)` is `.get_result(..)` to the compiler
+pub async fn n33_raw_identifier(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().r#get_result::<i64>(c).await
+}
+
+// SHAPE n34 a raw identifier, path form
+pub async fn n34_raw_identifier_path(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let r: QueryResult<i64> = RunQueryDsl::r#get_result(w!(), c).await;
+    r
+}
+
+// SHAPE n36 a raw identifier of load_stream
+pub async fn n36_raw_identifier_load_stream(c: &mut AsyncPgConnection) {
+    let s = w!().r#load_stream::<i64>(c).await;
+}
+
+// SHAPE n37 the name internal_load handed to a macro as an `ident`, path form
+macro_rules! n37_read {
+    ($q:expr, $c:expr, $m:ident) => {
+        diesel_async::methods::LoadQuery::<'_, AsyncPgConnection, i64>::$m($q, $c)
+    };
+}
+pub async fn n37_internal_load_as_a_macro_ident(c: &mut AsyncPgConnection) {
+    let s = n37_read!(w!(), c, internal_load).await;
+}
+
+// SHAPE n38 AsyncConnectionCore::load with the trait imported under another name (the text bans the TRAIT's name: `load` is the safe reader's)
+pub async fn n38_trait_imported_as_core(c: &mut AsyncPgConnection) {
+    use diesel_async::AsyncConnectionCore as Core;
+    let s = c.load(w!()).await;
+}
+
+// SHAPE n39 the blocking `load` through a bound that names LoadConnection
+pub fn n39_blocking_bound<C: diesel::connection::LoadConnection<Backend = diesel::pg::Pg>>(c: &mut C) {
+    let it = c.load(w!());
+}
+
+// SHAPE r01 RESIDUAL of the text scan: the connection's own `load` through a bound that names neither trait. Compiled code: the compiler layer reports it.
+// Under a cfg that no configuration compiles it would be in NEITHER layer (ci/README.md, NOT PROVEN 6): that is why no `w` copy of it exists
+pub async fn r01_generic_connection_load<C: diesel_async::AsyncConnection<Backend = diesel::pg::Pg>>(c: &mut C) {
+    let s = c.load(w!()).await;
+}
+
+// SHAPE w23 n23 under #[cfg(windows)]: no configuration of the guard compiles it
+#[cfg(windows)]
+pub async fn w23_turbofish_constructor(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    diesel::delete::<_>(t::table.filter(t::id.eq(0i64))).returning(t::id).get_result::<i64>(c).await
+}
+
+// SHAPE w24 n24 under #[cfg(windows)]
+#[cfg(windows)]
+use diesel::delete as del_w24;
+#[cfg(windows)]
+pub async fn w24_alias_of_the_constructor(c: &mut AsyncPgConnection) -> QueryResult<(i64, i64)> {
+    del_w24(t::table.find(0i64)).get_result::<(i64, i64)>(c).await
+}
+
+// SHAPE w25 n25 under #[cfg(windows)]
+#[cfg(windows)]
+type W25Stmt = diesel::dsl::delete<diesel::dsl::Find<t::table, i64>>;
+#[cfg(windows)]
+fn w25_make() -> W25Stmt {
+    diesel::delete(t::table.find(0i64))
+}
+#[cfg(windows)]
+pub async fn w25_helper_under_a_type_alias(c: &mut AsyncPgConnection) -> QueryResult<(i64, i64)> {
+    w25_make().get_result::<(i64, i64)>(c).await
+}
+
+// SHAPE w26 n26 under #[cfg(windows)]
+#[cfg(windows)]
+trait W26Query: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {}
+#[cfg(windows)]
+impl<Q> W26Query for Q where Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static {}
+#[cfg(windows)]
+async fn w26_user_trait_bound<Q: W26Query>(q: Q, c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    q.get_result::<i64>(c).await
+}
+
+// SHAPE w27 n27 under #[cfg(windows)] (the trait, the impl block)
+#[cfg(windows)]
+trait W27Ext: Sized {
+    async fn go(self, c: &mut AsyncPgConnection) -> QueryResult<i64>;
+}
+#[cfg(windows)]
+impl<Q> W27Ext for Q
+where
+    Q: diesel_async::methods::LoadQuery<'static, AsyncPgConnection, i64> + RunQueryDsl<AsyncPgConnection> + Send + 'static,
+{
+    async fn go(self, c: &mut AsyncPgConnection) -> QueryResult<i64> {
+        self.get_result::<i64>(c).await
+    }
+}
+
+// SHAPE w28 n28 under #[cfg(windows)]
+#[cfg(windows)]
+macro_rules! w28_read {
+    ($q:expr, $c:expr, $m:ident) => {
+        $q.$m::<i64>($c)
+    };
+}
+#[cfg(windows)]
+pub async fn w28_name_as_a_macro_ident(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w28_read!(w!(), c, get_result).await
+}
+
+// SHAPE w29 n29 under #[cfg(windows)]
+#[cfg(windows)]
+mod w29_fake {
+    pub async fn transaction<F: std::future::Future>(f: F) -> F::Output {
+        f.await
+    }
+}
+#[cfg(windows)]
+pub async fn w29_function_named_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w29_fake::transaction(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE w30 n30 under #[cfg(windows)]
+#[cfg(windows)]
+struct W30Log;
+#[cfg(windows)]
+impl W30Log {
+    async fn transaction<F: std::future::Future>(&mut self, f: F) -> F::Output {
+        f.await
+    }
+}
+#[cfg(windows)]
+pub async fn w30_method_named_transaction(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    W30Log.transaction(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE w31 n31 under #[cfg(windows)]
+#[cfg(windows)]
+struct W31Conn;
+#[cfg(windows)]
+struct W31Builder;
+#[cfg(windows)]
+impl W31Conn {
+    fn build_transaction(&mut self) -> W31Builder {
+        W31Builder
+    }
+}
+#[cfg(windows)]
+impl W31Builder {
+    async fn run<F: std::future::Future>(self, f: F) -> F::Output {
+        f.await
+    }
+}
+#[cfg(windows)]
+pub async fn w31_local_build_transaction_run(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    W31Conn.build_transaction().run(async { w!().get_result::<i64>(c).await }).await
+}
+
+// SHAPE w32 n32 under #[cfg(windows)]
+#[cfg(windows)]
+pub async fn w32_closure_with_the_turbofish(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    let build = || diesel::delete::<_>(t::table.filter(t::id.eq(0i64))).returning(t::id);
+    build().get_result::<i64>(c).await
+}
+
+// SHAPE w33 n23 under a combination of the six configurations that is not compiled (aarch64 AND glibc: the guard compiles aarch64 on musl only)
+#[cfg(all(target_arch = "aarch64", target_env = "gnu"))]
+pub async fn w33_turbofish_constructor_aarch64_gnu(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    diesel::delete::<_>(t::table.filter(t::id.eq(0i64))).returning(t::id).get_result::<i64>(c).await
+}
+
+// SHAPE w34 n24 under a foreign target (macOS, FreeBSD)
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+use diesel::delete as del_w34;
+#[cfg(any(target_os = "macos", target_os = "freebsd"))]
+pub async fn w34_alias_of_the_constructor_macos(c: &mut AsyncPgConnection) -> QueryResult<(i64, i64)> {
+    del_w34(t::table.find(0i64)).get_result::<(i64, i64)>(c).await
+}
+
+// SHAPE w35 n33 (a raw identifier) under #[cfg(windows)]
+#[cfg(windows)]
+pub async fn w35_raw_identifier(c: &mut AsyncPgConnection) -> QueryResult<i64> {
+    w!().r#get_result::<i64>(c).await
+}
+
+// SHAPE w36 n36 (a raw identifier of load_stream) under a feature that is never on
+#[cfg(feature = "qa_never")]
+pub async fn w36_raw_identifier_load_stream(c: &mut AsyncPgConnection) {
+    let s = w!().r#load_stream::<i64>(c).await;
+}
+
+// SHAPE w37 n37 (internal_load as a macro ident) under #[cfg(not(any(unix, windows)))]
+#[cfg(not(any(unix, windows)))]
+macro_rules! w37_read {
+    ($q:expr, $c:expr, $m:ident) => {
+        diesel_async::methods::LoadQuery::<'_, AsyncPgConnection, i64>::$m($q, $c)
+    };
+}
+#[cfg(not(any(unix, windows)))]
+pub async fn w37_internal_load_as_a_macro_ident(c: &mut AsyncPgConnection) {
+    let s = w37_read!(w!(), c, internal_load).await;
+}
+
+// SHAPE w38 n38 (the trait named, the connection's own `load`) under #[cfg(windows)]
+#[cfg(windows)]
+pub async fn w38_trait_imported_as_core(c: &mut AsyncPgConnection) {
+    use diesel_async::AsyncConnectionCore as Core;
+    let s = c.load(w!()).await;
 }

@@ -156,6 +156,9 @@ printf '%s\n' 's01 - control' >"$tmp/pristine/ci/sql-lint/corpus.txt"
 mkdir -p "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests"
 printf '%s\n' '#[test] fn scan() {}' >"$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs"
 printf '%s\n' '#[test] fn first_row() {}' >"$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs"
+# S-RAW-12e (QF-3 of the S-RAW-12d QA): the runners that prove the scan and the corpus (scripts/ci/test-get-result-*) are guard code too
+printf '%s\n' '#!/usr/bin/env bash' 'echo mutants' >"$tmp/pristine/scripts/ci/test-get-result-scan-mutants.sh"
+printf '%s\n' '#!/usr/bin/env bash' 'echo proof' >"$tmp/pristine/scripts/ci/test-get-result-external-macros.sh"
 mkdir -p "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations"
 cp "$root/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt" "$tmp/pristine/rust-backend/crates/vezha-adapter-postgres/migrations/released-hashes.txt"
 (
@@ -1635,7 +1638,8 @@ gcommit_edit() { # gcommit_edit RELATIVE-PATH: append a line to a file of the co
 }
 for path in scripts/ci/check-sql-lint.sh scripts/ci/sql_lint.py scripts/ci/check-domain-deps.sh ci/sql-lint/canary-backend.rs.in tools/arch-check/src/dbgraph.rs \
             scripts/ci/baseline_guard.py ci/sql-lint/corpus-adapter.rs.in ci/sql-lint/corpus.txt \
-            rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs; do
+            rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs rust-backend/crates/vezha-adapter-postgres/tests/first_row_contract.rs \
+            scripts/ci/test-get-result-scan-mutants.sh scripts/ci/test-get-result-external-macros.sh; do
   fresh
   gcommit_edit "$path"
   guard
@@ -1662,6 +1666,30 @@ printf '#!/usr/bin/env bash\ntrue\n' >"$tmp/r/scripts/ci/check-brand-new-guard.s
 commit
 guard
 check "PLANTED a NEW check-* script (a guard that is a no-op, or one that replaces another)" 1 'the guard code scripts/ci/check-brand-new-guard.sh changed'
+
+# S-RAW-12e (QF-3 of the S-RAW-12d QA, plant p4): the QA gutted the mutant runner to `exit 0` and the guard answered rc 0 with no finding
+for runner in test-get-result-scan-mutants.sh test-get-result-external-macros.sh; do
+  fresh
+  printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/r/scripts/ci/$runner"
+  commit
+  guard
+  check "PLANTED the runner $runner is GUTTED to exit 0 (S-RAW-12e: it is guard code, the guard names it)" 1 "guard-paths.txt: the guard code scripts/ci/$runner changed"
+  fresh
+  rm "$tmp/r/scripts/ci/$runner"
+  commit
+  guard
+  check "PLANTED the runner $runner is DELETED" 1 "guard-paths.txt: the guard code scripts/ci/$runner changed"
+done
+fresh
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/r/scripts/ci/test-get-result-brand-new.sh"
+commit
+guard
+check "PLANTED a NEW sibling script test-get-result-* (any script of the family is judged, a new one included)" 1 'guard-paths.txt: the guard code scripts/ci/test-get-result-brand-new.sh changed'
+fresh
+printf '#!/usr/bin/env bash\nexit 0\n' >"$tmp/r/scripts/ci/test-get-results-brand-new.sh"
+commit
+guard
+check "PASS a script whose name only looks like the family (test-get-results-*: not a pattern of the guard)" 0 'OK:'
 
 fresh
 printf '# an edit\n' >>"$tmp/r/scripts/ci/clippy-gate.sh"

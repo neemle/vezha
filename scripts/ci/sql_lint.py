@@ -346,10 +346,26 @@ READER_NAMES = ("get_result", "load_stream", "load_iter", "save_changes", "updat
 READER_CLASS = frozenset(path for path in REQUIRED_METHODS if path.startswith("diesel") and path.rsplit("::", 1)[1] in READER_NAMES)
 CORPUS_MARKER = re.compile(r"^// SHAPE (\S+)")
 CORPUS_KINDS = ("cfg:", "test:", "manual:")
+# S-RAW-12e (QF-5 of the S-RAW-12d QA): the words of the plain-tier text scan (tests/get_result_on_writes.rs READERS + READER_TRAITS). A corpus block that holds
+# one in code is a shape the scan names; a block that holds none is quiet; a `control` holds none anywhere (not even in a comment). Kept in step with the scan by
+# its own test (`the_readers_are_the_class_of_the_compiler_guard` compares the scan's lists with the toml; the self-test of this file compares these words)
+CORPUS_TEXT_WORDS = ("get_result", "load_stream", "load_iter", "save_changes", "update_and_fetch", "internal_load", "AsyncConnectionCore", "LoadConnection")
+# a `manual:` row names the script that proves it: under scripts/ci/ and named test-get-result-*.sh (a guard path: baseline-guard.sh `guard_specs`)
+CORPUS_PROOF = re.compile(r"^scripts/ci/test-get-result-[A-Za-z0-9._-]+\.sh$")
+
+
+def corpus_has_word(text):
+    """The first of CORPUS_TEXT_WORDS that `text` holds as a whole identifier (a raw identifier `r#word` included), or None."""
+    return next((w for w in CORPUS_TEXT_WORDS if re.search(rf"(?<![A-Za-z0-9_]){w}(?![A-Za-z0-9_])", text)), None)
+
+
+def corpus_code(text):
+    """`text` without its `//` comments (the corpus holds no `//` inside a string)."""
+    return "\n".join(line.split("//", 1)[0] for line in text.splitlines())
 
 
 def corpus_table(path):
-    """{id: (kind, compiler path or None, text)} of ci/sql-lint/corpus.txt; kind is one of path, none, cfg, test, manual."""
+    """{id: (kind, compiler path or None, text, proof or None)} of ci/sql-lint/corpus.txt; kind is one of path, none, cfg, test, manual."""
     rows = {}
     try:
         handle = open(path, encoding="utf-8")
@@ -371,13 +387,18 @@ def corpus_table(path):
             if shape in rows:
                 die(f"{path}:{number}: the shape {shape} is listed twice")
             if compiler == "-":
-                rows[shape] = ("none", None, text)
+                rows[shape] = ("none", None, text, None)
             else:
                 kind = next((k[:-1] for k in CORPUS_KINDS if compiler.startswith(k)), "path")
                 target = compiler.split(":", 1)[1] if kind != "path" else compiler
+                proof = None
+                if kind == "manual":
+                    target, _, proof = target.partition("@")
+                    if not CORPUS_PROOF.match(proof):
+                        die(f"{path}:{number}: a `manual:` row names its proof, `manual:<path>@scripts/ci/test-get-result-<name>.sh`, not {compiler!r}")
                 if target not in READER_CLASS:
                     die(f"{path}:{number}: {target} is not a path of the reader class of the config")
-                rows[shape] = (kind, target, text)
+                rows[shape] = (kind, target, text, proof)
     return rows
 
 
@@ -408,11 +429,23 @@ def cmd_corpus(argv):
     for shape in marked:
         if shape not in table:
             problems.append(f"{shape}: a block of the corpus source has no row in the table")
-    for shape, (kind, _, _) in table.items():
+    root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(argv[0]))))  # <root>/ci/sql-lint/corpus.txt
+    for shape, (kind, _, _, proof) in table.items():
         if kind != "manual" and shape not in marked:
             problems.append(f"{shape}: a row of the table has no block in the corpus source")
         if kind == "manual" and shape in marked:
             problems.append(f"{shape}: a `manual:` row has a block in the corpus source (it is measured by hand, not run)")
+        if kind == "manual":
+            # S-RAW-12e (QF-5): the proof of a hand-measured shape EXISTS and is about this shape (a made-up `manual:` row is a claim nobody runs)
+            proof_path = os.path.join(root, proof)
+            try:
+                with open(proof_path, encoding="utf-8") as handle:
+                    proof_text = handle.read()
+            except OSError:
+                problems.append(f"{shape}: the proof {proof} of this `manual:` row does not exist")
+            else:
+                if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(shape)}(?![A-Za-z0-9_])", proof_text):
+                    problems.append(f"{shape}: the proof {proof} of this `manual:` row does not name the shape")
     reported = collections.defaultdict(set)
     for path in argv[2:]:
         run = Run(path)
@@ -425,15 +458,34 @@ def cmd_corpus(argv):
             else:
                 reported[owner].add(name)
     # S-RAW-12d: a shape that NEITHER layer catches is a hole, not a row of a table: only a control (a shape that is not a trap) may be quiet in both
-    for shape, (kind, _, text) in table.items():
-        if kind in ("none", "cfg") and text == "quiet":
+    # (S-RAW-12e: a `test:` shape is compiled by a test target only, which no production run does, so it is no compiler catch either)
+    for shape, (kind, _, text, _) in table.items():
+        if kind in ("none", "cfg", "test") and text == "quiet":
             problems.append(f"{shape}: NEITHER layer catches this shape (the compiler column is {kind}, the text column is quiet): close the hole, "
                             "do not record it")
+    # S-RAW-12e (QF-5): a trap cannot be recorded as a control, and the text column cannot claim what the block does not hold
+    source_lines = open(argv[1], encoding="utf-8").read().splitlines()
+    for shape, first, last in blocks:
+        if shape not in table:
+            continue
+        text = table[shape][2]
+        block = "\n".join(source_lines[first:last])  # the lines after the marker
+        if text == "control":
+            held = corpus_has_word(block)
+            if held:
+                problems.append(f"{shape}: recorded as a control, and its block holds the reader word `{held}` (even in a comment): a shape that "
+                                "names a reader is a shape, not a control")
+        else:
+            held = corpus_has_word(corpus_code(block))
+            if text == "named" and not held:
+                problems.append(f"{shape}: the table says the text scan names it, and its block holds no reader word in code")
+            if text == "quiet" and held:
+                problems.append(f"{shape}: the table says the text scan leaves it quiet, and its block holds the reader word `{held}` in code")
     caught = quiet = 0
     for shape, first, last in blocks:
         if shape not in table:
             continue
-        kind, target, _ = table[shape]
+        kind, target, _, _ = table[shape]
         want = {target} if kind in ("path", "test") else set()
         got = reported.get(shape, set())
         if got != want:

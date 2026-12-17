@@ -1254,7 +1254,7 @@ second connection in a transaction closure all end at the same definition), and 
 `get_result` anywhere is a new line of `ci/baselines/sql-lint.txt`, which the PR guard refuses without the owner's label. `first`, `get_results`,
 `load` and `execute` are not listed: `first` needs `LimitDsl`, which no INSERT / UPDATE / DELETE has (the compiler refuses it on a write), and the
 others read to the end of the answer. The plain-tier text scan `rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs` stays as
-the backstop (every crate's `src/`, the function-level rule, no allow-list).
+the backstop (every crate's `src/`, no allow-list; the reader WORD is named wherever it stands since S-RAW-12e, below).
 
 **S-RAW-12d (the ban closed, the evasion corpus, the dependency surface).** The S-RAW-12c QA found the ban open (QF-1): `diesel_async::methods::LoadQuery::internal_load`
 (public and documented: the method that the library's own `get_result`, `load` and `load_stream` call) and the blocking `diesel::query_dsl::LoadQuery::internal_load`
@@ -1273,12 +1273,23 @@ have no query method (they Deref to the connection). diesel 2.4.0: `RunQueryDsl:
 `call` module: `FirstRow::first_row` only, and no function of `vezha-adapter-postgres` returns a row stream. The corpus of evasion shapes (`ci/sql-lint/corpus-adapter.rs.in` with
 its table `ci/sql-lint/corpus.txt`: 50 shapes: the 45 of the S-RAW-12c QA, their controls and the shapes of this slice, each a block of real Rust) is compiled by the adapter canary's clippy run, and
 `sql_lint.py corpus` requires each block to be reported with the path of its row (or not at all, for a control); the plain-tier scan reads the same two files for its own
-column; a shape that NEITHER layer catches is a failure of both. The text scan takes the function by brace matching (a nested `fn` no longer cuts it), names a reader in a
-function whose signature takes or returns a builder, a call of a function that returns one, and a reader outside every function body (a macro body). Its own file is guard
-code now: `baseline-guard.sh` lists `tests/get_result_on_writes.rs` and `tests/first_row_contract.rs` in `guard_specs`, and `scripts/ci/test-get-result-scan-mutants.sh` kills the
-mutants of the scan (M11 and M12 of the QA among them). Residuals of the text scan (the compiler layer sees each of them): a builder held in a struct field and read through
-`self`, the connection's own `load` (the safe reader's name), a proc macro that builds the call from a string. A shape in none of the two layers: none today; the
-only place where the pair can still be blind is a reader behind a cfg that no configuration satisfies AND one of those three residuals at once (`cfg(windows)` + a builder held in a field).
+column; a shape that NEITHER layer catches is a failure of both. (S-RAW-12d judged a reader by the words around it, the function that held it and the builder types in its
+signature; S-RAW-12e replaced that, see the next paragraph.) The scan's own file is guard code: `baseline-guard.sh` lists `tests/get_result_on_writes.rs` and
+`tests/first_row_contract.rs` in `guard_specs`, and `scripts/ci/test-get-result-scan-mutants.sh` kills the mutants of the scan.
+
+**S-RAW-12e (the text scan names the WORD, the corpus is held against itself).** The S-RAW-12d QA (QF-1) measured the guesses of the text scan: twelve shapes that the
+compiler layer reports in compiled code (a turbofish `delete::<_>(..)`, an alias of the constructor, a helper behind a type alias, the builder bounds in a user trait or on an
+`impl`, the reader's name handed to a macro as an `ident`, a raw identifier `.r#get_result`, the decoys `transaction(..)`) were not named by the scan, and ten of them put under
+a cfg that none of the six configurations compiles were in NEITHER layer. The scan no longer guesses: **every whole-word occurrence of `get_result`, `load_stream`, `load_iter`,
+`save_changes`, `update_and_fetch`, `internal_load` and of the two trait names whose `load` is the connection's own reader (`AsyncConnectionCore`, `LoadConnection`) in the code of
+every `.rs` / `.inc` file under `src/` of every crate and in each crate's `build.rs` is a problem**, wherever it stands: after a `.`, a `::`, bare, behind `r#`, as a macro argument,
+in a bound, inside a transaction closure, under any cfg. Comments and strings are blanked first (the lexer takes `br"\"`, `cr"\"` and `r#ident` since QF-2); `include!` and
+`#[path]` must name a file that the scan reads. There is no allow-list and no write heuristic: the sources hold zero such words, so the rule costs nothing and the guesses had
+only false negatives. A word that a future type must use is reworded. The corpus grew by 42 shapes (the QA's n04 to n34, their copies `w` under cfgs that no configuration
+compiles, and shapes of the slice: 92 blocks), and `sql_lint.py corpus` and the scan's test both refuse a block that holds a reader word and is recorded as a `control`, a `manual:`
+row without an existing proof script (`scripts/ci/test-get-result-external-macros.sh` is the proof of x01 and x02), a `test:` shape recorded as quiet in the text layer, and a table
+that says `named` / `quiet` against what the block holds. What the owner label on `ci/sql-lint/corpus.txt` still has to cover: whether the compiler column of a row that this run
+does not compile is true, and whether a new shape is a good test: the machine checks the words and the proofs, not the intent.
 
 It FAILS CLOSED on a run that did not finish, output that is not JSON, a build that compiled nothing, a report that is not a use of a
 listed item (a config problem) and a missing source or dep-info. The ordinary clippy gate is untouched: it reads `rust-backend/clippy.toml`
@@ -1376,11 +1387,19 @@ production code that these gates read; it is not a proof that no SQL reaches the
 5. *Third-party crates.* The graph rules judge the EDGES from the repository's packages to crates that are database-capable by name, `links` or description, and where a
    package comes from. A crates.io crate that speaks the wire protocol itself (no edge to a known driver), vendors a driver, or whose behaviour changes in a version, is not read.
    There is no cargo-deny run for `rust-backend` (decision point: add `[sources]` / `[bans]` for it in the workflow; the lock rule above covers sources without a registry).
-6. *Configurations the guard does not compile* (see the first item above: `windows`, a macOS target, a feature) are read by the scan only. For the readers that leave an
-   answer unread (S-RAW-12c / 12d) the plain-tier text scan is the second judge of such code, and since S-RAW-12d it also names the helper-returned builder
-   (the QA's shape c07, `#[cfg(windows)] fn f(c) { helper().get_result(c) }`). What stays blind in BOTH layers is the product of two conditions: a reader under a cfg that
-   no configuration satisfies AND a builder that the text cannot see (held in a struct field and read through `self`, a proc macro that builds the call from a string).
-   It is not exploitable without a deliberate act; the arch scan's rule `raw-sql-under-uncompiled-cfg` does not name a reader (it names raw SQL).
+6. *Configurations the guard does not compile* (see the first item above: `windows`, a macOS or aarch64-gnu target, a feature that is never on) are read by the text scan only.
+   For the readers that leave an answer unread (S-RAW-12c to 12e) that scan names the reader WORD wherever it stands in code, under any cfg (S-RAW-12e: the 22 shapes of the
+   S-RAW-12d QA, ten of them in neither layer before, are named; the corpus holds 16 copies `w` of compiled shapes under cfgs that no configuration compiles, all named).
+   What stays in NEITHER layer is exactly this, and only under a cfg that no configuration compiles (the compiler layer reports each of them in every configuration that
+   compiles them; `r01` of the corpus and the `BLIND` table of the scan record them):
+   (a) the connection's own `load` called through a bound that names neither trait (`fn f<C: AsyncConnection>(c: &mut C) { c.load(stmt) }`): `load` is also the name of the
+   safe `RunQueryDsl::load`, so only the two trait names can be banned in text, not the method;
+   (b) a reader that NO source text names: a function-like proc macro that builds the call from a string (corpus x02), or a macro of a third-party crate that expands to one
+   (this repository has neither a proc-macro crate nor a `#[macro_export]`: the arch gate's `exported-macro` rule refuses them);
+   (c) code the text scan cannot reach: a file that `#[path]` / `include!` names outside every `src/` is refused by the scan, but a build-time `include!(concat!(env!("OUT_DIR"), ..))`
+   is refused too (a computed path), so nothing is silently skipped; what is NOT read is a hand lexer's mistake on a construct it does not know (it blanks comments and strings; 37
+   lexer sources and the mutants hold it, a proof it is not). Test code (`tests/`, `examples/`, `benches/`) is informational (item 4).
+   None is exploitable without a deliberate act; the arch scan's rule `raw-sql-under-uncompiled-cfg` does not name a reader (it names raw SQL).
 7. *SQL in migrations* (by design, decision D1; the files of `migrations/**` are embedded by `embed_migrations!` and run by `diesel_migrations`' harness, which is a
    third-party dependency: the adapter has no call of `batch_execute` of its own, the arch scan and the compiler guard would report one, and
    `tests/sraw0f_provenance.rs` states in words that the text comes only from the three embedded directories and that `migrate_up_with`, the one generic entry that takes

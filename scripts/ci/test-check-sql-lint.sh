@@ -114,7 +114,7 @@ LIBFILE=$ADAPTER_SRC/functions.rs
 build_tree() {
   rm -rf "$tmp/t" "$tmp/target" "$tmp/cargo-home"
   mkdir -p "$tmp/t/scripts/ci" "$tmp/t/ci/baselines" "$tmp/t/rust-backend/.cargo"
-  for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py; do cp "$root/scripts/ci/$f" "$tmp/t/scripts/ci/"; done
+  for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py test-get-result-scan-mutants.sh test-get-result-external-macros.sh; do cp "$root/scripts/ci/$f" "$tmp/t/scripts/ci/"; done
   cp -R "$root/ci/sql-lint" "$tmp/t/ci/sql-lint"
   cp "$root/ci/baselines/sql-lint.txt" "$root/ci/baselines/sql-macros.txt" "$root/ci/baselines/sql-library.txt" "$tmp/t/ci/baselines/"
   mkdir -p "$tmp/sysroot/lib/rustlib/x86_64-unknown-linux-gnu" "$tmp/sysroot/lib/rustlib/x86_64-unknown-linux-musl" "$tmp/sysroot/lib/rustlib/aarch64-unknown-linux-musl"
@@ -507,7 +507,7 @@ printf 'zz99 - quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
 run
 check "PLANTED S-RAW-12d: a row of the table has no block in the corpus source" 1 'zz99: a row of the table has no block in the corpus source'
 build_tree
-tedit ci/sql-lint/corpus.txt 's#^(s20 +)([^ ]+)#\1manual:\2#'
+tedit ci/sql-lint/corpus.txt 's#^(s20 +)([^ ]+)#\1manual:\2@scripts/ci/test-get-result-external-macros.sh#'
 run
 check "PLANTED S-RAW-12d QA: a manual: row names a shape that HAS a block in the corpus source (QA mutant 203: a hand-measured claim would hide a shape the run compiles)" 1 's20: a `manual:` row has a block in the corpus source'
 build_tree
@@ -539,13 +539,91 @@ tedit ci/sql-lint/corpus.txt 's#^(s01 +[^ ]+ +)named#\1maybe#'
 run
 check "PLANTED S-RAW-12d QA: the text column of a row is none of named, quiet, control (QA mutant 205: an unknown word would be read as quiet or named by the text layer)" 2 'the text column is `named`, `quiet` or `control`'
 build_tree
-tedit ci/sql-lint/corpus.txt 's#^(s16 +)- +control#\1diesel_async::RunQueryDsl::get_result control#'
+tedit ci/sql-lint/corpus.txt 's#^(s17 +)- +control#\1diesel_async::RunQueryDsl::get_result control#'
 run
 check "PLANTED S-RAW-12d: a control row that names a compiler path" 2 'a `control` row has `-` in the compiler column'
 build_tree
 rm "$tmp/t/ci/sql-lint/corpus-adapter.rs.in"
 run
 check "PLANTED S-RAW-12d: the corpus source is gone (the guard stops, it does not compile nothing)" 1 'corpus-adapter.rs.in'
+# S-RAW-12e (QF-5 of the S-RAW-12d QA): a trap cannot be recorded as a control, a `manual:` row names a proof that exists, the text column says what the block holds
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s01 +)[^ ]+ +named#\1- control#'
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a shape that names a reader (s01) is recorded as a CONTROL (the QA's c07 - control)" 1 's01: recorded as a control, and its block holds the reader word `get_result`'
+build_tree
+printf '\n// SHAPE zz2 a hidden trap recorded as a control\npub async fn zz2_hidden(c: &mut AsyncPgConnection) -> QueryResult<i64> {\n    w!().r#get_result::<i64>(c).await\n}\n' >>"$tmp/t/ci/sql-lint/corpus-adapter.rs.in"
+printf 'zz2 - control\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a hidden shape behind a raw identifier is recorded as a control (the QA's zz2)" 1 'zz2: recorded as a control, and its block holds the reader word `get_result`'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s17 +)- +control#\1- named#'
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: the table says the text scan names a block that holds no reader word" 1 's17: the table says the text scan names it, and its block holds no reader word in code'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(s01 +[^ ]+ +)named#\1quiet#'
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: the table says the text scan leaves quiet a block that holds a reader word" 1 's01: the table says the text scan leaves it quiet, and its block holds the reader word `get_result`'
+build_tree
+tedit ci/sql-lint/corpus.txt 's#^(c06 +test:[^ ]+ +)named#\1quiet#'
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a test: shape (compiled by a test target only) is recorded as quiet in the text layer: no production layer sees it" 1 'c06: NEITHER layer catches this shape'
+build_tree
+printf 'z99 manual:diesel_async::RunQueryDsl::get_result named\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a manual: row without a proof (the QA's made-up z99)" 2 'a `manual:` row names its proof'
+build_tree
+printf 'z99 manual:diesel_async::RunQueryDsl::get_result@scripts/ci/check-sql-lint.sh quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a manual: row whose proof is not a script of the guarded family test-get-result-*" 2 'a `manual:` row names its proof'
+build_tree
+printf 'z99 manual:diesel_async::RunQueryDsl::get_result@scripts/ci/test-get-result-nothing.sh quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a manual: row whose proof script does not exist" 1 'z99: the proof scripts/ci/test-get-result-nothing.sh of this `manual:` row does not exist'
+build_tree
+printf 'z99 manual:diesel_async::RunQueryDsl::get_result@scripts/ci/test-get-result-scan-mutants.sh quiet\n' >>"$tmp/t/ci/sql-lint/corpus.txt"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: a manual: row whose proof script exists and says nothing about the shape" 1 'z99: the proof scripts/ci/test-get-result-scan-mutants.sh of this `manual:` row does not name the shape'
+build_tree
+rm "$tmp/t/scripts/ci/test-get-result-external-macros.sh"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: the proof script of the real rows x01 and x02 is gone" 1 'x01: the proof scripts/ci/test-get-result-external-macros.sh of this `manual:` row does not exist'
+build_tree
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$tmp/t/scripts/ci/test-get-result-external-macros.sh"
+run FAKE_ONLY=canary
+check "PLANTED S-RAW-12e QF-5: the proof script is gutted so that it no longer names x01 (the row is a claim nobody runs)" 1 'x01: the proof scripts/ci/test-get-result-external-macros.sh of this `manual:` row does not name the shape'
+# the words of the corpus check are the words of the text scan (the two lists are kept by hand: this case compares them)
+words_rc=0
+cat >"$tmp/words.py" <<'PY'
+import importlib.util
+import re
+import sys
+
+root = sys.argv[1]
+spec = importlib.util.spec_from_file_location("sql_lint", root + "/scripts/ci/sql_lint.py")
+module = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(module)
+source = open(root + "/rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs", encoding="utf-8").read()
+
+
+def rust_list(name):
+    body = re.search(rf"const {name}: &\[&str\] = &\[(.*?)\];", source, re.S).group(1)
+    return re.findall(r'"([A-Za-z_]+)"', body)
+
+
+rust = sorted(rust_list("READERS") + rust_list("READER_TRAITS"))
+python = sorted(module.CORPUS_TEXT_WORDS)
+if rust != python:
+    sys.exit(f"the words differ: the text scan has {rust}, sql_lint.py has {python}")
+print("same words:", rust)
+PY
+words_out=$(python3 -I "$tmp/words.py" "$root" 2>&1) || words_rc=$?
+cases=$((cases + 1))
+if [ "$words_rc" = 0 ]; then
+  echo "ok: CORPUS_TEXT_WORDS of sql_lint.py are the READERS and READER_TRAITS of the text scan"
+else
+  failures=$((failures + 1)); echo "FAIL: $words_out"
+fi
 # the table, read as data: the shapes of this slice are rows, the three internal_load rows name the path, the controls are controls
 s12d_rows_ok=1
 for id in s22 s22b s22c s29 s35 s36 s06 s07 t01 t02 c07 x01 x02; do
@@ -554,19 +632,24 @@ done
 grep -q -E '^s22 +diesel_async::methods::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
 grep -q -E '^s22b +diesel_async::methods::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
 grep -q -E '^s29 +diesel::query_dsl::LoadQuery::internal_load +named' "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
-for id in s16 s17 s18 s18b s19 s19b; do
+for id in s17 s18 s18b s19 s19b; do
   grep -q -E "^$id +- +control" "$root/ci/sql-lint/corpus.txt" || s12d_rows_ok=0
 done
+# S-RAW-12e: the shapes of QF-1 are rows (the compiled ones `n`, their copies under a cfg that no configuration compiles `w`), a `w` row is `- named`, the residual is a row
+for id in n23 n24 n25 n26 n27 n28 n29 n30 n31 n32 n33 n34 w23 w24 w25 w26 w27 w28 w29 w33 w34 w35 r01; do
+  grep -q -E "^$id +" "$root/ci/sql-lint/corpus.txt" || { s12d_rows_ok=0; echo "FAIL: corpus.txt has no row for $id"; }
+done
+if [ "$(grep -c -E '^w[0-9]+ +- +named' "$root/ci/sql-lint/corpus.txt")" -lt 13 ]; then s12d_rows_ok=0; echo "FAIL: corpus.txt has fewer than 13 rows of uncompiled-cfg copies (w, - named)"; fi
 if [ "$s12d_rows_ok" = 1 ]; then
   cases=$((cases + 1)); echo "ok: corpus.txt holds the rows of S-RAW-12d (the internal_load shapes name their path, the controls are controls)"
 else
   failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: corpus.txt lost a row that S-RAW-12d requires"
 fi
 s12d_shapes=$(grep -c -E '^// SHAPE ' "$root/ci/sql-lint/corpus-adapter.rs.in")
-if [ "$s12d_shapes" -ge 50 ]; then
-  cases=$((cases + 1)); echo "ok: the corpus source holds $s12d_shapes shapes (50 at S-RAW-12d: the 45 evasion shapes of the S-RAW-12c QA with their controls and the shapes of this slice)"
+if [ "$s12d_shapes" -ge 92 ]; then
+  cases=$((cases + 1)); echo "ok: the corpus source holds $s12d_shapes shapes (50 at S-RAW-12d, 92 at S-RAW-12e: the 42 shapes of the QF-1 of the S-RAW-12d QA, the uncompiled-cfg copies among them)"
 else
-  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the corpus source holds $s12d_shapes shapes, fewer than the 50 of S-RAW-12d (a shape was deleted from the permanent suite)"
+  failures=$((failures + 1)); cases=$((cases + 1)); echo "FAIL: the corpus source holds $s12d_shapes shapes, fewer than the 92 of S-RAW-12e (a shape was deleted from the permanent suite)"
 fi
 
 # ----------------------------------------------------------------------------------------------- PLANTED: the canary
