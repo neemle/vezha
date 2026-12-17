@@ -137,6 +137,16 @@ impl FavoritesDb {
         PgPool::build(&super::config(&self.url, max_size)).expect("a pool")
     }
 
+    /// A pool whose sessions are NAMED (`application_name = quiet`). The kill-the-session hammers of this tier end the sessions of the
+    /// database that have NO name (`application_name = ''`, which is what every other pool and connection here has), so a pool that
+    /// must answer WHILE a hammer runs (the setup and the check of a scenario) has to be this one: a plain pool is killed with the
+    /// victim, and what it answers then depends on where the next kill falls (S-RAW-CI1: a 2-vCPU hosted runner found it).
+    pub fn quiet_pool(&self, max_size: usize) -> PgPool {
+        let separator = if self.url.contains('?') { '&' } else { '?' };
+        let url = format!("{}{separator}application_name=quiet", self.url);
+        PgPool::build(&super::config(&url, max_size)).expect("a quiet pool")
+    }
+
     pub fn config(&self, max_size: usize) -> PgConfig {
         super::config(&self.url, max_size)
     }

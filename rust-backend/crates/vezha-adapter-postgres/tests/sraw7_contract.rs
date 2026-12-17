@@ -22,9 +22,10 @@ use std::time::Duration;
 use common::NEEDS_DATABASE;
 use common::favorites_db::FavoritesDb;
 use common::sraw7_db::{RealAgentFixture, RealRegistryFixture};
-use diesel_async::SimpleAsyncConnection;
+use diesel_async::{RunQueryDsl, SimpleAsyncConnection};
 use uuid::Uuid;
-use vezha_adapter_postgres::{PgAgentRuntime, PgServerRegistry};
+use vezha_adapter_postgres::functions::current_setting;
+use vezha_adapter_postgres::{PgAgentRuntime, PgPool, PgServerRegistry};
 use vezha_application::agent_runtime::AgentRuntime;
 use vezha_application::server_registry::{ServerRegistry, ServerUpdate};
 use vezha_application::testing::{
@@ -300,7 +301,9 @@ async fn a_token_taken_under_killed_sessions_is_taken_or_still_there() {
     let owner = fixture.account(AccountMark::Active, "Allow").await;
     let cluster = fixture.cluster(owner, None).await;
     let server = fixture.server(cluster).await;
-    let setup = PgAgentRuntime::new(db.pool(2));
+    // the QUIET pool: its sessions are named, and the killer below ends only the sessions that have no name (a plain pool would be
+    // killed with the victim, and "the quiet pool can answer" would depend on where the next kill falls: it failed on a 2-vCPU runner)
+    let setup = PgAgentRuntime::new(db.quiet_pool(2));
     let victim = PgAgentRuntime::new(db.pool(4));
     let stop = Arc::new(AtomicBool::new(false));
     let killer = {
@@ -322,28 +325,50 @@ async fn a_token_taken_under_killed_sessions_is_taken_or_still_there() {
     let (mut taken, mut failed) = (0, 0);
     for n in 0..60u8 {
         let hash = vec![n; 32];
-        // the issue itself may fail under the killer: only a token that was stored is judged
-        if setup
+        // the quiet pool is not touched by the killer: the token is stored, and the victim's take is the only call that is attacked
+        setup
             .issue_bootstrap_token(hash.clone(), server, 30)
             .await
-            .is_err()
-        {
-            continue;
-        }
+            .expect("the quiet pool stores the token");
         match victim.take_bootstrap_token(hash.clone(), server).await {
-            Ok(Some(_)) => taken += 1,
+            Ok(Some(_)) => {
+                taken += 1;
+                // a token that was reported taken is gone: the quiet pool finds nothing to take
+                assert!(
+                    matches!(setup.take_bootstrap_token(hash, server).await, Ok(None)),
+                    "a token reported taken is still there"
+                );
+            }
             Ok(None) => panic!("a stored, live token was read as no token"),
             Err(_) => {
                 failed += 1;
                 // the answer was an error: the token is either spent (the statement ran) or untouched; never half of one
                 let again = setup.take_bootstrap_token(hash, server).await;
-                assert!(again.is_ok(), "the quiet pool can answer");
+                assert!(again.is_ok(), "the quiet pool can answer: {again:?}");
             }
         }
     }
     stop.store(true, Ordering::SeqCst);
     killer.await.expect("the killer");
     eprintln!("token take under killed sessions: {taken} taken, {failed} failed");
+}
+
+/// What the killer of the hammers spares: it ends the sessions that have NO name, so the pool that must answer while it runs reports one
+/// (`FavoritesDb::quiet_pool`), and the pool under attack reports none (a quiet pool that lost its name is killed with the victim again).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs VEZHA_TEST_DATABASE_URL (disposable Postgres, see rust-backend/TESTING.md)"]
+async fn the_quiet_pool_of_a_hammer_has_a_name_and_the_pool_under_attack_has_none() {
+    let _ = NEEDS_DATABASE;
+    let db = FavoritesDb::create().await;
+    let name_of = |pool: PgPool| async move {
+        let mut conn = pool.get().await.expect("a session");
+        diesel::select(current_setting("application_name"))
+            .get_result::<String>(&mut *conn)
+            .await
+            .expect("the name of the session")
+    };
+    assert_eq!(name_of(db.quiet_pool(1)).await, "quiet");
+    assert_eq!(name_of(db.pool(1)).await, "");
 }
 
 /// A table a read depends on that is missing is an error of that read, never an empty answer.
