@@ -84286,9 +84286,9 @@ A python counter of every distinct line (split on the newline byte only, so no l
 | parent 2 `run8-sraw11b-qa` `f21cf3bf` | 83,102 | 60,394 | **0** | **0** |
 | the common base `run8-sraw13f` `f55986dc` | 82,429 | 59,956 | **0** | **0** |
 | the merge commit `15e156f5` (before this section) | 84,236 | 61,231 | **0** | **0** |
-| this file | 84,424 | 61,357 (counted before these two figures were typed in) | | |
+| this file | 84,426 | 61,357 (counted before the last two sentences of this section were added) | | |
 
-So no line of either parent, or of main, was lost, and none was deliberately changed in the old sections. The merged total is exactly parent 1 + parent 2 - base (83,563 + 83,102 - 82,429 = 84,236), so no line was gained either; the one blank line between the two appended blocks is a blank line that the base's own count already has many of. This section adds 188 lines (84,236 + 188 = 84,424).
+So no line of either parent, or of main, was lost, and none was deliberately changed in the old sections. The merged total is exactly parent 1 + parent 2 - base (83,563 + 83,102 - 82,429 = 84,236), so no line was gained either; the one blank line between the two appended blocks is a blank line that the base's own count already has many of. This section adds 190 lines (84,236 + 190 = 84,426).
 
 ### 4. Baselines: expected against measured
 
