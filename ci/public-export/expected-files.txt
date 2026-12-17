@@ -328,6 +328,7 @@ agent/src/qa8_tests.rs
 agent/src/sampling.rs
 agent/src/sampling/qa_tests.rs
 agent/src/sampling/tests.rs
+agent/src/scan_eol_tests.rs
 agent/src/service/linux.rs
 agent/src/service/macos.rs
 agent/src/service/mod.rs
