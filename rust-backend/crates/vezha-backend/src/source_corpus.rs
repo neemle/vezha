@@ -200,14 +200,19 @@ mod corpus_guard_tests {
             files.len()
         );
         for file in &files {
-            let text = std::fs::read_to_string(file).expect("read family file");
+            // (the corpus is LF whatever the checkout holds: build.rs folds CRLF, so the files are read the same way)
+            let text = std::fs::read_to_string(file)
+                .expect("read family file")
+                .replace("\r\n", "\n");
             assert!(
                 MAIN.contains(&as_in_the_corpus(&text)),
                 "{} is not in the source corpus (build.rs `source_corpus`)",
                 file.display()
             );
         }
-        let main_rs = std::fs::read_to_string(src.join("main.rs")).expect("read main.rs");
+        let main_rs = std::fs::read_to_string(src.join("main.rs"))
+            .expect("read main.rs")
+            .replace("\r\n", "\n");
         assert!(
             MAIN.ends_with(&main_rs),
             "main.rs is not the last file of the corpus"
