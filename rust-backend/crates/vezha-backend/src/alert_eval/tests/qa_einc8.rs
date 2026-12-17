@@ -303,7 +303,7 @@ async fn qa8_the_reads_pool_has_the_repositories_bounds_and_a_string_with_option
 }
 
 #[test]
-fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_container_per_mode_is_forty_three()
+fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_container_per_mode_is_the_sum_of_its_pools()
  {
     use crate::ServiceMode::{
         AlertEvaluator, AuditExport, BusinessApi, DbMigrator, Enrollment, Ingress, LiveView,
@@ -342,11 +342,14 @@ fn qa8_the_connection_accounting_of_the_evaluator_process_is_six_and_one_contain
     let repositories = business_api.min(REPOSITORY_POOL_MAX_SIZE)
         + business_api.min(ACCOUNT_POOL_MAX_SIZE)
         + business_api.min(FAVORITES_POOL_MAX_SIZE);
-    assert_eq!(defaults + repositories, 41);
+    // (VEZHA-29 S-RAW-11b, 701.1: derived from `PINNED_ACCOUNT_POOL` (6); typed 43 and 45 by S-RAW-11 for an account class of 4, 41 and 43
+    // before it)
+    let account_class = crate::sraw13b_tests::PINNED_ACCOUNT_POOL;
+    assert_eq!(defaults + repositories, 31 + 6 + account_class + 2);
     assert_eq!(
         defaults + repositories + reads,
-        43,
-        "one container per mode peaks at 43 since E-INC-8"
+        31 + 6 + account_class + 2 + 2,
+        "one container per mode peaks at the in-tree pools of the eight modes (31) + the directory, account and favourites classes + the incident reads (2)"
     );
 }
 

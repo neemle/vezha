@@ -297,25 +297,26 @@ pub(crate) fn refuse_tls_metrics_connection(connection: Option<&str>) -> Result<
 /// and this is its ceiling FOR THE REPOSITORIES ON IT TOGETHER; the adapter has no idle timeout: once calls have opened them, up to this
 /// many connections stay, until the in-tree pool and these are a single pool; see TESTING.md). The size of the in-tree pool is the other
 /// ceiling (`DB_POOL_MAX_SIZE` makes both smaller). The favourites have a pool of their own ([`FAVORITES_POOL_MAX_SIZE`]): a
-/// business-api replica holds at most 10 (in-tree) + 6 + 2 (account, PG2c-4) + 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8
-/// (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) + 6 (the agent runtime, VEZHA-29 S-RAW-7b: [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`],
-/// 4 in S-RAW-7) = **36** connections (22 before the audit class, 30 with it, 34 with the agent pool of S-RAW-7 as built). **The server's side
+/// business-api replica holds at most 10 (in-tree) + 6 + 8 (account, PG2c-4: 2, VEZHA-29 S-RAW-11: 4, S-RAW-11b: 8, [`ACCOUNT_POOL_MAX_SIZE`]) +
+/// 2 (favourites) + 2 (notification, VEZHA-208 S7b-2) + 8 (audit, VEZHA-29 S-RAW-13b: [`AUDIT_POOL_MAX_SIZE`]) + 6 (the agent runtime,
+/// VEZHA-29 S-RAW-7b: [`vezha_adapter_postgres::AGENT_POOL_MAX_SIZE`], 4 in S-RAW-7) = **42** connections (22 before the audit class, 30 with
+/// it, 34 with the agent pool of S-RAW-7 as built, 36 before the account class grew, 38 with it at four). **The server's side
 /// of that number, for the owner (VEZHA-29 S-RAW-13c, QF-1 of the S-RAW-13b QA, S-RAW-13d, QC-F4 of the S-RAW-13c QA, S-RAW-7b, QF-7 of the
 /// S-RAW-7 QA, and S-RAW-13f, QE-F2 of the S-RAW-13e QA; pinned by `the_doc_of_the_pool_budget_states_the_budget_the_constants_make`, which
 /// DERIVES every figure below from the constants, the registries [`ADAPTER_POOL_CLASSES`] and `STANDALONE_POOL_CLASSES` and the list of the
 /// modes, with no number typed, so a class or a mode that grows makes this paragraph wrong and that test red): no code reads a rule about the
 /// sum over all replicas, the only hard limit is the server's `max_connections` (PostgreSQL's 100 unless the deployment sets another, keeping
-/// 3 for superusers). One container of every mode holds, every pool full, at most 31 (the in-tree defaults of the eight modes) + 26 (the
+/// 3 for superusers). One container of every mode holds, every pool full, at most 31 (the in-tree defaults of the eight modes) + 32 (the
 /// business API's adapter pools) + 20 (the pools of the standalone containers, one line each in `STANDALONE_POOL_CLASSES`: the ingress 8
 /// (the MCP store's favourites pool 2 + its agent pool of min(6, 6)), the enrolment 6 (2 + min(4, 6)), the alert evaluator 4 (the incident
 /// reads 2 + the lazy agent pool of its own, min(2, 6), that reads the licence of every server it evaluates) and the notification worker 2
-/// (the personal channels on the favourites class, S-RAW-12: it was in no figure before S-RAW-13f)) = **77**; every further business-api
-/// replica adds 36, so on a default server the stack fits ONCE with every pool full and a second business-api replica comes to 113 and fails
-/// with `too many clients` under load (the pools are lazy: a quiet replica holds a connection or two per class, the full 36 is the worst case,
+/// (the personal channels on the favourites class, S-RAW-12: it was in no figure before S-RAW-13f)) = **83**; every further business-api
+/// replica adds 42, so on a default server the stack fits ONCE with every pool full and a second business-api replica comes to 125 and fails
+/// with `too many clients` under load (the pools are lazy: a quiet replica holds a connection or two per class, the full 42 is the worst case,
 /// and the audit and agent pools never shrink once a burst has grown them). The metrics pool of each container (`PgPool::new(.., "metrics")`,
 /// at most 4 and at most the mode's default) is on the metrics database, which may be the same server (the stack is the owner's: not verified
 /// here) and is NOT in these figures. The owner checks the real replica count and `max_connections` of the stack before this is deployed, then
-/// raises `max_connections` (two replicas need 113 + 3 = 116 and headroom, three 149 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
+/// raises `max_connections` (two replicas need 125 + 3 = 128 and headroom, three 167 + 3) or lowers `DB_POOL_MAX_SIZE`, which caps every class.**
 ///
 /// **Six, with two of the eight for the account (PG2c-4, the F-4 of the PG2c-3 QA)**: the account standing has a pool of its own
 /// ([`ACCOUNT_POOL_MAX_SIZE`]) carved out of the eight the directory pool had since PG2c-1b (the accounting of that time, 22 per replica, was
@@ -329,12 +330,30 @@ pub(crate) const REPOSITORY_POOL_MAX_SIZE: usize = 6;
 /// The most connections the ACCOUNT pool may open (VEZHA-35 PG2c-4, F-4 of the PG2c-3 QA): the pool of the account standing alone
 /// (`ClusterAccess::account_standing`: the first read of every authenticated request, of the sign-in family and of the session
 /// watchdog's tick). One statement by the primary key of `app_users`, which never waits for the lock a gate read waits for (the member
-/// rows), on connections no gate read can hold. Two: the read lasts a millisecond, and the QA measured 120 of 120 sign-ins answered
-/// beside a lock held on the member rows with a pool of exactly this size (99 of 120 without it, 84 in PG2c-3's own measurement).
-pub(crate) const ACCOUNT_POOL_MAX_SIZE: usize = 2;
+/// rows), on connections no gate read can hold. Two connections served that alone: the read lasts a millisecond, and the QA measured 120
+/// of 120 sign-ins answered beside a lock held on the member rows with a pool of exactly that size (99 of 120 without it, 84 in PG2c-3's own
+/// measurement).
+///
+/// **Eight since VEZHA-29 S-RAW-11b (D9, measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-11b`, section 5; four from VEZHA-29
+/// S-RAW-11, two before it).** The user lookup of every authenticated request (`Accounts::by_email`, the FIRST statement of the request,
+/// which ran on the in-tree pool of ten) joined the standing read on this class, so one request now asks this pool for two statements, not
+/// one: a pool of two answered them at a p95 +10 % to +58 % above the old path's from 8 callers on (S-RAW-11's lab). The labs of S-RAW-11 and
+/// of the QA ran the test harness's pools, which cap EVERY class at the harness's in-tree size of four (`min(4, size)`), so the old lookup
+/// had four connections there, not ten, and "size six" of the QA's crowd lab was four; S-RAW-11b composes the old path as it was (an
+/// in-tree pool of TEN for the lookup and two connections for the standing read) and gives the labs the production sizes. Measured so, and
+/// against the old tree: four misses the +10 % of D9 (p95 0.83 to 1.34 of the old in the statement lab, 1.11 to 1.27 in the whole-request
+/// crowd of 200 and 1000 simultaneous requests), six passes the statement lab (0.52 to 1.08) and misses the crowd's p95 at 1000 (1.16, 1.24
+/// at 200), **eight passes both (statement lab 0.50 to 0.98, crowd p95 0.87 and 1.06)**, twelve (the old path's 10 + 2) is 0.70 and 0.95 and
+/// is what brings the crowd's p50 to the old tree's (0.97 at 200 and 1.19 at 1000 simultaneous requests at twelve; 1.01 and 1.44 at eight,
+/// 1.48 and 1.52 at six): the cost of the move in a crowd is connections, not statements (the statements per request are unchanged, the CPU
+/// per request is the old tree's within noise, the serial request is the old tree's). Eight is the
+/// smallest size that meets D9 in every cell; no class is added, and the lookup stays on the pool no writer and no gate read can hold (the
+/// directory pool, which has the room, is the one a lock on the member rows fills; and since S-RAW-11b the legacy read, which is a
+/// sequential scan, is no longer on it).
+pub(crate) const ACCOUNT_POOL_MAX_SIZE: usize = 8;
 
 /// The hold-off of the ACCOUNT pool after a failed connect (VEZHA-35 PG2c-4): the pool's own, 1 s (the other repositories' pools hold
-/// off 3 s, `DEFAULT_RECONNECT_BACKOFF`). The pool has two connections and its attempts are single-flight, so a database that is down
+/// off 3 s, `DEFAULT_RECONNECT_BACKOFF`). The pool has few connections and its attempts are single-flight, so a database that is down
 /// is asked once a second per replica, not once per sign-in; and a connect that failed on a starved host (the QA's measurement: one slow
 /// connect of a lazy pool arms the window for everybody) turns away the sign-ins of one second, not three.
 pub(crate) const ACCOUNT_RECONNECT_BACKOFF: std::time::Duration = std::time::Duration::from_secs(1);
@@ -397,7 +416,7 @@ pub(crate) fn account_pool_config_with(
 ) -> Result<vezha_adapter_postgres::PgConfig> {
     let mut config = pool_config_with(
         connection,
-        business_pool_size.min(ACCOUNT_POOL_MAX_SIZE),
+        business_pool_size.min(account_class_size()),
         statement_timeout,
         Some(DIRECTORY_LOCK_TIMEOUT),
         "account",
@@ -405,6 +424,22 @@ pub(crate) fn account_pool_config_with(
     config.acquire_timeout = DIRECTORY_ACQUIRE_TIMEOUT;
     config.reconnect_backoff = ACCOUNT_RECONNECT_BACKOFF;
     Ok(config)
+}
+
+/// The size of the account class: [`ACCOUNT_POOL_MAX_SIZE`]. In a TEST build (`cfg!(test)`, a constant the optimiser removes the other
+/// branch for) the labs of VEZHA-29 S-RAW-11b may name another size in `SRAW11B_LAB_ACCOUNT_POOL` to measure the same binary at several
+/// sizes (the whole-request crowd lab); no test that does not set the variable can see it, and a production build never reads it. (Not a
+/// `#[cfg(test)]` item: `sraw2c_tests` takes the production half of this file up to its first such attribute.)
+fn account_class_size() -> usize {
+    if cfg!(test) {
+        std::env::var("SRAW11B_LAB_ACCOUNT_POOL")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|size| *size >= 1)
+            .unwrap_or(ACCOUNT_POOL_MAX_SIZE)
+    } else {
+        ACCOUNT_POOL_MAX_SIZE
+    }
 }
 
 /// The configuration of the FAVOURITES pool: the same string and bounds as [`repository_pool_config`], at most
@@ -421,9 +456,9 @@ pub(crate) fn favorites_pool_config(
 /// by the rule of the bulkhead (a write that can wait for a table lock must not hold a connection another repository needs) and because it
 /// is the one write of the platform whose rate is set by the CROWD: the favourites class of two connections carried about 300 inserts a
 /// second and above that every row waited for the 5 s acquire bound and was lost (counted, fail-open: the policy of the audit pipeline).
-/// The number is measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`, section 2; the per-replica budget is
-/// 10 (in-tree) + 6 (directory) + 2 (account) + 2 (favourites) + 2 (notification) + this + 6 (agent) = **22 + this + 6 = 36** (30 before the
-/// agent class of S-RAW-7b; the figure is the doc of [`REPOSITORY_POOL_MAX_SIZE`]'s and is pinned there); the pool is lazy and opens
+/// The number is measured in `rust-backend/TESTING.md`, `## VEZHA-29 S-RAW-13b`, section 2; the per-replica budget is the sum of the
+/// classes and of the in-tree pool, a figure this doc does not type (VEZHA-29 S-RAW-11b: it said `= 22 + this + 6 = 36`, a sum that went
+/// stale when the account class grew; the figure is the doc of [`REPOSITORY_POOL_MAX_SIZE`]'s and is derived and pinned there); the pool is lazy and opens
 /// only what the concurrency asks for, and the in-tree pool, which carried the audit rows before S-RAW-13, no longer does. (The
 /// connections of a whole deployment against the server's `max_connections`: see [`REPOSITORY_POOL_MAX_SIZE`].)
 pub(crate) const AUDIT_POOL_MAX_SIZE: usize = 8;
@@ -531,9 +566,10 @@ pub(crate) const AUDIT_VERIFY_IDLE_AFTER: std::time::Duration = std::time::Durat
 /// The configuration of the NOTIFICATION pool (VEZHA-208 S7b-2, S7b-1 section 5): the same string and bounds as [`repository_pool_config`],
 /// at most [`vezha_adapter_postgres::NOTIFICATION_POOL_MAX_SIZE`] (2) connections and at most the in-tree pool's size. It has its OWN
 /// pool because its writes can wait for a lock (the delivery log's appends and prune, a start-up schema transaction), the rule of the
-/// bulkhead (PG2b QA F-1). **The budget of a business-api replica is [`REPOSITORY_POOL_MAX_SIZE`]'s** (36 today: the in-tree pool and the
-/// adapter classes, the notification class's 2 among them; the figure a doc once typed here went stale with every class added): see there
-/// for the total and what it means for the server's `max_connections`.
+/// bulkhead (PG2b QA F-1). **The budget of a business-api replica is [`REPOSITORY_POOL_MAX_SIZE`]'s** (the in-tree pool and the
+/// adapter classes, the notification class's 2 among them; the figure a doc once typed here went stale with every class added, and went
+/// stale again when the account class grew: it is typed nowhere but there and in `PINNED_BUDGET`): see there for the total and what it
+/// means for the server's `max_connections`.
 pub(crate) fn notification_pool_config(
     connection: &str,
     business_pool_size: usize,
@@ -842,6 +878,11 @@ pub(crate) struct PgPorts {
     /// What the platform administrator's lists read (VEZHA-29 S-RAW-9), on the SAME pool as the cluster directory: it only reads. Concrete,
     /// not a trait object: [`assemble_app_state_with`] gives it the pool of the metrics database when the process has one.
     pub(crate) admin_read: vezha_adapter_postgres::PgPlatformAdminRead,
+    /// The accounts (VEZHA-29 S-RAW-11): the lookups on the ACCOUNT pool, the provisioning, the admin-flag sync and the invitations on the
+    /// FAVOURITES pool (see `PgRepositories::accounts`).
+    pub(crate) accounts: Arc<dyn vezha_application::Accounts>,
+    /// The licence lifecycle (VEZHA-29 S-RAW-11), on the FAVOURITES pool (see `PgRepositories::licences`).
+    pub(crate) licences: Arc<dyn vezha_application::Licences>,
     /// The notification channel use cases of the clusters (VEZHA-208 S7b-2) over the notification repositories on their OWN pool (2
     /// connections), the registry of the HTTP channels, the secret cipher and the clock. Not a port of `Ports` (the registry is not a
     /// port): `AppState::channels` holds it. Built by [`compose_channel_service`](crate::bootstrap::notify_channels::compose_channel_service),
@@ -1191,6 +1232,8 @@ fn open_pg_adapters_on(
         audit_log: Arc::new(audit_log_policy(audit_repositories.audit)),
         audit_retention: Arc::new(audit_retention),
         admin_read: repositories.admin_read,
+        accounts: Arc::new(repositories.accounts),
+        licences: Arc::new(repositories.licences),
         channels,
     })
 }
@@ -1385,6 +1428,8 @@ pub(crate) async fn assemble_app_state_with(
         audit_log,
         audit_retention,
         admin_read,
+        accounts,
+        licences,
         channels,
     } = repositories;
     let platform_admin_read = platform_admin_read_port(
@@ -1404,6 +1449,8 @@ pub(crate) async fn assemble_app_state_with(
         audit_log,
         audit_retention,
         platform_admin_read,
+        accounts,
+        licences,
         identity,
         cache,
         mailer,

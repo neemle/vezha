@@ -17,7 +17,7 @@ use axum::routing::{any, delete, get, post, put};
 use axum::{Json, Router};
 use base64::Engine;
 use client_ip::extract_client_ip;
-use datetime::{Day, Timestamp};
+use datetime::Timestamp;
 use futures_util::{SinkExt, StreamExt, stream};
 use hello_text::{SERVER_LABEL_MAX_BYTES, sanitize_label_text};
 use log_gate::{IntervalGate, LogGate, Window};
@@ -234,6 +234,8 @@ mod ip_stick_qa_tests;
 #[cfg(test)]
 mod licence_resolver_tests;
 #[cfg(test)]
+mod licences_accounts_sraw11_xdiff_tests;
+#[cfg(test)]
 mod live_session_count_tests;
 mod log_filter;
 #[cfg(test)]
@@ -376,6 +378,10 @@ mod qa_pg2c1b_matrix_tests;
 #[cfg(test)]
 mod qa_pg2c2_review_tests;
 #[cfg(test)]
+mod qa_sraw11_gate_tests;
+#[cfg(test)]
+mod qa_sraw11_xdiff2_tests;
+#[cfg(test)]
 mod qa_sraw12b_mcp_commit_refusal_tests;
 #[cfg(test)]
 mod qa_sraw13_faults_tests;
@@ -488,6 +494,16 @@ mod qa_pg2c9_tests;
 #[cfg(test)]
 mod qa_run8_be_tests;
 #[cfg(test)]
+mod qa_sraw11_hammer_tests;
+#[cfg(test)]
+mod qa_sraw11_lab_tests;
+#[cfg(test)]
+mod qa_sraw11b_lab_tests;
+#[cfg(test)]
+mod qa_sraw11b_tests;
+#[cfg(test)]
+mod qa_sraw11b_xdiff3_tests;
+#[cfg(test)]
 mod qa_sraw2c_tests;
 #[cfg(test)]
 mod raw_h2;
@@ -521,6 +537,10 @@ mod socket_harness;
 mod source_corpus;
 #[cfg(test)]
 mod spa_i18n_cache_tests;
+#[cfg(test)]
+mod sraw11b_lab_tests;
+#[cfg(test)]
+mod sraw11b_tests;
 #[cfg(test)]
 mod sraw12_test_store_tests;
 #[cfg(test)]

@@ -116,7 +116,8 @@ async fn a_licence_whose_customer_vanished_at_the_insert_is_the_400_0x00080092()
         &built,
         "/api/platform-admin/licenses",
         &body,
-        "INSERT INTO licenses",
+        // (VEZHA-29 S-RAW-11, 701.1: the statement is the licence port's typed insert now, which the driver sends with quoted identifiers)
+        "INSERT INTO \"licenses\"",
     )
     .await;
     assert_eq!(

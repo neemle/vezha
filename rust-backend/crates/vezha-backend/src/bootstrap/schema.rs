@@ -183,13 +183,15 @@ pub(crate) async fn import_missing_legacy_users(
 
 pub(crate) async fn ensure_legacy_user_row(
     client: &tokio_postgres::Client,
+    accounts: &dyn vezha_application::Accounts,
     user_id: Uuid,
 ) -> Result<(), ApiError> {
     if !legacy_tables_present(client).await? {
         return Ok(());
     }
 
-    let user = load_user_by_id(client, user_id).await?.ok_or_else(|| {
+    // (VEZHA-29 S-RAW-11: the account is read through the accounts port, not on the caller's connection)
+    let user = load_user_by_id(accounts, user_id).await?.ok_or_else(|| {
         ApiError::internal(0x00010024, "authenticated user is missing from app_users")
     })?;
     let legacy_password_hash = ensure_legacy_password_hash(&user.password);

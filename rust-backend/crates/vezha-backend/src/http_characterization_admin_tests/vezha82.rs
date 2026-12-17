@@ -969,6 +969,10 @@ async fn a_failing_audit_insert_fails_the_write_and_nothing_is_written() {
 
 /// The plain tier, no database: each write is ONE statement with its audit row as a CTE (no
 /// `BEGIN`, no second statement), the handlers run it once and leave the row to it.
+///
+/// VEZHA-29 S-RAW-11 (701.1): the two LICENCE writes of this scan (`ISSUE_LICENSE_SQL`, `ASSIGN_LICENSE_SQL`) are no longer statements of
+/// the backend: they are units of the `Licences` port, scanned below
+/// (`the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port`). The two server-flag writes keep this scan as it was.
 #[test]
 fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
     for (name, sql, action) in [
@@ -981,16 +985,6 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             "SET_SERVER_IP_STICK_MODE_SQL",
             crate::SET_SERVER_IP_STICK_MODE_SQL,
             "'ServerIpStickModeSet'",
-        ),
-        (
-            "ISSUE_LICENSE_SQL",
-            crate::ISSUE_LICENSE_SQL,
-            "'LicenseIssue'",
-        ),
-        (
-            "ASSIGN_LICENSE_SQL",
-            crate::ASSIGN_LICENSE_SQL,
-            "'LicenseAssign'",
         ),
     ] {
         assert!(sql.starts_with("WITH "), "{name}");
@@ -1015,8 +1009,6 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             "async fn admin_set_ip_stick_mode(",
             "SET_SERVER_IP_STICK_MODE_SQL",
         ),
-        ("async fn issue_license_to_server(", "ISSUE_LICENSE_SQL"),
-        ("async fn assign_license_to_server(", "ASSIGN_LICENSE_SQL"),
     ] {
         let start = source.find(handler).expect(handler);
         let body = &source[start..];
@@ -1026,56 +1018,143 @@ fn each_server_write_is_one_statement_with_its_audit_row_in_it() {
             !body.contains("audit_server_write"),
             "{handler}: no second, best-effort write of the row"
         );
-        // FLIPPED for the two licence handlers (VEZHA-33 S1, D3, the owner-delegated decision):
-        // the statement is still ONE statement with its audit row in it (asserted above for all
-        // four), but a licence issue / attach runs it inside a transaction that first takes an
-        // advisory lock (two on two pooled connections left two active assignments). The two
-        // server-flag writes keep "no transaction".
-        if statement == "ISSUE_LICENSE_SQL" || statement == "ASSIGN_LICENSE_SQL" {
-            assert_eq!(body.matches(".begin()").count(), 1, "{handler}");
-            assert_eq!(body.matches(".commit()").count(), 1, "{handler}");
-            assert_eq!(
-                body.matches("lock_server_licenses(&tx,").count(),
-                1,
-                "{handler}"
-            );
-            assert!(
-                body.find(".begin()").unwrap() < body.find("lock_server_licenses(").unwrap()
-                    && body.find("lock_server_licenses(").unwrap() < body.find(statement).unwrap(),
-                "{handler}: BEGIN, the advisory lock, then the statement"
-            );
-        } else {
-            assert!(
-                !body.contains("BEGIN") && !body.contains("transaction"),
-                "{handler}"
-            );
-        }
+        assert!(
+            !body.contains("BEGIN") && !body.contains("transaction"),
+            "{handler}"
+        );
     }
 }
 
-/// VEZHA-194, plain tier: the attach statement writes its audit row for EVERY caller. The
-/// platform-admin-only gate of VEZHA-82 (`WHERE $4::uuid IS NOT NULL`, a NULL actor for owners and
-/// Admins) is gone and the handler always binds the caller as the actor.
+/// The body of `function` in `source`: from its `async fn` line to the closing brace at column 0.
+fn body_of<'a>(source: &'a str, function: &str) -> &'a str {
+    let start = source
+        .find(function)
+        .unwrap_or_else(|| panic!("{function}"));
+    let body = &source[start..];
+    &body[..body.find("\n}\n").expect("the end of the function")]
+}
+
+/// VEZHA-29 S-RAW-11, plain tier (the licence half of the scan above, re-pointed): the issue and the attach are ONE unit of the `Licences`
+/// port. The adapter's unit is ONE transaction whose steps are the old statement's, in its order, with the audit row INSIDE it (written
+/// from the same data, once, under the server's cluster, so a row that cannot be written fails the whole unit: the database tier of the
+/// adapter plants that); the handlers call the unit once, after their refusals, and hold no SQL, no transaction and no second write.
+#[test]
+fn the_licence_writes_are_one_unit_with_their_audit_row_behind_the_port() {
+    let adapter = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    for (function, action, steps) in [
+        (
+            "async fn issue(",
+            "\"LicenseIssue\"",
+            // the order of the old CTE: the activation (`locked`), `released`, `new_license`, `new_assignment`, `audit`
+            &[
+                "lock_server(tx, request.server_id)",
+                "set(servers::ingest_mode.eq(\"Active\"))",
+                "set(server_license_assignments::deactivated_at.eq(today.nullable()))",
+                "diesel::insert_into(licenses::table)",
+                "diesel::insert_into(server_license_assignments::table)",
+                "audit(",
+            ][..],
+        ),
+        (
+            "async fn assign(",
+            "\"LicenseAssign\"",
+            // `new_assignment`, `released`, `audit`, after the two locks and the row lock of the server
+            &[
+                "lock_server(tx, request.server_id)",
+                "lock_licence(tx, request.licence_id)",
+                ".for_key_share()",
+                "diesel::insert_into(server_license_assignments::table)",
+                "diesel::update(",
+                "audit(",
+            ][..],
+        ),
+    ] {
+        let body = body_of(adapter, function);
+        assert_eq!(
+            // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's:
+            // `the_licence_units_are_one_transaction_each_by_the_unit_macro` pins that)
+            body.matches("unit!(conn, progress,").count(),
+            1,
+            "{function}: ONE transaction"
+        );
+        assert_eq!(
+            body.matches(action).count(),
+            1,
+            "{function}: ONE audit row ({action})"
+        );
+        let mut at = 0;
+        for step in steps {
+            let found = body[at..]
+                .find(step)
+                .unwrap_or_else(|| panic!("{function}: `{step}` after byte {at}"));
+            at += found + step.len();
+        }
+    }
+
+    let source = crate::source_corpus::MAIN;
+    for (handler, call) in [
+        ("async fn issue_license_to_server(", ".issue("),
+        ("async fn assign_license_to_server(", ".assign("),
+    ] {
+        let body = body_of(source, handler);
+        assert_eq!(
+            body.matches(call).count(),
+            1,
+            "{handler}: the unit is called once"
+        );
+        for forbidden in [
+            ".begin()",
+            ".commit()",
+            ".execute(",
+            ".query(",
+            ".query_opt(",
+            "business_db",
+            "tokio_postgres",
+            "lock_server_licenses",
+        ] {
+            assert!(!body.contains(forbidden), "{handler}: `{forbidden}`");
+        }
+    }
+    let issue = body_of(source, "async fn issue_license_to_server(");
+    let run = issue.find(".issue(").unwrap();
+    for refusal in [
+        "is_valid_license_level(&payload.level)",
+        "0x00080041",
+        "0x00080035",
+        "0x00080036",
+    ] {
+        assert!(
+            issue.find(refusal).expect(refusal) < run,
+            "{refusal} comes before the write"
+        );
+    }
+}
+
+/// VEZHA-194, plain tier: the attach writes its audit row for EVERY caller. The platform-admin-only gate of VEZHA-82 (a NULL actor for
+/// owners and Admins) is gone: the handler always hands the unit the caller, and the unit writes it as the actor.
+///
+/// VEZHA-29 S-RAW-11 (701.1): this scan read `ASSIGN_LICENSE_SQL` (`$4::uuid, 'LicenseAssign'`); the statement is the port's now.
 #[test]
 fn the_attach_statement_audits_every_caller_not_only_a_platform_admin() {
-    let sql = crate::ASSIGN_LICENSE_SQL;
-    assert!(!sql.contains("$4::uuid IS NOT NULL"), "{sql}");
+    let adapter = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    let unit = body_of(adapter, "async fn assign(");
     assert!(
-        sql.contains("$4::uuid, 'LicenseAssign'"),
-        "the actor is the bound caller"
+        // (VEZHA-29 S-RAW-11b, 701.1: whitespace-free, the layout is rustfmt's and the unit is a `unit!` block now)
+        crate::source_corpus::squashed(unit).contains("request.caller,\"LicenseAssign\""),
+        "the actor of the audit row is the caller the handler bound"
+    );
+    assert!(
+        !unit.contains("is_admin"),
+        "the unit does not pick the actor by the caller's kind"
     );
     let source = crate::source_corpus::MAIN;
-    let start = source
-        .find("async fn assign_license_to_server(")
-        .expect("handler");
-    let body = &source[start..];
-    let body = &body[..body.find("\n}\n").unwrap()];
+    let body = body_of(source, "async fn assign_license_to_server(");
     assert!(
         !body.contains("is_admin"),
         "the handler no longer picks the actor by the caller's kind"
     );
     assert!(
-        body.contains("&auth.user_id"),
+        body.contains("caller: auth.user_id"),
         "the caller is bound as the actor"
     );
 }

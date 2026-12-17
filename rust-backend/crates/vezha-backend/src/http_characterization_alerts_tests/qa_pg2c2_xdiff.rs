@@ -712,6 +712,13 @@ async fn qa_pg2c2_the_licence_gates_and_the_owner_reads_answer_the_same_before_a
         return;
     }
     // The committed transcript is the one of the code BEFORE PG2c-2 (`6be09e6d`): a line that differs is a line this slice owns.
+    //
+    // VEZHA-29 S-RAW-11 (701.1): ONE line of the matrix is the move's, edited by hand (`licences-column-missing | rest assign-unknown-licence |
+    // platform-admin`, 500 "failed to create license assignment" -> 404 "license not found"). The attach was ONE statement whose final SELECT
+    // named `licenses.level`, so with that column gone it failed in the parse even for a licence id that does not exist; the attach is the
+    // licence port's unit now (the insert reads the licence row for what it needs, the read-back of the row runs only for an assignment that
+    // was made), so an unknown licence is the 404 it is. The same request for a licence that exists is still the 500, and nothing is written
+    // (the unit rolls back).
     let recorded = std::fs::read_to_string(MATRIX_FILE).expect("the committed transcript");
     let (recorded, now): (Vec<_>, Vec<_>) = (recorded.lines().collect(), out.lines().collect());
     let different: Vec<_> = recorded

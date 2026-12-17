@@ -408,11 +408,35 @@ async fn a_list_of_fifty_channels_costs_what_a_list_of_two_costs() {
     }
     // (printed so that a run shows the counts: they are exact, there is no noise to show)
     eprintln!("s7d1 counter | a list of 2 channels: {with_two:?}; a list of 50: {with_fifty:?}");
+    // VEZHA-29 S-RAW-11 (701.1; the property and the code under test unchanged): this check said that the in-tree pool serves the request,
+    // and it did, because the user lookup of every authenticated request was a statement of the in-tree pool. The lookup is the accounts
+    // port's now (the account pool), so a list of channels asks the in-tree pool for NOTHING, and the in-tree counters read 0 (the equality
+    // assertions below still hold them to one number: a per-channel read that went back to the in-tree pool would raise it). That the
+    // in-tree counters are ALIVE is shown directly: one checkout and one call through the driver's client are counted.
     assert!(
-        with_two[0].adapters.statements > 0
-            && with_two[0].in_tree_checkouts > 0
-            && with_two[0].in_tree_calls > 0,
-        "the counters are alive: a list reads the database through the repositories' pools and the in-tree pool serves the request ({with_two:?})"
+        with_two[0].adapters.statements > 0,
+        "the counters are alive: a list reads the database through the repositories' pools ({with_two:?})"
+    );
+    let (checkouts, calls) = (
+        built.app.state.business_db.checkouts(),
+        built.app.state.business_db.client_calls(),
+    );
+    {
+        let conn = built
+            .app
+            .state
+            .business_db
+            .get()
+            .await
+            .expect("an in-tree connection");
+        conn.batch_execute("SELECT 1")
+            .await
+            .expect("a statement of the in-tree pool");
+    }
+    assert!(
+        built.app.state.business_db.checkouts() > checkouts
+            && built.app.state.business_db.client_calls() > calls,
+        "the in-tree counters are alive: a checkout and a call through its client are counted"
     );
     assert!(
         with_two.iter().all(|c| *c == with_two[0]),

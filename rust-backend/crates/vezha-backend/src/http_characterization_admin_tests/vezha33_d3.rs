@@ -573,7 +573,25 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
             "admin_list_server_license_assignments",
         ]
         .contains(&name);
-        if moved_to_the_port {
+        // VEZHA-29 S-RAW-11 (701.1): the nine licence handlers left the in-tree pool for the `Licences` port (their units are the adapter's)
+        let moved_to_the_licences_port = [
+            "create_license",
+            "cancel_license",
+            "pause_license",
+            "unpause_license",
+            "delete_license",
+            "issue_license_to_server",
+            "list_server_license_assignments",
+            "assign_license_to_server",
+            "get_server_license_log",
+        ]
+        .contains(&name);
+        if moved_to_the_licences_port {
+            assert!(
+                body.contains(".licences") && !body.contains("business_db"),
+                "`{name}` goes through the licences port, not the in-tree pool (VEZHA-29 S-RAW-11)"
+            );
+        } else if moved_to_the_port {
             assert!(
                 body.contains("platform_admin_read") && !body.contains("business_db"),
                 "`{name}` reads through the platform-admin read port, not the in-tree pool (VEZHA-29 S-RAW-9)"
@@ -595,35 +613,56 @@ fn the_d3_handlers_have_no_store_and_the_licence_writers_hold_the_licence_lock()
             "`{name}` has a no-database answer of its own again"
         );
     }
-    for name in [
-        "cancel_license",
-        "delete_license",
-        "pause_license",
-        "unpause_license",
+    // VEZHA-29 S-RAW-11 (701.1): the four handlers' own `begin / lock_license / query_opt / commit` is the adapter's unit now: each of the four
+    // units is ONE transaction whose first statements are the timeouts, the database's zone and the licence's advisory lock, BEFORE its first
+    // write (scanned in the adapter's source), and each handler calls its unit once.
+    let adapter_text = include_str!("../../../vezha-adapter-postgres/src/licences.rs");
+    for (name, unit, call) in [
+        ("cancel_license", "async fn cancel(", ".cancel("),
+        ("delete_license", "async fn delete(", ".delete("),
+        ("pause_license", "async fn pause(", ".pause("),
+        ("unpause_license", "async fn unpause(", ".unpause("),
     ] {
         let body = body_of(name);
-        let begin = body
-            .find(".begin()")
-            .unwrap_or_else(|| panic!("`{name}` begins"));
-        let lock = body
-            .find("lock_license(&tx, license_id)")
-            .unwrap_or_else(|| panic!("`{name}` takes the licence lock"));
-        let first_write = lock
-            + body[lock..]
-                .find("query_opt(")
-                .unwrap_or_else(|| panic!("`{name}` writes in the transaction"));
         assert_eq!(
-            body.matches(".begin()").count(),
+            body.matches(call).count(),
+            1,
+            "`{name}` calls its unit once"
+        );
+        assert!(
+            !body.contains(".begin()") && !body.contains("lock_license"),
+            "`{name}`"
+        );
+        let start = adapter_text
+            .find(unit)
+            .unwrap_or_else(|| panic!("`{unit}`"));
+        let text = &adapter_text[start..];
+        let text = crate::source_corpus::squashed(&text[..text.find("\n}\n").unwrap()]);
+        assert_eq!(
+            // (VEZHA-29 S-RAW-11b, 701.1: a unit is `unit!(conn, progress, ..)`, whose ONE `conn.transaction` is the macro's)
+            text.matches("unit!(conn,progress,").count(),
             1,
             "`{name}`: one transaction"
         );
-        assert_eq!(body.matches(".commit()").count(), 1, "`{name}`: one commit");
+        let open = text
+            .find("open(tx).await?")
+            .unwrap_or_else(|| panic!("`{name}` opens"));
+        let lock = text
+            .find("lock_licence(tx,id).await?")
+            .unwrap_or_else(|| panic!("`{name}` takes the licence lock"));
+        let first_write = lock
+            + text[lock..]
+                .find("diesel::update(")
+                .unwrap_or_else(|| panic!("`{name}` writes"));
         assert!(
-            begin < lock && lock < first_write,
-            "`{name}`: begin, then the licence lock, then the statement"
+            open < lock && lock < first_write,
+            "`{name}`: the timeouts and the zone, then the licence lock, then the statement"
         );
     }
     // the licence lock is the transaction-scoped one the attach takes, keyed on the licence
-    assert!(source.contains("hashtextextended('vezha:license:' || $1::uuid::text, 0))"));
-    assert!(source.contains("const LICENSE_LOCK_SQL: &str = \"SELECT pg_advisory_xact_lock(\\"));
+    let adapter = crate::source_corpus::squashed(adapter_text);
+    assert!(adapter.contains(
+        "pg_advisory_xact_lock(hashtextextended(format!(\"vezha:{family}:{id}\"),0_i64,))"
+    ));
+    assert!(adapter.contains("lock(tx,\"license\",id)"));
 }

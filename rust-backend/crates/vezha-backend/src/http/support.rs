@@ -198,48 +198,6 @@ pub(crate) fn is_foreign_key_violation(err: &tokio_postgres::Error) -> bool {
     err.code() == Some(&SqlState::FOREIGN_KEY_VIOLATION)
 }
 
-/// The name of the constraint a failed statement violated, when the server named one.
-pub(crate) fn violated_constraint(err: &tokio_postgres::Error) -> Option<&str> {
-    err.as_db_error().and_then(|e| e.constraint())
-}
-
-/// The foreign key of `licenses.customer_id` (the name PostgreSQL gives the inline
-/// `REFERENCES app_users(id)` of `BUSINESS_SCHEMA_SQL`). The table has a second foreign key
-/// (`created_by_user_id`, the calling admin); only a violation of THIS one means the customer is
-/// unknown, a violation of the other is the server's own inconsistency and stays a 500.
-pub(crate) const LICENSES_CUSTOMER_FK: &str = "licenses_customer_id_fkey";
-
-/// The refusal of the issue statement that the validation before it cannot see: a start date
-/// before the first date Postgres can store (4714 BC; the supported range of the dates is wider)
-/// is the 400 of any other start date that is not valid, the route's own code and text, not a
-/// 500 (VEZHA-79). The statement is one, so nothing was written. The end date is never earlier
-/// than the start date (refused before), so a date out of range is always the start date.
-pub(crate) fn issue_license_error(err: tokio_postgres::Error) -> ApiError {
-    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
-        return ApiError::bad_request(0x00080035, "invalid start_date");
-    }
-    db_error("failed to issue license", err)
-}
-
-/// VEZHA-92: `POST licenses` for a customer that does not exist (SQLSTATE 23503 on
-/// [`LICENSES_CUSTOMER_FK`]) is the 400 the sibling `POST geo-blocks/by-user` already gives an
-/// unknown user in the body (an id in the body, not in the path: the path routes answer 404),
-/// with a fixed text that echoes neither the id nor the constraint. Every other database error
-/// is the 500 of [`db_error`], untouched.
-pub(crate) fn license_insert_error(err: tokio_postgres::Error) -> ApiError {
-    if is_foreign_key_violation(&err) && violated_constraint(&err) == Some(LICENSES_CUSTOMER_FK) {
-        return ApiError::bad_request(0x00080092, "customer for license was not found");
-    }
-    // a start date before the first date Postgres can store (4714 BC; the supported range of the
-    // dates is wider): the 400 of any other start date that is not valid, one fixed text, not a
-    // 500 (VEZHA-79 QA). The end date is never earlier than the start date, so it cannot be the
-    // cause.
-    if err.code() == Some(&SqlState::DATETIME_FIELD_OVERFLOW) {
-        return ApiError::bad_request(0x0008002C, "invalid start_date");
-    }
-    db_error("failed to create license", err)
-}
-
 /// VEZHA-92: a geo block that already exists (SQLSTATE 23505: the unique index of
 /// `global_geo_blocks`, or the per-user one) is a 409 with one fixed text for both routes; the
 /// INSERT of the per-user route answers the same through `ON CONFLICT DO NOTHING`

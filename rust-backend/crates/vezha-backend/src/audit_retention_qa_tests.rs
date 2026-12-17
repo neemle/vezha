@@ -165,7 +165,12 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
         // 11 (was 12 on the batch's base, 14 before S-RAW-3): VEZHA-29 S-RAW-13 moved the one audit INSERT of `http/audit.rs` (every OTP
         // mint, remote action and terminal row; metadata of the callers as before: the callers are what this inventory reads) into
         // `PgAuditLog` of the Postgres adapter (a DSL insert into `audit_log`, `vezha-adapter-postgres/src/audit_log.rs`, one writer)
-        (11, 7),
+        // 9 (was 11): VEZHA-29 S-RAW-11 moved the two licence audit INSERTs (`LicenseIssue` of the issue and `LicenseAssign` of the attach,
+        // `http/licences.rs`) into `PgLicences` of the Postgres adapter (one typed insert into `audit_log`,
+        // `vezha-adapter-postgres/src/licences.rs`, counted below and in `sraw13c_tests`): the metadata is built from ids and the licence
+        // level (validated against the closed list before the unit runs), the actor, the server's cluster and the caller's address: no
+        // field for content and no key of free text
+        (9, 7),
         "the set of audit writers changed: read the new one for unbounded text"
     );
     // the two audit rows of the MCP store (VEZHA-29 S-RAW-3): two inserts, the metadata only what `metadata_value` parsed from the text
@@ -187,6 +192,15 @@ fn qa_the_only_free_text_key_in_an_audit_row_is_the_terminal_command() {
     assert_eq!(repository.matches("\"name\": display_name").count(), 1);
     assert_eq!(repository.matches("serde_json::json!").count(), 1);
     assert!(repository.contains(".take(AUDIT_NAME_CHARACTERS)"));
+    // the one audit row the licence port writes (VEZHA-29 S-RAW-11), for the issue and the attach: one typed insert, two `json!` metadata
+    // bodies whose keys are ids and the validated level, and the caller's address as the one other value (the same `ip` the other
+    // audit rows carry)
+    let licences = include_str!("../../vezha-adapter-postgres/src/licences.rs");
+    assert_eq!(licences.matches("insert_into(audit_log::table)").count(), 1);
+    assert_eq!(licences.matches("serde_json::json!").count(), 2);
+    for key in ["\"license_id\"", "\"level\"", "\"assignment_id\""] {
+        assert!(licences.contains(key), "{key}");
+    }
 }
 
 // ---------------------------------------------------------------------------

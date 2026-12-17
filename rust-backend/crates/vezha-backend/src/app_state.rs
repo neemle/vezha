@@ -134,6 +134,10 @@ pub(crate) struct BusinessAdapters {
     /// What the platform administrator's lists, the admin dashboard, the health probe, the gauges and the identity reconciliation read
     /// (VEZHA-29 S-RAW-9), over the Postgres adapter (on the directory pool; the online count on a pool of the metrics database).
     pub(crate) platform_admin_read: Arc<dyn vezha_application::PlatformAdminRead>,
+    /// The accounts (VEZHA-29 S-RAW-11) over the Postgres adapter: the lookups on the account pool, the writes on the favourites pool.
+    pub(crate) accounts: Arc<dyn vezha_application::Accounts>,
+    /// The licence lifecycle (VEZHA-29 S-RAW-11) over the Postgres adapter, on the favourites pool.
+    pub(crate) licences: Arc<dyn vezha_application::Licences>,
     /// The ONE Keycloak adapter that sits behind both identity ports.
     pub(crate) identity: Arc<vezha_adapter_keycloak::KeycloakIdentity>,
     /// The cache of the process (VEZHA-36 O2b): a `RedisCache` when `REDIS_CONNECTION` names a server, a `DisabledCache` when it is
@@ -173,6 +177,8 @@ impl BusinessAdapters {
             audit_log: unwired.audit_log.clone(),
             audit_retention: unwired.audit_retention.clone(),
             platform_admin_read: unwired.platform_admin_read.clone(),
+            accounts: unwired.accounts.clone(),
+            licences: unwired.licences.clone(),
             identity,
             cache: crate::redis_stub::disabled_cache(),
             mailer,
@@ -210,6 +216,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         audit_log,
         audit_retention,
         platform_admin_read,
+        accounts,
+        licences,
         identity,
         cache,
         mailer,
@@ -244,6 +252,8 @@ pub(crate) fn business_ports(adapters: BusinessAdapters) -> Arc<vezha_applicatio
         audit_log,
         audit_retention,
         platform_admin_read,
+        accounts,
+        licences,
     })
 }
 

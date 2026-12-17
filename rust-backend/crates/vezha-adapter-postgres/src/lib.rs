@@ -15,6 +15,7 @@
 //! port's error.
 
 pub mod access;
+pub mod accounts;
 pub mod activity;
 pub mod agent_runtime;
 pub mod audit_log;
@@ -34,6 +35,7 @@ pub mod favorites;
 pub mod functions;
 pub mod gate;
 pub mod incident_reads;
+pub mod licences;
 pub mod mail_guard;
 pub mod mcp_store;
 pub mod migrator;
@@ -51,6 +53,7 @@ pub mod tx;
 pub mod views;
 
 pub use access::PgClusterAccess;
+pub use accounts::{PgAccounts, by_email_statement, by_id_statement};
 pub use activity::{ActivityCounts, PoolActivity};
 pub use agent_runtime::{PgAgentRuntime, policy_row_statement, take_statement, touch_statement};
 pub use audit_log::{DEFAULT_PAGE_CONCURRENCY, PgAuditLog};
@@ -68,6 +71,7 @@ pub use error::{RepoError, Retryable, Unavailable};
 pub use favorites::PgProcessFavorites;
 pub use gate::{CallerClass, ConnectGate, GateError, GateLimits, as_session_tick};
 pub use incident_reads::{PgIncidentReads, legacy_candidates_statement, legacy_judge_statement};
+pub use licences::{PgLicences, assignments_statement};
 pub use mail_guard::PgMailGuard;
 pub use mcp_store::{
     PgMcpStore, call_facts_statement, token_by_hash_statement, unfinished_statement,
