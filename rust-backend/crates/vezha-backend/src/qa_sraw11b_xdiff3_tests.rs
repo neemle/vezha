@@ -311,21 +311,31 @@ async fn qb_the_signin_answers_the_same_in_the_qas_own_situations_before_and_aft
                 spec = spec.admin();
             }
             let token = app.stub.mint(&spec);
-            let response = app
-                .fetch(
+            // a request that is not answered in 20 s is printed as such (the tree BEFORE the move waits at a locked legacy table for as long
+            // as the lock lasts: the unbounded wait is a result of the differential, not a hang of it)
+            let answered = tokio::time::timeout(
+                std::time::Duration::from_secs(20),
+                app.fetch(
                     TestRequest::new("GET", "/api/auth/me")
                         .bearer(&token)
                         .client_ip(&next_client_ip()),
-                )
-                .await;
-            let status = response.status.as_u16();
-            let body = if status == 200 {
-                String::new()
-            } else {
-                format!(" {}", plain(&response.text()))
+                ),
+            )
+            .await;
+            let line = match answered {
+                Ok(response) => {
+                    let status = response.status.as_u16();
+                    let body = if status == 200 {
+                        String::new()
+                    } else {
+                        format!(" {}", plain(&response.text()))
+                    };
+                    format!("{status}{body}")
+                }
+                Err(_) => "NO ANSWER within 20 s".to_string(),
             };
             transcript.push_str(&format!(
-                "  {email} verified={verified} admin={admin}: {status}{body}\n"
+                "  {email} verified={verified} admin={admin}: {line}\n"
             ));
         }
         if locked {
