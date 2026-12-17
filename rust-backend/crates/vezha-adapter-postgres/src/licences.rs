@@ -72,7 +72,7 @@ use vezha_application::licences::{
 use vezha_domain::datetime::Day;
 use vezha_domain::license_duration;
 
-use crate::call::{checkout, finish, within_statement_bound};
+use crate::call::{FirstRow, checkout, finish, within_statement_bound};
 use crate::error::{RepoError, Unavailable};
 use crate::favorites::to_timestamp;
 use crate::functions::{hashtextextended, pg_advisory_xact_lock, set_config, to_regclass};
@@ -1034,7 +1034,7 @@ async fn assignments(conn: &mut Conn, server: Uuid) -> Result<Vec<AssignmentRow>
 async fn log_table_exists(conn: &mut Conn) -> Result<bool, RepoError> {
     Ok(
         diesel::select(to_regclass("public.daily_license_logs").is_not_null())
-            .get_result::<bool>(conn)
+            .first_row::<bool>(conn)
             .await?,
     )
 }
@@ -1121,7 +1121,7 @@ impl Licences for PgLicences {
                 .filter(licenses::id.eq(id))
                 .filter(licenses::deleted_at.is_null())
                 .select(licenses::cancelled_at.is_not_null())
-                .get_result::<bool>(&mut conn)
+                .first_row::<bool>(&mut conn)
                 .await
                 .optional()?)
         })

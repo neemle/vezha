@@ -60,7 +60,7 @@ use vezha_application::accounts::{
 use vezha_domain::datetime::{self, Timestamp};
 use vezha_domain::entities::User;
 
-use crate::call::{checkout, finish, within_statement_bound};
+use crate::call::{FirstRow, checkout, finish, within_statement_bound};
 use crate::error::RepoError;
 use crate::favorites::to_timestamp;
 use crate::functions::lower_text;
@@ -236,7 +236,7 @@ pub fn by_id_statement(id: Uuid) -> String {
 
 async fn by_email(conn: &mut Conn, email: &str) -> Result<Option<User>, RepoError> {
     by_email_query!(email)
-        .get_result::<AccountRow>(conn)
+        .first_row::<AccountRow>(conn)
         .await
         .optional()?
         .map(AccountRow::into_user)
@@ -245,7 +245,7 @@ async fn by_email(conn: &mut Conn, email: &str) -> Result<Option<User>, RepoErro
 
 async fn by_id(conn: &mut Conn, id: Uuid) -> Result<Option<User>, RepoError> {
     by_id_query!(id)
-        .get_result::<AccountRow>(conn)
+        .first_row::<AccountRow>(conn)
         .await
         .optional()?
         .map(AccountRow::into_user)
