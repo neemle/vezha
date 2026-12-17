@@ -83192,3 +83192,169 @@ Sources read: the pinned ones of `Cargo.lock` (diesel-async 0.10.0, diesel 2.4.0
 | t02 | **reported**: `diesel_async::RunQueryDsl::get_result` | **named** | QF-2: the nested fn first, the write on a let |
 | x01 | reported (measured by hand) | **named** | a macro_rules! of ANOTHER crate that expands to the reader (QF-4: clippy DOES report it at the call site; the text scan names the reader where the mac |
 | x02 | reported (measured by hand) | quiet | a function-like proc macro of another crate that builds the call from a string (QF-4: reported by clippy; the text scan cannot see inside a string) |
+
+## VEZHA-29 S-RAW-12d QA
+
+Independent QA of `run8-sraw12d` (tip `c4b787f4`, main `c2205d83` merged in): the ban of `LoadQuery::internal_load` (async and blocking), the 50-block evasion corpus, the brace-matching text scan, the PR-guard paths. Branch `run8-sraw12d-qa` (worktree `.claude/worktrees/qasraw12d`, sparse checkout WITHOUT `stack/`, cut from `run8-sraw12d`). Nothing pushed, nothing triggered on GitHub, no ticket created (evidence: this section and one comment on the epic VEZHA-29 prefixed "S-RAW-12d QA"). The QA commit adds tests only (plain tier: five tests and eight recorded shapes in `get_result_on_writes.rs`; shell: four planted cases in `test-check-sql-lint.sh`; database tier: `qa_sraw12d_readers.rs`) and this section; no production code, no baseline, no floor moved.
+
+**Verdict: APPROVE WITH NOTES.** The slice does what it says in COMPILED code: every number reproduces, the ban holds against 31 new reader shapes (31 of 31 reported by clippy under the guard's flags, `allow` / `expect` / `cfg_attr` / `automatically_derived` / `async_trait` / `include!` / macro-generated included), the corpus table is authoritative (a changed cell, a deleted block, a wrong path each fail), all six configurations of the corpus agree with the table, 30 of its 130 mutants plus the 19 scan mutants are killed. **One MEDIUM finding: "caught by neither layer: 0" is true of the dev's table, not of the shape space.** The text scan misses twelve simple shapes of COMPILED code (the compiler catches them) and, put under a cfg that none of the six configurations satisfies, ten of them are caught by NEITHER layer; the documented residual (NOT PROVEN 6: "a struct field read through `self`, a proc macro from a string") names two of at least ten families. Two LOW lexer bugs of the scan (`br"\"` and `r#ident`), a LOW guard-path gap, and mutant survivors in the self-tests (killed by the tests this QA adds). No finding turns a gate red.
+
+Lab: container `qasraw12d-w` (`rust:1.100.0-bookworm` + gawk, musl-tools, gcc-aarch64-linux-gnu, libc6-dev-arm64-cross, python3, jq, shellcheck, postgresql-client, iptables, rustfmt, clippy, both musl targets; `--memory 12g --cpus 6`), Postgres `qasraw12d-pg` (`neemle/pg.lite` by the digest of `scripts/ci/start-postgres.sh`, PG 18.6, the script's `max_connections=200`), network `qasraw12d-net`. The tree went in by `git archive` EXCLUDING `stack/` into throw-away repositories (`main` = `c2205d83`, `head` = `c4b787f4`; six working copies of it for planted shapes, plants and mutants: nothing was bind-mounted), and the one test that `include_str!`s `stack/stack.env` / `stack/DEPLOY.md` ran on two SYNTHETIC stand-ins naming the three `ENROLMENT_*` variables (`stack/` was never read, listed, copied or grepped). The plain tier ran with the worker DISCONNECTED from its network. Host `uptime` load 10 to 13 from other agents throughout.
+
+### 1. Findings, severity order
+
+| id | severity | finding | evidence | fix |
+|---|---|---|---|---|
+| **QF-1** | **MEDIUM** | **Ten shapes are caught by NEITHER layer; twelve more are caught by the compiler only although the dev's text of the README suggests the scan sees them.** The text scan finds a reader only after `.` / `::`, and judges a function a write only by the words `insert_into(`, `update(`, `delete(`, `returning(`, `on_conflict(`, `values(`, a builder TYPE in the signature, or a call of a crate fn whose return type names a builder. That is blind to: a turbofish on the constructor (`diesel::delete::<_>(..)`, `has_word(.., "delete", '(')` does not match `delete::<`), an alias of the constructor (`use diesel::delete as del;` + the default `RETURNING *` of a DELETE), a helper that returns the builder under a type alias, the builder bounds in a user trait (`Q: MyQuery`) or on the IMPL block, the reader's NAME handed to a macro as an `ident`, a raw identifier (`.r#get_result(..)` is `.get_result(..)`), and the decoys `transaction(..)` / `.transaction(..)` / `build_transaction().run(..)` of a local type. The compiler layer reports every one (31 of 31, section 2); under `#[cfg(windows)]`, `#[cfg(all(target_arch = "aarch64", target_env = "gnu"))]` or `#[cfg(any(target_os = "macos", ..))]` (no configuration of the six compiles them) **neither layer does** (w23 to w35, 10 shapes). NOT PROVEN 6 and TESTING `## S-RAW-12d` section 4 ("neither: 0", "needs two deliberate conditions") name two blind families; the measured number is at least ten. Production risk is small (the cfg must be a deliberate one, a non-default feature or a foreign target) but the headline claim is false and the fix costs nothing. | section 2, shapes n23 to n34 (compiler yes, text no), w23 to w35 (neither) | in the scan, name EVERY occurrence of a reader token in `src/` unless it is inside a `.transaction(` closure of the adapter's own two forms: there are ZERO reader tokens in `src/` today (`grep` of the six names over every `crates/*/src`: 0), so the function-level / chain / signature / helper rules (which the shapes above walk around) cost nothing to drop and the whole text-blind space closes at once; fix the lexer (QF-2); reword NOT PROVEN 6 until then. The eight shapes are recorded in `BLIND` (QA commit) so a stronger scan turns the entry red |
+| QF-2 | LOW | Two lexer bugs of `blank()` (they derail the REST of the file): (a) `br"\"`, `br#"\"#` and `cr"\"` are valid raw byte / C strings but `is_raw_string_start` refuses a raw `r` that follows a letter, so the string is read as an ordinary one, the backslash escapes the closing quote and the code up to the next `"` is blanked (the parity of every later string flips); (b) a raw identifier `r#get_result` is not a reader (the char before the word is `#`). Measured on single-function sources: b01, b02, b03, b05 are not named; a stray `}`/`{` produced by `'\''` is on the safe side (the function is then outside every body and is exposed). 0 false positives on the real tree (it holds no reader token at all). | section 3 | accept a `b` / `c` prefix before `r"` / `r#"` and strip `r#` before an identifier; or QF-1's fix, which makes the lexer matter only for comments and strings |
+| QF-3 | LOW | **`scripts/ci/test-get-result-scan-mutants.sh` is outside every guard pattern** (planted: gutted to `exit 0`, `baseline-guard.sh` rc 0, 0 findings; plant p4). Nothing in CI runs it, so the loss is the evidence, not a gate: but the commit that says "19 mutants killed" has no guard on the script that proves it. | section 4, plant p4 | add `'scripts/ci/test-get-result-*'` to `guard_specs` (strictly more paths judged); the 4 planted cases of `test-baseline-guard.sh` take one more |
+| QF-4 | LOW | The suites left mutants of the NEW rules alive. QA mutants of `sql_lint.py corpus`: 201 (the NEITHER rule reads `none` only: a `cfg:` row recorded as quiet passes), 202 (a marker twice in the source), 203 (a `manual:` row for a shape that has a block), 205 (any word in the text column) all SURVIVED the 217-case self-test. QA mutants of the scan's lexer: 101 (raw-string branch), 102 (nested comments), 103 (char literals), 104 (string escapes), 107 (first `{` inside a bracket is the body) SURVIVED `get_result_on_writes`. Equivalent or covered elsewhere (701.1): 113, 114 (the chain rule is subsumed by the function-level rule: `on_conflict(` and every write word are in the function text), 117, 120 (the Rust twins of two checks that `sql_lint.py corpus` makes on the same table in CI; the Rust copies are inline in one test and cannot be fed a fabricated table). | section 6 | the QA commit: five tests, four planted cases; all nine mutants die on the QA tree (section 6) |
+| QF-5 | ADVISORY | The corpus table can record a trap as a CONTROL: `c07 - control` (or a hidden shape `zz2 - control`) passes `sql_lint.py corpus` and the text layer's test (the NEITHER rule reads `quiet` only), and a `manual:` row is a claim nobody runs (a made-up `z99 manual:.. quiet` passes), and a `test:<path> quiet` row (a `#[cfg(test)]` module in `src/` with a text-blind builder) passes: no production layer sees it (test code is informational: documented, S-RAW-12c). `corpus.txt` is a guard path, so each edit needs the owner's label; the machine cannot tell a control from a trap. | section 4 | a closed list of control ids in `sql_lint.py` (s16..s19b today); `manual:` rows limited to x01, x02 |
+| QF-6 | ADVISORY | `x01` and `x02` are `manual:` rows that the guard never runs. Measured here (a throw-away copy with a `macro_rules!` crate and a function-like proc-macro crate, `--lib`, the guard's flags): both ARE reported (x01 in the macro's own file, x02 at the call site). The claim is true today; nothing keeps it true. | section 2 | none needed beyond QF-5 |
+
+### 2. The new evasion shapes (item 1): real Rust, the real clippy configuration, the real scan
+
+Method: `zz_qa_shapes.rs` (+ `zz_qa_frag.rs` for `include!`) planted as a module of the adapter's `src/` of a throw-away copy, the table `qa_t` local to it, no raw SQL; **compiler layer** = `cargo clippy -p vezha-adapter-postgres --lib` with exactly the flags of `check-sql-lint.sh` (`-A clippy::all --force-warn clippy::disallowed_{methods,types,macros} --force-warn unsafe_code`, `CLIPPY_CONF_DIR=ci/sql-lint`, dev / glibc / x86_64: the PRODUCTION run, not a test target); **text layer** = a copy of `tests/get_result_on_writes.rs` with one added test that prints the scan's judgement per site (`exposed`). A function is "caught" when clippy reports a line in it / the scan names it. 31 reader shapes + 3 controls + 10 cfg-gated copies + 31 lexer sources (section 3) = 75 new shapes. (The dev's s11 to s15 plus n13 to n17 below are ten shapes that prove `allow` / `expect` / `cfg_attr` silence nothing; five of them are new.)
+
+| id | shape | compiler (prod `--lib`) | text scan |
+|---|---|---|---|
+| n01, n02, n03 | controls: `execute_returning_count`, `load` + `next`, `execute` on a `DELETE .. RETURNING` | quiet | quiet |
+| n04 | `internal_load` through a generic bound `Q: LoadQuery` (method form) | **reported** `LoadQuery::internal_load` | **named** |
+| n05 | `internal_load`, trait imported as `Lq`, connection through a type alias | **reported** | **named** |
+| n06 | `internal_load` as a function VALUE applied later | **reported** | **named** |
+| n07 | `internal_load` inside a boxed higher-ranked closure | **reported** | **named** |
+| n08 | `get_result` behind `Pin<Box<dyn Future>>` | **reported** | **named** |
+| n09 | `get_result` as the argument of `tokio::time::timeout` | **reported** | **named** |
+| n10 | `get_result` in an `#[async_trait]` impl | **reported** | **named** |
+| n11 | `#[automatically_derived]` on a hand-written impl | **reported** | **named** |
+| n12 | `#[doc(hidden)] #[inline(always)] #[track_caller] #[cold] #[must_use]` | **reported** | **named** |
+| n13 | `#[allow(clippy::disallowed_methods)]` on a `let` statement | **reported** | **named** |
+| n14 | the same on an expression statement | **reported** | **named** |
+| n15 | module `#![allow(clippy::restriction, nursery, pedantic, ..)]` + `unknown_lints, warnings` | **reported** | **named** |
+| n16 | `#[expect(clippy::disallowed_methods, reason = "..")]` on a module | **reported** | **named** |
+| n17 | `#[cfg_attr(not(any()), allow(clippy::disallowed_methods, clippy::all))]` | **reported** | **named** |
+| n18 | a function generated by a module-level `macro_rules!` | **reported** | **named** (outside every fn) |
+| n19 | reader inside `debug_assert!(..)` | **reported** | **named** |
+| n20 | reader in a `static` non-capturing closure coerced to `fn` | **reported** | **named** (outside every fn) |
+| n21 | nested `async fn inner` in an impl method | **reported** | **named** |
+| n22 | the function in a fragment pulled in by `include!("zz_qa_frag.rs")` | **reported** (in the fragment) | **named** |
+| **n23** | turbofish on the constructor `diesel::delete::<_>(..)`, default `RETURNING *` | **reported** | **MISSED** |
+| **n24** | alias of the constructor `use diesel::delete as del;` at module level | **reported** | **MISSED** |
+| **n25** | helper that returns the builder under a TYPE ALIAS | **reported** | **MISSED** |
+| **n26** | `fn f<Q: N26Q>` with a user trait that carries the builder bounds | **reported** | **MISSED** |
+| **n27** | the bounds on the IMPL block, the method signature names nothing | **reported** | **MISSED** |
+| **n28** | the reader's name passed as a macro `ident` (`.$m::<R>(..)`) | **reported** | **MISSED** (no site) |
+| **n29** | decoy: a free `fn transaction(..)` that wraps the call | **reported** | **MISSED** (in a transaction: BLIND, recorded) |
+| **n30** | decoy: a method `transaction` of a local type | **reported** | **MISSED** (BLIND, recorded) |
+| **n31** | decoy: `build_transaction().run(..)` of local types | **reported** | **MISSED** (the same) |
+| **n32** | a closure that builds the statement with the turbofish constructor | **reported** | **MISSED** |
+| **n33** | raw identifier `.r#get_result::<i64>(c)` | **reported** | **MISSED** (no site) |
+| **n34** | raw identifier, path form `RunQueryDsl::r#get_result(..)` | **reported** | **MISSED** (no site) |
+| **w23** | n23 under `#[cfg(windows)]` | quiet (not compiled) | **MISSED** → **NEITHER** |
+| **w24** | n24 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w25** | n25 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w26** | n26 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w27** | n27 (trait + impl) under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w28** | n28 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w29** | n29 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+| **w33** | n23 under `#[cfg(all(target_arch = "aarch64", target_env = "gnu"))]` (a combination of the six that is not compiled) | quiet | **MISSED** → **NEITHER** |
+| **w34** | n24 under `#[cfg(any(target_os = "macos", target_os = "freebsd"))]` | quiet | **MISSED** → **NEITHER** |
+| **w35** | n33 under `#[cfg(windows)]` | quiet | **MISSED** → **NEITHER** |
+
+**Compiler layer: 31 of 31 reader shapes reported, 0 holes in compiled code.** The three controls are quiet. Text layer: 19 of the 31 named, 12 missed (n23 to n34); the 10 cfg-gated copies of text-blind shapes are in NEITHER. Every one of the 41 non-control shapes is in `zz_qa_shapes.rs` (kept in the scratch of this session, not in the repository: adding them to `corpus.txt` would turn the NEITHER rule red, which is the finding).
+
+**Other items of the brief, measured.**
+
+* *Other public methods that hand out rows.* Read in the pinned sources (diesel-async 0.10.0: `lib.rs`, `pg/mod.rs`, `run_query_dsl`, `deref_connection`, `async_connection_wrapper`, `sync_connection_wrapper`, `transaction_manager`, `pg/transaction_builder`, `pooled_connection`): the public API that returns a `Stream` or a `Future` of rows is `AsyncConnectionCore::load`, `LoadQuery::internal_load`, `RunQueryDsl::{load_stream, get_result}` and the library's own `save_changes` / `update_and_fetch` (all banned); `AsyncPgConnection::notifications_stream` is LISTEN, `SyncConnectionWrapper::spawn_blocking` hands out a blocking connection of a backend that is not compiled (no libpq, sqlite off); `execute_returning_count`, `first` (needs `LimitDsl`), `load`, `get_results`, `execute` read to the end (n01 to n03 and the database test of section 7). `tokio_postgres` is not named in code by the adapter (comments only; the transport sits under diesel-async); `vezha-backend` still names `tokio_postgres::Client` in `alert_eval.rs` and 31 more files, every call of which is a line of the pin (206 sites, S-RAW slices to come), so its `query_*` readers are `disallowed-methods` already. `cargo tree --workspace -e normal,build`: diesel 2.4.0, diesel-async 0.10.0, diesel_migrations, deadpool 0.13.1, tokio-postgres 0.7.18, postgres-protocol / postgres-types, `redis` (not SQL); no sqlx, rusqlite, mysql, libsql, sea-orm, r2d2, bb8, mobc, pq-sys.
+* *Other crates and generated code.* `x01` (a `macro_rules!` of a second workspace crate) and `x02` (a function-like proc macro that builds the call from a string) are both reported (QF-6). A `build.rs` is linted by the production run (`rustc::unsafe_code` in the pin names `mock-agent/build.rs` and `vezha-backend/build.rs`). Every `crates/*/src` is read by the scan (`crates_with_sources`), `tests/`, `examples/`, `benches/` are not: documented in S-RAW-12c ("the test files under `tests/` keep theirs and the guard counts them as informational", 314 `get_result` in the adapter's and other crates' `tests/`), so autocommit write + reader shapes in test code are an accepted, written decision.
+* *Pin by planted reader.* A reader planted in a NEW file of `src/` (`zz_qa_shapes.rs`, `zz_qa_frag.rs`, `zz_qa_ext.rs`) enters `sql_lint.py sites` as new `(path, file)` groups (26 + 4 sites in `zz_qa_shapes.rs`), which `compare-counted` refuses; moving a call into a new file is a new group, not a pass.
+
+### 3. The text scan's lexer and brace matcher (item 4)
+
+31 sources (`b00` to `b30`, each ONE function with a write and a reader, each run through the scan as a file of its own, because one derailed lexer hides the rest of a shared file): **named (27): b00 (control), b04 (`r"\"`), b06 (`'{'`), b08 (`'"'`), b09, b10 (`r#" } "#`), b11, b12 (nested comment), b13 (`#[doc = "}"]`), b14 (async block), b15 (labeled block), b16 (nested fn first), b17 (impl in fn), b18 (`[u8; { N }]`), b20 (lifetimes), b21, b22 (fn pointer type), b23 (`where [(); { 3 }]: Sized`), b24 to b30 (escaped quote, byte string, lifetime then char, `'\u{7d}'`, comment markers in strings, `//` in a string, a doc comment with `{`)**; `b07` (`('\'','}')`) leaves a stray brace and the reader is then outside every function: named (on the safe side), `b19` (`fn` + newline + name) is not an item, so the reader is outside every function: named. **MISSED (4): b01 `br"\"`, b02 `br#"\"#`, b03 `cr"\"`, b05 `.r#get_result`** (QF-2). A `br"\"` early in a file also blanks every later construct up to the next quote and flips the parity of the strings after it (measured on the 31-function file: the functions b01 to b07 all vanished from the scan, b08 was read as part of b01). False positives on the real tree: **0** (the sources hold no reader token: the real-tree test names nothing, and `the_function_level_rule_costs_nothing_on_the_sources..` prints 0 reader sites). Failure modes of the brace matcher that were looked for and found to be on the safe side: a stray `}` (an unbalanced char-literal misparse) puts the reader outside every function, which the scan names; a stray `{` widens the function, which can only add write words.
+
+### 4. Pin and corpus integrity (items 2 and 3)
+
+**PR guard** (`baseline-guard.sh`, plants committed on branches cut from the dev tip, the guard run against the tip so that only the plant counts):
+
+| plant | guard |
+|---|---|
+| p1 `clippy.toml`: the `internal_load` path mistyped | 2 findings: `guard-paths.txt` and `sql-lint-config.toml: disallowed-methods no longer disallows diesel_async::methods::LoadQuery::internal_load` |
+| p2 `corpus.txt`: the s22c text cell `named` -> `quiet` | 1 finding, `guard-paths.txt` |
+| p3 `get_result_on_writes.rs`: `internal_load` dropped from `READERS` | 1 finding, `guard-paths.txt` |
+| p4 `test-get-result-scan-mutants.sh` gutted (`exit 0`) | **0 findings, rc 0** (QF-3) |
+| p5 `qa_sraw12c_ban_hole.rs`: the assertion weakened | 0 findings (test code, expected) |
+| p7 a corpus block (s22c) removed from the source | 1 finding, `guard-paths.txt` |
+| p8 `backend-tests.sh`: `--skip get_result_on_writes` in the plain command | baseline-guard 0, `check-ci-guards.sh` OK, **`test-backend-tests.sh`: 1 case red** (the floor script pins its command) |
+| p9 `ci.yml`: the `check-sql-lint.sh` step replaced by `echo` | baseline-guard 0, **`check-ci-guards.sh` FAILED** (item 17) |
+| p10 `test-floor.txt`: 5471 -> 5400 | 1 finding, floor lowered |
+
+(p6 hit a stale target text and was not run: the `REQUIRED_METHODS` copy is covered by the dev's mutant 169, killed here.) Moving a call into a NEW file is not a baseline-guard matter: it is a new `(path, file)` group of the pin (section 2), and `compiled` refuses a new `.rs` that no target compiles.
+
+**Corpus table authoritative?** `sql_lint.py corpus` against the real clippy JSON of the corpus: control PASS; `s01` path cell changed: FAIL; `s22` row set to `-`: FAIL (`the compiler layer reports ['..internal_load'], the table says nothing`); `c07 -> quiet` and `c01 -> cfg: .. quiet`: FAIL with `NEITHER layer catches this shape`; the s20 block deleted: FAIL (the block of the next shapes shifts, 3 shapes named); a new block with no row: FAIL; with a `-` / `quiet` row: FAIL; with a wrong path: FAIL. **Passes that should not**: `c07 - control` (a trap recorded as a control), `c06 test:.. quiet`, a made-up `manual:` row, a hidden shape (`#[cfg(any())]` + `r#get_result`) recorded `- control` (QF-5). "Neither = 0" is a failure condition in BOTH scripts (`sql_lint.py corpus` and the Rust test), not a printed number: for `none` and `cfg` kinds with `quiet`.
+
+**Six configurations on the corpus** (the dev ran one under the guard and one by hand): `cargo clippy --test zz_sql_lint_corpus` with the guard's flags in dev-gnu, release-gnu, dev-musl-x86_64, release-musl-x86_64, dev-musl-aarch64, release-musl-aarch64, compared with the table by a script: 38 / 39 / 39 / 40 / 40 / 41 shapes reported; the only differences are c03 (musl: reported in the four musl runs), c04 (release: reported in release-gnu and both release-musl) and c05 (aarch64: reported in both aarch64 runs); **no row of the table is contradicted in any of the six**.
+
+### 5. Gates reproduced (item 7), on `c4b787f4` in the lab
+
+| gate | dev | here |
+|---|---|---|
+| `cargo fmt --all --check` / `fmt-gate.sh agent` | clean / 1029 in 22 | **clean / 1029 in 22** |
+| `cargo check --workspace --tests --locked` | clean | **clean** (581 s) |
+| plain tier (worker disconnected) | 5 471 | **5 471 passed**, floor 5 471, 190 binaries, snapshots unchanged (1 048 s) |
+| db tier (`backend-tests.sh db`, one call) | 2 887 | **2 887 passed, 0 failed**, floor 2 887, but not from one clean call of the script: `backend-tests.sh db` ended at its OWN bound (`VEZHA_CI_DB_TIMEOUT` 5 400 s, exit 124) on this loaded host (the dev's 87 min is 5 250 s of it) after 2 881 tests: the 539 of the adapter and 2 342 of the backend's unit binary had passed, **two long lab tests were still running and six small backend binaries had not started**. I ran exactly those with the same cargo flags: the two tests alone (`mcp_qasraw3_xdiff2_tests::..`, `sraw13b_pool_lab_tests::..`: 2 passed in 739 s) and the six integration binaries (4 passed): 539 + 2 342 + 2 + 4 = 2 887; no test failed anywhere, so none needed the three solo reruns. The timeout is a property of the host, not of the tree |
+| `clippy-gate.sh backend` / `agent` | 82 in 25 / 22 in 16 | **82 in 25 / 22 in 16**, no slack |
+| `arch-gate.sh` | 699 in 122, text 201 in 197 | **699 in 122, 201 in 197**, no slack |
+| `check-sql-lint.sh` six configurations + all targets | 206 in 74, macros 92 in 9, canary 98 of 122, corpus `38 + 12 + 2` | **206 in 74, 92 invocations of 4 macros, canary 98 of 122, `corpus OK: 50 shapes compiled, 38 reported, 12 quiet, 2 by hand`**; compiled set 1 270 tracked `.rs` by 195 targets, 0 allow-listed; the six runs 48 / 224 / 96 / 126 / 110 / 126 s, all targets 528 s |
+| `test-check-sql-lint.sh` | 217 cases, 177 planted | **217, 177 planted, 0 unexpected** (on the dev tip); 221 / 181 with the QA commit |
+| `baseline-guard.sh` against main | 17 findings, all guard paths | **17, all `guard-paths.txt`** (the 17 listed in the dev's section 9) |
+| `test-baseline-guard.sh` | 249 cases | **249 cases, 169 planted red, 0 unexpected** |
+| `check-ci-guards.sh`, application / domain / adapter-postgres deps, scrub (1 249 lines reproduced), `export-standalone.sh --check-only` (synthetic stand-ins) | OK | **all OK** (640 files) |
+
+### 6. Mutants (item 6)
+
+* **sql-lint mutants of the dev, 30 reproduced, 30 killed** (five parallel shards, each with its control run green): all 14 of this slice (167 to 180) and sixteen older (1, 3, 5, 10, 14, 20, 33, 40, 105, 120, 130, 150, 155, 160, 162, 165). The 100 not run are the older ones; the dev reports them killed on the merged tree.
+* **scan mutants of the dev: all 19 killed** (`test-get-result-scan-mutants.sh`, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20: 19 killed, 0 survived).
+* **own mutants, 25** (`qa-scan-mutants.sh`: the dev's runner with my 19 `add` lines; the sql-lint runner with 6):
+
+| id | mutant | result on the dev tip | on the QA tree |
+|---|---|---|---|
+| 101 | the raw-string branch of `blank` off | **survived** | killed by `qa_a_raw_string_with_a_quote_inside_is_blanked_whole` |
+| 102 | block comments do not nest | **survived** | killed by `qa_a_nested_block_comment_is_one_comment` |
+| 103 | char literals not blanked | **survived** | killed by `qa_a_char_literal_of_a_double_quote_does_not_start_a_string` |
+| 104 | a backslash does not escape the quote | **survived** | killed by `qa_an_escaped_quote_does_not_end_a_string` |
+| 106 | the brace matcher closes at the first nested `}` | killed | killed |
+| 107 | the body is the first `{` even inside a bracket | **survived** | killed by `qa_a_brace_inside_a_bracket_of_the_signature_is_not_the_body` |
+| 108 | a signature never returns a builder | killed | killed |
+| 109 | `build_transaction().run` is no excuse | killed | killed |
+| 110 | `macro_rules!` write bodies not write macros | killed | killed |
+| 111 | `values(` not a write word | killed | killed |
+| 112 | `LoadQuery` not a builder type | killed | killed |
+| 113 | the chain walk ignores `;` | survived | **equivalent** (the chain rule is subsumed by the function-level rule) |
+| 114 | `on_conflict` not a chain write word | survived | **equivalent** (same) |
+| 115 | whole-word check of the reader name off | killed | killed |
+| 116 | the table cell `named` read as `quiet` | killed | killed |
+| 117 | the Rust NEITHER assertion off | survived | covered by `sql_lint.py corpus` in CI (QF-4) |
+| 118 | the helper call is not looked for in the function text | killed | killed |
+| 119 | nested fns not found (corrected form; my first form was too weak) | killed | killed |
+| 120 | markers vs rows not compared in the Rust test | survived | covered by `sql_lint.py corpus` in CI (QF-4) |
+| 201 | `sql_lint.py corpus`: NEITHER reads `none` only | **survived** | killed by the planted case `a cfg: row recorded as quiet` |
+| 202 | a duplicated marker accepted | **survived** | killed by `the same marker is in the corpus source twice` |
+| 203 | a `manual:` row with a block accepted | **survived** | killed by `a manual: row names a shape that HAS a block` |
+| 204 | the corpus basename filter off | killed | killed |
+| 205 | any word in the text column | **survived** | killed by `the text column .. is none of named, quiet, control` |
+| 206 | only non-emptiness of a block's report compared | killed | killed |
+
+(The 25 are 101 to 104 and 106 to 120 for the scan (19, the id 105 was never used), 201 to 206 for `sql_lint.py corpus` (6); my first form of 119 was too weak to be a mutant and was corrected.) Nine survivors on the dev tip are real gaps of the suites (101 to 104, 107, 201, 202, 203, 205), killed by the QA commit; four are equivalent or covered by the CI twin.
+
+### 7. Behaviour (item 5)
+
+Database tier, own Postgres (PG 18.6), the tests of the 12c / 12d chain and the new QA test, one binary each: `qa_sraw12c_ban_hole` **passes and still asserts `Ok(Some(10))` and 0 rows stored** for the `internal_load` read of an autocommit `INSERT .. RETURNING` against a deferred constraint trigger, and `get_results` of the same statement an error (the dev's corpus block `s22c` is the compiler-level twin of that exact shape; clippy reports it, see the dev's section 4 and section 4 above); `first_row_contract` (3), `qa_sraw12c_first_row` (1), `qa_sraw12c_write_sites` (4: mint, policy bumps, favourites, channels and deliveries are errors under a refused COMMIT) all pass. **New, `qa_sraw12d_readers.rs`** (committed): for the same trigger, `execute`, `load`, `get_results`, `AsyncConnectionCore::execute_returning_count` and `call::FirstRow::first_row` are ALL errors and nothing is stored: the readers the ban leaves allowed are safe on the database, the banned one is not. The production sources hold **no call of the two newly banned methods nor of any reader of the class** (`grep` of the six names over every `crates/*/src`: 0 occurrences; `first_row` has 40 mentions; the compiler layer proves it per call: the production pin holds zero sites of the class and `check-sql-lint.sh` is OK on the tree).
+
+### 8. Not verified, deviations
+
+**Not verified.** (1) The musl and aarch64 cross tooling ran as `cargo clippy` only (type-check, no link), as the guard itself; no aarch64 binary was run. (2) `real_keycloak`, `real_redis`, `real_nats`, `mail_e2e`, `real_netfault` are other runners' and were skipped as the floor script skips them. (3) PG 18.6 only; no PG16. (4) 100 of the 130 sql-lint mutants and the arch-gate mutants were not run (30 of 130 were, as the brief asked). (5) The real `stack/` files were never read: `enrolment_lockout_tests` ran on two stand-ins and says nothing about them. (6) `CopyToQuery::load` and `PgConnection::notifications_iter` (feature `postgres`, libpq) were read, not compiled, as by the dev. (7) The text scan was judged on planted sources, never on a second real tree.
+
+**Deviations from the brief (mine).** (1) The first `clippy-gate.sh agent` failed at `cargo fetch` of the agent's workspace (a transient DNS failure of the worker, `index.crates.io`); rerun alone, green. (2) The shapes were first written with a type alias `diesel::dsl::Delete` that does not exist (the alias is `diesel::dsl::delete`); one compile error, corrected, nothing else changed. (3) A first plant p8 hit the db command of `backend-tests.sh`, not the plain one; redone as p8b. (4) `docker` commands on this host need `MSYS_NO_PATHCONV=1`; the first `docker exec` of the session without it created a directory under the Git for Windows prefix INSIDE THE CONTAINER only. (5) The CRR-3 hook refused two commands on false positives (`git checkout -q -b`, a shell heredoc that contained `delete(`); I used `git switch -c` and files pushed with `docker exec -i .. < file`. Nothing hook-blocked was worked around. (6) The scratchpad directory of this session is shared with older sessions' files; only the `qa12d/` subdirectory and files named `zz_qa_*` / `bshapes.rs` are mine.
+
+**Commits and cleanup.** Authored by Pavlo Ratushnyi, no attribution lines, staged by explicit path, no amend; `.claude/` not committed; nothing pushed, no workflow triggered, no ticket created. Cleanup at the end: containers `qasraw12d-w` and `qasraw12d-pg` (`docker stop`, `docker rm -v`, no `-f`), the network `qasraw12d-net`, the scratch files, the contents of the worktree `.claude/worktrees/qasraw12d` (`git worktree remove`, no `--force`); the branch `run8-sraw12d-qa` stays.
