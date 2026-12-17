@@ -1625,6 +1625,12 @@ fn an_escaped_quote_in_a_char_literal_does_not_leave_a_stray_quote() {
     // `'\''` is one char literal; the old lexer closed it one byte early and read the real closing quote as the start of the next literal
     let src = "fn f() { let _t = ('\\'', '\"'); q.get_result(c); let _s = \"get_result\"; }";
     assert_eq!(exposed(src), 1);
+    // without the blank after the comma the stray quote pairs with the next one (`','`) and the `\"` of the second literal opens a string that
+    // swallows the reader (the mutant that closes the literal one byte early is red here)
+    let src = "fn f() { let _t = ('\\'','\"'); q.get_result(c); let _s = \"get_result\"; }";
+    assert_eq!(exposed(src), 1);
+    let src = "fn f() { let _t = '\\'';'\"'; q.get_result(c); let _s = \"x\"; }";
+    assert_eq!(exposed(src), 1);
     // the same text with a string between two escaped quotes: the string stays a string
     let src =
         "fn f() { let _a = '\\''; let _s = \"x get_result y\"; let _b = '\\''; q.get_result(c); }";
@@ -2156,6 +2162,38 @@ fn a_block_is_named_by_its_own_lines_only() {
         ),
         Vec::<String>::new()
     );
+}
+
+#[test]
+fn the_files_of_the_scan_are_rs_and_inc_at_any_depth() {
+    // `.inc` is the extension of the fragments that `include!` pulls in; a `.txt`, a `.json` or a golden file is data
+    let dir = std::env::temp_dir().join(format!("sraw12e-rust-files-{}", std::process::id()));
+    fs::create_dir_all(dir.join("deep/er")).expect("a temp directory");
+    for name in [
+        "a.rs",
+        "b.inc",
+        "c.txt",
+        "d.json",
+        "deep/e.rs",
+        "deep/er/f.inc",
+        "deep/er/g.md",
+    ] {
+        fs::write(dir.join(name), "").expect("a file");
+    }
+    let mut found = Vec::new();
+    rust_files(&dir, &mut found);
+    let mut names: Vec<String> = found
+        .iter()
+        .map(|p| {
+            p.strip_prefix(&dir)
+                .expect("under the directory")
+                .to_string_lossy()
+                .replace('\\', "/")
+        })
+        .collect();
+    names.sort();
+    fs::remove_dir_all(&dir).expect("the temp directory goes");
+    assert_eq!(names, vec!["a.rs", "b.inc", "deep/e.rs", "deep/er/f.inc"]);
 }
 
 #[test]

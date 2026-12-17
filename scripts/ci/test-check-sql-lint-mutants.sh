@@ -335,7 +335,7 @@ add 174 "S-RAW-12d: the corpus file is not removed when the script ends (a faile
 add 175 "S-RAW-12d: a corpus file that exists before the run is not refused" $G \
   'for f in "$canary_backend" "$canary_adapter" "$corpus_adapter"; do' 'for f in "$canary_backend" "$canary_adapter"; do'
 add 176 "S-RAW-12d: a shape that NEITHER layer catches is accepted in the table" $P \
-  'if kind in ("none", "cfg") and text == "quiet":' 'if False:'
+  'if kind in ("none", "cfg", "test") and text == "quiet":' 'if False:'
 add 177 "S-RAW-12d: a corpus shape that must be quiet (a control) may be reported" $P \
   '        if got != want:' '        if want and got != want:'
 add 178 "S-RAW-12d: a report outside every block of the corpus is ignored" $P \
@@ -346,6 +346,42 @@ add 179 "S-RAW-12d: a block of the corpus source without a row in the table is a
             problems.append(f"{shape}: a block of the corpus source has no row in the table")'
 add 180 "S-RAW-12d: a row of the table without a block in the corpus source is accepted" $P \
   '        if kind != "manual" and shape not in marked:' '        if False:'
+add 181 "S-RAW-12e QF-5: a control block that holds a reader word is accepted (a trap recorded as a control passes)" $P \
+  '        if text == "control":
+            held = corpus_has_word(block)' '        if text == "control":
+            held = None'
+add 182 "S-RAW-12e QF-5: a control block may hold a reader word in a comment (the strict reading is off)" $P \
+  '            held = corpus_has_word(block)
+            if held:' '            held = corpus_has_word(corpus_code(block))
+            if held:'
+add 183 "S-RAW-12e QF-5: the table may say named for a block that holds no reader word" $P \
+  'if text == "named" and not held:' 'if False:'
+add 184 "S-RAW-12e QF-5: the table may say quiet for a block that holds a reader word" $P \
+  'if text == "quiet" and held:' 'if False:'
+add 185 "S-RAW-12e QF-5: a test: shape recorded as quiet in the text layer is not a hole" $P \
+  'if kind in ("none", "cfg", "test") and text == "quiet":' 'if kind in ("none", "cfg") and text == "quiet":'
+add 186 "S-RAW-12e QF-5: the proof script of a manual: row need not exist" $P \
+  'problems.append(f"{shape}: the proof {proof} of this `manual:` row does not exist")' 'pass'
+add 187 "S-RAW-12e QF-5: the proof script of a manual: row need not name the shape" $P \
+  'if not re.search(rf"(?<![A-Za-z0-9_]){re.escape(shape)}(?![A-Za-z0-9_])", proof_text):' 'if False:'
+add 188 "S-RAW-12e QF-5: the proof of a manual: row may be any file (not a script of the guarded family test-get-result-*)" $P \
+  'if not CORPUS_PROOF.match(proof):' 'if False:'
+add 189 "S-RAW-12e: the corpus words of sql_lint.py drop LoadConnection (they stop being the words of the text scan)" $P \
+  '"AsyncConnectionCore", "LoadConnection")' '"AsyncConnectionCore")'
+add 190 "S-RAW-12e: a reader word is found inside a longer identifier (get_results holds get_result)" $P \
+  'rf"(?<![A-Za-z0-9_]){w}(?![A-Za-z0-9_])"' 'rf"{w}"'
+add 201 "S-RAW-12d QA 201: the NEITHER rule reads the none kind only (a cfg: row recorded as quiet passes)" $P \
+  'if kind in ("none", "cfg", "test") and text == "quiet":' 'if kind in ("none",) and text == "quiet":'
+add 202 "S-RAW-12d QA 202: a marker twice in the corpus source is accepted" $P \
+  'for shape in sorted({m for m in marked if marked.count(m) > 1}):' 'for shape in []:'
+add 203 "S-RAW-12d QA 203: a manual: row for a shape that HAS a block is accepted" $P \
+  '        if kind == "manual" and shape in marked:' '        if False:'
+add 204 "S-RAW-12d QA 204: the corpus basename filter is off (a report from another file counts)" $P \
+  'if os.path.basename(file) != CORPUS_FILE or name not in READER_CLASS:' 'if name not in READER_CLASS:'
+add 205 "S-RAW-12d QA 205: any word is accepted in the text column" $P \
+  'if text not in ("named", "quiet", "control"):' 'if False:'
+add 206 "S-RAW-12d QA 206: only the non-emptiness of a block's report is compared" $P \
+  '        if got != want:' '        if bool(got) != bool(want):'
 
 subst() { # subst <file> <old> <new>: replace the first occurrence; the target gone is an error
   python3 - "$1" "$2" "$3" <<'PY'
@@ -361,7 +397,10 @@ PY
 mutant_root() { # mutant_root DIR: a copy of the files the self-test builds its tree from
   local d=$1
   mkdir -p "$d/scripts/ci" "$d/ci/baselines" "$d/rust-backend/.cargo"
-  for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py; do cp "$root/scripts/ci/$f" "$d/scripts/ci/"; done
+  for f in check-sql-lint.sh sql_lint.py baseline.py baseline_guard.py test-get-result-scan-mutants.sh test-get-result-external-macros.sh; do cp "$root/scripts/ci/$f" "$d/scripts/ci/"; done
+  # S-RAW-12e: the self-test compares the words of sql_lint.py with the READERS of the text scan, which it reads from the root
+  mkdir -p "$d/rust-backend/crates/vezha-adapter-postgres/tests"
+  cp "$root/rust-backend/crates/vezha-adapter-postgres/tests/get_result_on_writes.rs" "$d/rust-backend/crates/vezha-adapter-postgres/tests/"
   cp -R "$root/ci/sql-lint" "$d/ci/sql-lint"
   cp "$root/ci/baselines/sql-lint.txt" "$root/ci/baselines/sql-macros.txt" "$root/ci/baselines/sql-library.txt" "$d/ci/baselines/"
   cp "$root/rust-backend/Cargo.lock" "$d/rust-backend/Cargo.lock"
